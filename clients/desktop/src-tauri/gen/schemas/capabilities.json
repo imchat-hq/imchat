@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"主窗口/设置窗口默认能力：核心 IPC（自定义命令不受 ACL 限制，插件权限按需最小化）","local":true,"windows":["main","settings"],"permissions":["core:default","notification:default"]}}

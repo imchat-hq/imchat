@@ -1,0 +1,125 @@
+//! auth-service 入口
+//!
+//! 启动：cargo run -p auth-service
+//! 配置：EIM_AUTH_CONFIG 环境变量指定 TOML 路径（默认 config/auth.toml，缺省用默认值）
+//! 存储：配置 [auth.database].url 时使用 PostgreSQL；留空则用内存存储（重启丢数据）
+//!
+//! 管理面（模块注册表/安全策略/邮箱配置 API）已迁至 admin-service；
+//! 本服务仅保留认证职责：登录（LDAP/OIDC + 本地注册账号混合）、注册、
+//! 动码令绑定、用户目录、个人信息、管理用户 API（供 admin-service 代理）。
+
+use auth_service::auth::crypto::SeedCipher;
+use auth_service::auth::service::{build_provider, seed_directory, AuthService};
+use auth_service::auth::store::{MemoryUserStore, UserStore};
+use auth_service::auth::store_pg::PgUserStore;
+use auth_service::routes::{self, AppState};
+use common::config::AuthSettings;
+use common::runtime_config::{SecurityPolicy, SecurityPolicyStore};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    common::observe::init_tracing();
+
+    let config_path = std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
+    let settings = AuthSettings::load_or_default(&config_path)?;
+
+    let provider = build_provider(&settings.auth.primary)?;
+    tracing::info!(provider = %settings.auth.primary, mfa = settings.auth.mfa.enabled, "认证中心启动");
+    tracing::warn!("CORS 当前为全开（开发联调 Web 端用），生产部署应配置来源白名单");
+
+    // 种子加密密钥：生产由 Vault 注入 seed_key；留空 = 随机密钥（种子不跨重启）
+    let seed_key = settings.auth.mfa.totp.seed_key.trim();
+    let cipher = if seed_key.is_empty() {
+        tracing::warn!("未配置 totp.seed_key：使用随机密钥，动码令种子不跨重启存活（仅限开发）");
+        SeedCipher::random()
+    } else {
+        SeedCipher::from_base64(seed_key)?
+    };
+
+    let user_store: Arc<dyn UserStore> = if settings.auth.database.url.is_empty() {
+        tracing::warn!("未配置 [auth.database].url，使用内存存储（重启丢数据，仅限开发）");
+        Arc::new(MemoryUserStore::new(cipher))
+    } else {
+        tracing::info!(
+            "连接 PostgreSQL: {}",
+            common::config::redact_url(&settings.auth.database.url)
+        );
+        Arc::new(
+            PgUserStore::connect(
+                &settings.auth.database.url,
+                settings.auth.database.max_connections,
+                cipher,
+            )
+            .await?,
+        )
+    };
+
+    // 安全策略（admin-service 管理端运行时配置；与 admin-service 共享 data/security-policy.json，
+    // 文件变更热加载）：初始默认取自 auth.toml，之后覆盖文件优先
+    let security = Arc::new(SecurityPolicyStore::load(
+        "data/security-policy.json",
+        SecurityPolicy {
+            mfa_force: settings.auth.mfa.enabled,
+            radius_enabled: false,
+            session_ttl_hours: (settings.auth.jwt.ttl_secs.max(3600) / 3600) as u32,
+            totp: common::runtime_config::TotpPolicy {
+                issuer: settings.auth.mfa.totp.issuer.clone(),
+                step: settings.auth.mfa.totp.step,
+                digits: settings.auth.mfa.totp.digits,
+                window: settings.auth.mfa.totp.window,
+            },
+        },
+    ));
+
+    let service = Arc::new(AuthService::new(
+        &settings.auth,
+        provider.clone(),
+        user_store.clone(),
+        security.clone(),
+    ));
+
+    // 用户目录预填充：Web 端联系人选择器依赖完整目录（best-effort，不阻断启动）
+    let seeded = seed_directory(&user_store, provider.as_ref()).await;
+    tracing::info!(count = seeded, "用户目录预填充完成");
+
+    let mut details = BTreeMap::new();
+    details.insert("primary".into(), settings.auth.primary.clone());
+    details.insert("mfa_enabled".into(), settings.auth.mfa.enabled.to_string());
+    details.insert(
+        "lockout".into(),
+        format!(
+            "max_failures={}, window={}s, lock={}s",
+            settings.auth.lockout.max_failures,
+            settings.auth.lockout.window_secs,
+            settings.auth.lockout.lock_secs
+        ),
+    );
+    details.insert(
+        "storage".into(),
+        if settings.auth.database.url.is_empty() {
+            "memory".into()
+        } else {
+            "postgres".into()
+        },
+    );
+
+    let state = AppState {
+        service,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        listen: settings.server.addr.clone(),
+        details,
+    };
+
+    let app = routes::router(state);
+    let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
+    tracing::info!(addr = %settings.server.addr, "auth-service 就绪");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

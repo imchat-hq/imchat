@@ -1,0 +1,12 @@
+[package]
+name = "protocol"
+description = "共享协议层：API DTO、错误码、WebSocket 帧、JWT Claims（服务端与客户端复用）"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

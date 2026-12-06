@@ -1,0 +1,15 @@
+# im-service 配置示例（复制为 config/im.toml 后修改）
+# jwt.secret 必须与 auth-service / gateway 一致（生产来自 Vault 注入）
+
+[server]
+addr = "0.0.0.0:8082"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 留空 = 内存存储（重启丢数据，仅限开发）；生产配置 PostgreSQL：
+# [database]
+# url = "postgres://eim:change-me@127.0.0.1:5432/eim"
+# max_connections = 20

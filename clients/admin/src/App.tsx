@@ -1,0 +1,90 @@
+import { useEffect, useState, type ReactNode } from 'react';
+import { Navigate, Route, Routes } from 'react-router-dom';
+import { getToken, me, MeInfo } from './api';
+import Layout from './components/Layout';
+import { IconSprite } from './components/Icons';
+import LoginPage from './pages/LoginPage';
+import DashboardPage from './pages/DashboardPage';
+import UsersPage from './pages/UsersPage';
+import RolesPage from './pages/RolesPage';
+import ModulesPage from './pages/ModulesPage';
+import ServicesPage from './pages/ServicesPage';
+import SecurityPage from './pages/SecurityPage';
+import MailPage from './pages/MailPage';
+import LdapPage from './pages/LdapPage';
+import BrandPage from './pages/BrandPage';
+
+type GuardState =
+  | { status: 'loading' }
+  | { status: 'ok'; user: MeInfo }
+  | { status: 'denied' };
+
+/** 管理员守卫：必须登录且拥有 admin 角色 */
+function AdminGuard({ children }: { children: (user: MeInfo) => ReactNode }) {
+  const [state, setState] = useState<GuardState>({ status: 'loading' });
+
+  useEffect(() => {
+    if (!getToken()) {
+      setState({ status: 'denied' });
+      return;
+    }
+    let cancelled = false;
+    me()
+      .then((user) => {
+        if (cancelled) return;
+        if (user.roles.includes('admin')) {
+          setState({ status: 'ok', user });
+        } else {
+          setState({ status: 'denied' });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setState({ status: 'denied' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (state.status === 'loading') {
+    return <div className="page-center">正在验证管理员身份…</div>;
+  }
+  if (state.status === 'denied') {
+    return <Navigate to="/login" replace />;
+  }
+  return <>{children(state.user)}</>;
+}
+
+export default function App() {
+  return (
+    <>
+      <IconSprite />
+      <Routes>
+        <Route path="/login" element={<LoginPage />} />
+        <Route
+          path="/"
+          element={
+            <AdminGuard>
+              {(user) => <Layout user={user} />}
+            </AdminGuard>
+          }
+        >
+          <Route index element={<DashboardPage />} />
+          <Route path="users" element={<UsersPage />} />
+          <Route path="roles" element={<RolesPage />} />
+          <Route path="modules" element={<ModulesPage />} />
+          <Route path="services" element={<ServicesPage />} />
+          {/* 服务配置分组 */}
+          <Route path="config/mail" element={<MailPage />} />
+          <Route path="config/security" element={<SecurityPage />} />
+          <Route path="config/ldap" element={<LdapPage />} />
+          <Route path="config/brand" element={<BrandPage />} />
+          {/* 旧路径重定向 */}
+          <Route path="security" element={<Navigate to="/config/security" replace />} />
+          <Route path="mail" element={<Navigate to="/config/mail" replace />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </>
+  );
+}

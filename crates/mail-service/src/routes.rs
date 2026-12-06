@@ -1,0 +1,362 @@
+//! REST 路由 + JWT 中间件
+//!
+//! - 公共路径：/healthz、/api/v1/system/stats
+//! - 其余 /api/* 要求 Bearer JWT，Claims 注入请求扩展
+//!
+//! 邮箱按登录用户隔离；演示模式懒加载种子邮件。
+
+use crate::demo::{demo_addr, DEMO_DOMAIN};
+use crate::store::{Folder, MailAddr, MailMessage, MailSummary};
+use crate::AppState;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use protocol::api::HealthResponse;
+use protocol::claims::SessionClaims;
+use protocol::error::{ApiErrorBody, ErrorCode};
+use serde::{Deserialize, Serialize};
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+const PUBLIC_PATHS: &[&str] = &["/healthz", "/api/v1/system/stats"];
+
+const DEFAULT_LIMIT: u32 = 50;
+const MAX_LIMIT: u32 = 200;
+const SUBJECT_MAX: usize = 200;
+const BODY_MAX: usize = 20_000;
+const TO_MAX: usize = 10;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/api/v1/system/stats", get(system_stats))
+        .route("/api/v1/mail/folders", get(list_folders))
+        .route(
+            "/api/v1/mail/messages",
+            get(list_messages).post(send_message),
+        )
+        .route(
+            "/api/v1/mail/messages/{id}",
+            get(get_message).delete(delete_message),
+        )
+        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ))
+        .with_state(state)
+}
+
+// ==================== 中间件 ====================
+
+async fn require_auth(
+    State(state): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let _ = state;
+    let path = req.uri().path();
+    if PUBLIC_PATHS.iter().any(|p| path.starts_with(p)) {
+        return next.run(req).await;
+    }
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string());
+
+    let Some(token) = token else {
+        return err_response(ErrorCode::Unauthorized);
+    };
+    match common::jwt::decode(&state.settings.jwt, &token) {
+        Ok(claims) => {
+            req.extensions_mut().insert(claims);
+            next.run(req).await
+        }
+        Err(_) => err_response(ErrorCode::TokenExpired),
+    }
+}
+
+fn err_response(code: ErrorCode) -> Response {
+    (
+        StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::BAD_REQUEST),
+        Json(ApiErrorBody::with_code(code)),
+    )
+        .into_response()
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiErrorBody::new(ErrorCode::BadRequest, msg)),
+    )
+        .into_response()
+}
+
+fn me_of(claims: &SessionClaims) -> Result<Uuid, Response> {
+    claims.user_id().map_err(|_| err_response(ErrorCode::Unauthorized))
+}
+
+// ==================== DTO ====================
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// inbox（默认）/ sent
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendRequest {
+    /// 收件人（1-10 个）
+    pub to: Vec<SendAddr>,
+    pub subject: String,
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendAddr {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub addr: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderView {
+    pub id: String,
+    pub label: String,
+    pub unread: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FoldersView {
+    /// demo = 演示邮箱；bridge = 企业邮箱桥接（IMAP/SMTP）
+    pub mode: &'static str,
+    pub demo_domain: &'static str,
+    pub folders: Vec<FolderView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageListView {
+    pub messages: Vec<MailSummary>,
+    pub total: u64,
+}
+
+// ==================== 处理器 ====================
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        service: "mail-service".into(),
+        status: "ok".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    })
+}
+
+/// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
+async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+    let mut details = std::collections::BTreeMap::new();
+    details.insert(
+        "mode".into(),
+        if state.settings.mail.is_configured() {
+            "bridge".into()
+        } else {
+            "demo".into()
+        },
+    );
+    Json(common::metrics::snapshot(
+        "mail-service",
+        &env!("CARGO_PKG_VERSION").to_string(),
+        &state.settings.server.addr,
+        details,
+    ))
+}
+
+/// 发件人地址：桥接模式用 SMTP 账号；演示模式用 {username}@eim.demo
+fn from_addr(state: &AppState, username: &str) -> MailAddr {
+    let m = &state.settings.mail;
+    if m.is_configured() && !m.smtp_user.is_empty() {
+        MailAddr {
+            name: if m.from_name.is_empty() {
+                username.to_string()
+            } else {
+                m.from_name.clone()
+            },
+            addr: m.smtp_user.clone(),
+        }
+    } else {
+        demo_addr(username)
+    }
+}
+
+/// GET /api/v1/mail/folders — 文件夹 + 未读数 + 运行模式
+async fn list_folders(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<FoldersView>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let mut folders = Vec::new();
+    for f in [Folder::Inbox, Folder::Sent] {
+        folders.push(FolderView {
+            id: f.as_str().to_string(),
+            label: f.label().to_string(),
+            unread: state
+                .provider
+                .unread_count(me, f)
+                .await
+                .map_err(mail_err)?,
+        });
+    }
+    Ok(Json(FoldersView {
+        mode: if state.settings.mail.is_configured() {
+            "bridge"
+        } else {
+            "demo"
+        },
+        demo_domain: DEMO_DOMAIN,
+        folders,
+    }))
+}
+
+/// GET /api/v1/mail/messages — 邮件列表
+async fn list_messages(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<MessageListView>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let folder = match &q.folder {
+        None => Folder::Inbox,
+        Some(s) => Folder::parse(s).ok_or_else(|| bad_request("folder 无效（inbox/sent）"))?,
+    };
+    let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let (messages, total) = state
+        .provider
+        .list(me, folder, query, limit, q.offset.unwrap_or(0))
+        .await
+        .map_err(mail_err)?;
+    Ok(Json(MessageListView { messages, total }))
+}
+
+/// GET /api/v1/mail/messages/{id} — 读取（自动标记已读）
+async fn get_message(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MailMessage>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let msg = state
+        .provider
+        .get(me, id)
+        .await
+        .map_err(mail_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    Ok(Json(msg))
+}
+
+/// POST /api/v1/mail/messages — 发送邮件
+async fn send_message(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<SendRequest>,
+) -> Result<Json<MailMessage>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+
+    // 收件人校验
+    if body.to.is_empty() || body.to.len() > TO_MAX {
+        return Err(bad_request(format!("收件人需为 1-{} 个", TO_MAX)));
+    }
+    let mut to_addrs = Vec::with_capacity(body.to.len());
+    for t in &body.to {
+        let addr = t.addr.trim();
+        if addr.is_empty() || !addr.contains('@') || !addr.contains('.') {
+            return Err(bad_request(format!("邮箱地址无效: {}", t.addr)));
+        }
+        let name = t.name.as_deref().map(str::trim).unwrap_or("");
+        if name.chars().count() > 50 {
+            return Err(bad_request("收件人显示名不能超过 50 字"));
+        }
+        to_addrs.push(MailAddr {
+            name: if name.is_empty() { addr.to_string() } else { name.to_string() },
+            addr: addr.to_string(),
+        });
+    }
+
+    let subject = body.subject.trim();
+    if subject.is_empty() {
+        return Err(bad_request("主题不能为空"));
+    }
+    if subject.chars().count() > SUBJECT_MAX {
+        return Err(bad_request(format!("主题不能超过 {SUBJECT_MAX} 字")));
+    }
+    if body.body.chars().count() > BODY_MAX {
+        return Err(bad_request(format!("正文不能超过 {BODY_MAX} 字")));
+    }
+
+    let from = from_addr(&state, &claims.username);
+    let msg = state
+        .provider
+        .send(me, from, to_addrs, subject.to_string(), body.body.clone())
+        .await
+        .map_err(mail_err)?;
+    Ok(Json(msg))
+}
+
+/// DELETE /api/v1/mail/messages/{id}
+async fn delete_message(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let ok = state.provider.delete(me, id).await.map_err(mail_err)?;
+    if !ok {
+        return Err(err_response(ErrorCode::NotFound));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn mail_err(e: crate::store::MailError) -> Response {
+    match e {
+        crate::store::MailError::NotFound => err_response(ErrorCode::NotFound),
+        crate::store::MailError::Backend(m) => {
+            tracing::error!(error = %m, "邮箱后端错误");
+            err_response(ErrorCode::Internal)
+        }
+    }
+}

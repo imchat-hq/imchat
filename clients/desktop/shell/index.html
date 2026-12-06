@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>企业通讯助手</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: #0f1420; color: #e8edf7;
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  }
+  .card { width: 380px; background: #171e2e; border: 1px solid #2a3552; border-radius: 14px; padding: 28px 26px; }
+  .logo { width: 52px; height: 52px; border-radius: 12px; background: linear-gradient(135deg, #4f8cff, #38d39f);
+          display: flex; align-items: center; justify-content: center; font-size: 26px; margin-bottom: 16px; }
+  h1 { font-size: 16px; margin-bottom: 6px; }
+  .sub { font-size: 12px; color: #8b98b8; line-height: 1.6; margin-bottom: 18px; }
+  label { display: block; font-size: 12px; color: #8b98b8; margin: 12px 0 5px; }
+  input {
+    width: 100%; background: #0f1420; border: 1px solid #2a3552; border-radius: 8px;
+    color: #e8edf7; font-size: 13px; padding: 9px 11px; outline: none;
+  }
+  input:focus { border-color: #4f8cff; }
+  .hint { font-size: 11px; color: #8b98b8; margin-top: 5px; line-height: 1.5; }
+  button {
+    width: 100%; margin-top: 18px; background: #4f8cff; color: #fff; border: none;
+    border-radius: 9px; padding: 10px; font-size: 13px; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .5; cursor: wait; }
+  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.5; display: none; }
+  .spin { text-align: center; color: #8b98b8; font-size: 13px; padding: 30px 0; }
+  #setup { display: none; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">💬</div>
+    <h1>企业通讯助手</h1>
+    <div id="loading" class="spin">正在连接服务器…</div>
+    <div id="setup">
+      <div class="sub">首次使用，请配置企业网关地址（向管理员获取）。</div>
+      <label>网关地址</label>
+      <input id="server" placeholder="http://127.0.0.1:8080" />
+      <div class="hint">Web 端与 API 的统一入口，例如 http://127.0.0.1:8080</div>
+      <label>消息服务地址（可选）</label>
+      <input id="wsserver" placeholder="留空自动推导：ws://主机:8082/ws" />
+      <div class="hint">用于客户端后台收消息弹系统通知；一般留空即可。</div>
+      <div class="err" id="err"></div>
+      <button id="save">保存并进入</button>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var tauri = window.__TAURI__;
+  function invoke(cmd, args) { return tauri.core.invoke(cmd, args || {}); }
+
+  function showSetup() {
+    document.getElementById('loading').style.display = 'none';
+    document.getElementById('setup').style.display = 'block';
+  }
+
+  function boot() {
+    if (!tauri || !tauri.core) {
+      document.getElementById('loading').textContent =
+        '请在桌面客户端内打开（未检测到 Tauri 运行环境）。';
+      return;
+    }
+    invoke('get_server_state').then(function (st) {
+      if (st.has_url) {
+        location.replace(st.server_url + '/chat');
+      } else {
+        showSetup();
+      }
+    }).catch(function (e) {
+      document.getElementById('loading').textContent = '初始化失败：' + e;
+    });
+  }
+
+  document.getElementById('save').addEventListener('click', function () {
+    var btn = this;
+    var server = document.getElementById('server').value.trim();
+    var ws = document.getElementById('wsserver').value.trim();
+    var err = document.getElementById('err');
+    err.style.display = 'none';
+    if (!server) { err.textContent = '请填写网关地址'; err.style.display = 'block'; return; }
+    btn.disabled = true;
+    invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).then(function () {
+      location.replace(server.replace(/\/$/, '') + '/chat');
+    }).catch(function (e) {
+      err.textContent = String(e);
+      err.style.display = 'block';
+      btn.disabled = false;
+    });
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>

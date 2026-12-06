@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>服务器设置</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    background: #0f1420; color: #e8edf7;
+    min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  }
+  .card { width: 390px; background: #171e2e; border: 1px solid #2a3552; border-radius: 14px; padding: 24px 24px 22px; }
+  h1 { font-size: 15px; margin-bottom: 4px; }
+  .sub { font-size: 12px; color: #8b98b8; line-height: 1.6; margin-bottom: 14px; }
+  label { display: block; font-size: 12px; color: #8b98b8; margin: 12px 0 5px; }
+  input {
+    width: 100%; background: #0f1420; border: 1px solid #2a3552; border-radius: 8px;
+    color: #e8edf7; font-size: 13px; padding: 9px 11px; outline: none;
+  }
+  input:focus { border-color: #4f8cff; }
+  .hint { font-size: 11px; color: #8b98b8; margin-top: 5px; line-height: 1.5; }
+  .row { display: flex; gap: 8px; margin-top: 18px; }
+  button {
+    flex: 1; background: #4f8cff; color: #fff; border: none;
+    border-radius: 9px; padding: 10px; font-size: 13px; cursor: pointer;
+  }
+  button.ghost { background: transparent; border: 1px solid #2a3552; color: #8b98b8; }
+  button:hover { filter: brightness(1.1); }
+  button:disabled { opacity: .5; cursor: wait; }
+  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.5; display: none; }
+  .ok { color: #38d39f; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>服务器设置</h1>
+    <div class="sub">修改后主窗口将跳转到新地址；后台消息监听同步重连。</div>
+    <label>网关地址</label>
+    <input id="server" placeholder="http://127.0.0.1:8080" />
+    <div class="hint">Web 端与 API 的统一入口。</div>
+    <label>消息服务地址</label>
+    <input id="wsserver" placeholder="ws://主机:8082/ws（留空自动推导）" />
+    <div class="hint">客户端后台收消息、弹系统通知所用连接。</div>
+    <div class="err" id="err"></div>
+    <div class="row">
+      <button class="ghost" id="cancel">取消</button>
+      <button id="save">保存</button>
+    </div>
+  </div>
+
+<script>
+(function () {
+  var tauri = window.__TAURI__;
+  function invoke(cmd, args) { return tauri.core.invoke(cmd, args || {}); }
+  var err = document.getElementById('err');
+
+  // 载入当前配置
+  invoke('get_server_state').then(function (st) {
+    document.getElementById('server').value = st.server_url || '';
+    document.getElementById('wsserver').value = st.ws_url || '';
+  }).catch(function (e) { err.textContent = String(e); err.style.display = 'block'; });
+
+  // 其他窗口改了配置 → 本窗口关闭
+  if (tauri && tauri.event) {
+    tauri.event.listen('server-changed', function () { window.close(); });
+  }
+
+  document.getElementById('cancel').addEventListener('click', function () { window.close(); });
+
+  document.getElementById('save').addEventListener('click', function () {
+    var btn = this;
+    var server = document.getElementById('server').value.trim();
+    var ws = document.getElementById('wsserver').value.trim();
+    err.style.display = 'none';
+    if (!server) { err.textContent = '请填写网关地址'; err.style.display = 'block'; return; }
+    btn.disabled = true;
+    invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).then(function () {
+      err.textContent = '已保存，主窗口正在跳转…';
+      err.className = 'err ok';
+      err.style.display = 'block';
+      setTimeout(function () { window.close(); }, 600);
+    }).catch(function (e) {
+      err.textContent = String(e);
+      err.style.display = 'block';
+      btn.disabled = false;
+    });
+  });
+})();
+</script>
+</body>
+</html>

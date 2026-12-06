@@ -1,0 +1,196 @@
+//! 路由级集成测试（tower oneshot + 演示邮箱）
+//!
+//! 覆盖：鉴权、文件夹/未读、列表/搜索、读取已读、发送校验与落箱、删除、用户隔离。
+
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
+use common::config::MailSettings;
+use http_body_util::BodyExt;
+use mail_service::demo::DemoProvider;
+use mail_service::routes;
+use mail_service::AppState;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use std::sync::Arc;
+use uuid::Uuid;
+
+thread_local! {
+    /// 每个测试线程独立邮箱（测试并行隔离；同线程内多次 call 共享状态）
+    static PROVIDER: Arc<DemoProvider> = Arc::new(DemoProvider::new());
+}
+
+fn app() -> axum::Router {
+    let state = AppState {
+        provider: PROVIDER.with(|v| v.clone()),
+        settings: Arc::new(MailSettings::default()),
+    };
+    routes::router(state)
+}
+
+fn token_for(user: Uuid, username: &str) -> String {
+    common::jwt::issue(
+        &MailSettings::default().jwt,
+        username,
+        "测试部",
+        &[],
+        user,
+    )
+    .map(|(t, _)| t)
+    .unwrap()
+}
+
+async fn call(
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: impl Into<Option<Value>>,
+) -> (StatusCode, Value) {
+    let body: Option<Value> = body.into();
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let has_body = body.is_some();
+    let payload = body
+        .map(|b| Body::from(serde_json::to_vec(&b).unwrap()))
+        .unwrap_or_else(|| Body::empty());
+    if has_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let resp = app().oneshot(builder.body(payload).unwrap()).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+#[tokio::test]
+async fn unauthenticated_rejected() {
+    let (status, body) = call("GET", "/api/v1/mail/folders", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], 1006);
+}
+
+#[tokio::test]
+async fn folders_and_seed_inbox() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (status, body) = call("GET", "/api/v1/mail/folders", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mode"], "demo");
+    assert_eq!(body["folders"][0]["id"], "inbox");
+    assert_eq!(body["folders"][0]["unread"], 2); // 种子 2 封未读
+    assert_eq!(body["folders"][1]["id"], "sent");
+
+    let (status, list) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["total"], 3);
+    assert!(list["messages"][0]["subject"].is_string());
+
+    // 读取 → 未读减一
+    let id = list["messages"][0]["id"].as_str().unwrap();
+    let (status, msg) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(msg["read"], true);
+    let (_, folders) = call("GET", "/api/v1/mail/folders", Some(&t), None).await;
+    assert_eq!(folders["folders"][0]["unread"], 1);
+}
+
+#[tokio::test]
+async fn search_and_folder_filter() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (_, hits) = call("GET", "/api/v1/mail/messages?q=考勤", Some(&t), None).await;
+    assert_eq!(hits["total"], 1);
+
+    let (_, sent_empty) = call("GET", "/api/v1/mail/messages?folder=sent", Some(&t), None).await;
+    assert_eq!(sent_empty["total"], 0);
+
+    let (status, _) = call("GET", "/api/v1/mail/messages?folder=nope", Some(&t), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn send_validation_and_delivery() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    // 缺收件人
+    let (status, _) = call(
+        "POST",
+        "/api/v1/mail/messages",
+        Some(&t),
+        Some(json!({"to": [], "subject": "s", "body": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 非法地址
+    let (status, _) = call(
+        "POST",
+        "/api/v1/mail/messages",
+        Some(&t),
+        Some(json!({"to": [{"addr": "not-an-email"}], "subject": "s", "body": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 空主题
+    let (status, _) = call(
+        "POST",
+        "/api/v1/mail/messages",
+        Some(&t),
+        Some(json!({"to": [{"addr": "a@b.com"}], "subject": "  ", "body": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 正常发送 → 发件箱
+    let (status, sent) = call(
+        "POST",
+        "/api/v1/mail/messages",
+        Some(&t),
+        Some(json!({
+            "to": [{"name": "王芳", "addr": "wangfang@eim.demo"}],
+            "subject": "  会议提醒  ",
+            "body": "下午三点会议室见",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sent["folder"], "sent");
+    assert_eq!(sent["subject"], "会议提醒"); // trim
+    assert_eq!(sent["from"]["addr"], "zhangming@eim.demo");
+
+    let (_, sent_list) = call("GET", "/api/v1/mail/messages?folder=sent", Some(&t), None).await;
+    assert_eq!(sent_list["total"], 1);
+}
+
+#[tokio::test]
+async fn delete_and_isolation() {
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    let t1 = token_for(u1, "zhangming");
+    let t2 = token_for(u2, "wangfang");
+
+    // 各自种子独立
+    let (_, l1) = call("GET", "/api/v1/mail/messages", Some(&t1), None).await;
+    let (_, l2) = call("GET", "/api/v1/mail/messages", Some(&t2), None).await;
+    assert_eq!(l1["total"], 3);
+    assert_eq!(l2["total"], 3);
+
+    // u1 删自己的
+    let id = l1["messages"][0]["id"].as_str().unwrap().to_string();
+    let (status, _) = call("DELETE", &format!("/api/v1/mail/messages/{id}"), Some(&t1), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, l1b) = call("GET", "/api/v1/mail/messages", Some(&t1), None).await;
+    assert_eq!(l1b["total"], 2);
+
+    // u2 不能删/读 u1 的邮件（404）
+    let (status, _) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t2), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call("DELETE", &format!("/api/v1/mail/messages/{id}"), Some(&t2), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

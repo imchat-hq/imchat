@@ -1,0 +1,124 @@
+//! IM 存储抽象层
+//!
+//! `ImStore` trait 定义持久化契约；两种实现：
+//! - `memory::MemoryStore`：单副本内存版（开发/测试，重启丢数据）
+//! - `postgres::PgStore`：PostgreSQL 版（sqlx，生产）
+//!
+//! 核心保证（对应验收用例 TC-IM-01/02/03）：
+//! - `seq`：会话内单调递增，客户端据此检测缺口并有序渲染
+//! - `(conv_id, client_msg_id)` 幂等键：重复提交返回原消息，保证"不重"
+//! - `last_read_seq`：每用户每会话已读位点，连接时据此补发离线消息
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationKind {
+    Dm,
+    Group,
+}
+
+impl ConversationKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dm => "dm",
+            Self::Group => "group",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "dm" => Some(Self::Dm),
+            "group" => Some(Self::Group),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Conversation {
+    pub id: Uuid,
+    pub kind: ConversationKind,
+    pub title: Option<String>,
+    pub members: Vec<Uuid>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub msg_id: Uuid,
+    pub conv_id: Uuid,
+    /// 会话内单调序号（从 1 开始）
+    pub seq: u64,
+    pub sender_id: Uuid,
+    pub client_msg_id: Uuid,
+    pub payload: serde_json::Value,
+    /// 服务端时间戳（unix 毫秒）
+    pub ts: i64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("conversation not found")]
+    ConversationNotFound,
+    #[error("not a member of conversation")]
+    NotMember,
+    #[error("storage backend error")]
+    Backend(#[from] Box<dyn std::error::Error + Send + Sync>),
+}
+
+// 手动实现：Backend 携带 Box<dyn Error> 无法 derive PartialEq，按错误文本比较
+impl PartialEq for StoreError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::ConversationNotFound, Self::ConversationNotFound) => true,
+            (Self::NotMember, Self::NotMember) => true,
+            (Self::Backend(a), Self::Backend(b)) => a.to_string() == b.to_string(),
+            _ => false,
+        }
+    }
+}
+
+/// 存储契约。实现必须保证：seq 会话内单调、(conv_id, client_msg_id) 幂等、
+/// 成员校验先于任何读写。
+#[async_trait]
+pub trait ImStore: Send + Sync {
+    /// 打开（或复用）单聊会话 —— 幂等，重复调用返回同一会话
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation;
+
+    /// 创建群会话。creator 自动入组；member_ids 去重且剔除 creator。
+    /// 每次调用都新建会话（群聊无幂等去重需求）。
+    async fn create_group(&self, title: String, creator: Uuid, member_ids: Vec<Uuid>) -> Conversation;
+
+    async fn get_conversation(&self, id: Uuid) -> Option<Conversation>;
+
+    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation>;
+
+    async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError>;
+
+    /// 追加消息。相同 (conv_id, client_msg_id) 重复提交时返回原消息（幂等）
+    async fn append(
+        &self,
+        conv_id: Uuid,
+        sender: Uuid,
+        client_msg_id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<StoredMessage, StoreError>;
+
+    /// 历史消息（seq 升序）。before_seq 为翻页游标（取小于它的最近 limit 条）
+    async fn history(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// 离线补发：返回该用户在此会话中 seq > last_read_seq 的全部消息
+    async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// 更新已读位点（只前进不后退）
+    async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError>;
+}

@@ -1,0 +1,521 @@
+import { useEffect, useState } from 'react';
+import {
+  adminUsers,
+  createAdminUser,
+  listRoles,
+  patchAdminUser,
+  resetAdminUserPassword,
+  type AdminUser,
+  type Role,
+} from '../api';
+import Modal from '../components/Modal';
+import { fmtTime } from '../components/monitor';
+
+const STATUS_LABEL: Record<AdminUser['status'], string> = {
+  active: '正常',
+  disabled: '已停用',
+  pending: '待审核',
+};
+const STATUS_TAG: Record<AdminUser['status'], string> = {
+  active: 'tag-ok',
+  disabled: 'tag-off',
+  pending: 'tag-warn',
+};
+
+type ModalState =
+  | { kind: 'create' }
+  | { kind: 'edit'; user: AdminUser }
+  | { kind: 'reset'; user: AdminUser }
+  | null;
+
+/** 角色勾选 chips：角色库选项 + 库外残留角色（虚线可移除） */
+function RoleChips({
+  library,
+  selected,
+  onToggle,
+  extra,
+  onRemoveExtra,
+}: {
+  library: Role[];
+  selected: string[];
+  onToggle: (id: string) => void;
+  extra: string[];
+  onRemoveExtra: (id: string) => void;
+}) {
+  return (
+    <div className="role-pick">
+      {library.map((r) => (
+        <label key={r.id} className={`chip-pick${selected.includes(r.id) ? ' on' : ''}`}>
+          <input
+            type="checkbox"
+            checked={selected.includes(r.id)}
+            onChange={() => onToggle(r.id)}
+          />
+          {r.name}
+          <span className="chip-id mono">{r.id}</span>
+        </label>
+      ))}
+      {extra.map((r) => (
+        <span key={r} className="chip-unknown" title="角色库中不存在该角色，保存将移除">
+          {r}
+          <button onClick={() => onRemoveExtra(r)} title="移除">
+            ×
+          </button>
+        </span>
+      ))}
+      {library.length === 0 && extra.length === 0 && (
+        <span className="cell-sub">角色库为空，请先到「角色管理」创建角色</span>
+      )}
+    </div>
+  );
+}
+
+/** 用户管理：新增本地账号 + 注册审核 + 角色分配（弹窗编辑）+ 动码令策略 + 密码重置 */
+export default function UsersPage() {
+  const [users, setUsers] = useState<AdminUser[] | null>(null);
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [modal, setModal] = useState<ModalState>(null);
+
+  // 新增账号表单
+  const [newForm, setNewForm] = useState({
+    username: '',
+    display_name: '',
+    department: '',
+    password: '',
+    roles: [] as string[],
+  });
+  // 编辑弹窗草稿
+  const [editDraft, setEditDraft] = useState<{ display_name: string; roles: string[] } | null>(null);
+  // 重置密码
+  const [pw1, setPw1] = useState('');
+  const [pw2, setPw2] = useState('');
+
+  function reload() {
+    adminUsers()
+      .then(setUsers)
+      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
+    // 角色库（RBAC）：加载失败不阻塞用户列表（如旧部署无角色文件）
+    listRoles()
+      .then((v) => setRoles(v.roles))
+      .catch(() => setRoles([]));
+  }
+  useEffect(reload, []);
+
+  async function patch(u: AdminUser, body: Parameters<typeof patchAdminUser>[1], msg: string) {
+    setError('');
+    setNotice('');
+    try {
+      await patchAdminUser(u.id, body);
+      setNotice(msg);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '操作失败');
+    }
+  }
+
+  function setStatus(u: AdminUser, status: AdminUser['status']) {
+    const label = status === 'active' ? '审核通过并启用' : status === 'disabled' ? '停用' : '启用';
+    patch(u, { status }, `账号「${u.username}」${label}`);
+  }
+
+  // ==================== 弹窗操作 ====================
+
+  function openCreate() {
+    setNewForm({ username: '', display_name: '', department: '', password: '', roles: [] });
+    setError('');
+    setModal({ kind: 'create' });
+  }
+
+  function openEdit(u: AdminUser) {
+    setEditDraft({ display_name: u.display_name, roles: [...u.roles] });
+    setError('');
+    setModal({ kind: 'edit', user: u });
+  }
+
+  function openReset(u: AdminUser) {
+    setPw1('');
+    setPw2('');
+    setError('');
+    setModal({ kind: 'reset', user: u });
+  }
+
+  async function submitCreate() {
+    const username = newForm.username.trim();
+    if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) {
+      setError('用户名需 3~32 字符，仅限字母、数字、_ . -');
+      return;
+    }
+    if (newForm.password.length < 8) {
+      setError('密码至少 8 字符');
+      return;
+    }
+    setError('');
+    setNotice('');
+    try {
+      await createAdminUser({
+        username,
+        display_name: newForm.display_name.trim() || undefined,
+        department: newForm.department.trim() || undefined,
+        password: newForm.password,
+        roles: newForm.roles,
+      });
+      setNotice(`已创建账号「${username}」`);
+      setModal(null);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '创建失败');
+    }
+  }
+
+  async function submitEdit() {
+    if (modal?.kind !== 'edit' || !editDraft) return;
+    const u = modal.user;
+    const name = editDraft.display_name.trim();
+    if (!name) {
+      setError('昵称不能为空');
+      return;
+    }
+    await patch(u, { display_name: name, roles: editDraft.roles }, `账号「${u.username}」已更新`);
+    setModal(null);
+  }
+
+  async function submitReset() {
+    if (modal?.kind !== 'reset') return;
+    const u = modal.user;
+    if (pw1.length < 8) {
+      setError('新密码至少 8 字符');
+      return;
+    }
+    if (pw1 !== pw2) {
+      setError('两次输入的密码不一致');
+      return;
+    }
+    setError('');
+    setNotice('');
+    try {
+      await resetAdminUserPassword(u.id, pw1);
+      setNotice(`已重置「${u.username}」的登录密码`);
+      setModal(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重置失败');
+    }
+  }
+
+  function toggleIn(list: string[], id: string): string[] {
+    return list.includes(id) ? list.filter((x) => x !== id) : [...list, id];
+  }
+
+  if (error && !users) return <div className="page-error">{error}</div>;
+  if (!users) return <div className="page-center">加载中…</div>;
+
+  return (
+    <div>
+      <h2 className="page-title">用户管理</h2>
+      <p className="page-desc">
+        可新增本地账号（直接启用）；LDAP/企业目录账号为只读主数据（密码回企业目录重置）。
+        角色需先在「角色管理」中定义；点击「编辑」分配角色与查看完整角色列表。
+        动码令列可按用户单独设置接入策略（优先于「动码令配置」页的全局开关）。
+      </p>
+      {notice && <div className="form-notice">{notice}</div>}
+      {error && !modal && <div className="form-error">{error}</div>}
+
+      <div className="page-toolbar">
+        <div />
+        <button className="btn btn-primary" onClick={openCreate}>
+          ＋ 新增用户
+        </button>
+      </div>
+
+      <div className="card">
+        <table className="table">
+          <thead>
+            <tr>
+              <th style={{ width: 170 }}>账号</th>
+              <th style={{ width: 100 }}>部门</th>
+              <th style={{ width: 80 }}>来源</th>
+              <th style={{ width: 90 }}>状态</th>
+              <th style={{ width: 116 }}>动码令</th>
+              <th style={{ width: 190 }}>角色</th>
+              <th style={{ width: 110 }}>注册时间</th>
+              <th style={{ width: 210 }}>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {users.map((u) => {
+              const shown = u.roles.slice(0, 2);
+              const rest = u.roles.length - shown.length;
+              return (
+                <tr key={u.id}>
+                  <td>
+                    <div className="cell-title">{u.display_name}</div>
+                    <div className="cell-sub mono">{u.username}</div>
+                  </td>
+                  <td>{u.department || '—'}</td>
+                  <td>
+                    <span className={`tag ${u.source === 'local' ? 'tag-ok' : ''}`}>
+                      {u.source === 'local' ? '本地' : 'LDAP'}
+                    </span>
+                  </td>
+                  <td>
+                    <span className={`tag ${STATUS_TAG[u.status]}`}>{STATUS_LABEL[u.status]}</span>
+                  </td>
+                  <td>
+                    <select
+                      className="input input-sm mfa-select"
+                      value={
+                        u.mfa_required === null || u.mfa_required === undefined
+                          ? 'follow'
+                          : u.mfa_required
+                            ? 'on'
+                            : 'off'
+                      }
+                      title="动码令（MFA）接入策略；个人设置优先于「动码令配置」页的全局开关"
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        const label =
+                          v === 'follow' ? '跟随全局' : v === 'on' ? '强制接入' : '豁免';
+                        patch(
+                          u,
+                          {
+                            mfa_required:
+                              v === 'follow' ? 'follow' : v === 'on' ? 'required' : 'exempt',
+                          },
+                          `账号「${u.username}」动码令策略：${label}`,
+                        );
+                      }}
+                    >
+                      <option value="follow">跟随全局</option>
+                      <option value="on">强制接入</option>
+                      <option value="off">豁免</option>
+                    </select>
+                  </td>
+                  <td>
+                    {u.roles.length === 0 ? (
+                      <span className="cell-sub">未分配</span>
+                    ) : (
+                      <span className="role-summary" title={u.roles.join('、')}>
+                        {shown.map((r) => (
+                          <span key={r} className="tag">
+                            {roles.find((x) => x.id === r)?.name ?? r}
+                          </span>
+                        ))}
+                        {rest > 0 && <span className="role-more">+{rest}</span>}
+                      </span>
+                    )}
+                  </td>
+                  <td className="cell-sub">{fmtTime(u.created_at)}</td>
+                  <td>
+                    <div className="row-actions">
+                      <button className="btn btn-ghost btn-sm" onClick={() => openEdit(u)}>
+                        编辑
+                      </button>
+                      {u.source === 'local' ? (
+                        <button className="btn btn-ghost btn-sm" onClick={() => openReset(u)}>
+                          重置密码
+                        </button>
+                      ) : (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          disabled
+                          title="LDAP 账号请在企业目录中重置密码"
+                        >
+                          重置密码
+                        </button>
+                      )}
+                      {u.status === 'pending' && (
+                        <button
+                          className="btn btn-primary btn-sm"
+                          onClick={() => setStatus(u, 'active')}
+                        >
+                          审核通过
+                        </button>
+                      )}
+                      {u.status === 'active' ? (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setStatus(u, 'disabled')}
+                        >
+                          停用
+                        </button>
+                      ) : u.status === 'disabled' ? (
+                        <button
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setStatus(u, 'active')}
+                        >
+                          启用
+                        </button>
+                      ) : null}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {/* ==================== 新增用户 ==================== */}
+      {modal?.kind === 'create' && (
+        <Modal
+          title="新增用户"
+          onClose={() => setModal(null)}
+          footer={
+            <>
+              <button className="btn btn-ghost" onClick={() => setModal(null)}>
+                取消
+              </button>
+              <button className="btn btn-primary" onClick={submitCreate}>
+                创建
+              </button>
+            </>
+          }
+        >
+          {error && <div className="form-error">{error}</div>}
+          <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+            <label className="form-field">
+              <span className="form-label">用户名（登录账号）*</span>
+              <input
+                className="input"
+                placeholder="3~32 位字母/数字/_ . -"
+                value={newForm.username}
+                onChange={(e) => setNewForm({ ...newForm, username: e.target.value })}
+              />
+            </label>
+            <label className="form-field">
+              <span className="form-label">昵称</span>
+              <input
+                className="input"
+                placeholder="缺省同用户名"
+                value={newForm.display_name}
+                onChange={(e) => setNewForm({ ...newForm, display_name: e.target.value })}
+              />
+            </label>
+            <label className="form-field">
+              <span className="form-label">部门</span>
+              <input
+                className="input"
+                placeholder="如：技术部"
+                value={newForm.department}
+                onChange={(e) => setNewForm({ ...newForm, department: e.target.value })}
+              />
+            </label>
+            <label className="form-field">
+              <span className="form-label">初始密码（至少 8 位）*</span>
+              <input
+                className="input"
+                type="password"
+                value={newForm.password}
+                onChange={(e) => setNewForm({ ...newForm, password: e.target.value })}
+              />
+            </label>
+          </div>
+          <div className="form-field">
+            <span className="form-label">角色（可稍后在编辑中调整）</span>
+            <RoleChips
+              library={roles}
+              selected={newForm.roles}
+              onToggle={(id) => setNewForm({ ...newForm, roles: toggleIn(newForm.roles, id) })}
+              extra={[]}
+              onRemoveExtra={() => undefined}
+            />
+          </div>
+          <div className="cell-sub">新账号为本地账号，创建后直接启用（无需审核）。</div>
+        </Modal>
+      )}
+
+      {/* ==================== 编辑用户 ==================== */}
+      {modal?.kind === 'edit' && editDraft && (
+        <Modal
+          title={`编辑用户 · ${modal.user.username}`}
+          onClose={() => setModal(null)}
+          footer={
+            <>
+              <button className="btn btn-ghost" onClick={() => setModal(null)}>
+                取消
+              </button>
+              <button className="btn btn-primary" onClick={submitEdit}>
+                保存
+              </button>
+            </>
+          }
+        >
+          {error && <div className="form-error">{error}</div>}
+          <label className="form-field">
+            <span className="form-label">昵称</span>
+            <input
+              className="input"
+              value={editDraft.display_name}
+              onChange={(e) =>
+                setEditDraft({ ...editDraft, display_name: e.target.value })
+              }
+            />
+          </label>
+          <div className="form-field">
+            <span className="form-label">
+              角色（已分配 {editDraft.roles.length} 个）
+            </span>
+            <RoleChips
+              library={roles}
+              selected={editDraft.roles}
+              onToggle={(id) =>
+                setEditDraft({ ...editDraft, roles: toggleIn(editDraft.roles, id) })
+              }
+              extra={editDraft.roles.filter((r) => !roles.some((x) => x.id === r))}
+              onRemoveExtra={(id) =>
+                setEditDraft({
+                  ...editDraft,
+                  roles: editDraft.roles.filter((x) => x !== id),
+                })
+              }
+            />
+          </div>
+          <div className="cell-sub">
+            账号状态与动码令策略在列表中直接切换；来源/部门由主数据决定。
+          </div>
+        </Modal>
+      )}
+
+      {/* ==================== 重置密码 ==================== */}
+      {modal?.kind === 'reset' && (
+        <Modal
+          title={`重置密码 · ${modal.user.username}`}
+          onClose={() => setModal(null)}
+          width={400}
+          footer={
+            <>
+              <button className="btn btn-ghost" onClick={() => setModal(null)}>
+                取消
+              </button>
+              <button className="btn btn-primary" onClick={submitReset}>
+                确认重置
+              </button>
+            </>
+          }
+        >
+          {error && <div className="form-error">{error}</div>}
+          <label className="form-field">
+            <span className="form-label">新密码（至少 8 位）</span>
+            <input
+              className="input"
+              type="password"
+              value={pw1}
+              onChange={(e) => setPw1(e.target.value)}
+            />
+          </label>
+          <label className="form-field">
+            <span className="form-label">确认新密码</span>
+            <input
+              className="input"
+              type="password"
+              value={pw2}
+              onChange={(e) => setPw2(e.target.value)}
+            />
+          </label>
+          <div className="cell-sub">重置后请通知用户尽快修改密码。</div>
+        </Modal>
+      )}
+    </div>
+  );
+}

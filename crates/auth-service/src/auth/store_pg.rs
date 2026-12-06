@@ -1,0 +1,552 @@
+//! PostgreSQL 版 UserStore（sqlx）
+//!
+//! 表：users（目录 + 加密种子列 totp_secret_enc + 本地账号凭据列）
+//! 集成测试门控：环境变量 `EIM_TEST_DATABASE_URL`（与 im-service 共用或分库均可）
+
+use crate::auth::crypto::SeedCipher;
+use crate::auth::store::{StoredUser, UserStore, UserStoreError};
+use async_trait::async_trait;
+use protocol::api::AdminUserPatch;
+#[cfg(test)]
+use protocol::api::{UserSource, UserStatus};
+use sqlx::postgres::{PgPool, PgPoolOptions};
+use uuid::Uuid;
+
+pub const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS users (
+    id              UUID PRIMARY KEY,
+    username        TEXT NOT NULL UNIQUE,
+    display_name    TEXT NOT NULL DEFAULT '',
+    department      TEXT NOT NULL DEFAULT '',
+    roles           JSONB NOT NULL DEFAULT '[]',
+    source          TEXT NOT NULL DEFAULT 'ldap',
+    status          TEXT NOT NULL DEFAULT 'active',
+    mfa_required    BOOLEAN,
+    password_hash   TEXT,
+    totp_secret_enc TEXT,
+    created_at      BIGINT NOT NULL,
+    updated_at      BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_username ON users (username);
+-- 存量库迁移（幂等）：本地账号字段
+ALTER TABLE users ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'ldap';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+-- 存量库迁移（幂等）：动码令按用户策略（NULL = 跟随全局）
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_required BOOLEAN;
+-- 存量库迁移（幂等）：用户自助资料（昵称之外的常规个人信息 + 头像）
+ALTER TABLE users ADD COLUMN IF NOT EXISTS gender TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS birthday TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS landline TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT '';
+"#;
+
+/// SELECT 列清单（UserRow 字段顺序与之对应）
+const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at";
+
+#[derive(sqlx::FromRow)]
+struct UserRow {
+    id: Uuid,
+    username: String,
+    display_name: String,
+    department: String,
+    roles: serde_json::Value,
+    source: String,
+    status: String,
+    mfa_required: Option<bool>,
+    password_hash: Option<String>,
+    gender: String,
+    birthday: String,
+    phone: String,
+    landline: String,
+    email: String,
+    title: String,
+    bio: String,
+    avatar: String,
+    avatar_color: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl TryFrom<UserRow> for StoredUser {
+    type Error = UserStoreError;
+    fn try_from(r: UserRow) -> Result<Self, Self::Error> {
+        let roles = serde_json::from_value(r.roles)
+            .map_err(|e| UserStoreError::Backend(format!("roles 解析失败: {e}")))?;
+        let source = serde_json::from_value(serde_json::Value::String(r.source))
+            .map_err(|e| UserStoreError::Backend(format!("source 解析失败: {e}")))?;
+        let status = serde_json::from_value(serde_json::Value::String(r.status))
+            .map_err(|e| UserStoreError::Backend(format!("status 解析失败: {e}")))?;
+        Ok(StoredUser {
+            id: r.id,
+            username: r.username,
+            display_name: r.display_name,
+            department: r.department,
+            roles,
+            source,
+            status,
+            mfa_required: r.mfa_required,
+            password_hash: r.password_hash,
+            gender: r.gender,
+            birthday: r.birthday,
+            phone: r.phone,
+            landline: r.landline,
+            email: r.email,
+            title: r.title,
+            bio: r.bio,
+            avatar: r.avatar,
+            avatar_color: r.avatar_color,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        })
+    }
+}
+
+pub struct PgUserStore {
+    pool: PgPool,
+    cipher: SeedCipher,
+}
+
+fn backend_err<E: std::fmt::Display>(e: E) -> UserStoreError {
+    UserStoreError::Backend(e.to_string())
+}
+
+impl PgUserStore {
+    /// 连接数据库并初始化表结构
+    pub async fn connect(
+        url: &str,
+        max_connections: u32,
+        cipher: SeedCipher,
+    ) -> anyhow::Result<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .acquire_timeout(std::time::Duration::from_secs(5))
+            .connect(url)
+            .await?;
+        sqlx::query(SCHEMA).execute(&pool).await?;
+        tracing::info!("PostgreSQL users 表已就绪");
+        Ok(Self { pool, cipher })
+    }
+
+    /// 清空 users 表（测试/演练用）
+    pub async fn reset(&self) -> Result<(), UserStoreError> {
+        sqlx::query("DELETE FROM users")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?;
+        Ok(())
+    }
+
+    async fn fetch_one(&self, sql: &str, id: Uuid) -> Result<Option<StoredUser>, UserStoreError> {
+        let row = sqlx::query_as::<_, UserRow>(sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?;
+        row.map(StoredUser::try_from).transpose()
+    }
+}
+
+#[async_trait]
+impl UserStore for PgUserStore {
+    async fn get_by_id(&self, id: Uuid) -> Result<Option<StoredUser>, UserStoreError> {
+        let sql = format!("SELECT {USER_COLS} FROM users WHERE id = $1");
+        self.fetch_one(&sql, id).await
+    }
+
+    async fn get_by_username(&self, username: &str) -> Result<Option<StoredUser>, UserStoreError> {
+        let sql = format!("SELECT {USER_COLS} FROM users WHERE username = $1");
+        let row = sqlx::query_as::<_, UserRow>(&sql)
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?;
+        row.map(StoredUser::try_from).transpose()
+    }
+
+    async fn list_all(&self) -> Result<Vec<StoredUser>, UserStoreError> {
+        let sql = format!("SELECT {USER_COLS} FROM users ORDER BY username");
+        let rows = sqlx::query_as::<_, UserRow>(&sql)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?;
+        rows.into_iter().map(StoredUser::try_from).collect()
+    }
+
+    async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError> {
+        let roles = serde_json::to_value(&user.roles)
+            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
+        let source = serde_json::to_value(user.source)
+            .map_err(|e| backend_err(format!("source 序列化失败: {e}")))?;
+        let status = serde_json::to_value(user.status)
+            .map_err(|e| backend_err(format!("status 序列化失败: {e}")))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        // 登录同步路径：冲突时只刷新目录字段，不覆盖 roles/source/status/password_hash
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, department, roles, source, status, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (id) DO UPDATE SET \
+                username = EXCLUDED.username, \
+                display_name = EXCLUDED.display_name, \
+                updated_at = EXCLUDED.updated_at",
+        )
+        .bind(user.id)
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(&user.department)
+        .bind(&roles)
+        .bind(&source)
+        .bind(&status)
+        .bind(&user.password_hash)
+        .bind(user.created_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| backend_err(e))?;
+        Ok(())
+    }
+
+    async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError> {
+        let roles = serde_json::to_value(&user.roles)
+            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
+        let source = serde_json::to_value(user.source)
+            .map_err(|e| backend_err(format!("source 序列化失败: {e}")))?;
+        let status = serde_json::to_value(user.status)
+            .map_err(|e| backend_err(format!("status 序列化失败: {e}")))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        // username 唯一约束冲突 → DO NOTHING → 0 行 → UsernameTaken
+        let affected = sqlx::query(
+            "INSERT INTO users (id, username, display_name, department, roles, source, status, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (username) DO NOTHING",
+        )
+        .bind(user.id)
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(&user.department)
+        .bind(&roles)
+        .bind(&source)
+        .bind(&status)
+        .bind(&user.password_hash)
+        .bind(user.created_at)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| backend_err(e))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
+        Ok(())
+    }
+
+    async fn apply_admin_patch(
+        &self,
+        id: Uuid,
+        patch: &AdminUserPatch,
+    ) -> Result<Option<StoredUser>, UserStoreError> {
+        let status = patch
+            .status
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| backend_err(format!("status 序列化失败: {e}")))?
+            .and_then(|v| v.as_str().map(|s| s.to_string()));
+        let roles = patch
+            .roles
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        // COALESCE(NULL) = 保留原值；None 与 Some(空列表) 语义可区分。
+        // mfa_required：字段存在时直接赋值（follow → SQL NULL = 恢复跟随全局）；缺省则不触碰该列
+        let affected = if let Some(mfa) = patch.mfa_required.map(|m| m.to_override()) {
+            sqlx::query(
+                "UPDATE users SET \
+                    status = COALESCE($2, status), \
+                    roles = COALESCE($3, roles), \
+                    display_name = COALESCE($4, display_name), \
+                    mfa_required = $6, \
+                    updated_at = $5 \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(roles)
+            .bind(&patch.display_name)
+            .bind(now)
+            .bind(mfa)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?
+            .rows_affected()
+        } else {
+            sqlx::query(
+                "UPDATE users SET \
+                    status = COALESCE($2, status), \
+                    roles = COALESCE($3, roles), \
+                    display_name = COALESCE($4, display_name), \
+                    updated_at = $5 \
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(roles)
+            .bind(&patch.display_name)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?
+            .rows_affected()
+        };
+        if affected == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {USER_COLS} FROM users WHERE id = $1");
+        self.fetch_one(&sql, id).await
+    }
+
+    async fn apply_profile_patch(
+        &self,
+        id: Uuid,
+        patch: &crate::auth::store::ProfilePatch,
+    ) -> Result<Option<StoredUser>, UserStoreError> {
+        // COALESCE(NULL) = 保留原值；Some("") = 显式清空。字段一一对应，静态 SQL。
+        let affected = sqlx::query(
+            "UPDATE users SET \
+                display_name = COALESCE($2, display_name), \
+                gender = COALESCE($3, gender), \
+                birthday = COALESCE($4, birthday), \
+                phone = COALESCE($5, phone), \
+                email = COALESCE($6, email), \
+                title = COALESCE($7, title), \
+                bio = COALESCE($8, bio), \
+                avatar = COALESCE($9, avatar), \
+                avatar_color = COALESCE($10, avatar_color), \
+                landline = COALESCE($11, landline), \
+                department = COALESCE($12, department), \
+                updated_at = $13 \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&patch.display_name)
+        .bind(&patch.gender)
+        .bind(&patch.birthday)
+        .bind(&patch.phone)
+        .bind(&patch.email)
+        .bind(&patch.title)
+        .bind(&patch.bio)
+        .bind(&patch.avatar)
+        .bind(&patch.avatar_color)
+        .bind(&patch.landline)
+        .bind(&patch.department)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| backend_err(e))?
+        .rows_affected();
+        if affected == 0 {
+            return Ok(None);
+        }
+        let sql = format!("SELECT {USER_COLS} FROM users WHERE id = $1");
+        self.fetch_one(&sql, id).await
+    }
+
+    async fn set_password_hash(
+        &self,
+        id: Uuid,
+        hash: &str,
+    ) -> Result<(), UserStoreError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected = sqlx::query("UPDATE users SET password_hash = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(hash)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?
+            .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn get_totp_secret(&self, id: Uuid) -> Result<Option<String>, UserStoreError> {
+        let enc: Option<String> =
+            sqlx::query_scalar("SELECT totp_secret_enc FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| backend_err(e))?
+                .flatten();
+        match enc {
+            Some(e) => self
+                .cipher
+                .decrypt(id, &e)
+                .map(Some)
+                .map_err(|err| UserStoreError::Backend(err.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_totp_secret(&self, id: Uuid, secret: &str) -> Result<(), UserStoreError> {
+        let enc = self
+            .cipher
+            .encrypt(id, secret)
+            .map_err(|e| UserStoreError::Backend(e.to_string()))?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected = sqlx::query(
+            "UPDATE users SET totp_secret_enc = $2, updated_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&enc)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| backend_err(e))?
+        .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn delete_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected = sqlx::query(
+            "UPDATE users SET totp_secret_enc = NULL, updated_at = $2 WHERE id = $1 \
+             AND totp_secret_enc IS NOT NULL",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&self.pool)
+            .await
+            .map_err(|e| backend_err(e))?
+            .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::NotFound(id));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    async fn pg_or_skip() -> Option<PgUserStore> {
+        let url = std::env::var("EIM_TEST_DATABASE_URL").ok()?;
+        match PgUserStore::connect(&url, 4, SeedCipher::random()).await {
+            Ok(s) => {
+                s.reset().await.ok()?;
+                Some(s)
+            }
+            Err(e) => {
+                eprintln!("跳过 PG 测试：连接失败 {e}");
+                None
+            }
+        }
+    }
+
+    fn demo_profile(id: Uuid) -> StoredUser {
+        StoredUser {
+            id,
+            username: format!("pguser-{id}"),
+            display_name: "PG User".into(),
+            department: "IT".into(),
+            roles: vec!["user".into(), "admin".into()],
+            source: UserSource::Ldap,
+            status: UserStatus::Active,
+            mfa_required: None,
+            password_hash: None,
+            gender: String::new(),
+            birthday: String::new(),
+            phone: String::new(),
+            landline: String::new(),
+            email: String::new(),
+            title: String::new(),
+            bio: String::new(),
+            avatar: String::new(),
+            avatar_color: String::new(),
+            created_at: 1000,
+            updated_at: 1000,
+        }
+    }
+
+    #[tokio::test]
+    async fn pg_profile_roundtrip() {
+        let Some(s) = pg_or_skip().await else { return };
+        let u = demo_profile(Uuid::new_v4());
+        s.upsert_profile(&u).await.unwrap();
+        let got = s.get_by_id(u.id).await.unwrap().unwrap();
+        assert_eq!(got.username, u.username);
+        assert_eq!(got.roles, u.roles);
+        let by_name = s.get_by_username(&u.username).await.unwrap().unwrap();
+        assert_eq!(by_name.id, u.id);
+    }
+
+    #[tokio::test]
+    async fn pg_secret_roundtrip_encrypted_at_rest() {
+        let Some(url) = std::env::var("EIM_TEST_DATABASE_URL").ok() else {
+            eprintln!("跳过 PG 测试：未设置 EIM_TEST_DATABASE_URL");
+            return;
+        };
+        let uid = Uuid::new_v4();
+        let secret = "JBSWY3DPEHPK3PXP";
+        {
+            let s = PgUserStore::connect(&url, 2, SeedCipher::random()).await.unwrap();
+            s.reset().await.unwrap();
+            s.upsert_profile(&demo_profile(uid)).await.unwrap();
+            s.put_totp_secret(uid, secret).await.unwrap();
+            // 库里必须是密文
+            let enc: Option<String> =
+                sqlx::query_scalar("SELECT totp_secret_enc FROM users WHERE id = $1")
+                    .bind(uid)
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+            assert_ne!(enc.unwrap(), secret, "种子不得明文落库");
+        }
+        // 模拟重启：新实例 + 固定密钥重写并验证（random 密钥不同无法跨实例解密）
+        let cipher = SeedCipher::from_base64(&base64::engine::general_purpose::STANDARD
+            .encode([42u8; 32]))
+        .unwrap();
+        let s2 = PgUserStore::connect(&url, 2, cipher.clone()).await.unwrap();
+        s2.put_totp_secret(uid, secret).await.unwrap(); // 用同密钥重写
+        assert_eq!(s2.get_totp_secret(uid).await.unwrap().unwrap(), secret);
+        // 错误密钥 → 解密失败
+        let wrong = SeedCipher::random();
+        let s3 = PgUserStore::connect(&url, 2, wrong).await.unwrap();
+        assert!(s3.get_totp_secret(uid).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pg_secret_requires_existing_user() {
+        let Some(s) = pg_or_skip().await else { return };
+        assert!(matches!(
+            s.put_totp_secret(Uuid::new_v4(), "secret").await,
+            Err(UserStoreError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn pg_delete_secret() {
+        let Some(s) = pg_or_skip().await else { return };
+        let u = demo_profile(Uuid::new_v4());
+        s.upsert_profile(&u).await.unwrap();
+        s.put_totp_secret(u.id, "secret").await.unwrap();
+        s.delete_totp_secret(u.id).await.unwrap();
+        assert!(s.get_totp_secret(u.id).await.unwrap().is_none());
+        assert!(matches!(
+            s.delete_totp_secret(u.id).await,
+            Err(UserStoreError::NotFound(_))
+        ));
+    }
+}

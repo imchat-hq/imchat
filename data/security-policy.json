@@ -1,0 +1,11 @@
+{
+  "mfa_force": false,
+  "radius_enabled": false,
+  "session_ttl_hours": 8,
+  "totp": {
+    "issuer": "EnterpriseIM",
+    "step": 30,
+    "digits": 6,
+    "window": 1
+  }
+}

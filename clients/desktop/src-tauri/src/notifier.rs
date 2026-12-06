@@ -1,0 +1,313 @@
+//! 后台消息监听器：独立于 webview 运行
+//!
+//! 客户端"完全驱动"的核心：登录态（token）由 Web 端 SPA 通过 IPC 推送过来，
+//! 本模块据此直连 IM WebSocket（与网页同一帧协议 protocol::ws::WsFrame），
+//! 收到新消息且主窗口未聚焦时弹系统原生通知——无论用户停留在哪个页面、
+//! 甚至窗口最小化到托盘，提醒都不丢失。
+//!
+//! 生命周期：set_session 启动/重启监听任务；clear_session 停止；
+//! 断线自动重连（3s 退避）。
+
+use crate::settings::{DesktopSettings, SettingsStore};
+use protocol::ws::{WsFrame, WsMessageType};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::watch;
+use tokio_tungstenite::connect_async;
+use futures_util::{SinkExt, StreamExt};
+use uuid::Uuid;
+
+/// 通知正文最大长度
+const BODY_MAX: usize = 80;
+/// 心跳间隔（秒）
+const PING_SECS: u64 = 25;
+/// 重连退避（秒）
+const RECONNECT_SECS: u64 = 3;
+
+struct NotifierInner {
+    token: Option<String>,
+    user_id: Option<Uuid>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    /// 停止信号发送端（重启/登出时广播停止）
+    stop_tx: Option<watch::Sender<bool>>,
+}
+
+/// 后台通知器（克隆共享状态用 Arc 包装后 manage 进 Tauri）
+#[derive(Clone)]
+pub struct Notifier {
+    inner: Arc<Mutex<NotifierInner>>,
+    settings: Arc<SettingsStore>,
+}
+
+impl Notifier {
+    pub fn new(settings: Arc<SettingsStore>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(NotifierInner {
+                token: None,
+                user_id: None,
+                task: None,
+                stop_tx: None,
+            })),
+            settings,
+        }
+    }
+
+    /// Web 端登录态到达：保存会话并（重）启动后台监听
+    pub fn set_session(&self, app: AppHandle, token: String, user_id: Option<Uuid>) {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        {
+            let mut inner = self.lock();
+            inner.token = Some(token.clone());
+            inner.user_id = user_id;
+            if let Some(old) = inner.task.take() {
+                old.abort();
+            }
+            inner.stop_tx = Some(stop_tx);
+        }
+        let notifier = self.clone();
+        let task = tokio::spawn(async move {
+            notifier.ws_loop(app, token, user_id, stop_rx).await;
+        });
+        self.lock().task = Some(task);
+        tracing::debug!("桌面客户端：后台消息监听已启动");
+    }
+
+    /// Web 端登出：停止监听
+    pub fn clear_session(&self) {
+        let mut inner = self.lock();
+        if let Some(tx) = inner.stop_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = inner.task.take() {
+            task.abort();
+        }
+        inner.token = None;
+        inner.user_id = None;
+        tracing::debug!("桌面客户端：后台消息监听已停止");
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, NotifierInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 当前会话 token（命令层查询用）
+    #[allow(dead_code)]
+    pub fn has_session(&self) -> bool {
+        self.lock().token.is_some()
+    }
+
+    /// 当前会话 token（服务器地址变更时重启监听用）
+    pub fn current_token(&self) -> Option<String> {
+        self.lock().token.clone()
+    }
+
+    /// 当前会话用户 id
+    pub fn current_user_id(&self) -> Option<Uuid> {
+        self.lock().user_id
+    }
+
+    /// WS 主循环：连接 → 收帧 → 断线重连（token 被清除时退出）
+    async fn ws_loop(
+        &self,
+        app: AppHandle,
+        token: String,
+        user_id: Option<Uuid>,
+        mut stop_rx: watch::Receiver<bool>,
+    ) {
+        loop {
+            // 会话已清除 → 退出
+            if *stop_rx.borrow() || self.lock().token.as_deref() != Some(token.as_str()) {
+                return;
+            }
+            let cfg = self.settings.get();
+            let ws_url = resolve_ws_url(&cfg);
+            if ws_url.is_empty() {
+                tracing::warn!("桌面客户端：未配置 IM WS 地址，监听暂停");
+                return;
+            }
+            let url = format!("{ws_url}?token={token}");
+            tracing::debug!("桌面客户端：连接 IM WS {ws_url}");
+
+            match connect_async(&url).await {
+                Ok((mut ws, _)) => {
+                    tracing::info!("桌面客户端：IM WS 已连接");
+                    let mut tick = tokio::time::interval(Duration::from_secs(PING_SECS));
+                    let ping_frame = serde_json::to_string(&WsFrame::ping()).unwrap_or_default();
+
+                    loop {
+                        tokio::select! {
+                            _ = stop_rx.changed() => {
+                                if *stop_rx.borrow() {
+                                    let _ = ws.close(None).await;
+                                    return;
+                                }
+                            }
+                            msg = ws.next() => {
+                                match msg {
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                                        if let Ok(frame) = serde_json::from_str::<WsFrame>(&t) {
+                                            self.handle_frame(&app, &frame, user_id);
+                                        }
+                                    }
+                                    Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => {
+                                        break;
+                                    }
+                                    Some(Err(e)) => {
+                                        tracing::debug!("桌面客户端：WS 错误 {e}");
+                                        break;
+                                    }
+                                    None => {
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ = tick.tick() => {
+                                if ws.send(tokio_tungstenite::tungstenite::Message::Text(ping_frame.clone().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("桌面客户端：WS 连接失败 {e}");
+                }
+            }
+
+            // 重连前检查停止信号
+            if *stop_rx.borrow() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(RECONNECT_SECS)).await;
+        }
+    }
+
+    /// 处理单帧：聊天消息 + 非本人发送 + 主窗口未聚焦 → 原生通知
+    fn handle_frame(&self, app: &AppHandle, frame: &WsFrame, user_id: Option<Uuid>) {
+        if frame.msg_type != WsMessageType::Chat {
+            return;
+        }
+        // 本人消息不提醒（多端同账号场景）
+        if let (Some(sender), Some(me)) = (frame.sender_id, user_id) {
+            if sender == me {
+                return;
+            }
+        }
+        // 主窗口可见且聚焦 → 用户正在看，不打扰
+        if let Some(win) = app.get_webview_window("main") {
+            let focused = win.is_focused().unwrap_or(false);
+            let visible = win.is_visible().unwrap_or(false);
+            if visible && focused {
+                return;
+            }
+        }
+        let body = extract_body(frame);
+        tracing::debug!("桌面客户端：新消息通知「{body}」");
+        if let Err(e) = app
+            .notification()
+            .builder()
+            .title("新消息")
+            .body(&body)
+            .show()
+        {
+            tracing::warn!("桌面客户端：通知发送失败 {e}");
+        }
+    }
+}
+
+/// 通知正文：文本消息取 payload.text（截断），非文本消息标类型
+fn extract_body(frame: &WsFrame) -> String {
+    let text = frame
+        .payload
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !text.is_empty() {
+        let one_line: String = text.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
+        if one_line.chars().count() > BODY_MAX {
+            let cut: String = one_line.chars().take(BODY_MAX).collect();
+            return format!("{cut}…");
+        }
+        return one_line;
+    }
+    if frame.payload.get("file").is_some() || frame.payload.get("file_id").is_some() {
+        "[文件]".to_string()
+    } else if frame.payload.get("image").is_some() || frame.payload.get("image_id").is_some() {
+        "[图片]".to_string()
+    } else {
+        "[消息]".to_string()
+    }
+}
+
+/// 生效的 WS 地址：显式配置优先，否则按网关地址推导
+fn resolve_ws_url(cfg: &DesktopSettings) -> String {
+    if !cfg.ws_url.trim().is_empty() {
+        return cfg.ws_url.trim().to_string();
+    }
+    crate::settings::derive_ws_url(&cfg.server_url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat_frame(text: Option<&str>, with_file: bool) -> WsFrame {
+        let payload = match (text, with_file) {
+            (Some(t), false) => json!({"text": t}),
+            (_, true) => json!({"file": {"name": "a.pdf", "size": 100}}),
+            (None, false) => json!({}),
+        };
+        WsFrame {
+            msg_type: WsMessageType::Chat,
+            msg_id: Some(Uuid::new_v4()),
+            conv_id: Some(Uuid::new_v4()),
+            conv_seq: Some(1),
+            client_msg_id: Some(Uuid::new_v4()),
+            sender_id: Some(Uuid::new_v4()),
+            payload,
+            ts: 0,
+        }
+    }
+
+    #[test]
+    fn body_extraction() {
+        let f = chat_frame(Some("你好，今天的周会改到下午三点了"), false);
+        assert_eq!(extract_body(&f), "你好，今天的周会改到下午三点了");
+
+        // 换行折叠为空格
+        let f2 = chat_frame(Some("第一行\n第二行"), false);
+        assert_eq!(extract_body(&f2), "第一行 第二行");
+
+        // 超长截断
+        let long = "a".repeat(200);
+        let f3 = chat_frame(Some(&long), false);
+        let body = extract_body(&f3);
+        assert_eq!(body.chars().count(), BODY_MAX + 1); // 80 字符 + 省略号
+        assert!(body.ends_with('…'));
+
+        // 文件/图片/空载荷
+        assert_eq!(extract_body(&chat_frame(None, true)), "[文件]");
+        let f4 = chat_frame(None, false);
+        assert_eq!(extract_body(&f4), "[消息]");
+    }
+
+    #[test]
+    fn resolve_ws_prefers_explicit() {
+        let cfg = DesktopSettings {
+            server_url: "http://127.0.0.1:8080".into(),
+            ws_url: "ws://custom:9000/ws".into(),
+        };
+        assert_eq!(resolve_ws_url(&cfg), "ws://custom:9000/ws");
+
+        let cfg2 = DesktopSettings {
+            server_url: "http://127.0.0.1:8080".into(),
+            ws_url: "  ".into(),
+        };
+        assert_eq!(resolve_ws_url(&cfg2), "ws://127.0.0.1:8082/ws");
+    }
+}

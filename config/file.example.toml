@@ -1,0 +1,12 @@
+# file-service 开发配置（生产从 Vault/配置中心注入）
+[server]
+addr = "0.0.0.0:8083"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[storage]
+dir = "data/files"
+max_size_mb = 2048

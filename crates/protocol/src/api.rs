@@ -1,0 +1,214 @@
+//! REST API DTO 定义（/api/v1/...）
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+// ==================== 认证 ====================
+
+/// POST /api/v1/auth/login
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    /// 动码令 6 位验证码（MFA 开启时必填）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+/// POST /api/v1/auth/login → 200
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoginResponse {
+    pub token: String,
+    /// 过期时间（unix 秒）
+    pub expires_at: i64,
+    pub user: UserInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub department: String,
+    pub roles: Vec<String>,
+}
+
+/// POST /api/v1/auth/totp/setup → 200（绑定动码令，返回种子与 otpauth URI）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpSetupRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    /// Base32 种子（客户端仅展示一次，服务端加密存储）
+    pub secret: String,
+    /// otpauth:// URI，供手机 App 扫码
+    pub otpauth_uri: String,
+    pub issuer: String,
+}
+
+// ==================== 账号注册（本地账号；管理员审核后启用） ====================
+
+/// 账号来源：ldap = 企业目录同步；local = 自助注册/管理员创建
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UserSource {
+    Ldap,
+    Local,
+}
+
+/// 账号状态：active = 正常；disabled = 管理员停用；pending = 注册待审核
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UserStatus {
+    #[default]
+    Active,
+    Disabled,
+    Pending,
+}
+
+/// POST /api/v1/auth/register → 201（自助注册；账号默认待审核）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub department: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterResponse {
+    /// 账号状态（当前固定 pending：注册后需管理员审核）
+    pub status: String,
+    pub message: String,
+}
+
+// ==================== 管理用户管理（auth-service /api/v1/admin/users*） ====================
+
+/// 用户目录条目（管理后台用户管理列表项）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUserView {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub department: String,
+    pub source: UserSource,
+    pub status: UserStatus,
+    pub roles: Vec<String>,
+    /// 动码令策略：None = 跟随全局策略；Some(true) = 强制接入；Some(false) = 豁免
+    pub mfa_required: Option<bool>,
+    /// 创建时间（unix 毫秒）
+    pub created_at: i64,
+}
+
+/// 按用户动码令策略（管理端三态配置；serde 无法用 Option<Option<bool>> 区分
+/// "字段缺省"与"显式 null"，故用显式枚举）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MfaPolicy {
+    /// 跟随管理端全局策略
+    Follow,
+    /// 强制接入（个人豁免无效）
+    Required,
+    /// 豁免（全局强制也无需动码令）
+    Exempt,
+}
+
+impl MfaPolicy {
+    /// 转用户存储内部表示：None = 跟随全局；Some(true) = 强制；Some(false) = 豁免
+    pub fn to_override(self) -> Option<bool> {
+        match self {
+            MfaPolicy::Follow => None,
+            MfaPolicy::Required => Some(true),
+            MfaPolicy::Exempt => Some(false),
+        }
+    }
+}
+
+/// PATCH /api/v1/admin/users/{id} 请求体（部分更新语义）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AdminUserPatch {
+    /// 账号状态（审核通过 = active；停用 = disabled）
+    #[serde(default)]
+    pub status: Option<UserStatus>,
+    /// 角色列表（全量替换；空列表 = 无角色）
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// 按用户动码令策略（字段缺省 = 不修改；follow/required/exempt 三态显式设置）
+    #[serde(default)]
+    pub mfa_required: Option<MfaPolicy>,
+}
+
+/// POST /api/v1/admin/users 请求体（管理端新增本地账号；直接启用，无需审核）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateAdminUserRequest {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub department: Option<String>,
+    pub password: String,
+    /// 角色列表（可选；角色 id 须已在角色库中定义）
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+}
+
+/// POST /api/v1/admin/users/{id}/reset-password（仅本地账号；LDAP 账号回企业目录重置）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub password: String,
+}
+
+/// GET /healthz → 200（所有服务统一健康检查）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub service: String,
+    pub status: String,
+    pub version: String,
+}
+
+// ==================== 用户（gateway /api/v1/me 回显，M1 用于联调） ====================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeResponse {
+    pub user_id: Uuid,
+    pub username: String,
+    pub department: String,
+    pub roles: Vec<String>,
+    pub expires_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_request_serialization_roundtrip() {
+        let req = LoginRequest {
+            username: "admin".into(),
+            password: "admin123".into(),
+            totp_code: Some("123456".into()),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let back: LoginRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.username, "admin");
+        assert_eq!(back.totp_code.as_deref(), Some("123456"));
+    }
+
+    #[test]
+    fn login_request_omits_none_totp() {
+        let req = LoginRequest {
+            username: "admin".into(),
+            password: "admin123".into(),
+            totp_code: None,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(!json.contains("totp_code"));
+    }
+}

@@ -1,0 +1,31 @@
+[
+  {
+    "id": "admin",
+    "name": "系统管理员",
+    "description": "全部菜单与操作权限（内置，不可删除）",
+    "builtin": true,
+    "all_menus": true,
+    "menu_ids": [],
+    "permissions": [
+      "*"
+    ]
+  },
+  {
+    "id": "user",
+    "name": "普通员工",
+    "description": "基础员工菜单（内置，不可删除；可按需调整菜单权限）",
+    "builtin": true,
+    "all_menus": false,
+    "menu_ids": [
+      "chat",
+      "contacts",
+      "ai",
+      "files",
+      "mail",
+      "todos",
+      "meetings",
+      "toolbox"
+    ],
+    "permissions": []
+  }
+]

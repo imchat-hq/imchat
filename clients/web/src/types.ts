@@ -1,0 +1,189 @@
+/** 与后端 protocol crate 对齐的类型定义 */
+
+export interface UserSummary {
+  id: string;
+  username: string;
+  display_name: string;
+  department: string;
+  /** 头像："" = 默认字母头像；/avatars/xx.png 或 data:image/... */
+  avatar: string;
+  /** 头像底色（#rrggbb；"" = 按用户名哈希取色） */
+  avatar_color: string;
+  /** 职务/职位（通讯录展示；"" = 未设置） */
+  title: string;
+}
+
+/** 完整个人资料（含隐私字段；仅本人与 admin 可读） */
+export interface ProfileView extends UserSummary {
+  /** ""（未设置）| male | female */
+  gender: string;
+  /** YYYY-MM-DD；"" = 未设置 */
+  birthday: string;
+  phone: string;
+  /** 座机号；"" = 未设置 */
+  landline: string;
+  email: string;
+  /** 个性签名 */
+  bio: string;
+}
+
+/** 个人资料更新补丁：字段缺省 = 不修改；空串 = 清空 */
+export interface ProfilePatch {
+  display_name?: string;
+  gender?: string;
+  birthday?: string;
+  phone?: string;
+  landline?: string;
+  email?: string;
+  title?: string;
+  bio?: string;
+  avatar?: string;
+  avatar_color?: string;
+  /** 部门：用户可自行维护（登录同步不覆盖） */
+  department?: string;
+}
+
+export interface MeInfo {
+  user_id: string;
+  username: string;
+  department: string;
+  roles: string[];
+  expires_at: number;
+}
+
+export interface LoginResponse {
+  token: string;
+  expires_at: number;
+  user: UserSummary & { roles?: string[] };
+}
+
+export interface TotpSetupResponse {
+  secret: string;
+  otpauth_uri: string;
+  issuer: string;
+}
+
+/** 自助注册请求（本地账号；LDAP 目录账号无需注册） */
+export interface RegisterRequest {
+  username: string;
+  password: string;
+  display_name?: string;
+  department?: string;
+}
+
+/** 自助注册响应（当前固定 pending：需管理员审核） */
+export interface RegisterResponse {
+  status: string;
+  message: string;
+}
+
+/** 模块注册表项（服务端下发：导航与功能开关，见 auth-service modules.rs） */
+export interface ModuleInfo {
+  id: string;
+  label: string;
+  icon: string;
+  route: string;
+  enabled: boolean;
+  /** 前端是否已实现（false = 占位页） */
+  ready: boolean;
+  description: string;
+}
+
+export interface Conversation {
+  id: string;
+  kind: string;
+  title: string | null;
+  members: string[];
+  created_at: number;
+}
+
+export interface MsgPayload {
+  text?: string;
+  /** 文件消息附件（file-service 上传产物） */
+  file?: FileRef;
+  [key: string]: unknown;
+}
+
+/** 文件消息引用的已上传文件 */
+export interface FileRef {
+  file_id: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
+export interface ChatMessage {
+  msg_id: string;
+  conv_id: string;
+  seq: number;
+  sender_id: string;
+  client_msg_id?: string;
+  payload: MsgPayload;
+  ts: number;
+  /** 本地乐观消息标记（尚未收到服务端回显） */
+  pending?: boolean;
+}
+
+export interface WsFrame {
+  /** snake_case：chat / ack / read_receipt / presence / ping / pong / error / system_notice */
+  msg_type: string;
+  msg_id?: string;
+  conv_id?: string;
+  conv_seq?: number;
+  client_msg_id?: string;
+  /** 发送者用户 id（服务端盖章；群聊多发送者渲染依据） */
+  sender_id?: string;
+  payload: Record<string, unknown>;
+  ts: number;
+}
+
+/** 后端错误码（protocol::error::ErrorCode） */
+export const ErrCode = {
+  InvalidCredentials: 1001,
+  MfaRequired: 1003,
+  InvalidMfaCode: 1004,
+  Forbidden: 1007,
+  Unauthorized: 1006,
+  TokenExpired: 1002,
+  AccountDisabled: 1010,
+  AccountPending: 1011,
+  UsernameTaken: 1012,
+} as const;
+
+// ==================== AI 助手（RAG） ====================
+
+/** 知识库文档可见范围 */
+export type KbVisibility =
+  | { mode: 'all' }
+  | { mode: 'depts'; dept_ids: string[] };
+
+/** 知识库文档元数据 */
+export interface KbDoc {
+  doc_id: string;
+  name: string;
+  uploader: string;
+  created_at: number;
+  size: number;
+  chunk_count: number;
+  visibility: KbVisibility;
+}
+
+/** 回答引用条目 */
+export interface AiCitation {
+  n: number;
+  doc_id: string;
+  doc_name: string;
+  chunk_idx: number;
+  snippet: string;
+  score: number;
+  source: 'vector' | 'bm25' | 'hybrid';
+}
+
+/** 一轮问答结果 */
+export interface AiAnswer {
+  text: string;
+  /** llm=生成式 / extractive=摘录式 / no_basis=未找到依据 */
+  mode: 'llm' | 'extractive' | 'no_basis';
+  citations: AiCitation[];
+  confidence: number;
+}

@@ -1,0 +1,124 @@
+//! admin-service 入口
+//!
+//! 启动：cargo run -p admin-service
+//! 配置：EIM_ADMIN_CONFIG 环境变量指定 TOML 路径（默认 config/admin.toml）
+//!
+//! 部署约定：管理后台与员工端隔离部署（独立主机/网段），仅内网可达；
+//! jwt.secret 必须与 auth-service / gateway 一致（共享签发密钥）。
+
+use admin_service::routes;
+use common::config::{AdminSettings, AuthSettings, ModulesSettings};
+use common::modules::ModuleRegistry;
+use common::runtime_config::{
+    BrandConfigStore, LdapConfigStore, MailConfigStore, SecurityPolicy, SecurityPolicyStore,
+    ServiceInstance, ServiceRegistryStore,
+};
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    common::observe::init_tracing();
+
+    let config_path =
+        std::env::var("EIM_ADMIN_CONFIG").unwrap_or_else(|_| "config/admin.toml".into());
+    let settings = AdminSettings::load_or_default(&config_path)?;
+
+    // 模块（菜单）注册表：data/modules.json 唯一事实源；首启以 TOML 为种子并迁移旧 overrides
+    let modules_settings = ModulesSettings::load_or_default(&settings.modules_config)?;
+    let modules = Arc::new(ModuleRegistry::load(
+        settings.modules_data_path(),
+        modules_settings.modules.clone(),
+        Some(settings.modules_overrides_path()),
+    ));
+    tracing::info!(
+        total = modules.all().len(),
+        enabled = modules.enabled().len(),
+        "模块注册表加载完成"
+    );
+
+    // 安全策略：初始默认与 auth-service 对齐（读同一份 auth.toml），
+    // 文件存在时文件值优先；本服务为写入方，auth-service 登录时热加载。
+    let auth_defaults = AuthSettings::load_or_default("config/auth.toml")
+        .map(|a| SecurityPolicy {
+            mfa_force: a.auth.mfa.enabled,
+            radius_enabled: false,
+            session_ttl_hours: (a.auth.jwt.ttl_secs.max(3600) / 3600) as u32,
+            totp: common::runtime_config::TotpPolicy {
+                issuer: a.auth.mfa.totp.issuer.clone(),
+                step: a.auth.mfa.totp.step,
+                digits: a.auth.mfa.totp.digits,
+                window: a.auth.mfa.totp.window,
+            },
+        })
+        .unwrap_or_default();
+    let security = Arc::new(SecurityPolicyStore::load(
+        settings.security_policy_path(),
+        auth_defaults,
+    ));
+
+    // 邮箱服务配置（邮件模块就绪后读取）
+    let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
+    let brand = Arc::new(BrandConfigStore::load(settings.brand_config_path()));
+    let ldap = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
+
+    // 服务实例注册表：首次启动用静态配置上游做种子（之后以文件为准，
+    // 管理后台新增的扩容节点跨重启存活；网关轮询本服务获取路由）
+    let u = &settings.upstream;
+    // 0.0.0.0 监听地址转为回环地址（注册表条目用于采集/路由，需可直连）
+    let self_url = format!(
+        "http://{}",
+        settings.server.addr.replace("0.0.0.0", "127.0.0.1")
+    );
+    let seed = vec![
+        ("gateway", &u.gateway_url),
+        ("auth-service", &u.auth_url),
+        ("im-service", &u.im_url),
+        ("file-service", &u.file_url),
+        ("ai-service", &u.ai_url),
+        ("admin-service", &self_url),
+    ]
+    .into_iter()
+    .map(|(service, url)| ServiceInstance {
+        service: service.to_string(),
+        url: url.clone(),
+        enabled: true,
+        label: None,
+    })
+    .collect();
+    let registry = Arc::new(ServiceRegistryStore::load(
+        settings.service_registry_path(),
+        seed,
+    ));
+
+    // 角色库（RBAC）：首次加载按当前模块清单播种内置角色 admin/user
+    let module_ids: Vec<String> = modules.all().iter().map(|m| m.id.clone()).collect();
+    let roles = Arc::new(common::roles::RoleStore::load(
+        settings.roles_path(),
+        &module_ids,
+    ));
+
+    let state = admin_service::AdminState {
+        settings: Arc::new(settings.clone()),
+        modules,
+        roles,
+        security,
+        mail,
+        brand,
+        ldap,
+        registry,
+        http: admin_service::AdminState::build_http_client(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+
+    let app = routes::router(state);
+    let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
+    tracing::info!(addr = %settings.server.addr, "admin-service 就绪（管理后台）");
+    tracing::warn!("管理后台仅限内网管理网段访问；jwt.secret 须与 auth-service/gateway 一致");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

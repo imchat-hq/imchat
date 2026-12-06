@@ -1,0 +1,23 @@
+# mail-service 配置示例（复制为 config/mail.toml 后修改）
+[server]
+addr = "0.0.0.0:8086"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 企业邮箱桥接：imap_host/smtp_host 均非空 = 桥接模式（IMAP/SMTP 实现规划中）；
+# 留空 = 演示邮箱（内存 + 种子数据，仅限开发联调）。
+# 密码等敏感项生产环境由 Vault 注入，勿提交真实值。
+[mail]
+imap_host = ""
+imap_port = 993
+imap_user = ""
+imap_pass = ""
+smtp_host = ""
+smtp_port = 465
+smtp_user = ""
+smtp_pass = ""
+from_name = "企业助手"
+use_tls = true

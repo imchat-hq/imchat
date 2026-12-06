@@ -1,0 +1,339 @@
+//! 内存存储实现（开发/测试用，单副本，重启丢数据）
+
+use crate::store::{Conversation, ConversationKind, ImStore, StoredMessage, StoreError};
+use async_trait::async_trait;
+use std::collections::HashMap;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+#[derive(Default)]
+pub struct MemoryStore {
+    convs: RwLock<HashMap<Uuid, Conversation>>,
+    /// 单聊去重索引：(小id, 大id) → conv_id
+    dm_index: RwLock<HashMap<(Uuid, Uuid), Uuid>>,
+    /// conv_id → 按 seq 升序的消息列表
+    messages: RwLock<HashMap<Uuid, Vec<StoredMessage>>>,
+    /// conv_id → 当前最大 seq
+    seqs: RwLock<HashMap<Uuid, u64>>,
+    /// (conv_id, client_msg_id) → msg_id 幂等表
+    idempotency: RwLock<HashMap<(Uuid, Uuid), Uuid>>,
+    /// (conv_id, user_id) → last_read_seq
+    last_read: RwLock<HashMap<(Uuid, Uuid), u64>>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl ImStore for MemoryStore {
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation {
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(id) = self.dm_index.read().await.get(&key).copied() {
+            if let Some(c) = self.convs.read().await.get(&id) {
+                return c.clone();
+            }
+        }
+        let conv = Conversation {
+            id: Uuid::new_v4(),
+            kind: ConversationKind::Dm,
+            title: None,
+            members: vec![a, b],
+            created_at: now_ms(),
+        };
+        self.dm_index.write().await.insert(key, conv.id);
+        self.convs.write().await.insert(conv.id, conv.clone());
+        conv
+    }
+
+    async fn create_group(&self, title: String, creator: Uuid, member_ids: Vec<Uuid>) -> Conversation {
+        let mut members = vec![creator];
+        for m in member_ids {
+            if m != creator && !members.contains(&m) {
+                members.push(m);
+            }
+        }
+        let conv = Conversation {
+            id: Uuid::new_v4(),
+            kind: ConversationKind::Group,
+            title: Some(title),
+            members,
+            created_at: now_ms(),
+        };
+        self.convs.write().await.insert(conv.id, conv.clone());
+        conv
+    }
+
+    async fn get_conversation(&self, id: Uuid) -> Option<Conversation> {
+        self.convs.read().await.get(&id).cloned()
+    }
+
+    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation> {
+        self.convs
+            .read()
+            .await
+            .values()
+            .filter(|c| c.members.contains(&user))
+            .cloned()
+            .collect()
+    }
+
+    async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
+        self.convs
+            .read()
+            .await
+            .get(&conv_id)
+            .map(|c| c.members.clone())
+            .ok_or(StoreError::ConversationNotFound)
+    }
+
+    async fn append(
+        &self,
+        conv_id: Uuid,
+        sender: Uuid,
+        client_msg_id: Uuid,
+        payload: serde_json::Value,
+    ) -> Result<StoredMessage, StoreError> {
+        self.assert_member(conv_id, sender).await?;
+
+        // 幂等：命中已有消息直接返回
+        if let Some(existing_id) = self
+            .idempotency
+            .read()
+            .await
+            .get(&(conv_id, client_msg_id))
+            .copied()
+        {
+            let msgs = self.messages.read().await;
+            if let Some(m) = msgs
+                .get(&conv_id)
+                .and_then(|v| v.iter().find(|m| m.msg_id == existing_id))
+            {
+                return Ok(m.clone());
+            }
+        }
+
+        // 分配序号（写锁内完成自增，保证单调）
+        let seq = {
+            let mut seqs = self.seqs.write().await;
+            let s = seqs.entry(conv_id).or_insert(0);
+            *s += 1;
+            *s
+        };
+
+        let msg = StoredMessage {
+            msg_id: Uuid::new_v4(),
+            conv_id,
+            seq,
+            sender_id: sender,
+            client_msg_id,
+            payload,
+            ts: now_ms(),
+        };
+        self.messages
+            .write()
+            .await
+            .entry(conv_id)
+            .or_default()
+            .push(msg.clone());
+        self.idempotency
+            .write()
+            .await
+            .insert((conv_id, client_msg_id), msg.msg_id);
+        Ok(msg)
+    }
+
+    async fn history(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.assert_member(conv_id, user).await?;
+        let msgs = self.messages.read().await;
+        let all = msgs.get(&conv_id).map(Vec::as_slice).unwrap_or(&[]);
+        let filtered: Vec<&StoredMessage> = all
+            .iter()
+            .filter(|m| before_seq.map_or(true, |b| m.seq < b))
+            .collect();
+        let start = filtered.len().saturating_sub(limit);
+        Ok(filtered[start..].iter().map(|m| (*m).clone()).collect())
+    }
+
+    async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError> {
+        self.assert_member(conv_id, user).await?;
+        let last = self
+            .last_read
+            .read()
+            .await
+            .get(&(conv_id, user))
+            .copied()
+            .unwrap_or(0);
+        let msgs = self.messages.read().await;
+        Ok(msgs
+            .get(&conv_id)
+            .map(|v| v.iter().filter(|m| m.seq > last).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {
+        self.assert_member(conv_id, user).await?;
+        let mut lr = self.last_read.write().await;
+        let entry = lr.entry((conv_id, user)).or_insert(0);
+        if seq > *entry {
+            *entry = seq;
+        }
+        Ok(())
+    }
+}
+
+impl MemoryStore {
+    async fn assert_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
+        let convs = self.convs.read().await;
+        match convs.get(&conv_id) {
+            Some(c) if c.members.contains(&user) => Ok(()),
+            Some(_) => Err(StoreError::NotMember),
+            None => Err(StoreError::ConversationNotFound),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn payload(text: &str) -> serde_json::Value {
+        json!({ "text": text })
+    }
+
+    #[tokio::test]
+    async fn open_dm_is_idempotent() {
+        let s = MemoryStore::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let c1 = s.open_dm(a, b).await;
+        let c2 = s.open_dm(b, a).await; // 参数顺序无关
+        assert_eq!(c1.id, c2.id);
+        assert_eq!(c1.members.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn seq_monotonic_per_conversation() {
+        let s = MemoryStore::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await;
+        let cmid = Uuid::new_v4();
+        let m1 = s.append(conv.id, a, cmid, payload("1")).await.unwrap();
+        let m2 = s.append(conv.id, b, Uuid::new_v4(), payload("2")).await.unwrap();
+        let m3 = s.append(conv.id, a, Uuid::new_v4(), payload("3")).await.unwrap();
+        assert_eq!((m1.seq, m2.seq, m3.seq), (1, 2, 3));
+    }
+
+    #[tokio::test]
+    async fn append_is_idempotent_by_client_msg_id() {
+        let s = MemoryStore::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await;
+        let cmid = Uuid::new_v4();
+        let m1 = s.append(conv.id, a, cmid, payload("hello")).await.unwrap();
+        // 网络重试：相同 client_msg_id 再发一次（即使 payload 不同）
+        let m2 = s.append(conv.id, a, cmid, payload("hello-retry")).await.unwrap();
+        assert_eq!(m1.msg_id, m2.msg_id, "应返回原消息");
+        assert_eq!(m1.seq, m2.seq);
+        let history = s.history(conv.id, a, None, 10).await.unwrap();
+        assert_eq!(history.len(), 1, "幂等去重后只有一条");
+    }
+
+    #[tokio::test]
+    async fn non_member_cannot_append_or_read() {
+        let s = MemoryStore::new();
+        let (a, b, outsider) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await;
+        assert_eq!(
+            s.append(conv.id, outsider, Uuid::new_v4(), payload("x")).await,
+            Err(StoreError::NotMember)
+        );
+        assert_eq!(
+            s.history(conv.id, outsider, None, 10).await,
+            Err(StoreError::NotMember)
+        );
+        assert_eq!(
+            s.append(Uuid::new_v4(), a, Uuid::new_v4(), payload("x")).await,
+            Err(StoreError::ConversationNotFound)
+        );
+    }
+
+    #[tokio::test]
+    async fn history_pagination() {
+        let s = MemoryStore::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await;
+        for i in 0..5 {
+            s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
+                .await
+                .unwrap();
+        }
+        // 最新 2 条
+        let page1 = s.history(conv.id, a, None, 2).await.unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].seq, 4);
+        assert_eq!(page1[1].seq, 5);
+        // 翻页：seq < 4 的最近 2 条
+        let page2 = s.history(conv.id, a, Some(4), 2).await.unwrap();
+        assert_eq!(page2[0].seq, 2);
+        assert_eq!(page2[1].seq, 3);
+    }
+
+    #[tokio::test]
+    async fn create_group_membership_and_dedup() {
+        let s = MemoryStore::new();
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        // member_ids 含 creator（应剔除）与重复项（应去重）
+        let conv = s.create_group("项目组".into(), a, vec![b, a, b, c]).await;
+        assert_eq!(conv.kind, ConversationKind::Group);
+        assert_eq!(conv.title.as_deref(), Some("项目组"));
+        assert_eq!(conv.members.len(), 3, "creator + 2 名去重后的成员");
+        assert!(conv.members.contains(&a) && conv.members.contains(&b) && conv.members.contains(&c));
+
+        // 每个成员都能在列表中看到该群，且能读历史/发消息
+        for u in [a, b, c] {
+            assert!(s.list_for_user(u).await.iter().any(|x| x.id == conv.id));
+        }
+        let m = s.append(conv.id, b, Uuid::new_v4(), payload("hi")).await.unwrap();
+        assert_eq!(m.sender_id, b);
+        assert_eq!(
+            s.append(conv.id, Uuid::new_v4(), Uuid::new_v4(), payload("x")).await,
+            Err(StoreError::NotMember),
+            "非成员不能发言"
+        );
+    }
+
+    #[tokio::test]
+    async fn catch_up_and_mark_read() {
+        let s = MemoryStore::new();
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await;
+        for i in 0..3 {
+            s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
+                .await
+                .unwrap();
+        }
+        // b 未读 → 补发 3 条
+        assert_eq!(s.catch_up(conv.id, b).await.unwrap().len(), 3);
+        // b 读到 seq=2
+        s.mark_read(conv.id, b, 2).await.unwrap();
+        let pending = s.catch_up(conv.id, b).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].seq, 3);
+        // 位点只前进不后退
+        s.mark_read(conv.id, b, 1).await.unwrap();
+        assert_eq!(s.catch_up(conv.id, b).await.unwrap().len(), 1);
+    }
+}

@@ -1,0 +1,24 @@
+# Rust
+/target
+**/*.rs.bk
+
+# 系统
+.DS_Store
+
+# 日志
+*.log
+
+# 真实配置（含密钥/口令；示例文件保留）
+config/*.toml
+!config/*.example.toml
+
+# 前端构建产物与依赖（所有客户端）
+node_modules/
+dist/
+
+# 运行时数据（上传文件/知识库索引/服务注册/含口令的桥接配置）
+data/files/
+data/kb/
+data/service-registry.json
+data/mail-config.json
+data/ldap-config.json

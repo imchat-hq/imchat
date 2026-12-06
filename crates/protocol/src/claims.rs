@@ -1,0 +1,48 @@
+//! JWT Claims — auth-service 签发，gateway 及各服务校验
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionClaims {
+    /// 用户 ID
+    pub sub: String,
+    pub username: String,
+    /// 部门（权限过滤用，如 AI 知识库检索条件）
+    pub dept: String,
+    pub roles: Vec<String>,
+    /// 签发时间（unix 秒）
+    pub iat: i64,
+    /// 过期时间（unix 秒）
+    pub exp: i64,
+    /// 会话唯一 ID（审计/吊销用）
+    pub jti: Uuid,
+}
+
+impl SessionClaims {
+    pub fn user_id(&self) -> Result<Uuid, uuid::Error> {
+        Uuid::parse_str(&self.sub)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claims_serialize_roundtrip() {
+        let claims = SessionClaims {
+            sub: Uuid::new_v4().to_string(),
+            username: "admin".into(),
+            dept: "IT".into(),
+            roles: vec!["admin".into()],
+            iat: 1000,
+            exp: 2000,
+            jti: Uuid::new_v4(),
+        };
+        let json = serde_json::to_string(&claims).unwrap();
+        let back: SessionClaims = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.username, "admin");
+        assert_eq!(back.exp, 2000);
+    }
+}

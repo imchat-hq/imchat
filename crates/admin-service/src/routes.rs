@@ -1,0 +1,820 @@
+//! 管理后台 HTTP 路由（axum）
+//!
+//! 三层路由：
+//! - public：/healthz、登录代理（POST /api/v1/auth/login）、/api/v1/system/stats
+//! - employee（JWT）：/api/v1/me、/api/v1/modules（员工端导航数据源，经网关代理）
+//! - admin（JWT + admin 角色）：模块/菜单管理、安全策略、邮箱配置、监控总览、用户管理代理
+//!
+//! fallback：管理后台 SPA（clients/admin/dist）
+
+use crate::middleware;
+use crate::system::{self, SystemOverview};
+use crate::AdminState;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, patch, post, put};
+use axum::{Extension, Json, Router};
+use common::metrics::{self, SystemStatsResponse};
+use common::modules::{ModulePatch, ModuleStoreError, ModuleView};
+use common::roles::{effective_modules, Role, RoleError};
+use common::runtime_config::{
+    BrandConfig, BrandConfigPatch, LdapConfigPatch, LdapConfigView, LdapProviderKind,
+    MailConfigPatch, MailConfigView, SecurityPolicy,
+};
+use protocol::api::{HealthResponse, MeResponse};
+use protocol::claims::SessionClaims;
+use protocol::error::{ApiErrorBody, ErrorCode};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub fn router(state: AdminState) -> Router {
+    // 公共路径（无 JWT）：健康检查 / 登录代理 / 本节点指标（内网采集用）
+    // /api/v1/internal/registry：服务实例注册表（网关轮询做动态路由；
+    // 与 system/stats 同级信任——仅限内网，网关与 admin-service 同网段）
+    let public = Router::new()
+        .route("/healthz", get(health))
+        .route("/api/v1/auth/login", post(login_proxy))
+        .route("/api/v1/system/stats", get(system_stats))
+        .route("/api/v1/internal/registry", get(internal_registry))
+        // 品牌配置（员工端登录页/侧边栏/标题；登录前即可读取）
+        .route("/api/v1/brand", get(public_brand))
+        .with_state(state.clone());
+
+    // 员工端会话（JWT）：身份回显 + 导航模块清单（网关 /api/v1/modules 代理到这里）
+    let employee = Router::new()
+        .route("/api/v1/me", get(me))
+        .route("/api/v1/modules", get(list_modules))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::require_auth,
+        ))
+        .with_state(state.clone());
+
+    // 管理端（JWT + admin 角色）
+    let admin = Router::new()
+        // 模块/菜单管理（数据驱动：CRUD + 排序；持久化 data/modules.json）
+        .route(
+            "/api/v1/admin/modules",
+            get(admin_list_modules).post(admin_create_module),
+        )
+        .route(
+            "/api/v1/admin/modules/reorder",
+            post(admin_reorder_modules),
+        )
+        .route(
+            "/api/v1/admin/modules/{id}",
+            patch(admin_set_module)
+                .put(admin_update_module)
+                .delete(admin_delete_module),
+        )
+        // 角色库（RBAC：角色 → 菜单/操作权限；用户管理分配角色）
+        .route(
+            "/api/v1/admin/roles",
+            get(admin_list_roles).post(admin_create_role),
+        )
+        .route(
+            "/api/v1/admin/roles/{id}",
+            put(admin_update_role).delete(admin_delete_role),
+        )
+        // 安全策略 / 邮箱服务配置
+        .route(
+            "/api/v1/admin/security",
+            get(admin_get_security).patch(admin_set_security),
+        )
+        .route("/api/v1/admin/mail", get(admin_get_mail).patch(admin_set_mail))
+        // 客户端品牌配置（软件名称/公司名称/LOGO）
+        .route(
+            "/api/v1/admin/brand",
+            get(admin_get_brand).put(admin_set_brand),
+        )
+        // LDAP/企业目录配置（保存 + 连通测试）
+        .route(
+            "/api/v1/admin/ldap",
+            get(admin_get_ldap).put(admin_set_ldap),
+        )
+        .route("/api/v1/admin/ldap/test", post(admin_test_ldap))
+        // 服务实例注册表（扩容节点管理：新增/启停/删除）
+        .route(
+            "/api/v1/admin/services",
+            get(admin_list_services)
+                .post(admin_upsert_service)
+                .delete(admin_delete_service),
+        )
+        // 监控总览
+        .route("/api/v1/admin/system/overview", get(system_overview))
+        // 用户管理 → auth-service（调用方 JWT 透传，auth 侧再校验 admin）
+        .route(
+            "/api/v1/admin/users",
+            any(crate::proxy::proxy_to_auth),
+        )
+        .route(
+            "/api/v1/admin/users/{*rest}",
+            any(crate::proxy::proxy_to_auth),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::require_admin,
+        ))
+        .with_state(state.clone());
+
+    Router::new()
+        .merge(public)
+        .merge(employee)
+        .merge(admin)
+        .fallback(crate::statics::spa_fallback)
+        .with_state(state)
+}
+
+// ==================== 公共 Handler ====================
+
+async fn health(State(state): State<AdminState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        service: "admin-service".into(),
+        status: "ok".into(),
+        version: state.version.clone(),
+    })
+}
+
+/// 本节点指标（管理后台监控面板 / admin-service 聚合采集用）
+async fn system_stats(State(state): State<AdminState>) -> Json<SystemStatsResponse> {
+    let mut details = BTreeMap::new();
+    details.insert("listen".into(), state.settings.server.addr.clone());
+    details.insert("data_dir".into(), state.settings.data_dir.clone());
+    details.insert("admin_dist".into(), state.settings.admin_dist.clone());
+    details.insert("modules_config".into(), state.settings.modules_config.clone());
+    details.insert("auth_url".into(), state.settings.upstream.auth_url.clone());
+    details.insert("gateway_url".into(), state.settings.upstream.gateway_url.clone());
+    Json(metrics::snapshot(
+        "admin-service",
+        &state.version,
+        &state.settings.server.addr,
+        details,
+    ))
+}
+
+/// 登录代理：转发 auth-service 校验账号，并校验返回 JWT 携带 admin 角色。
+///
+/// - 成功且 admin → 原样返回 {token, expires_at, user}
+/// - 成功但非 admin → 403（管理后台专属）
+/// - 401 / 428（动码令）等失败响应 → 原样透传状态码与错误体
+async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response {
+    let (_, body) = req.into_parts();
+    let url = format!(
+        "{}/api/v1/auth/login",
+        state.settings.upstream.auth_url.trim_end_matches('/')
+    );
+
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody::with_code(ErrorCode::BadRequest)),
+            )
+                .into_response()
+        }
+    };
+
+    let resp = state
+        .http
+        .post(&url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(bytes)
+        .send()
+        .await;
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!("登录代理转发失败 {url}: {e}");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ApiErrorBody::new(
+                    ErrorCode::ServiceUnavailable,
+                    "认证中心不可用",
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let status =
+        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("登录响应读取失败: {e}");
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ApiErrorBody::with_code(ErrorCode::Internal)),
+            )
+                .into_response();
+        }
+    };
+
+    // 成功响应：校验 JWT 角色（失败状态码原样透传，前端按既有逻辑处理 MFA 等）
+    if status.is_success() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+            if let Some(token) = v.get("token").and_then(|t| t.as_str()) {
+                match common::jwt::decode(&state.settings.jwt, token) {
+                    Ok(claims) if claims.roles.iter().any(|r| r == "admin") => {}
+                    Ok(claims) => {
+                        tracing::warn!(user = %claims.username, "非 admin 尝试登录管理后台");
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(ApiErrorBody::new(
+                                ErrorCode::Forbidden,
+                                "该账号没有管理权限（需要 admin 角色）",
+                            )),
+                        )
+                            .into_response();
+                    }
+                    Err(e) => {
+                        tracing::error!("auth-service 签发的 token 校验失败: {e}");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(ApiErrorBody::new(
+                                ErrorCode::Internal,
+                                "登录凭据校验失败",
+                            )),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = Response::new(axum::body::Body::from(body_bytes));
+    *out.status_mut() = status;
+    out.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    out
+}
+
+// ==================== 员工端 Handler ====================
+
+/// 联调用：回显当前会话身份（与网关 /api/v1/me 同构）
+async fn me(Extension(claims): Extension<SessionClaims>) -> impl IntoResponse {
+    let user_id = claims.user_id().unwrap_or_default();
+    Json(MeResponse {
+        user_id,
+        username: claims.username,
+        department: claims.dept,
+        roles: claims.roles,
+        expires_at: claims.exp,
+    })
+}
+
+/// 模块列表响应（与 auth-service 原格式一致，前端无感迁移）
+#[derive(Debug, Serialize)]
+pub struct ModulesResponse {
+    pub modules: Vec<ModuleView>,
+}
+
+/// 启用且对当前用户角色可见的模块清单（员工端导航栏渲染数据源）
+async fn list_modules(
+    State(state): State<AdminState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Json<ModulesResponse> {
+    // RBAC：按用户角色过滤（无已知角色时回退模块注册表旧语义）
+    Json(ModulesResponse {
+        modules: effective_modules(&state.modules, &state.roles, &claims.roles),
+    })
+}
+
+// ==================== 管理端 Handler ====================
+
+/// 管理端设置模块请求体（部分更新语义）：
+/// - enabled：None = 不变
+/// - roles：None = 沿用默认；Some(list) = 替换（空列表 = 全员可见）
+#[derive(Debug, Deserialize)]
+pub struct SetModuleRequest {
+    pub enabled: Option<bool>,
+    pub roles: Option<Vec<String>>,
+}
+
+/// 全部模块清单（含停用；管理后台菜单管理展示用）
+async fn admin_list_modules(
+    State(state): State<AdminState>,
+) -> Json<ModulesResponse> {
+    Json(ModulesResponse {
+        modules: state.modules.all(),
+    })
+}
+
+/// 设置模块开关/角色分组（持久化到菜单清单文件，跨重启存活）
+async fn admin_set_module(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(req): Json<SetModuleRequest>,
+) -> Result<Json<ModulesResponse>, ApiErr> {
+    match state.modules.set_module(&id, req.enabled, req.roles) {
+        Ok(true) => Ok(Json(ModulesResponse {
+            modules: state.modules.all(),
+        })),
+        Ok(false) => Err(ApiErr(
+            ErrorCode::NotFound,
+            Some(format!("菜单不存在：{id}")),
+        )),
+        Err(e) => Err(module_err_to_api(e)),
+    }
+}
+
+fn module_err_to_api(e: ModuleStoreError) -> ApiErr {
+    match e {
+        ModuleStoreError::NotFound(id) => {
+            ApiErr(ErrorCode::NotFound, Some(format!("菜单不存在：{id}")))
+        }
+        ModuleStoreError::Io(m) => {
+            tracing::warn!(err = %m, "菜单持久化失败");
+            ApiErr(ErrorCode::Internal, Some("菜单持久化失败".into()))
+        }
+        other => ApiErr::bad_request(other.to_string()),
+    }
+}
+
+/// 新增菜单请求体
+#[derive(Debug, Deserialize)]
+pub struct ModuleCreateRequest {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// 图标：前端 Icons.tsx 精灵名（如 folder）或 emoji 字符
+    #[serde(default)]
+    pub icon: String,
+    pub route: String,
+    #[serde(default)]
+    pub description: String,
+    /// 缺省 = 停用（新建菜单默认不显示，配置完成后再启用）
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+}
+
+/// 新增菜单（管理端）：id/路由唯一；新菜单默认未实现（员工端占位页）
+async fn admin_create_module(
+    State(state): State<AdminState>,
+    Json(req): Json<ModuleCreateRequest>,
+) -> Result<Json<ModulesResponse>, ApiErr> {
+    let icon = req.icon.trim();
+    state
+        .modules
+        .create(common::config::ModuleDef {
+            id: req.id.trim().to_string(),
+            label: req.label.clone(),
+            icon: if icon.is_empty() { "file".into() } else { icon.to_string() },
+            route: req.route.trim().to_string(),
+            enabled: req.enabled.unwrap_or(false),
+            ready: false,
+            description: req.description.trim().to_string(),
+            roles: req.roles.unwrap_or_default(),
+        })
+        .map_err(module_err_to_api)?;
+    Ok(Json(ModulesResponse {
+        modules: state.modules.all(),
+    }))
+}
+
+/// 编辑菜单请求体（部分更新）
+#[derive(Debug, Deserialize)]
+pub struct ModuleUpdateRequest {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub ready: Option<bool>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+}
+
+/// 编辑菜单（id 不可改）
+async fn admin_update_module(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(req): Json<ModuleUpdateRequest>,
+) -> Result<Json<ModulesResponse>, ApiErr> {
+    state
+        .modules
+        .update(
+            &id,
+            ModulePatch {
+                label: req.label,
+                icon: req.icon,
+                route: req.route,
+                description: req.description,
+                enabled: req.enabled,
+                ready: req.ready,
+                roles: req.roles,
+            },
+        )
+        .map_err(module_err_to_api)?;
+    Ok(Json(ModulesResponse {
+        modules: state.modules.all(),
+    }))
+}
+
+/// 删除菜单：同步清理角色库 menu_ids 中的残留引用
+async fn admin_delete_module(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Json<ModulesResponse>, ApiErr> {
+    state.modules.remove(&id).map_err(module_err_to_api)?;
+    for role in state.roles.list() {
+        if role.menu_ids.iter().any(|m| *m == id) {
+            let mut r = role;
+            r.menu_ids.retain(|m| *m != id);
+            if let Err(e) = state.roles.upsert(r) {
+                tracing::warn!(err = %e, %id, "角色菜单引用清理失败");
+            }
+        }
+    }
+    Ok(Json(ModulesResponse {
+        modules: state.modules.all(),
+    }))
+}
+
+/// 调整导航顺序请求体（全量 id 排列）
+#[derive(Debug, Deserialize)]
+pub struct ReorderModulesRequest {
+    pub ids: Vec<String>,
+}
+
+/// 调整导航顺序（持久化；员工端导航与角色菜单矩阵同步生效）
+async fn admin_reorder_modules(
+    State(state): State<AdminState>,
+    Json(req): Json<ReorderModulesRequest>,
+) -> Result<Json<ModulesResponse>, ApiErr> {
+    state.modules.reorder(req.ids).map_err(module_err_to_api)?;
+    Ok(Json(ModulesResponse {
+        modules: state.modules.all(),
+    }))
+}
+
+// ==================== 角色库（RBAC） ====================
+
+#[derive(Debug, Serialize)]
+pub struct RolesResponse {
+    pub roles: Vec<Role>,
+}
+
+/// 角色创建/更新请求体（id 在路径或创建体中指定；菜单/操作权限列表）
+#[derive(Debug, Deserialize)]
+pub struct RoleUpsertRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// true = 可见所有启用菜单（仅内置 admin 可保持）
+    #[serde(default)]
+    pub all_menus: bool,
+    #[serde(default)]
+    pub menu_ids: Vec<String>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
+}
+
+impl RoleUpsertRequest {
+    fn to_role(&self, id: String, builtin: bool) -> Role {
+        Role {
+            id,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            builtin,
+            all_menus: self.all_menus,
+            menu_ids: self.menu_ids.clone(),
+            permissions: self.permissions.clone(),
+        }
+    }
+}
+
+fn role_err_to_api(e: RoleError) -> ApiErr {
+    match e {
+        RoleError::NotFound => ApiErr(ErrorCode::NotFound, Some("角色不存在".into())),
+        other => ApiErr::bad_request(other.to_string()),
+    }
+}
+
+/// 角色列表（内置优先）
+async fn admin_list_roles(State(state): State<AdminState>) -> Json<RolesResponse> {
+    Json(RolesResponse {
+        roles: state.roles.list(),
+    })
+}
+
+/// 创建角色（id 由调用方指定，需通过合法性校验；撞已有 id → 400）
+#[derive(Debug, Deserialize)]
+pub struct RoleCreateRequest {
+    pub id: String,
+    #[serde(flatten)]
+    pub body: RoleUpsertRequest,
+}
+
+async fn admin_create_role(
+    State(state): State<AdminState>,
+    Json(req): Json<RoleCreateRequest>,
+) -> Result<Json<RolesResponse>, ApiErr> {
+    if state.roles.get(req.id.trim()).is_some() {
+        return Err(ApiErr::bad_request(format!("角色 {} 已存在", req.id.trim())));
+    }
+    let role = req.body.to_role(req.id.trim().to_string(), false);
+    state
+        .roles
+        .upsert(role)
+        .map_err(role_err_to_api)
+        .map(|_| {
+            Json(RolesResponse {
+                roles: state.roles.list(),
+            })
+        })
+}
+
+/// 更新角色（id 不可改；内置角色的 builtin/all_menus 保护字段由 store 强制）
+async fn admin_update_role(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    Json(req): Json<RoleUpsertRequest>,
+) -> Result<Json<RolesResponse>, ApiErr> {
+    let existing = state.roles.get(&id).ok_or(ApiErr(ErrorCode::NotFound, Some("角色不存在".into())))?;
+    let role = req.to_role(id, existing.builtin);
+    state
+        .roles
+        .upsert(role)
+        .map_err(role_err_to_api)
+        .map(|_| {
+            Json(RolesResponse {
+                roles: state.roles.list(),
+            })
+        })
+}
+
+/// 删除角色（内置角色受保护 → 400）
+async fn admin_delete_role(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+) -> Result<Json<RolesResponse>, ApiErr> {
+    state.roles.remove(&id).map_err(role_err_to_api)?;
+    Ok(Json(RolesResponse {
+        roles: state.roles.list(),
+    }))
+}
+
+/// 读取安全策略
+async fn admin_get_security(State(state): State<AdminState>) -> Json<SecurityPolicy> {
+    Json(state.security.get())
+}
+
+/// 更新安全策略（写入文件后 auth-service 登录流程热加载生效）
+async fn admin_set_security(
+    State(state): State<AdminState>,
+    Json(policy): Json<SecurityPolicy>,
+) -> Result<Json<SecurityPolicy>, ApiErr> {
+    // 动码令参数校验（参与验证码计算，非法值会导致全员无法登录）
+    let t = &policy.totp;
+    if t.issuer.trim().is_empty() || t.issuer.chars().count() > 32 {
+        return Err(ApiErr::bad_request("动码令发行方名称不能为空且不超过 32 字符"));
+    }
+    if !(15..=300).contains(&t.step) {
+        return Err(ApiErr::bad_request("时间步长须在 15~300 秒之间"));
+    }
+    if !(6..=8).contains(&t.digits) {
+        return Err(ApiErr::bad_request("验证码位数须在 6~8 位之间"));
+    }
+    if t.window > 3 {
+        return Err(ApiErr::bad_request("时间窗容差不能超过 ±3 步"));
+    }
+    if policy.session_ttl_hours == 0 {
+        return Err(ApiErr::bad_request("会话有效期不能为 0"));
+    }
+    state.security.set(policy).map_err(|e| {
+        tracing::warn!(err = %e, "安全策略持久化失败");
+        ApiErr(ErrorCode::Internal, None)
+    })?;
+    Ok(Json(state.security.get()))
+}
+
+/// 读取邮箱服务配置（密码脱敏）
+async fn admin_get_mail(State(state): State<AdminState>) -> Json<MailConfigView> {
+    Json(state.mail.view())
+}
+
+/// 更新邮箱服务配置（部分更新，密码空值 = 保持）
+async fn admin_set_mail(
+    State(state): State<AdminState>,
+    Json(patch): Json<MailConfigPatch>,
+) -> Result<Json<MailConfigView>, ApiErr> {
+    state.mail.apply_patch(&patch).map(Json).map_err(|e| {
+        tracing::warn!(err = %e, "邮箱配置持久化失败");
+        ApiErr(ErrorCode::Internal, None)
+    })
+}
+
+/// 监控总览（各服务指标聚合）
+async fn system_overview(State(state): State<AdminState>) -> Json<SystemOverview> {
+    Json(system::collect_overview(&state).await)
+}
+
+// ==================== 客户端品牌配置 ====================
+
+/// 公开读取（员工端登录页渲染品牌；经网关 /api/v1/brand 代理）
+async fn public_brand(State(state): State<AdminState>) -> Json<BrandConfig> {
+    Json(state.brand.get())
+}
+
+async fn admin_get_brand(State(state): State<AdminState>) -> Json<BrandConfig> {
+    Json(state.brand.get())
+}
+
+async fn admin_set_brand(
+    State(state): State<AdminState>,
+    Json(patch): Json<BrandConfigPatch>,
+) -> Result<Json<BrandConfig>, ApiErr> {
+    state
+        .brand
+        .apply_patch(&patch)
+        .map(Json)
+        .map_err(|e| ApiErr::bad_request(e.to_string()))
+}
+
+// ==================== LDAP/企业目录配置 ====================
+
+#[derive(Serialize)]
+struct LdapTestResult {
+    reachable: bool,
+    detail: String,
+}
+
+/// 解析 ldap(s)://host[:port] → (host, port)；缺省端口 389/636
+fn parse_host_port(url: &str) -> Option<(String, u16)> {
+    let u = url.trim();
+    let (rest, tls) = if let Some(r) = u.strip_prefix("ldaps://") {
+        (r, true)
+    } else if let Some(r) = u.strip_prefix("ldap://") {
+        (r, false)
+    } else {
+        return None;
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse().ok()?),
+        None => (rest, if tls { 636 } else { 389 }),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
+}
+
+async fn admin_get_ldap(State(state): State<AdminState>) -> Json<LdapConfigView> {
+    Json(state.ldap.view())
+}
+
+async fn admin_set_ldap(
+    State(state): State<AdminState>,
+    Json(patch): Json<LdapConfigPatch>,
+) -> Result<Json<LdapConfigView>, ApiErr> {
+    state
+        .ldap
+        .apply_patch(&patch)
+        .map(Json)
+        .map_err(|e| ApiErr::bad_request(e.to_string()))
+}
+
+/// 连通测试：对配置的 LDAP 地址做 TCP 可达探测（真实绑定/搜索检测待 Provider 接入）
+async fn admin_test_ldap(State(state): State<AdminState>) -> Result<Json<LdapTestResult>, ApiErr> {
+    let cfg = state.ldap.get();
+    if cfg.provider == LdapProviderKind::Mock {
+        return Ok(Json(LdapTestResult {
+            reachable: true,
+            detail: "当前为内置演示目录（mock），无需连接；切换为 LDAP 后将执行真实连接检测".into(),
+        }));
+    }
+    let (host, port) = parse_host_port(&cfg.url)
+        .ok_or_else(|| ApiErr::bad_request("服务器地址格式不正确（示例 ldap://10.0.0.10:389）"))?;
+    let addr = format!("{host}:{port}");
+    let dur = std::time::Duration::from_secs(cfg.timeout_secs.min(10));
+    match tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr)).await {
+        Err(_) => Ok(Json(LdapTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 超时（{}s）", dur.as_secs()),
+        })),
+        Ok(Err(e)) => Ok(Json(LdapTestResult {
+            reachable: false,
+            detail: format!("无法连接 {addr}：{e}"),
+        })),
+        Ok(Ok(_)) => Ok(Json(LdapTestResult {
+            reachable: true,
+            detail: format!("TCP 可达 {addr}（账号绑定/目录搜索检测待真实 Provider 接入后补充）"),
+        })),
+    }
+}
+
+// ==================== 服务实例注册表 ====================
+
+/// 内部端点（网关轮询）：启用实例清单 → 动态路由数据源
+async fn internal_registry(State(state): State<AdminState>) -> Json<ServicesResponse> {
+    Json(ServicesResponse {
+        instances: state
+            .registry
+            .list()
+            .into_iter()
+            .filter(|i| i.enabled)
+            .collect(),
+    })
+}
+
+#[derive(Serialize)]
+struct ServicesResponse {
+    instances: Vec<common::runtime_config::ServiceInstance>,
+}
+
+#[derive(Deserialize)]
+struct ServiceUpsertRequest {
+    service: String,
+    url: String,
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// 服务实例列表（管理后台"服务管理"页）
+async fn admin_list_services(State(state): State<AdminState>) -> Json<ServicesResponse> {
+    Json(ServicesResponse {
+        instances: state.registry.list(),
+    })
+}
+
+/// 新增/更新服务实例（扩容节点登记；同 service+url 覆盖）
+async fn admin_upsert_service(
+    State(state): State<AdminState>,
+    Json(req): Json<ServiceUpsertRequest>,
+) -> Result<Json<ServicesResponse>, ApiErr> {
+    state
+        .registry
+        .upsert(common::runtime_config::ServiceInstance {
+            service: req.service,
+            url: req.url,
+            enabled: req.enabled.unwrap_or(true),
+            label: req.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        })
+        .map_err(|e| ApiErr::bad_request(e.to_string()))?;
+    Ok(Json(ServicesResponse {
+        instances: state.registry.list(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ServiceDeleteRequest {
+    service: String,
+    url: String,
+}
+
+/// 删除服务实例（缩容下线；条目不存在 → 404）
+async fn admin_delete_service(
+    State(state): State<AdminState>,
+    Json(req): Json<ServiceDeleteRequest>,
+) -> Result<Json<ServicesResponse>, ApiErr> {
+    let removed = state
+        .registry
+        .remove(&req.service, &req.url)
+        .map_err(|e| ApiErr::bad_request(e.to_string()))?;
+    if !removed {
+        return Err(ApiErr(ErrorCode::NotFound, None));
+    }
+    Ok(Json(ServicesResponse {
+        instances: state.registry.list(),
+    }))
+}
+
+/// 统一 API 错误（ErrorCode → HTTP 状态 + 错误体；可选自定义 message）
+pub struct ApiErr(ErrorCode, Option<String>);
+
+impl ApiErr {
+    /// 参数/输入类错误（400 + 具体原因）
+    fn bad_request(msg: impl Into<String>) -> Self {
+        ApiErr(ErrorCode::BadRequest, Some(msg.into()))
+    }
+}
+
+impl IntoResponse for ApiErr {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.0.http_status())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let body = match self.1 {
+            Some(m) => ApiErrorBody::new(self.0, m),
+            None => ApiErrorBody::with_code(self.0),
+        };
+        (status, Json(body)).into_response()
+    }
+}

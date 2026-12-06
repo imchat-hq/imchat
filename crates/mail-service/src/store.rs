@@ -1,0 +1,168 @@
+//! 邮件存储/桥接抽象层
+//!
+//! `MailProvider` trait 定义邮箱契约；当前实现：
+//! - `demo::DemoProvider`：演示邮箱（内存 + 种子数据；未配置企业邮箱服务器时使用）
+//!
+//! 生产桥接（IMAP 收 / SMTP 发）规划：实现同一 trait 的 `ImapSmtpProvider`，
+//! 由 config/mail.toml `[mail]` 段驱动（imap_host/smtp_host 非空即启用）。
+//! 员工端邮件页面只依赖本 trait，桥接实现可独立替换。
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// 邮箱文件夹（M2：收件箱/发件箱；草稿/星标后续扩展）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Folder {
+    Inbox,
+    Sent,
+}
+
+impl Folder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::Sent => "sent",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Inbox => "收件箱",
+            Self::Sent => "发件箱",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "inbox" => Some(Self::Inbox),
+            "sent" => Some(Self::Sent),
+            _ => None,
+        }
+    }
+}
+
+/// 邮件地址（显示名 + 地址）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailAddr {
+    pub name: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailMessage {
+    pub id: Uuid,
+    pub folder: Folder,
+    pub from: MailAddr,
+    pub to: Vec<MailAddr>,
+    pub subject: String,
+    pub body: String,
+    /// 时间（unix 毫秒）
+    pub ts: i64,
+    pub read: bool,
+}
+
+/// 列表摘要（不含正文，减少传输）
+#[derive(Debug, Clone, Serialize)]
+pub struct MailSummary {
+    pub id: Uuid,
+    pub folder: Folder,
+    pub from: MailAddr,
+    pub to: Vec<MailAddr>,
+    pub subject: String,
+    /// 正文前 80 字符预览
+    pub preview: String,
+    pub ts: i64,
+    pub read: bool,
+}
+
+impl MailMessage {
+    pub fn summary(&self) -> MailSummary {
+        let preview: String = self.body.chars().take(80).collect();
+        MailSummary {
+            id: self.id,
+            folder: self.folder,
+            from: self.from.clone(),
+            to: self.to.clone(),
+            subject: self.subject.clone(),
+            preview,
+            ts: self.ts,
+            read: self.read,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MailError {
+    #[error("邮件不存在")]
+    NotFound,
+    #[error("邮箱后端错误: {0}")]
+    Backend(String),
+}
+
+pub type MailResult<T> = Result<T, MailError>;
+
+#[async_trait]
+pub trait MailProvider: Send + Sync {
+    /// 列出文件夹邮件（新→旧）；返回（当页摘要, 总数）
+    async fn list(
+        &self,
+        user: Uuid,
+        folder: Folder,
+        query: Option<&str>,
+        limit: u32,
+        offset: u32,
+    ) -> MailResult<(Vec<MailSummary>, u64)>;
+
+    /// 读取邮件（自动标记已读）
+    async fn get(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>>;
+
+    /// 发送邮件（写入发件箱）
+    async fn send(
+        &self,
+        user: Uuid,
+        from: MailAddr,
+        to: Vec<MailAddr>,
+        subject: String,
+        body: String,
+    ) -> MailResult<MailMessage>;
+
+    /// 删除邮件
+    async fn delete(&self, user: Uuid, id: Uuid) -> MailResult<bool>;
+
+    /// 未读数（仅收件箱有意义）
+    async fn unread_count(&self, user: Uuid, folder: Folder) -> MailResult<u64>;
+
+    /// 确保用户邮箱已初始化（演示模式懒加载种子数据）
+    async fn ensure_mailbox(&self, user: Uuid, username: &str) -> MailResult<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_parse_roundtrip() {
+        assert_eq!(Folder::parse("inbox"), Some(Folder::Inbox));
+        assert_eq!(Folder::parse("sent"), Some(Folder::Sent));
+        assert_eq!(Folder::parse("drafts"), None);
+        assert_eq!(Folder::Inbox.label(), "收件箱");
+    }
+
+    #[test]
+    fn summary_preview_truncates() {
+        let m = MailMessage {
+            id: Uuid::new_v4(),
+            folder: Folder::Inbox,
+            from: MailAddr { name: "a".into(), addr: "a@b.c".into() },
+            to: vec![],
+            subject: "s".into(),
+            body: "x".repeat(200),
+            ts: 0,
+            read: false,
+        };
+        let s = m.summary();
+        assert_eq!(s.preview.chars().count(), 80);
+    }
+}

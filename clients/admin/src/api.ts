@@ -1,0 +1,463 @@
+// 管理后台 API 客户端：独立 token 存储（与员工端隔离），统一错误处理。
+
+const TOKEN_KEY = 'eim_admin_token';
+
+export function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+export function setToken(t: string): void {
+  localStorage.setItem(TOKEN_KEY, t);
+}
+export function clearToken(): void {
+  localStorage.removeItem(TOKEN_KEY);
+}
+
+export interface MeInfo {
+  user_id: string;
+  username: string;
+  department: string;
+  roles: string[];
+  expires_at: number;
+}
+
+export interface ModuleView {
+  id: string;
+  label: string;
+  icon: string;
+  route: string;
+  enabled: boolean;
+  ready: boolean;
+  description: string;
+  roles: string[];
+}
+
+// ==================== 角色库（RBAC） ====================
+
+export interface Role {
+  id: string;
+  name: string;
+  description: string;
+  /** 内置角色：不可删除 */
+  builtin: boolean;
+  /** true = 可见所有启用菜单（内置 admin 语义） */
+  all_menus: boolean;
+  /** 菜单权限：可见模块 id 列表 */
+  menu_ids: string[];
+  /** 操作权限（预留：user.manage 等） */
+  permissions: string[];
+}
+
+export interface RolesResponse {
+  roles: Role[];
+}
+
+export function listRoles(): Promise<RolesResponse> {
+  return api<RolesResponse>('/api/v1/admin/roles');
+}
+
+/** 创建角色（id 由调用方指定） */
+export function createRole(role: {
+  id: string;
+  name: string;
+  description?: string;
+  all_menus?: boolean;
+  menu_ids?: string[];
+  permissions?: string[];
+}): Promise<RolesResponse> {
+  return api<RolesResponse>('/api/v1/admin/roles', {
+    method: 'POST',
+    body: JSON.stringify(role),
+  });
+}
+
+/** 更新角色（id 不可改；内置角色保护字段由服务端强制） */
+export function updateRole(
+  id: string,
+  patch: {
+    name: string;
+    description?: string;
+    all_menus?: boolean;
+    menu_ids?: string[];
+    permissions?: string[];
+  },
+): Promise<RolesResponse> {
+  return api<RolesResponse>(`/api/v1/admin/roles/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+/** 删除角色（内置角色受保护，服务端拒绝） */
+export function deleteRole(id: string): Promise<RolesResponse> {
+  return api<RolesResponse>(`/api/v1/admin/roles/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export interface TotpPolicy {
+  /** 发行方：动码令 App 绑定展示的应用名 */
+  issuer: string;
+  /** 时间步长（秒） */
+  step: number;
+  /** 验证码位数 */
+  digits: number;
+  /** 时间窗容差（±N 步） */
+  window: number;
+}
+
+export interface SecurityPolicy {
+  mfa_force: boolean;
+  radius_enabled: boolean;
+  session_ttl_hours: number;
+  totp: TotpPolicy;
+}
+
+export interface MailConfigView {
+  enabled: boolean;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  smtp_pass_set: boolean;
+  imap_host: string;
+  imap_port: number;
+  from_name: string;
+  use_tls: boolean;
+}
+
+export interface MailConfigPatch {
+  enabled?: boolean;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_user?: string;
+  smtp_pass?: string;
+  imap_host?: string;
+  imap_port?: number;
+  from_name?: string;
+  use_tls?: boolean;
+}
+
+// ==================== 监控（admin-service 聚合） ====================
+
+export interface DiskInfo {
+  mount: string;
+  fs: string;
+  total_bytes: number;
+  free_bytes: number;
+  used_percent: number;
+}
+
+export interface HostStats {
+  hostname: string;
+  kernel_version: string;
+  host_uptime_secs: number;
+  cpu_count: number;
+  cpu_percent: number;
+  load_1: number;
+  load_5: number;
+  load_15: number;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
+  mem_available_bytes: number;
+  mem_percent: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  disks: DiskInfo[];
+}
+
+export interface ServiceStatusView {
+  name: string;
+  up: boolean;
+  error?: string | null;
+  version?: string | null;
+  node?: string | null;
+  listen?: string | null;
+  uptime_secs?: number | null;
+  rss_bytes?: number | null;
+  cpu_percent?: number | null;
+  details?: Record<string, string> | null;
+  /** 实例地址（注册表条目；多实例时区分节点） */
+  url?: string | null;
+  /** 实例备注（机房/位置等） */
+  label?: string | null;
+  /** 该实例所在节点的宿主指标（采集成功时携带） */
+  host?: HostStats | null;
+}
+
+export interface SystemOverview {
+  /** 采集时刻（unix 毫秒） */
+  collected_at: number;
+  host: HostStats;
+  services: ServiceStatusView[];
+}
+
+// ==================== 服务实例注册表（扩容节点管理） ====================
+
+export interface ServiceInstance {
+  /** 服务名（gateway / auth-service / im-service / file-service / ai-service / admin-service） */
+  service: string;
+  /** 访问地址（http://host:port） */
+  url: string;
+  enabled: boolean;
+  label?: string | null;
+}
+
+export interface ServicesResponse {
+  instances: ServiceInstance[];
+}
+
+/** 服务实例列表 */
+export function listServices(): Promise<ServicesResponse> {
+  return api<ServicesResponse>('/api/v1/admin/services');
+}
+
+/** 新增/更新服务实例（同 service+url 覆盖；扩容节点登记） */
+export function upsertService(inst: {
+  service: string;
+  url: string;
+  enabled?: boolean;
+  label?: string | null;
+}): Promise<ServicesResponse> {
+  return api<ServicesResponse>('/api/v1/admin/services', {
+    method: 'POST',
+    body: JSON.stringify(inst),
+  });
+}
+
+/** 删除服务实例（缩容下线） */
+export function removeService(service: string, url: string): Promise<ServicesResponse> {
+  return api<ServicesResponse>('/api/v1/admin/services', {
+    method: 'DELETE',
+    body: JSON.stringify({ service, url }),
+  });
+}
+
+// ==================== 用户管理（auth-service 经 admin-service 代理） ====================
+
+export interface AdminUser {
+  id: string;
+  username: string;
+  display_name: string;
+  department: string;
+  source: 'ldap' | 'local';
+  status: 'active' | 'disabled' | 'pending';
+  roles: string[];
+  /** 动码令策略：null = 跟随全局策略；true = 强制接入；false = 豁免 */
+  mfa_required: boolean | null;
+  /** 创建时间（unix 毫秒） */
+  created_at: number;
+}
+
+export interface AdminUserPatch {
+  status?: 'active' | 'disabled' | 'pending';
+  roles?: string[];
+  display_name?: string;
+  /** 按用户动码令策略（字段缺省 = 不修改）：follow = 跟随全局；required = 强制；exempt = 豁免 */
+  mfa_required?: 'follow' | 'required' | 'exempt';
+}
+
+export interface ApiError extends Error {
+  code: number;
+}
+
+/** 统一请求：自动带 token；401 清除凭据并跳登录；非 2xx 抛出服务端 message */
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { 'content-type': 'application/json' };
+  const t = getToken();
+  if (t) headers.authorization = `Bearer ${t}`;
+  const resp = await fetch(path, { ...init, headers });
+  if (resp.status === 401) {
+    clearToken();
+    if (!location.pathname.endsWith('/login')) {
+      location.replace(`${import.meta.env.BASE_URL}login`);
+    }
+    throw Object.assign(new Error('会话已过期，请重新登录'), { code: 1005 });
+  }
+  const text = await resp.text();
+  let body: unknown = null;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = null;
+  }
+  if (!resp.ok) {
+    const msg =
+      (body as { message?: string } | null)?.message ?? `请求失败（HTTP ${resp.status}）`;
+    const code = (body as { code?: number } | null)?.code ?? resp.status;
+    throw Object.assign(new Error(msg), { code });
+  }
+  return body as T;
+}
+
+export async function login(username: string, password: string): Promise<MeInfo> {
+  const resp = await api<{ token: string; user: { username: string } }>(
+    '/api/v1/auth/login',
+    { method: 'POST', body: JSON.stringify({ username, password }) },
+  );
+  setToken(resp.token);
+  return me();
+}
+
+export function me(): Promise<MeInfo> {
+  return api<MeInfo>('/api/v1/me');
+}
+
+export function systemOverview(): Promise<SystemOverview> {
+  return api<SystemOverview>('/api/v1/admin/system/overview');
+}
+
+export function adminUsers(): Promise<AdminUser[]> {
+  return api<AdminUser[]>('/api/v1/admin/users');
+}
+
+export function patchAdminUser(id: string, patch: AdminUserPatch): Promise<AdminUser> {
+  return api<AdminUser>(`/api/v1/admin/users/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function resetAdminUserPassword(id: string, password: string): Promise<{ status: string }> {
+  return api<{ status: string }>(`/api/v1/admin/users/${id}/reset-password`, {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+}
+
+/** 管理端新增本地账号（直接启用；返回 201 + 用户视图） */
+export interface CreateAdminUserReq {
+  username: string;
+  display_name?: string;
+  department?: string;
+  password: string;
+  roles?: string[];
+}
+
+export function createAdminUser(req: CreateAdminUserReq): Promise<AdminUser> {
+  return api<AdminUser>('/api/v1/admin/users', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+// ==================== 菜单管理（数据驱动 CRUD + 排序） ====================
+
+export interface ModuleCreateReq {
+  id: string;
+  label: string;
+  /** 图标：前端精灵名（如 folder）或 emoji 字符 */
+  icon?: string;
+  route: string;
+  description?: string;
+  /** 缺省 = 停用 */
+  enabled?: boolean;
+  roles?: string[];
+}
+
+export interface ModuleUpdateReq {
+  label?: string;
+  icon?: string;
+  route?: string;
+  description?: string;
+  enabled?: boolean;
+  ready?: boolean;
+  roles?: string[];
+}
+
+export function createModule(req: ModuleCreateReq): Promise<{ modules: ModuleView[] }> {
+  return api<{ modules: ModuleView[] }>('/api/v1/admin/modules', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+export function updateModule(
+  id: string,
+  patch: ModuleUpdateReq,
+): Promise<{ modules: ModuleView[] }> {
+  return api<{ modules: ModuleView[] }>(`/api/v1/admin/modules/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function deleteModule(id: string): Promise<{ modules: ModuleView[] }> {
+  return api<{ modules: ModuleView[] }>(`/api/v1/admin/modules/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/** 调整导航顺序（全量 id 排列） */
+export function reorderModules(ids: string[]): Promise<{ modules: ModuleView[] }> {
+  return api<{ modules: ModuleView[] }>('/api/v1/admin/modules/reorder', {
+    method: 'POST',
+    body: JSON.stringify({ ids }),
+  });
+}
+
+export function logout(): void {
+  clearToken();
+  location.replace(`${import.meta.env.BASE_URL}login`);
+}
+// ==================== 服务配置：客户端品牌 ====================
+
+export interface BrandConfig {
+  app_name: string;
+  company_name: string;
+  /** data URL（data:image/...;base64,...）；null = 内置默认图标 */
+  logo: string | null;
+}
+
+export function getBrand(): Promise<BrandConfig> {
+  return api('/api/v1/admin/brand');
+}
+
+export function setBrand(patch: {
+  app_name?: string;
+  company_name?: string;
+  logo?: string | null;
+}): Promise<BrandConfig> {
+  return api('/api/v1/admin/brand', { method: 'PUT', body: JSON.stringify(patch) });
+}
+
+// ==================== 服务配置：LDAP/企业目录 ====================
+
+export type LdapProvider = 'mock' | 'ldap' | 'oidc';
+
+export interface LdapConfigView {
+  provider: LdapProvider;
+  url: string;
+  base_dn: string;
+  bind_dn: string;
+  /** 是否已设置绑定密码（密码本身永不回传） */
+  bind_pass_set: boolean;
+  user_filter: string;
+  timeout_secs: number;
+}
+
+export interface LdapConfigPatch {
+  provider?: LdapProvider;
+  url?: string;
+  base_dn?: string;
+  bind_dn?: string;
+  /** 空串 = 不修改 */
+  bind_pass?: string;
+  user_filter?: string;
+  timeout_secs?: number;
+}
+
+export interface LdapTestResult {
+  reachable: boolean;
+  detail: string;
+}
+
+export function getLdap(): Promise<LdapConfigView> {
+  return api('/api/v1/admin/ldap');
+}
+
+export function setLdap(patch: LdapConfigPatch): Promise<LdapConfigView> {
+  return api('/api/v1/admin/ldap', { method: 'PUT', body: JSON.stringify(patch) });
+}
+
+export function testLdap(): Promise<LdapTestResult> {
+  return api('/api/v1/admin/ldap/test', { method: 'POST' });
+}
