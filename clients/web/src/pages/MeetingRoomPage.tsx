@@ -108,6 +108,7 @@ export default function MeetingRoomPage() {
   const [messages, setMessages] = useState<RoomMessage[]>([]);
   const [input, setInput] = useState('');
   const [leaveOpen, setLeaveOpen] = useState(false);
+  const [leaving, setLeaving] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteUsers, setInviteUsers] = useState<UserSummary[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -378,14 +379,21 @@ export default function MeetingRoomPage() {
 
   const leave = () => setLeaveOpen(true);
 
-  /** 桌面端关闭独立会议窗口；浏览器端返回会议列表 */
+  /** 桌面端关闭独立会议窗口；主窗口内开会 / 浏览器端返回会议列表 */
   const confirmLeave = async () => {
+    if (leaving) return;
     setLeaveOpen(false);
-    // 录制中先停止并保存，避免关闭窗口导致文件丢失
-    await recording.stop();
+    setLeaving(true);
+    // 录制中先停止并保存，避免关闭窗口导致文件丢失（失败不阻塞离开）
+    try {
+      await recording.stop();
+    } catch {
+      /* 忽略录制停止异常 */
+    }
     await live.leave();
+    // 独立会议窗口：关闭成功即结束；否则（主窗口内开会）导航回会议列表
     if (await closeMeetingWindow()) return;
-    navigate('/meetings');
+    navigate('/meetings', { replace: true });
   };
 
   if (loading) {
@@ -848,11 +856,16 @@ export default function MeetingRoomPage() {
           </span>
           会议记录
         </button>
-        <button type="button" className="room-ctl room-leave" onClick={leave}>
+        <button
+          type="button"
+          className="room-ctl room-leave"
+          onClick={leave}
+          disabled={leaving}
+        >
           <span className="room-ctl-icon">
             <Icon name="phone" size="sm" />
           </span>
-          离开会议
+          {leaving ? '离开中…' : '离开会议'}
         </button>
       </footer>
 

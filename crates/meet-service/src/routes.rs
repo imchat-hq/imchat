@@ -21,22 +21,26 @@ use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 const PUBLIC_PATHS: &[&str] = &[
     "/healthz",
+    "/metrics",
     "/api/v1/system/stats",
     "/api/v1/meetings/livekit/webhook",
 ];
 
 const TITLE_MAX: usize = 200;
 const AGENDA_MAX: usize = 2000;
+/// 冲突检测回看窗口：只查询「开始时间落在 [新会议开始 - 24h, 新会议结束]」的会议，
+/// 避免每次建会都全量扫描该用户全部历史会议（PG 下配合 start_at 索引）。
+const CONFLICT_LOOKBACK_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_PARTICIPANTS: usize = 100;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/meetings", get(list_meetings).post(create_meeting))
         .route("/api/v1/meetings/{id}", get(get_meeting).patch(patch_meeting))
@@ -53,7 +57,7 @@ pub fn router(state: AppState) -> Router {
             post(livekit_webhook),
         )
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
-        .layer(CorsLayer::permissive())
+        .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -153,6 +157,12 @@ pub struct ListQuery {
     /// 结束时间过滤（unix 毫秒，含）
     #[serde(default)]
     pub to: Option<i64>,
+    /// 分页大小（默认 200，最大 500）
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// 分页偏移
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -287,7 +297,14 @@ async fn health() -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
-async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = std::collections::BTreeMap::new();
     details.insert(
         "storage".into(),
@@ -297,20 +314,21 @@ async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::Sy
             "postgres".into()
         },
     );
+    let lk = state.livekit.current();
     details.insert(
         "livekit".into(),
-        if state.settings.livekit.is_configured() {
-            state.settings.livekit.url.clone()
+        if lk.is_configured() {
+            lk.url.clone()
         } else {
             "not-configured".into()
         },
     );
-    Json(common::metrics::snapshot(
+    Ok(    Json(common::metrics::snapshot(
         "meet-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// GET /api/v1/meetings — 我参与/我组织的会议
@@ -320,12 +338,20 @@ async fn list_meetings(
     Query(q): Query<ListQuery>,
 ) -> Result<Json<MeetingListView>, Response> {
     let me = me_of(&claims)?;
-    let meetings = state
+    let mut meetings = state
         .store
         .list(&me.to_string(), q.from, q.to)
         .await
         .map_err(store_err)?;
+    // 分页：默认 200 条（最大 500）——避免历史会议积累后列表响应无限变大；
+    // total 为过滤条件下总数，前端可据此做「加载更多」。
     let total = meetings.len();
+    let offset = q.offset.unwrap_or(0);
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    if offset > 0 {
+        meetings = meetings.into_iter().skip(offset).collect();
+    }
+    meetings.truncate(limit);
     Ok(Json(MeetingListView { meetings, total }))
 }
 
@@ -391,7 +417,11 @@ async fn create_meeting(
     if !body.skip_conflict {
         let existing = state
             .store
-            .list(&me, None, None)
+            .list(
+                &me,
+                Some(body.start_at - CONFLICT_LOOKBACK_MS),
+                Some(body.end_at),
+            )
             .await
             .map_err(store_err)?;
         if let Some(c) = find_conflict(&existing, body.start_at, body.end_at, None) {
@@ -489,7 +519,11 @@ async fn patch_meeting(
     if times_changed {
         let others = state
             .store
-            .list(&me, None, None)
+            .list(
+                &me,
+                Some(start_at - CONFLICT_LOOKBACK_MS),
+                Some(end_at),
+            )
             .await
             .map_err(store_err)?;
         if let Some(c) = find_conflict(&others, start_at, end_at, Some(existing.id)) {
@@ -537,7 +571,7 @@ async fn cancel_meeting(
 
     // 踢出在线成员：best-effort，不阻塞取消响应
     if let Some(room) = cancelled.room_name.clone() {
-        let cfg = state.settings.livekit.clone();
+        let cfg = state.livekit.current().to_livekit();
         tokio::spawn(async move {
             if let Err(e) = token::delete_room(&cfg, &room).await {
                 tracing::warn!(room = %room, error = %e, "LiveKit DeleteRoom 失败（忽略）");
@@ -674,9 +708,10 @@ async fn join_meeting(
     let Some(room_name) = meeting.room_name.clone() else {
         return Err(bad_request("会议未分配线上房间"));
     };
-    if !state.settings.livekit.is_configured() {
+    if !state.livekit.current().is_configured() {
         return Err(err_response(ErrorCode::ServiceUnavailable));
     }
+    let lk_cfg = state.livekit.current().to_livekit();
 
     let name = meeting
         .person(&me)
@@ -690,12 +725,12 @@ async fn join_meeting(
     .to_string();
     let now = chrono::Utc::now().timestamp();
     let (token, expires_at) = token::sign_access_token(
-        &state.settings.livekit,
+        &lk_cfg,
         &room_name,
         &me,
         &name,
         Some(metadata),
-        state.settings.livekit.allow_screen_share,
+        lk_cfg.allow_screen_share,
         now,
     )
     .map_err(|e| {
@@ -704,7 +739,7 @@ async fn join_meeting(
     })?;
 
     Ok(Json(JoinResponse {
-        url: state.settings.livekit.url.clone(),
+        url: lk_cfg.url.clone(),
         token,
         room_name,
         identity: me,
@@ -722,7 +757,8 @@ async fn livekit_webhook(
     let authorization = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    if let Err(e) = token::verify_webhook(&state.settings.livekit, authorization, &body) {
+    let lk_cfg = state.livekit.current().to_livekit();
+    if let Err(e) = token::verify_webhook(&lk_cfg, authorization, &body) {
         tracing::warn!(error = %e, "LiveKit Webhook 验签失败");
         return err_response(ErrorCode::Unauthorized);
     }
@@ -791,6 +827,17 @@ mod tests {
         let state = AppState {
             store: Arc::new(MemoryStore::new()),
             settings: Arc::new(settings.clone()),
+            livekit: Arc::new(common::runtime_config::MeetConfigStore::load(
+                std::env::temp_dir().join(format!(
+                    "eim-meet-test-{}-{:?}.json",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                )),
+                common::runtime_config::MeetServiceConfig::from(&settings.livekit),
+            )),
         };
         (router(state), settings)
     }

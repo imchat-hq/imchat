@@ -91,10 +91,12 @@ export function isRemoteMeeting(id: string): boolean {
   return UUID_RE.test(id);
 }
 
-/** 网络不可用、网关未代理（404）或服务异常时回退本地数据 */
+/** 后端不可用（网络失败 / 网关未代理返回 5xx）时回退本地演示数据。
+ *  注意：404 是资源级错误（会议不存在），必须透出，不能回退本地数据——否则
+ *  已删除/已失效的会议会被本地演示数据掩盖，卡片状态永远是“待确认”。 */
 function backendUnavailable(error: unknown): boolean {
   if (!(error instanceof ApiError)) return false;
-  return error.status === 0 || error.status === 404 || error.status >= 500;
+  return error.status === 0 || error.status >= 500;
 }
 
 /** 状态推导：取消/已结束优先，其次按时间判断进行中 */
@@ -313,7 +315,8 @@ function createLocalMeeting(input: CreateMeetingInput): Meeting {
 /** 我参与/我组织的会议；后端不可用时回退本地种子 */
 export async function listMeetings(userId: string, self: MeetingPerson): Promise<Meeting[]> {
   try {
-    const data = await api<MeetingListView>('/api/v1/meetings');
+    // limit=500：一次拉取足够多的会议（后端默认 200 / 上限 500，避免历史数据越大响应越慢）
+    const data = await api<MeetingListView>('/api/v1/meetings?limit=500');
     return (data.meetings ?? []).filter(isMeeting);
   } catch (error) {
     if (!backendUnavailable(error)) throw error;

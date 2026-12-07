@@ -17,5 +17,8 @@ chrono.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 sysinfo.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
 
 [dev-dependencies]

@@ -369,7 +369,7 @@ where
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_json::to_string_pretty(&*lock(&self.data))?;
-        std::fs::write(&self.path, text)?;
+        crate::fsutil::write_private(&self.path, text.as_bytes())?;
         tracing::debug!(path = %self.path.display(), "能力配置已持久化");
         Ok(())
     }

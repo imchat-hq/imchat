@@ -6,7 +6,7 @@
 
 use crate::AdminState;
 use common::metrics::{HostStats, SystemStatsResponse};
-use common::runtime_config::ServiceInstance;
+use common::runtime_config::{ServiceInstance, ServiceKind};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,11 @@ pub struct ServiceStatusView {
     /// 实例备注（注册表条目，如机房/位置）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 实例类型（注册表条目：http / redis / rtmp / sfu / asr-worker）
+    #[serde(default)]
+    pub kind: ServiceKind,
+    /// 注册表启用状态（与注册列表同步：停用实例也出现在监控列表，标记为“已停用”）
+    pub enabled: bool,
     /// 该实例所在节点的宿主指标（采集成功时携带）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<HostStats>,
@@ -66,6 +71,8 @@ impl ServiceStatusView {
             details: None,
             url: None,
             label: None,
+            kind: ServiceKind::Http,
+            enabled: true,
             host: None,
         }
     }
@@ -84,6 +91,8 @@ impl ServiceStatusView {
             details: Some(s.details),
             url,
             label,
+            kind: ServiceKind::Http,
+            enabled: true,
             host: Some(s.host),
         }
     }
@@ -112,7 +121,13 @@ async fn fetch_service(
         "{}/api/v1/system/stats",
         base_url.trim_end_matches('/')
     );
-    let fut = client.get(&stats_url).send();
+    let fut = {
+        let mut req = client.get(&stats_url);
+        if let Some(token) = common::security::internal_token() {
+            req = req.header("x-internal-token", token);
+        }
+        req.send()
+    };
     match tokio::time::timeout(Duration::from_secs(3), fut).await {
         Err(_) => ServiceStatusView::down(name, "请求超时（3s）".into()),
         Ok(Err(e)) => ServiceStatusView::down(name, format!("连接失败: {e}")),
@@ -131,15 +146,10 @@ async fn fetch_service(
 
 /// 聚合全部服务实例指标（GET /api/v1/admin/system/overview）
 ///
-/// 数据源 = 服务实例注册表（启用实例）；注册表缺失 admin-service 条目时
-/// 用本进程快照兜底，保证管理后台始终可见自身状态。
+/// 数据源 = 服务实例注册表（与注册列表严格同源：注册表有几条，监控列表就有几条；
+/// 停用实例保留在列表中并标记“已停用”，不参与探测）。
 pub async fn collect_overview(state: &AdminState) -> SystemOverview {
-    let instances: Vec<ServiceInstance> = state
-        .registry
-        .list()
-        .into_iter()
-        .filter(|i| i.enabled)
-        .collect();
+    let instances: Vec<ServiceInstance> = state.registry.list();
 
     // 并发采集（JoinSet：实例数动态，不限固定并发形状）
     let count = instances.len();
@@ -148,11 +158,18 @@ pub async fn collect_overview(state: &AdminState) -> SystemOverview {
     for inst in instances.into_iter() {
         let client = client.clone();
         set.spawn(async move {
-            let url = inst.url.clone();
-            let mut view =
-                fetch_service(&client, &inst.url, &inst.service, inst.label, url).await;
-            // 服务名以注册表为准（stats 上报名仅作参照；多实例分组/排序稳定）
+            let mut view = if inst.enabled {
+                let url = inst.url.clone();
+                fetch_service(&client, &inst.url, &inst.service, inst.label.clone(), url).await
+            } else {
+                ServiceStatusView::down(&inst.service, "实例已停用（不参与路由与采集）".into())
+            };
+            // 服务名/地址/类型/启停均以注册表为准（stats 上报名仅作参照）
             view.name = inst.service;
+            view.url = Some(inst.url);
+            view.label = inst.label;
+            view.kind = inst.kind;
+            view.enabled = inst.enabled;
             view
         });
     }
@@ -163,21 +180,14 @@ pub async fn collect_overview(state: &AdminState) -> SystemOverview {
         }
     }
 
-    // admin-service 自身兜底（注册表无条目时）
-    if !services.iter().any(|s| s.name == "admin-service") {
-        let mut details = BTreeMap::new();
-        details.insert("listen".into(), state.settings.server.addr.clone());
-        details.insert("data_dir".into(), state.settings.data_dir.clone());
-        let snapshot = common::metrics::snapshot(
-            "admin-service",
-            &state.version,
-            &state.settings.server.addr,
-            details,
-        );
-        services.push(ServiceStatusView::from_snapshot(snapshot, None, None));
-    }
-
-    services.sort_by(|a, b| (&a.name, a.url.as_deref()).cmp(&(&b.name, b.url.as_deref())));
+    // 与注册列表一致的排序：类型 → 服务名 → 地址（前端据此按类型分组）
+    services.sort_by(|a, b| {
+        (kind_rank(a.kind), &a.name, a.url.as_deref()).cmp(&(
+            kind_rank(b.kind),
+            &b.name,
+            b.url.as_deref(),
+        ))
+    });
 
     let host = common::metrics::global().host_stats();
     let collected_at = SystemTime::now()
@@ -189,5 +199,15 @@ pub async fn collect_overview(state: &AdminState) -> SystemOverview {
         collected_at,
         host,
         services,
+    }
+}
+/// 类型排序权重（与前端分组顺序一致：应用服务 → SFU → 推流 → ASR → Redis）
+fn kind_rank(kind: ServiceKind) -> u8 {
+    match kind {
+        ServiceKind::Http => 0,
+        ServiceKind::Sfu => 1,
+        ServiceKind::Rtmp => 2,
+        ServiceKind::AsrWorker => 3,
+        ServiceKind::Redis => 4,
     }
 }

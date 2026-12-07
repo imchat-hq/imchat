@@ -64,8 +64,8 @@
     "label": "会议",
     "icon": "video",
     "route": "/meetings",
-    "enabled": false,
-    "ready": false,
+    "enabled": true,
+    "ready": true,
     "description": "LiveKit 音视频会议（M3）",
     "roles": []
   },

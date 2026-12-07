@@ -1,0 +1,28 @@
+# 管理后台镜像：内置管理前端构建产物（admin-service 托管于根路径）
+#
+#   docker build -f deploy/docker/Dockerfile.admin -t eim/admin-service:0.1.0 .
+ARG RUST_VERSION=1.83
+ARG NODE_VERSION=22
+
+FROM node:${NODE_VERSION}-bookworm-slim AS web
+WORKDIR /src/clients/admin
+RUN npm install -g pnpm@11
+COPY clients/admin/package.json clients/admin/pnpm-lock.yaml clients/admin/pnpm-workspace.yaml ./
+RUN pnpm install --frozen-lockfile || pnpm install
+COPY clients/admin/ ./
+RUN pnpm build
+
+FROM rust:${RUST_VERSION}-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --release -p admin-service
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=build /src/target/release/admin-service /app/service
+COPY --from=web /src/clients/admin/dist /app/clients/admin/dist
+EXPOSE 8090
+ENTRYPOINT ["/app/service"]

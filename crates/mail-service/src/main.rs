@@ -38,14 +38,12 @@ async fn main() -> anyhow::Result<()> {
         settings: Arc::new(settings.clone()),
     };
 
-    let app = routes::router(state);
+    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "mail-service 就绪");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(common::shutdown::signal())
         .await?;
     Ok(())
 }

@@ -261,3 +261,48 @@ mod tests {
         assert_eq!(a, b);
     }
 }
+/// Prometheus 文本格式指标（审计 D1：每个服务暴露 /metrics）
+///
+/// 仅暴露进程/宿主基础指标，供 Prometheus 抓取与告警；业务指标后续按需补充。
+pub async fn prometheus() -> impl axum::response::IntoResponse {
+    let m = global();
+    let host = m.host_stats();
+    let proc = m.process_stats();
+    let body = format!(
+        "# HELP eim_process_rss_bytes 进程常驻内存（字节）\n\
+         # TYPE eim_process_rss_bytes gauge\n\
+         eim_process_rss_bytes {}\n\
+         # HELP eim_process_cpu_percent 进程 CPU 使用率（百分比）\n\
+         # TYPE eim_process_cpu_percent gauge\n\
+         eim_process_cpu_percent {:.3}\n\
+         # HELP eim_process_uptime_seconds 进程运行时长（秒）\n\
+         # TYPE eim_process_uptime_seconds counter\n\
+         eim_process_uptime_seconds {}\n\
+         # HELP eim_host_cpu_percent 宿主 CPU 使用率（百分比）\n\
+         # TYPE eim_host_cpu_percent gauge\n\
+         eim_host_cpu_percent {:.3}\n\
+         # HELP eim_host_memory_percent 宿主内存使用率（百分比）\n\
+         # TYPE eim_host_memory_percent gauge\n\
+         eim_host_memory_percent {:.3}\n\
+         # HELP eim_host_memory_total_bytes 宿主内存总量（字节）\n\
+         # TYPE eim_host_memory_total_bytes gauge\n\
+         eim_host_memory_total_bytes {}\n\
+         # HELP eim_host_uptime_seconds 宿主运行时长（秒）\n\
+         # TYPE eim_host_uptime_seconds counter\n\
+         eim_host_uptime_seconds {}\n",
+        proc.rss_bytes,
+        proc.cpu_percent,
+        proc.uptime_secs,
+        host.cpu_percent,
+        host.mem_percent,
+        host.mem_total_bytes,
+        host.host_uptime_secs
+    );
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+}

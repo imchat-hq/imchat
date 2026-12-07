@@ -310,6 +310,6 @@ mod tests {
             server_url: "http://127.0.0.1:8080".into(),
             ws_url: "  ".into(),
         };
-        assert_eq!(resolve_ws_url(&cfg2), "ws://127.0.0.1:8082/ws");
+        assert_eq!(resolve_ws_url(&cfg2), "ws://127.0.0.1:8080/ws");
     }
 }

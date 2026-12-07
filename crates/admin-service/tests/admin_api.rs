@@ -82,7 +82,8 @@ fn test_state(auth_url: &str) -> AdminState {
         SecurityPolicy::default(),
     ));
     let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
-    // 注册表种子：5 个服务指向 mock（admin-service 条目缺省，由采集兜底补充）
+    // 注册表种子：6 个服务指向 mock（含 admin-service，与生产种子一致；
+    // 监控列表严格与注册表同源，不再额外兜底）
     let u = &settings.upstream;
     let seed = vec![
         ("gateway", u.gateway_url.clone()),
@@ -90,6 +91,7 @@ fn test_state(auth_url: &str) -> AdminState {
         ("im-service", u.im_url.clone()),
         ("file-service", u.file_url.clone()),
         ("ai-service", u.ai_url.clone()),
+        ("admin-service", u.auth_url.clone()),
     ]
     .into_iter()
     .map(|(service, url)| ServiceInstance {
@@ -136,6 +138,10 @@ fn test_state(auth_url: &str) -> AdminState {
         )),
         ldap: Arc::new(common::runtime_config::LdapConfigStore::load(
             data_dir.join("ldap-config.json"),
+        )),
+        meet: Arc::new(common::runtime_config::MeetConfigStore::load(
+            data_dir.join("meet-config.json"),
+            common::runtime_config::MeetServiceConfig::default(),
         )),
         registry,
         deployment,
@@ -742,7 +748,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     let admin = token_for("admin", &["admin"]);
     let zhang = token_for("zhangming", &[]);
 
-    // 种子列表（5 个服务指向 mock；admin-service 由采集兜底）
+    // 种子列表（6 个服务指向 mock，含 admin-service）
     let (status, v) = api_req(
         &app,
         axum::http::Method::GET,
@@ -752,7 +758,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(v["instances"].as_array().unwrap().len(), 5);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 6);
 
     // 非 admin → 403
     let (status, _) = api_req(
@@ -780,7 +786,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     .await;
     assert_eq!(status, 200);
     let instances = v["instances"].as_array().unwrap();
-    assert_eq!(instances.len(), 6);
+    assert_eq!(instances.len(), 7);
     let added = instances
         .iter()
         .find(|i| i["url"] == format!("{mock}/node2"))
@@ -804,9 +810,9 @@ async fn service_registry_crud_and_internal_endpoint() {
     let (status, v) =
         api_req(&app, axum::http::Method::GET, "/api/v1/internal/registry", None, None).await;
     assert_eq!(status, 200);
-    assert_eq!(v["instances"].as_array().unwrap().len(), 6);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 7);
 
-    // 监控总览：5 个 mock 实例 + 新实例 + admin-service 兜底 = 7
+    // 监控总览：6 个 mock 实例 + 新实例 = 7（与注册表同源，无兜底）
     let (status, v) = overview_all_up(&app, &admin).await;
     assert_eq!(status, 200);
     let services = v["services"].as_array().unwrap();
@@ -830,7 +836,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(v["instances"].as_array().unwrap().len(), 5);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 6);
 
     // 删除不存在 → 404
     let (status, _) = api_req(

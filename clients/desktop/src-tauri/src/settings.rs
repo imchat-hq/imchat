@@ -9,12 +9,13 @@ use std::sync::Mutex;
 pub struct DesktopSettings {
     /// 网关地址（如 http://127.0.0.1:8080）；空 = 未配置（显示设置页）
     pub server_url: String,
-    /// IM WebSocket 地址（如 ws://127.0.0.1:8082/ws）；空 = 按网关地址推导
+    /// IM WebSocket 地址（如 ws://127.0.0.1:8080/ws，经网关代理）；空 = 按网关地址推导
     pub ws_url: String,
 }
 
-/// 由网关地址推导 IM WS 地址：默认 `ws://<host>:8082/ws`，与 Web 端保持一致
-/// （Web 端固定 `ws://<hostname>:8082`）。网关端口不参与推导；非常规部署请在设置页手工覆盖。
+/// 由网关地址推导 IM WS 地址：与 Web 端一致，走网关同源 `/ws`
+/// （网关代理到 im-service 并按注册表轮询，多副本部署时客户端无需知道各节点地址）。
+/// 非常规部署（例如网关不代理 WS）可在设置页手工覆盖。
 pub fn derive_ws_url(server_url: &str) -> String {
     let s = server_url.trim_end_matches('/');
     let (scheme, rest) = match s.split_once("://") {
@@ -25,15 +26,12 @@ pub fn derive_ws_url(server_url: &str) -> String {
         "https" => "wss",
         _ => "ws",
     };
-    // rest = host:port 或 host
-    let (host, _port) = match rest.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
-        _ => (rest, if scheme == "https" { 443 } else { 80 }),
-    };
-    if host.is_empty() {
+    // rest = host:port（忽略可能存在的路径）
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.is_empty() {
         String::new()
     } else {
-        format!("{ws_scheme}://{host}:8082/ws")
+        format!("{ws_scheme}://{host_port}/ws")
     }
 }
 
@@ -97,17 +95,17 @@ mod tests {
     fn derive_ws_url_rules() {
         assert_eq!(
             derive_ws_url("http://127.0.0.1:8080"),
-            "ws://127.0.0.1:8082/ws"
+            "ws://127.0.0.1:8080/ws"
         );
         assert_eq!(
             derive_ws_url("http://127.0.0.1:8180"),
-            "ws://127.0.0.1:8082/ws"
+            "ws://127.0.0.1:8180/ws"
         );
         assert_eq!(
             derive_ws_url("https://im.corp.com"),
-            "wss://im.corp.com:8082/ws"
+            "wss://im.corp.com/ws"
         );
-        assert_eq!(derive_ws_url("http://10.0.0.5:8080/"), "ws://10.0.0.5:8082/ws");
+        assert_eq!(derive_ws_url("http://10.0.0.5:8080/"), "ws://10.0.0.5:8080/ws");
         assert_eq!(derive_ws_url("not-a-url"), "");
     }
 
@@ -129,7 +127,7 @@ mod tests {
 
         let next = store.set_server("http://127.0.0.1:8080".into(), None);
         assert_eq!(next.server_url, "http://127.0.0.1:8080");
-        assert_eq!(next.ws_url, "ws://127.0.0.1:8082/ws");
+        assert_eq!(next.ws_url, "ws://127.0.0.1:8080/ws");
 
         // 重新加载：持久化存活
         let store2 = SettingsStore::load(path.clone());

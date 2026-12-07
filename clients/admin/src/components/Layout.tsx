@@ -15,6 +15,7 @@ const NAV_CONFIG = [
   { to: '/config/mail', label: '邮件服务', icon: '✉' },
   { to: '/config/security', label: '动码令服务', icon: '🛡' },
   { to: '/config/ldap', label: 'LDAP 服务', icon: '🗂' },
+  { to: '/config/meet', label: '会议服务', icon: '🎥' },
   { to: '/config/deployment', label: '部署与总线', icon: '🔀' },
   { to: '/config/brand', label: '客户端配置', icon: '🎨' },
 ];

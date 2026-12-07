@@ -10,7 +10,7 @@ use uuid::Uuid;
 /// 为已通过认证的用户签发会话令牌
 pub fn issue(cfg: &JwtConfig, username: &str, dept: &str, roles: &[String], user_id: Uuid) -> Result<(String, SessionClaims)> {
     let now = Utc::now().timestamp();
-    let claims = SessionClaims {
+    let mut claims = SessionClaims {
         sub: user_id.to_string(),
         username: username.to_string(),
         dept: dept.to_string(),
@@ -18,7 +18,16 @@ pub fn issue(cfg: &JwtConfig, username: &str, dept: &str, roles: &[String], user
         iat: now,
         exp: now + cfg.ttl_secs,
         jti: Uuid::new_v4(),
+        iss: None,
+        aud: None,
     };
+    // 多环境隔离：配置后写入 iss/aud，decode 侧强制校验（审计 S5）
+    if let Some(iss) = env_value("EIM_JWT_ISSUER") {
+        claims.iss = Some(iss);
+    }
+    if let Some(aud) = env_value("EIM_JWT_AUDIENCE") {
+        claims.aud = Some(aud);
+    }
     let token = encode(
         &Header::default(),
         &claims,
@@ -34,6 +43,13 @@ pub fn decode(cfg: &JwtConfig, token: &str) -> Result<SessionClaims> {
     validation.validate_exp = true;
     // jsonwebtoken 默认 leeway=60s 过于宽松；收紧为 5s（容忍节点间时钟偏差）
     validation.leeway = 5;
+    // 多环境隔离：配置后强制校验 iss/aud（审计 S5）
+    if let Some(iss) = env_value("EIM_JWT_ISSUER") {
+        validation.set_issuer(&[iss.as_str()]);
+    }
+    if let Some(aud) = env_value("EIM_JWT_AUDIENCE") {
+        validation.set_audience(&[aud.as_str()]);
+    }
     let data = jwt_decode::<SessionClaims>(
         token,
         &DecodingKey::from_secret(cfg.secret.as_bytes()),
@@ -41,6 +57,13 @@ pub fn decode(cfg: &JwtConfig, token: &str) -> Result<SessionClaims> {
     )
     .context("JWT 校验失败")?;
     Ok(data.claims)
+}
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 #[cfg(test)]

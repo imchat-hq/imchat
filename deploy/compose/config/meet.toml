@@ -1,0 +1,20 @@
+# Docker Compose 环境配置：meet-service
+[server]
+addr = "0.0.0.0:8087"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[database]
+url = "postgres://eim:eim@postgres:5432/eim"
+max_connections = 10
+
+[livekit]
+# 单节点 dev 为 ws://livekit:7880；生产集群填统一入口（wss://livekit.example.com）
+url = "ws://livekit:7880"
+api_key = "devkey"
+api_secret = "devsecret"
+token_ttl_secs = 3600
+allow_screen_share = true

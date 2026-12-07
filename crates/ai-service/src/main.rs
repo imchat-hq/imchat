@@ -32,15 +32,12 @@ async fn main() -> anyhow::Result<()> {
         settings: Arc::new(settings.clone()),
     };
 
-    let app = routes::router(state);
+    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "ai-service 启动");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            tracing::info!("收到退出信号，优雅停机");
-        })
+        .with_graceful_shutdown(common::shutdown::signal())
         .await?;
     Ok(())
 }

@@ -1,0 +1,15 @@
+# 共享运行时数据目录（模块/角色/安全策略/服务注册表/会议配置等 JSON）
+#
+# 要求：ReadWriteMany（NFS / CephFS / 云盘 NAS）。若存储类只支持 RWO，
+# 则 admin-service / gateway 只能单副本，或把 JSON 配置迁移到数据库。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: eim-data
+  namespace: eim
+spec:
+  accessModes: ["ReadWriteMany"]
+  resources:
+    requests:
+      storage: 20Gi
+  # storageClassName: nfs-client

@@ -69,9 +69,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
-/** WebSocket 地址：直连 im-service（WS 握手不受 CORS 限制，token 走查询参数） */
+/** WebSocket 地址：同源 `/ws`，由网关代理到 im-service（多副本时网关按注册表选择上游）。
+ *  开发模式可继续用 VITE_WS_URL 覆盖为直连地址。 */
 export function wsUrl(token: string): string {
-  const base =
-    import.meta.env.VITE_WS_URL || `ws://${window.location.hostname}:8082`;
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const base = import.meta.env.VITE_WS_URL || `${protocol}//${window.location.host}`;
   return `${base.replace(/\/$/, '')}/ws?token=${encodeURIComponent(token)}`;
 }

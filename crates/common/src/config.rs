@@ -262,6 +262,7 @@ impl Default for GatewaySettings {
             public_paths: vec![
                 "/".into(),
                 "/healthz".into(),
+                "/metrics".into(),
                 "/api/v1/auth/".into(),
                 // 品牌配置：员工端登录页渲染需要，登录前可读
                 "/api/v1/brand".into(),
@@ -405,6 +406,11 @@ impl AdminSettings {
 
     pub fn ldap_config_path(&self) -> PathBuf {
         PathBuf::from(&self.data_dir).join("ldap-config.json")
+    }
+
+    /// 会议服务（LiveKit）配置（管理后台可编辑；meet-service 热加载）
+    pub fn meet_config_path(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("meet-config.json")
     }
 
     /// 角色库（RBAC）持久化文件

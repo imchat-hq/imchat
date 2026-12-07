@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
+  adminTotpBind,
+  adminTotpReset,
   adminUsers,
   createAdminUser,
   listRoles,
@@ -7,6 +9,7 @@ import {
   resetAdminUserPassword,
   type AdminUser,
   type Role,
+  type TotpSetupResult,
 } from '../api';
 import Modal from '../components/Modal';
 import { fmtTime } from '../components/monitor';
@@ -26,6 +29,7 @@ type ModalState =
   | { kind: 'create' }
   | { kind: 'edit'; user: AdminUser }
   | { kind: 'reset'; user: AdminUser }
+  | { kind: 'totp'; user: AdminUser }
   | null;
 
 /** 角色勾选 chips：角色库选项 + 库外残留角色（虚线可移除） */
@@ -91,6 +95,10 @@ export default function UsersPage() {
   // 重置密码
   const [pw1, setPw1] = useState('');
   const [pw2, setPw2] = useState('');
+  // 动码令：管理员下发绑定信息 / 重置
+  const [totpResult, setTotpResult] = useState<TotpSetupResult | null>(null);
+  const [totpBusy, setTotpBusy] = useState(false);
+  const [totpNotice, setTotpNotice] = useState('');
 
   function reload() {
     adminUsers()
@@ -139,6 +147,43 @@ export default function UsersPage() {
     setPw2('');
     setError('');
     setModal({ kind: 'reset', user: u });
+  }
+
+  function openTotp(u: AdminUser) {
+    setTotpResult(null);
+    setTotpNotice('');
+    setError('');
+    setModal({ kind: 'totp', user: u });
+  }
+
+  async function doTotpBind() {
+    if (modal?.kind !== 'totp' || totpBusy) return;
+    setTotpBusy(true);
+    setError('');
+    try {
+      setTotpResult(await adminTotpBind(modal.user.id));
+      setTotpNotice('已生成新的绑定信息（旧绑定立即失效）。请将密钥/URI 发送给用户，用户用手机验证器录入后即可用验证码登录。');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '生成绑定信息失败');
+    } finally {
+      setTotpBusy(false);
+    }
+  }
+
+  async function doTotpReset() {
+    if (modal?.kind !== 'totp' || totpBusy) return;
+    if (!window.confirm(`重置 ${modal.user.username} 的动码令？用户下次登录将收到绑定提示。`)) return;
+    setTotpBusy(true);
+    setError('');
+    try {
+      await adminTotpReset(modal.user.id);
+      setTotpResult(null);
+      setTotpNotice('已重置：种子与绑定提醒计数已清除，用户下次登录会重新收到绑定提示。');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '重置失败');
+    } finally {
+      setTotpBusy(false);
+    }
   }
 
   async function submitCreate() {
@@ -310,6 +355,9 @@ export default function UsersPage() {
                     <div className="row-actions">
                       <button className="btn btn-ghost btn-sm" onClick={() => openEdit(u)}>
                         编辑
+                      </button>
+                      <button className="btn btn-ghost btn-sm" onClick={() => openTotp(u)}>
+                        动码令
                       </button>
                       {u.source === 'local' ? (
                         <button className="btn btn-ghost btn-sm" onClick={() => openReset(u)}>
@@ -514,6 +562,57 @@ export default function UsersPage() {
             />
           </label>
           <div className="cell-sub">重置后请通知用户尽快修改密码。</div>
+        </Modal>
+      )}
+
+      {/* ==================== 动码令（下发绑定 / 重置） ==================== */}
+      {modal?.kind === 'totp' && (
+        <Modal
+          title={`动码令 · ${modal.user.username}`}
+          onClose={() => setModal(null)}
+          width={560}
+          footer={
+            <>
+              <button className="btn btn-ghost" onClick={() => setModal(null)}>
+                关闭
+              </button>
+              <button className="btn btn-ghost" onClick={() => void doTotpReset()} disabled={totpBusy}>
+                重置绑定
+              </button>
+              <button className="btn btn-primary" onClick={() => void doTotpBind()} disabled={totpBusy}>
+                {totpBusy ? '生成中…' : '生成绑定信息'}
+              </button>
+            </>
+          }
+        >
+          {error && <div className="form-error">{error}</div>}
+          {totpNotice && <div className="form-notice">{totpNotice}</div>}
+          <div className="cell-sub" style={{ marginBottom: 10 }}>
+            用于用户未绑定或需要重新绑定动码令：生成后把密钥 / otpauth URI 发给用户，
+            用户在手机验证器中录入后即可用 6 位验证码登录。生成新种子会使旧绑定立即失效。
+          </div>
+          {totpResult && (
+            <>
+              <label className="form-field">
+                <span className="form-label">密钥（Base32）</span>
+                <input
+                  className="input mono"
+                  readOnly
+                  value={totpResult.secret}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+              </label>
+              <label className="form-field">
+                <span className="form-label">otpauth URI（可导入/粘贴到验证器）</span>
+                <input
+                  className="input mono"
+                  readOnly
+                  value={totpResult.otpauth_uri}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
+              </label>
+            </>
+          )}
         </Modal>
       )}
     </div>

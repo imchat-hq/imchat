@@ -68,10 +68,11 @@ AI       vLLM 私有化 / 企业 API（LLM 网关统一抽象）
   - 配置 `[auth.database].url` 即切换 PG，留空回退内存存储
 - [x] **Web 端**（`clients/web`，React 18 + TypeScript + Vite）：
   - 完整应用外壳：服务端驱动侧边导航（模块清单来自 `/api/v1/modules`，未启用模块不下发）+ 登录态管理 + 路由守卫
-  - **聊天全功能**：会话列表 + 联系人发起私聊 + 实时收发（WS 直连 im-service）+ 乐观发送/回显对账 + 全局 msg_id 去重 + 未读角标 + 历史翻页 + 已读位点上报 + 断线指数退避重连 + 心跳保活 + **会话置顶**
+  - **聊天全功能**：会话列表 + 联系人发起私聊 + 实时收发（WS 经网关代理，可多副本）+ 乐观发送/回显对账 + 全局 msg_id 去重 + 未读角标 + 历史翻页 + 已读位点上报 + 断线指数退避重连 + 心跳保活 + **会话置顶**
+  - **表情与 @提及**：静态表情面板（常用/手势/心情/动物/美食/活动/符号分组 + 最近使用）、**动态表情**（16 个内置 CSS 动画，悬停预览、消息气泡内持续播放、尊重 `prefers-reduced-motion`）、**@提及**（输入 @ 或工具栏唤起成员选择，支持 ↑↓/Enter/Tab 键盘导航，气泡内高亮，@我时气泡强调）
   - **个人中心**（微信式弹窗：左菜单 + 右配置）：主题切换（深色/浅色）、置顶会话管理、个人信息（昵称/部门/职务/性别/生日/手机/座机/邮箱/签名 + 头像：系统预置 24 张分类素材或自定义上传；部门可自行维护）、动码令绑定
   - **通讯录**（微信式双栏）：左栏拼音首字母分组（pinyin-pro）+ A-Z 快速索引 + 搜索（姓名/账号/部门/职务），右栏资料卡；隐私字段（手机/座机/邮箱/生日/签名）仅 admin 或本人可见，与后端隐私契约一致；单击查看资料、双击发起私聊
-  - **动码令绑定全流程**：未绑定账号登录时引导现场绑定（浏览器端 Web Crypto 实时生成验证码，无需手机 App 即可完成演示），登录后也可在个人中心换绑
+  - **动码令绑定全流程**：管理员要求动码令但用户未绑定时，登录先放行并在页面顶部提醒绑定（剩余次数可配，用尽后登录被拒）；绑定使用**登录态**（无需再输密码）生成种子，手机验证器扫码/录入后输入 6 位码确认，之后每次登录都需验证码；管理员可在用户管理「动码令」中下发绑定信息或重置
   - 会议 / 工具箱为占位页（M3 里程碑填充）
 - [x] **M2 协作核心**：
   - **文件传输**（file-service :8083）：聊天内发送文件 / 截图 / 粘贴上传（进度条）+ sha256 内容寻址去重 + 下载；**文件页**（原型未定义独立页，为「我的上传」汇总）：行式列表 + 扩展名色块/图片缩略图 + 搜索 + 上传 + 预览 + 下载
@@ -82,19 +83,19 @@ AI       vLLM 私有化 / 企业 API（LLM 网关统一抽象）
 - [x] **管理后台**（`clients/admin`，独立 React 应用；admin-service `:8090` 独立部署托管）：
   - 独立登录（登录代理转发 auth-service 校验 + admin 角色把关）
   - **监控面板**（首页）：节点 CPU/内存/负载/磁盘 + 6 服务运行状态聚合，5s 自动刷新 + 趋势迷你图
-  - **用户管理**：新增本地账号（直接启用，无需审核）+ LDAP 目录只读 + 本地注册账号审核（待审核→启用/停用）+ 角色分配（弹窗勾选，列表仅展示摘要标签）+ 本地账号密码重置（LDAP 账号回企业目录）+ 动码令按用户策略
+  - **用户管理**：新增本地账号（直接启用，无需审核）+ LDAP 目录只读 + 本地注册账号审核（待审核→启用/停用）+ 角色分配（弹窗勾选，列表仅展示摘要标签）+ 本地账号密码重置（LDAP 账号回企业目录）+ 动码令按用户策略 + **动码令绑定信息下发/重置**
   - **角色管理**（RBAC）：角色 CRUD（内置 admin/user 保护）+ 菜单权限勾选矩阵 + 操作权限（预留）；`data/roles.json` 持久化
   - **菜单管理**（数据驱动）：新增/编辑/删除菜单 + **拖拽排序** + 图标选择（内置 SVG 精灵 35 枚或 emoji）+ 名称/路由/描述/启停/实现状态；持久化 `data/modules.json`（唯一数据源），员工端导航刷新即生效，**无需重启或改代码**；删除菜单自动清理角色库引用；新菜单员工端显示占位页（自定义路由兜底），前端实现后勾选「已实现」
   - **服务管理**：服务实例注册表（扩容节点登记/启停/删除，`data/service-registry.json` 持久化）+ 各服务实例版本/节点/监听/运行时长/内存/CPU + 所在节点宿主指标。网关每 3s 轮询注册表做动态路由（同服务多实例轮询负载均衡；新增实例 ≤3s 生效；注册表不可达回退静态配置上游）
   - **服务配置**（侧边栏分组）：
     - **邮件服务**：SMTP/IMAP 配置（密码永不回传）
-    - **动码令服务**：MFA 强制/RADIUS/会话 TTL（auth-service 登录时热加载）
+    - **动码令服务**：MFA 强制 / RADIUS / 会话 TTL / **绑定提醒次数**（auth-service 登录时热加载）
     - **LDAP 服务**：企业目录连接参数（provider/地址/Base DN/绑定账号/过滤器/超时，`data/ldap-config.json` 持久化，绑定密码脱敏）+ 连通测试；真实 LDAP/OIDC Provider 后续迭代接入
     - **客户端配置**：软件名称/公司名称/LOGO（≤300KB 图片，`data/brand.json` 持久化）；员工端经网关公开端点 `/api/v1/brand` 读取（登录前可用），登录页/侧边栏/浏览器标题即时生效
 - [x] **桌面端**（`clients/desktop`，Tauri 2）：加载 Web 端 + 服务器配置 + 原生通知 + 托盘 + 开机自启
 - [x] 220+ 项单元/集成测试全过（含真实 WS 客户端端到端测试、种子加密/重启存活用例、目录预填充用例、注册审核全流程、管理后台登录代理/监控聚合、待办/邮件/文件全量用例）+ 18 项三服务联调 E2E（MFA 绑定 → 登录 → 建会话 → 双端 WS 收发 → 历史 → 已读 → 断线补发）
 - [ ] 真实 LDAP 对接、RADIUS 硬件动码令
-- [ ] 群聊（读扩散）、多网关路由表（Redis）、已读回执 UI 链路、网关 WS 代理（当前 Web 端 WS 直连 im-service）
+- [ ] 群聊（读扩散）、多网关路由表（Redis）、已读回执 UI 链路、真实 LDAP/RADIUS
 
 ## 开发快速开始
 
@@ -132,8 +133,8 @@ cd ../..
 
 # 4. 浏览器访问 http://localhost:8080（网关托管 Web 端 + 反向代理 API）
 #    管理后台：http://localhost:8090（admin/admin123 登录；仅限内网管理网段）
-#    演示：admin/admin123 登录 → 未绑定动码令会自动进入绑定引导页
-#    （页面实时显示当前 6 位验证码，直接填入即可完成绑定并登录，无需手机 App）
+#    演示：admin/admin123 登录（未要求动码令时直接进入；要求但未绑定时登录后提示绑定）
+#    动码令绑定在登录后的「个人中心 · 安全」完成（用登录态生成种子，手机验证器扫码）
 
 # 5. 冒烟（CLI）：绑定动码令 → 生成验证码 → 登录 → 访问网关
 curl -X POST localhost:8081/api/v1/auth/totp/setup \
@@ -194,13 +195,23 @@ enterprise-im/
 
 WS 上行/下行均为 `WsFrame` JSON（见 `protocol/src/ws.rs`）：Chat 帧必带 `conv_id` + `client_msg_id`，服务端回填 `msg_id` + `conv_seq` 后广播。注意 `msg_type` 为 **snake_case** 序列化（`chat` / `ping` / `pong` / `error`…）。
 
-> **架构说明**：Web 端 HTTP 单源走网关反向代理（无跨域）；WS 当前**直连 im-service**（`ws://<host>:8082/ws?token=<jwt>`，可用 `VITE_WS_URL` 覆盖）——axum 0.8 的 `WebSocket` 无法在中间件层拆分转发，网关 WS 代理列入后续迭代。
+> **架构说明**：Web 端 HTTP 与 WebSocket 都走网关单源——HTTP 走 `/api/*` 反向代理，WS 走同源 `/ws`（网关按服务实例注册表轮询选择 im-service 副本并双向透传，JWT 由 im-service 握手校验）；会议音视频仍由客户端直连 LiveKit。部署形态见 [方案 A 部署指南](docs/方案A-部署指南.md)。
+
+## 部署（方案 A：单集群多副本）
+
+- 部署指南：[docs/方案A-部署指南.md](docs/方案A-部署指南.md)
+- Docker Compose（单机验证）：`docker compose -f deploy/compose/docker-compose.a.yml up -d --build`
+- Kubernetes（生产）：`deploy/k8s/`（Deployment/Service/HPA/Ingress/PDB/LiveKit）
+- 镜像构建：`deploy/docker/Dockerfile.backend|gateway|admin`
+- LiveKit 多节点集群：`deploy/livekit/livekit-cluster.example.yaml`
+
+要点：所有服务共享 PostgreSQL；`im-service` 通过 `EIM_ADMIN_URL + EIM_INTERNAL_TOKEN` 轮询「部署与总线」配置，多副本时切换为 cluster + Redis 消息总线；网关 WS 代理按注册表轮询 im-service 副本。
 
 ## 存储与测试
-
 - im-service 存储走 `ImStore` trait：`config/im.toml` 配置 `[database].url` 用 PostgreSQL，留空用内存（重启丢数据）。
 - auth-service 存储走 `UserStore` trait：`config/auth.toml` 配置 `[auth.database].url` 用 PostgreSQL；TOTP 种子始终加密落库（`seed_key` 留空则种子不跨重启）。
 - task-service 存储走 `TaskStore` trait：`config/task.toml` 配置 `[database].url` 用 PostgreSQL（`eim_tasks` 表），留空用内存。
+- meet-service 存储走 `MeetingStore` trait：`config/meet.toml` 配置 `[database].url` 用 PostgreSQL（多副本必须）；留空时使用**文件存储** `data/meetings.json`（单机/开发，重启不丢会议与邀请状态）。
 - mail-service 当前为演示邮箱（内存 + 种子数据，重启重置）；IMAP/SMTP 桥接待实现。
 - 有 PostgreSQL 时跑真实库集成测试（两个服务共用同一个测试库，表名不冲突）：
   ```bash
@@ -208,3 +219,20 @@ WS 上行/下行均为 `WsFrame` JSON（见 `protocol/src/ws.rs`）：Chat 帧�
   EIM_TEST_DATABASE_URL=postgres://localhost/eim_test cargo test -p im-service -p auth-service
   ```
   未设置该变量时 PG 用例显式跳过（输出"跳过 PG 测试"）。
+## 安全与可观测性（环境变量）
+
+生产部署建议全部通过 Secret 注入：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| EIM_ENV | dev | production 启用严格校验：默认弱密钥/空密钥拒绝启动、禁用 mock 演示目录 |
+| EIM_STRICT_SECURITY | 空 | 1/true 等价生产严格校验（本地验证用） |
+| EIM_INTERNAL_TOKEN | 空 | 内部端点令牌：/api/v1/internal/registry 与各服务 /api/v1/system/stats；网关/管理端自动携带，未配置时开发放行 |
+| EIM_CORS_ORIGINS | 空 | 逗号分隔来源白名单；空 = 开发期全开 |
+| EIM_JWT_ISSUER / EIM_JWT_AUDIENCE | 空 | JWT 签发方/受众；配置后签发写入并强制校验 |
+| EIM_LOGIN_IP_RATE | 30 | 登录入口每 IP 每分钟上限（超限 429） |
+
+可观测性：每个服务暴露 GET /metrics（Prometheus 文本：进程 RSS/CPU/运行时长、宿主 CPU/内存/运行时长）；所有服务透传/生成 x-request-id（缺失自动生成并回写响应头，便于日志关联）。
+CI：.github/workflows/ci.yml（fmt / clippy / cargo test + Web/Admin 构建）。
+
+整改明细见 [docs/审计整改记录.md](docs/审计整改记录.md)。

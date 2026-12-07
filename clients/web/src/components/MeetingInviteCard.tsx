@@ -2,11 +2,12 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
+import { ApiError } from '../api/client';
 import { getMeeting, rsvpMeeting } from '../api/meetings';
 import type { MeetingInvitePayload } from '../types';
 import Icon from './Icons';
 
-type ViewStatus = 'pending' | 'accepted' | 'declined' | 'cancelled' | 'ended';
+type ViewStatus = 'pending' | 'accepted' | 'declined' | 'cancelled' | 'ended' | 'missing';
 
 const timeFmt = new Intl.DateTimeFormat('zh-CN', {
   month: 'long',
@@ -23,6 +24,7 @@ const statusText: Record<ViewStatus, string> = {
   declined: '已拒绝',
   cancelled: '会议已取消',
   ended: '会议已结束',
+  missing: '会议已失效',
 };
 
 export default function MeetingInviteCard({
@@ -57,7 +59,12 @@ export default function MeetingInviteCard({
         const person = meeting.participants.find((p) => p.user_id === meId);
         setStatus(person?.status ?? 'accepted');
       })
-      .catch(() => {
+      .catch((e) => {
+        // 会议记录不存在（例如会议服务重启且使用内存存储）：卡片标记失效，不再显示可操作按钮
+        if (e instanceof ApiError && e.status === 404) {
+          setStatus('missing');
+          return;
+        }
         /* 会议服务不可用时保留默认待确认，点击时再提示 */
       });
     return () => {
@@ -74,14 +81,19 @@ export default function MeetingInviteCard({
       const person = meeting.participants.find((p) => p.user_id === meId);
       setStatus(person?.status ?? next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (e instanceof ApiError && e.status === 404) {
+        setStatus('missing');
+        setError('会议已不存在（可能已取消，或会议服务重启导致数据重置），请联系发起人重新预约');
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
       setBusy(false);
     }
   };
 
   const online = invite.location_type === 'online';
-  const closed = status === 'cancelled' || status === 'ended';
+  const closed = status === 'cancelled' || status === 'ended' || status === 'missing';
 
   return (
     <div className={`mi-card${isOrganizer ? ' mine' : ''}`}>
@@ -109,6 +121,11 @@ export default function MeetingInviteCard({
       </div>
 
       {error && <div className="mi-error">{error}</div>}
+      {status === 'missing' && !error && (
+        <div className="mi-error">
+          会议记录已不存在，无法接受/拒绝；请联系发起人重新预约。
+        </div>
+      )}
 
       {!isOrganizer && !closed && (
         <div className="mi-actions">

@@ -1,0 +1,20 @@
+# Docker Compose 环境配置：mail-service（演示邮箱）
+[server]
+addr = "0.0.0.0:8086"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[mail]
+imap_host = ""
+imap_port = 993
+imap_user = ""
+imap_pass = ""
+smtp_host = ""
+smtp_port = 465
+smtp_user = ""
+smtp_pass = ""
+from_name = "企业助手"
+use_tls = true

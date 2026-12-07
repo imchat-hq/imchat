@@ -178,22 +178,35 @@ async fn login_endpoint_bad_password_401() {
 }
 
 #[tokio::test]
-async fn totp_setup_endpoint() {
+async fn totp_bind_endpoint_requires_session() {
+    let app = app(false).await;
+
+    // 未登录：拒绝
+    let (status, _) = api_req(&app, axum::http::Method::POST, "/api/v1/auth/totp/bind", None, None).await;
+    assert_eq!(status, 401);
+
+    // 登录后（已认证会话）生成绑定种子
     let body = serde_json::json!({"username": "admin", "password": "admin123"});
-    let resp = (app(false).await)
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/api/v1/auth/totp/setup")
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let token = v["token"].as_str().unwrap().to_string();
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/auth/totp/bind",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
     assert!(!v["secret"].as_str().unwrap().is_empty());
     assert!(v["otpauth_uri"].as_str().unwrap().starts_with("otpauth://"));
 }

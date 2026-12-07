@@ -2,6 +2,10 @@
 
 pub mod capability;
 pub mod config;
+pub mod fsutil;
+pub mod http;
+pub mod security;
+pub mod shutdown;
 pub mod jwt;
 pub mod metrics;
 pub mod modules;

@@ -1,0 +1,281 @@
+# 方案 A：单集群多副本 —— 业务服务 Deployment
+#
+# 说明：
+# - 配置挂载自 ConfigMap `eim-config`（内容 = deploy/compose/config）
+# - 运行时数据挂载 PVC `eim-data`（模块/角色/策略/服务注册表/会议配置）
+# - 镜像由 deploy/docker/* 构建，推送后在 kustomization 中替换 image
+# - 探针：/healthz；优雅停机 20s
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: auth-service } }
+  template:
+    metadata: { labels: { app: auth-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: auth-service
+          image: eim/auth-service:0.1.0
+          env: [{ name: EIM_AUTH_CONFIG, value: /app/config/auth.toml }]
+          ports: [{ containerPort: 8081 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8081 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8081 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: im-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: im-service } }
+  template:
+    metadata: { labels: { app: im-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: im-service
+          image: eim/im-service:0.1.0
+          env:
+            - { name: EIM_IM_CONFIG, value: /app/config/im.toml }
+            # 能力配置轮询（部署模式=cluster / 总线=Redis）
+            - { name: EIM_ADMIN_URL, value: "http://admin-service:8090" }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-secrets, key: internal-token } }
+          ports: [{ containerPort: 8082 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8082 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8082 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: file-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: file-service } }
+  template:
+    metadata: { labels: { app: file-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: file-service
+          image: eim/file-service:0.1.0
+          env: [{ name: EIM_FILE_CONFIG, value: /app/config/file.toml }]
+          ports: [{ containerPort: 8083 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8083 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8083 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: ai-service } }
+  template:
+    metadata: { labels: { app: ai-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: ai-service
+          image: eim/ai-service:0.1.0
+          env: [{ name: EIM_AI_CONFIG, value: /app/config/ai.toml }]
+          ports: [{ containerPort: 8084 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8084 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8084 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 200m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: task-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: task-service } }
+  template:
+    metadata: { labels: { app: task-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: task-service
+          image: eim/task-service:0.1.0
+          env: [{ name: EIM_TASK_CONFIG, value: /app/config/task.toml }]
+          ports: [{ containerPort: 8085 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8085 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8085 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mail-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: mail-service } }
+  template:
+    metadata: { labels: { app: mail-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: mail-service
+          image: eim/mail-service:0.1.0
+          env: [{ name: EIM_MAIL_CONFIG, value: /app/config/mail.toml }]
+          ports: [{ containerPort: 8086 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8086 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8086 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: meet-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: meet-service } }
+  template:
+    metadata: { labels: { app: meet-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: meet-service
+          image: eim/meet-service:0.1.0
+          env: [{ name: EIM_MEET_CONFIG, value: /app/config/meet.toml }]
+          ports: [{ containerPort: 8087 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8087 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8087 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: admin-service } }
+  template:
+    metadata: { labels: { app: admin-service } }
+    spec:
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      containers:
+        - name: admin-service
+          image: eim/admin-service:0.1.0
+          env:
+            - { name: EIM_ADMIN_CONFIG, value: /app/config/admin.toml }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-secrets, key: internal-token } }
+          ports: [{ containerPort: 8090 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8090 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8090 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: gateway } }
+  template:
+    metadata: { labels: { app: gateway } }
+    spec:
+      containers:
+        - name: gateway
+          image: eim/gateway:0.1.0
+          env: [{ name: EIM_GATEWAY_CONFIG, value: /app/config/gateway.toml }]
+          ports: [{ containerPort: 8080 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 200m, memory: 128Mi }
+            limits: { cpu: "2", memory: 512Mi }
+      volumes:
+        - name: config
+          configMap: { name: eim-config }

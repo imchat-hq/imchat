@@ -570,6 +570,8 @@ async fn claims_user_id_validation() {
         iat: 0,
         exp: chrono::Utc::now().timestamp() + 3600,
         jti: Uuid::new_v4(),
+        iss: None,
+        aud: None,
     };
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),

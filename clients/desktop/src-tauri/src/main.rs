@@ -385,13 +385,16 @@ async fn open_meeting_window(app: AppHandle, url: String, title: Option<String>)
     Ok(())
 }
 
-/// 关闭独立会议窗口（离开会议时调用）
+/// 关闭独立会议窗口（离开会议时调用）。
+/// 返回 true 表示确实存在并关闭了独立会议窗口；false 表示当前是主窗口内开会，
+/// 调用方应自行导航回会议列表。
 #[tauri::command]
-fn close_meeting_window(app: AppHandle) -> Result<(), String> {
+fn close_meeting_window(app: AppHandle) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window("meeting") {
         win.close().map_err(|e| e.to_string())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// 查询服务器配置状态（加载页据此决定跳转或显示设置表单）

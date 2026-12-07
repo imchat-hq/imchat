@@ -103,6 +103,8 @@ export interface TotpPolicy {
   digits: number;
   /** 时间窗容差（±N 步） */
   window: number;
+  /** 绑定提醒次数上限（用尽后强制绑定；0 = 不提醒） */
+  bind_prompt_limit: number;
 }
 
 export interface SecurityPolicy {
@@ -179,6 +181,10 @@ export interface ServiceStatusView {
   url?: string | null;
   /** 实例备注（机房/位置等） */
   label?: string | null;
+  /** 实例类型（注册表条目：http / redis / rtmp / sfu / asr-worker） */
+  kind?: ServiceKind;
+  /** 注册表启用状态（停用实例也出现在监控列表，标记为已停用） */
+  enabled?: boolean;
   /** 该实例所在节点的宿主指标（采集成功时携带） */
   host?: HostStats | null;
 }
@@ -242,6 +248,35 @@ export function removeService(service: string, url: string): Promise<ServicesRes
   return api<ServicesResponse>('/api/v1/admin/services', {
     method: 'DELETE',
     body: JSON.stringify({ service, url }),
+  });
+}
+
+/** 管理员为用户下发动码令绑定信息（手机扫码/录入） */
+export function adminTotpBind(id: string): Promise<TotpSetupResult> {
+  return api<TotpSetupResult>(`/api/v1/admin/users/${id}/totp/bind`, { method: 'POST' });
+}
+
+/** 管理员重置用户动码令（清除种子与提醒计数） */
+export function adminTotpReset(id: string): Promise<void> {
+  return api<void>(`/api/v1/admin/users/${id}/totp/reset`, { method: 'POST' });
+}
+
+export interface TotpSetupResult {
+  secret: string;
+  otpauth_uri: string;
+  issuer: string;
+}
+
+export interface ServiceTestResult {
+  reachable: boolean;
+  detail: string;
+}
+
+/** 新增实例前的连通性测试（TCP 可达性，3s 超时） */
+export function testService(url: string): Promise<ServiceTestResult> {
+  return api<ServiceTestResult>('/api/v1/admin/services/test', {
+    method: 'POST',
+    body: JSON.stringify({ url }),
   });
 }
 
@@ -530,4 +565,44 @@ export function setLdap(patch: LdapConfigPatch): Promise<LdapConfigView> {
 
 export function testLdap(): Promise<LdapTestResult> {
   return api('/api/v1/admin/ldap/test', { method: 'POST' });
+}
+
+// ==================== 服务配置：会议服务（LiveKit） ====================
+
+export interface MeetConfigView {
+  /** LiveKit 信令地址（ws:// 或 wss://） */
+  url: string;
+  api_key: string;
+  /** 是否已设置 API Secret（密码本身永不回传） */
+  api_secret_set: boolean;
+  token_ttl_secs: number;
+  allow_screen_share: boolean;
+  /** 是否具备签发入会令牌的必要配置 */
+  configured: boolean;
+}
+
+export interface MeetConfigPatch {
+  url?: string;
+  api_key?: string;
+  /** 空串 = 不修改已存密钥 */
+  api_secret?: string;
+  token_ttl_secs?: number;
+  allow_screen_share?: boolean;
+}
+
+export interface MeetTestResult {
+  reachable: boolean;
+  detail: string;
+}
+
+export function getMeet(): Promise<MeetConfigView> {
+  return api('/api/v1/admin/meet');
+}
+
+export function setMeet(patch: MeetConfigPatch): Promise<MeetConfigView> {
+  return api('/api/v1/admin/meet', { method: 'PATCH', body: JSON.stringify(patch) });
+}
+
+export function testMeet(): Promise<MeetTestResult> {
+  return api('/api/v1/admin/meet/test', { method: 'POST' });
 }

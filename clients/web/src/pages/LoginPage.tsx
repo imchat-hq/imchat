@@ -1,29 +1,24 @@
 /**
- * 登录页：账号密码 + 动码令（MFA）完整流程
+ * 登录页：账号密码 + 动码令（MFA）验证
  *
- * 视觉 1:1 对齐原型「登录页」：深色卡片 + 渐变 Logo + 图标输入框 +
- * 6 格动态口令输入（.otp）+ 渐变主按钮。
+ * 状态机：
+ * - password：账号密码登录（管理员未要求动码令时直接进入）
+ * - verify：已绑定动码令的账号输入 6 位动态码
+ * - register：本地账号自助注册（待管理员审核）
  *
- * 三态状态机：
- * - password：账号密码登录
- *   - 1003 MfaRequired（账号未绑定种子，服务端强制先绑定）→ 自动进入 bind 态
- *   - 1004 InvalidMfaCode（已绑定但码错误）→ 进入 verify 态
- * - bind：调用 /auth/totp/setup（仅需账号密码，无需会话）生成种子，
- *   展示密钥 + 本机实时验证码，用户录入验证器 App 后输入动态码登录
- * - verify：已绑定账号输入 6 位动态码登录
+ * 说明：动码令绑定不再在登录页完成——管理员要求但用户未绑定时，登录会先放行并
+ * 在登录后提示绑定（绑定提醒次数用尽后登录被拒，需管理员下发绑定信息）。
  */
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
-import { register, totpSetup } from '../api/auth';
-import { formatSecret } from '../auth/totp';
+import { register } from '../api/auth';
 import Icon from '../components/Icons';
-import TotpLiveCode from '../components/TotpLiveCode';
 import { useBrand } from '../config/brand';
-import { ErrCode, type TotpSetupResponse } from '../types';
+import { ErrCode } from '../types';
 
-type Mode = 'password' | 'bind' | 'verify' | 'register';
+type Mode = 'password' | 'verify' | 'register';
 
 /** 6 格动态口令显示（同原型 .otp；透明输入框覆盖捕获按键） */
 function OtpBoxes({ value, onChange, autoFocus }: {
@@ -64,10 +59,8 @@ export default function LoginPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
-  const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState<string | null>(null);
   // 注册表单
   const [regName, setRegName] = useState('');
   const [regDept, setRegDept] = useState('');
@@ -86,35 +79,19 @@ export default function LoginPage() {
       navigate('/chat', { replace: true });
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.code === ErrCode.MfaRequired && !code) {
-          // 未绑定种子 → 现场生成绑定信息
-          await startBind();
-          return;
-        }
-        if (err.code === ErrCode.InvalidMfaCode) {
+        if (err.code === ErrCode.MfaRequired) {
+          // 管理员已要求动码令且绑定提醒次数用尽：需管理员下发绑定信息后才能登录
+          setError('动码令绑定提醒次数已用完，请联系管理员下发绑定信息后再登录');
+          setMode('password');
+        } else if (err.code === ErrCode.InvalidMfaCode) {
           setError('动态口令无效或已过期，请重新输入');
-          setMode((m) => (m === 'bind' ? 'bind' : 'verify'));
+          setMode('verify');
         } else {
           setError(err.message);
         }
       } else {
         setError(err instanceof Error ? err.message : '登录失败');
       }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const startBind = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const resp = await totpSetup(username.trim(), password);
-      setSetup(resp);
-      setMode('bind');
-    } catch (err) {
-      setMode('password');
-      setError(err instanceof Error ? err.message : '获取绑定信息失败');
     } finally {
       setBusy(false);
     }
@@ -156,16 +133,6 @@ export default function LoginPage() {
       }
     } finally {
       setBusy(false);
-    }
-  };
-
-  const copy = async (text: string, what: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(what);
-      window.setTimeout(() => setCopied(null), 2000);
-    } catch {
-      setError('复制失败（浏览器权限限制），请手动选择复制');
     }
   };
 
@@ -328,71 +295,6 @@ export default function LoginPage() {
               </div>
             </form>
           )
-        )}
-
-        {mode === 'bind' && setup && (
-          <form onSubmit={submit}>
-            <div className="bind-steps">
-              <b>第 1 步</b> · 将下方密钥录入验证器 App（Google Authenticator / 1Password /
-              微软 Authenticator），或直接用页面显示的实时验证码完成绑定
-            </div>
-
-            <div className="totp-field">
-              <span className="totp-field-label">密钥（Base32）</span>
-              <div className="totp-secret">
-                <code>{formatSecret(setup.secret)}</code>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => copy(setup.secret, 'secret')}
-                  title="复制密钥"
-                >
-                  <Icon name="copy" size="xs" />
-                  {copied === 'secret' ? '已复制' : '复制'}
-                </button>
-              </div>
-            </div>
-
-            <div className="totp-field">
-              <span className="totp-field-label">otpauth URI（扫码/粘贴导入验证器）</span>
-              <div className="totp-secret">
-                <code style={{ fontSize: 10 }}>{setup.otpauth_uri}</code>
-                <button
-                  type="button"
-                  className="btn ghost sm"
-                  onClick={() => copy(setup.otpauth_uri, 'uri')}
-                  title="复制 URI"
-                >
-                  <Icon name="copy" size="xs" />
-                  {copied === 'uri' ? '已复制' : '复制'}
-                </button>
-              </div>
-            </div>
-
-            <TotpLiveCode secret={setup.secret} />
-
-            <div className="totp-field">
-              <span className="totp-field-label">
-                <b>第 2 步</b> · 输入当前 6 位动态码，验证并绑定
-              </span>
-              <OtpBoxes value={totpCode} onChange={onCodeChange} autoFocus />
-            </div>
-
-            <button type="submit" className="bigbtn" disabled={busy || totpCode.length !== 6}>
-              {busy ? '绑定中…' : '验证并绑定'}
-            </button>
-            <div className="bind-back">
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('password');
-                  setTotpCode('');
-                }}
-              >
-                ← 返回账号密码登录
-              </button>
-            </div>
-          </form>
         )}
 
         {mode === 'verify' && (

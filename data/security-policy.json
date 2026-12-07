@@ -6,6 +6,7 @@
     "issuer": "EnterpriseIM",
     "step": 30,
     "digits": 6,
-    "window": 1
+    "window": 1,
+    "bind_prompt_limit": 3
   }
 }

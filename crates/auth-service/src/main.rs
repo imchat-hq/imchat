@@ -24,6 +24,19 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path = std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
     let settings = AuthSettings::load_or_default(&config_path)?;
+    // 审计 S1：严格模式拒绝默认弱密钥 / 演示目录
+    common::security::secure_startup(
+        "auth-service",
+        &[
+            ("jwt.secret", settings.auth.jwt.secret.as_str()),
+            ("auth.mfa.totp.seed_key", settings.auth.mfa.totp.seed_key.as_str()),
+        ],
+    )?;
+    if common::security::strict_security() && settings.auth.primary == "mock_ldap" {
+        anyhow::bail!(
+            "[安全] 生产模式禁止使用 mock_ldap 演示目录（内置演示账号 admin123/pass123）"
+        );
+    }
 
     let provider = build_provider(&settings.auth.primary)?;
     tracing::info!(provider = %settings.auth.primary, mfa = settings.auth.mfa.enabled, "认证中心启动");
@@ -69,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
                 step: settings.auth.mfa.totp.step,
                 digits: settings.auth.mfa.totp.digits,
                 window: settings.auth.mfa.totp.window,
+                bind_prompt_limit: 3,
             },
         },
     ));
@@ -112,14 +126,15 @@ async fn main() -> anyhow::Result<()> {
         details,
     };
 
-    let app = routes::router(state);
+    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "auth-service 就绪");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(common::shutdown::signal())
+    .await?;
     Ok(())
 }

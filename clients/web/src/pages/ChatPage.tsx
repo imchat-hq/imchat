@@ -62,6 +62,9 @@ import UserProfileModal from '../components/UserProfileModal';
 import { avColor, useMsgBadge, useOnline } from '../components/Shell';
 import { useMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
+import EmojiPicker from '../components/EmojiPicker';
+import MentionPicker from '../components/MentionPicker';
+import MessageText, { mentionsMe } from '../components/MessageText';
 import type { ChatMessage, Conversation, MsgPayload, UserSummary, WsFrame } from '../types';
 
 type WsStatus = 'connecting' | 'open' | 'reconnecting';
@@ -141,6 +144,11 @@ export default function ChatPage() {
   const [dragOver, setDragOver] = useState(false);
   /** 待发送图片：在输入框中预览，可补充文字后一起发送 */
   const [pending, setPending] = useState<PendingFile[]>([]);
+  /** 表情面板 / @ 提及弹层 */
+  const [emojiOpen, setEmojiOpen] = useState(false);
+  const emojiOpenRef = useRef(false);
+  const [mention, setMention] = useState<{ query: string; start: number } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
   /** 截图预览：先框选区域，再标注发送 */
   const [shotPick, setShotPick] = useState<{ url: string; name: string } | null>(null);
   const [shot, setShot] = useState<{ url: string; name: string } | null>(null);
@@ -630,9 +638,34 @@ export default function ChatPage() {
       return;
     }
     setDraft('');
+    setEmojiOpen(false);
+    setMention(null);
     const el = inputRef.current;
     if (el && manualHeightRef.current === null) el.style.height = ''; // 自动模式才重置
   };
+
+
+  useEffect(() => {
+    emojiOpenRef.current = emojiOpen;
+  }, [emojiOpen]);
+
+  /** 提及弹层：点击外部关闭（@ 按钮由自身开关，避免竞态） */
+  useEffect(() => {
+    if (!mention) return;
+    const onDown = (e: PointerEvent) => {
+      const path = e.composedPath?.() ?? [];
+      const hitToggle = path.some(
+        (node) => node instanceof HTMLElement && node.hasAttribute('data-mention-toggle'),
+      );
+      if (hitToggle) return;
+      if (path.some((node) => node instanceof HTMLElement && node.classList.contains('mention-pop'))) {
+        return;
+      }
+      setMention(null);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [mention]);
 
   /** 输入框自动增高：随内容长高，上限 240px 后内部滚动；手动拖拽后不再自动 */
   const manualHeightRef = useRef<number | null>(null);
@@ -676,8 +709,111 @@ export default function ChatPage() {
     if (el) el.style.height = '';
   };
 
-  /** Enter 发送 / Shift+Enter 换行；输入法组合期（isComposing）的 Enter 不发送 */
+  /** 在光标处插入文本（表情 / @ 提及） */
+  const insertAtCursor = useCallback(
+    (text: string) => {
+      const el = inputRef.current;
+      const start = el?.selectionStart ?? draft.length;
+      const end = el?.selectionEnd ?? start;
+      const next = draft.slice(0, start) + text + draft.slice(end);
+      setDraft(next);
+      requestAnimationFrame(() => {
+        const node = inputRef.current;
+        if (!node) return;
+        node.focus();
+        const pos = start + text.length;
+        node.setSelectionRange(pos, pos);
+      });
+    },
+    [draft],
+  );
+
+  const insertEmoji = useCallback(
+    (char: string) => {
+      insertAtCursor(char);
+    },
+    [insertAtCursor],
+  );
+
+  /** 工具栏 @ 按钮：插入 @ 并打开成员选择 */
+  const openMentionPicker = () => {
+    const el = inputRef.current;
+    const start = el?.selectionStart ?? draft.length;
+    const needSpace = start > 0 && !/\s/.test(draft[start - 1]);
+    const prefix = needSpace ? ' @' : '@';
+    insertAtCursor(prefix);
+    setEmojiOpen(false);
+    setMention({ query: '', start: start + prefix.length - 1 });
+    setMentionIndex(0);
+  };
+
+  /** 选中成员：@显示名 + 空格，光标移到其后 */
+  const pickMention = (user: UserSummary) => {
+    if (!mention) return;
+    const label = `@${user.display_name || user.username} `;
+    const end = mention.start + 1 + mention.query.length;
+    const next = draft.slice(0, mention.start) + label + draft.slice(end);
+    setDraft(next);
+    setMention(null);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      const pos = mention.start + label.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
+
+  /** 输入变化：同步草稿 + 检测光标前是否为 @查询（弹出成员选择） */
+  const onDraftChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
+    const value = e.target.value;
+    setDraft(value);
+    autoGrow();
+    const caret = e.target.selectionStart ?? value.length;
+    const before = value.slice(0, caret);
+    const match = /@([^\s@]{0,24})$/.exec(before);
+    if (match && activeMembers.length > 0) {
+      const at = caret - match[0].length;
+      const prev = at > 0 ? value[at - 1] : '';
+      // 避免邮箱等场景：@ 前一个字符不能是字母/数字
+      if (!prev || !/[A-Za-z0-9_.]/.test(prev)) {
+        setMention({ query: match[1], start: at });
+        setMentionIndex(0);
+        return;
+      }
+    }
+    setMention(null);
+  };
+
+  /** Enter 发送 / Shift+Enter 换行；@ 弹层内 ↑↓/Enter/Tab 选择；Esc 关闭弹层 */
   const onInputKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (mention && mentionCandidates.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionIndex((i) => (i + 1) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionIndex((i) => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        pickMention(mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMention(null);
+        return;
+      }
+    }
+    if (e.key === 'Escape' && emojiOpen) {
+      setEmojiOpen(false);
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       doSend();
@@ -1012,6 +1148,20 @@ export default function ChatPage() {
   }, [activeConv, contactMap, meId, online]);
 
   const activeOnlineCount = activeMembers.filter((u) => online.has(u.id)).length;
+  /** @ 提及候选：当前会话成员（排除自己），按输入过滤 */
+  const mentionCandidates = useMemo(() => {
+    const q = (mention?.query ?? '').trim().toLowerCase();
+    return activeMembers
+      .filter((u) => u.id !== meId)
+      .filter(
+        (u) =>
+          !q ||
+          u.display_name.toLowerCase().includes(q) ||
+          u.username.toLowerCase().includes(q) ||
+          u.department.toLowerCase().includes(q),
+      )
+      .slice(0, 8);
+  }, [activeMembers, mention?.query, meId]);
 
   /** 群成员搜索：姓名 / 账号 / 部门 / 职务 */
   const shownMembers = useMemo(() => {
@@ -1029,6 +1179,8 @@ export default function ChatPage() {
   useEffect(() => {
     setShowInfo(false);
     setInfoQuery('');
+    setEmojiOpen(false);
+    setMention(null);
   }, [activeId]);
 
   /** 抖一抖：窗口抖动动画 + 向当前会话发送 shake 消息 */
@@ -1125,7 +1277,7 @@ export default function ChatPage() {
           : undefined);
       // 微信桌面版样式：发送方与接收方一致——头像恒在左，气泡在右
       nodes.push(
-        <div key={m.msg_id} className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}`}>
+        <div key={m.msg_id} className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}`}>
           <Avatar
             name={mine ? myProfile?.display_name || me?.username || '我' : othersAv}
             avatar={
@@ -1149,12 +1301,12 @@ export default function ChatPage() {
                   {m.payload.file ? (
                     <>
                       <FileCard file={m.payload.file} onSend={addPending} />
-                      {m.payload.text ? <div className="bub-caption">{m.payload.text}</div> : null}
+                      {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                     </>
                   ) : m.payload.meeting_invite ? (
                     <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                   ) : (
-                    m.payload.text ?? '[不支持的消息]'
+                    <MessageText text={m.payload.text ?? '[不支持的消息]'} members={activeMembers} meId={meId} />
                   )}
                 </div>
               </div>
@@ -1165,10 +1317,12 @@ export default function ChatPage() {
                 {m.payload.file ? (
                   <>
                     <FileCard file={m.payload.file} onSend={addPending} />
-                    {m.payload.text ? <div className="bub-caption">{m.payload.text}</div> : null}
+                    {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                   </>
+                ) : m.payload.meeting_invite ? (
+                  <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                 ) : (
-                  m.payload.text ?? '[不支持的消息]'
+                  <MessageText text={m.payload.text ?? '[不支持的消息]'} members={activeMembers} meId={meId} />
                 )}
               </div>
               <div className="meta">
@@ -1541,7 +1695,15 @@ export default function ChatPage() {
                 onDoubleClick={resetComposerHeight}
               />
               <div className="tools">
-                <button type="button" className="tbtn soon" title="表情（M2 开放）">
+                <button
+                  type="button"
+                  className={`tbtn${emojiOpen ? ' on' : ''}`}
+                  title="表情（静态 / 动态）"
+                  onClick={() => {
+                    setEmojiOpen((v) => !v);
+                    setMention(null);
+                  }}
+                >
                   <Icon name="smile" size="sm" />
                 </button>
                 <button type="button" className="tbtn" title="发送文件" onClick={() => fileInputRef.current?.click()}>
@@ -1567,7 +1729,12 @@ export default function ChatPage() {
                 <button type="button" className="tbtn soon" title="邀请音视频（M3 开放）">
                   <Icon name="video" size="sm" />
                 </button>
-                <button type="button" className="tbtn soon" title="@提及（M2 开放）">
+                <button
+                  type="button"
+                  className={`tbtn${mention ? ' on' : ''}`}
+                  title="@提及成员"
+                  onClick={openMentionPicker}
+                >
                   <Icon name="at" size="sm" />
                 </button>
                 <button
@@ -1589,14 +1756,22 @@ export default function ChatPage() {
                 </button>
                 <span className="hint">@AI 助手可直接提问（M2）</span>
               </div>
+              {emojiOpen && (
+                <EmojiPicker onPick={insertEmoji} onClose={() => setEmojiOpen(false)} />
+              )}
+              {mention && mentionCandidates.length > 0 && (
+                <MentionPicker
+                  items={mentionCandidates}
+                  activeIndex={mentionIndex}
+                  onPick={pickMention}
+                  onHover={setMentionIndex}
+                />
+              )}
               <div className="inputbox">
                 <textarea
                   ref={inputRef}
                   value={draft}
-                  onChange={(e) => {
-                    setDraft(e.target.value);
-                    autoGrow();
-                  }}
+                  onChange={onDraftChange}
                   onKeyDown={onInputKeyDown}
                   placeholder={
                     wsStatus === 'open'

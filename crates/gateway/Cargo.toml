@@ -18,6 +18,9 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
 reqwest = { version = "0.12", features = ["stream", "json"] }
+# WebSocket 代理：/ws → im-service（多副本时按注册表选择上游）
+tokio-tungstenite = "0.29"
+futures-util.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"

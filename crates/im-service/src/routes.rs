@@ -14,14 +14,14 @@ use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-const PUBLIC_PATHS: &[&str] = &["/healthz", "/ws", "/api/v1/system/stats"];
+const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/ws", "/api/v1/system/stats"];
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/ws", get(crate::ws::ws_handler))
         .route("/api/v1/conversations/dm", post(create_dm))
@@ -30,7 +30,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/conversations/{id}/messages", get(history).post(send_message))
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
-        .layer(CorsLayer::permissive())
+        .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -132,7 +132,14 @@ async fn health() -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
-async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = std::collections::BTreeMap::new();
     details.insert(
         "storage".into(),
@@ -153,12 +160,12 @@ async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::Sy
     if bus_status.degraded {
         details.insert("bus_degraded".into(), "true".into());
     }
-    Json(common::metrics::snapshot(
+    Ok(    Json(common::metrics::snapshot(
         "im-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// 打开/创建与他人的单聊会话（幂等）

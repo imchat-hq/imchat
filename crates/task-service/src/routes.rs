@@ -18,10 +18,9 @@ use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
-const PUBLIC_PATHS: &[&str] = &["/healthz", "/api/v1/system/stats"];
+const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/api/v1/system/stats"];
 
 const TITLE_MAX: usize = 200;
 const DESC_MAX: usize = 2000;
@@ -31,13 +30,14 @@ const MAX_LIMIT: u32 = 200;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
         .route("/api/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
         .route("/api/v1/tasks/{id}/comments", post(add_comment))
         .route("/api/v1/tasks/{id}/comments/{cid}", delete(delete_comment))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
-        .layer(CorsLayer::permissive())
+        .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -340,7 +340,14 @@ async fn health() -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
-async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = std::collections::BTreeMap::new();
     details.insert(
         "storage".into(),
@@ -350,12 +357,12 @@ async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::Sy
             "postgres".into()
         },
     );
-    Json(common::metrics::snapshot(
+    Ok(    Json(common::metrics::snapshot(
         "task-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// GET /api/v1/tasks — 我的待办列表

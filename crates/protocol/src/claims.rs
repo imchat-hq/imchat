@@ -17,6 +17,12 @@ pub struct SessionClaims {
     pub exp: i64,
     /// 会话唯一 ID（审计/吊销用）
     pub jti: Uuid,
+    /// 签发方（多环境隔离；由 EIM_JWT_ISSUER 配置，缺省不校验）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    /// 受众（由 EIM_JWT_AUDIENCE 配置，缺省不校验）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<String>,
 }
 
 impl SessionClaims {
@@ -39,6 +45,8 @@ mod tests {
             iat: 1000,
             exp: 2000,
             jti: Uuid::new_v4(),
+            iss: None,
+            aud: None,
         };
         let json = serde_json::to_string(&claims).unwrap();
         let back: SessionClaims = serde_json::from_str(&json).unwrap();

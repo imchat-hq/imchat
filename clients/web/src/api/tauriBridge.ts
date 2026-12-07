@@ -65,13 +65,15 @@ export async function openMeetingWindow(url: string, title?: string): Promise<bo
   }
 }
 
-/** 关闭独立会议窗口；浏览器环境返回 false */
+/**
+ * 关闭独立会议窗口；返回是否确实关闭了会议窗口。
+ * 浏览器环境 / 主窗口内开会（无独立窗口）返回 false，调用方应导航离开。
+ */
 export async function closeMeetingWindow(): Promise<boolean> {
   const core = tauriCore();
   if (!core) return false;
   try {
-    await core.invoke('close_meeting_window');
-    return true;
+    return (await core.invoke('close_meeting_window')) === true;
   } catch {
     return false;
   }

@@ -1,0 +1,12 @@
+# Docker 构建上下文忽略项（保证镜像只包含源码与必要资源）
+target/
+.git/
+.gitignore
+**/node_modules/
+**/dist/
+data/
+docs/
+prototype/
+*.log
+.vscode/
+.idea/

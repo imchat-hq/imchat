@@ -9,6 +9,7 @@ pub mod middleware;
 pub mod proxy;
 pub mod registry;
 pub mod routes;
+pub mod ws_proxy;
 
 use crate::registry::RegistryCache;
 use common::config::GatewaySettings;

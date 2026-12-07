@@ -15,6 +15,26 @@ impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 全量快照（供文件存储持久化；按创建时间稳定排序）
+    pub fn snapshot(&self) -> Vec<Meeting> {
+        let map = self.meetings.read().unwrap_or_else(|e| e.into_inner());
+        let mut list: Vec<Meeting> = map.values().cloned().collect();
+        list.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    /// 由快照恢复（文件存储启动加载）
+    pub fn from_meetings(list: Vec<Meeting>) -> Self {
+        let map: HashMap<Uuid, Meeting> = list.into_iter().map(|m| (m.id, m)).collect();
+        Self {
+            meetings: std::sync::RwLock::new(map),
+        }
+    }
 }
 
 fn now_ms() -> i64 {

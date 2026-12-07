@@ -23,7 +23,8 @@ use common::config::AdminSettings;
 use common::modules::ModuleRegistry;
 use common::roles::RoleStore;
 use common::runtime_config::{
-    BrandConfigStore, LdapConfigStore, MailConfigStore, SecurityPolicyStore, ServiceRegistryStore,
+    BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore, SecurityPolicyStore,
+    ServiceRegistryStore,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +44,8 @@ pub struct AdminState {
     pub brand: Arc<BrandConfigStore>,
     /// LDAP/企业目录连接配置（真实 Provider 后续迭代接入）
     pub ldap: Arc<LdapConfigStore>,
+    /// 会议服务（LiveKit）连接配置（meet-service 热加载）
+    pub meet: Arc<MeetConfigStore>,
     /// 服务实例注册表（扩容节点；网关轮询 + 监控聚合数据源）
     pub registry: Arc<ServiceRegistryStore>,
     /// 部署模式能力配置（data/capabilities/deployment.json；重启生效）

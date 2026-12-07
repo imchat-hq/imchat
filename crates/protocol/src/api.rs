@@ -22,6 +22,13 @@ pub struct LoginResponse {
     /// 过期时间（unix 秒）
     pub expires_at: i64,
     pub user: UserInfo,
+    /// 管理员已要求动码令、但该用户尚未绑定：本次登录放行，客户端应在登录后提示绑定，
+    /// 绑定完成后后续登录必须携带验证码。
+    #[serde(default)]
+    pub mfa_bind_required: bool,
+    /// 本次提醒后剩余的绑定提醒次数（0 = 下次登录将被强制要求绑定后登录）
+    #[serde(default)]
+    pub mfa_bind_prompts_remaining: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +54,23 @@ pub struct TotpSetupResponse {
     /// otpauth:// URI，供手机 App 扫码
     pub otpauth_uri: String,
     pub issuer: String,
+}
+
+/// GET /api/v1/auth/totp/status —— 当前登录用户的动码令绑定状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpStatusResponse {
+    /// 管理员是否要求该用户使用动码令（全局策略或个人策略）
+    pub required: bool,
+    /// 是否已绑定种子
+    pub bound: bool,
+    /// 未绑定时剩余提醒次数（required && !bound 有意义）
+    pub prompts_remaining: u32,
+}
+
+/// POST /api/v1/auth/totp/confirm —— 已登录用户确认绑定（校验一次验证码）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpConfirmRequest {
+    pub code: String,
 }
 
 // ==================== 账号注册（本地账号；管理员审核后启用） ====================

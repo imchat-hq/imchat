@@ -8,6 +8,7 @@
 //! - `postgres::PgStore`：PostgreSQL 版（生产；多副本集群方案见《03-架构设计文档》2.2）
 
 pub mod bus;
+pub mod filestore;
 pub mod memory;
 pub mod postgres;
 pub mod registry;

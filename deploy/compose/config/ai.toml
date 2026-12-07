@@ -1,0 +1,25 @@
+# Docker Compose 环境配置：ai-service
+[server]
+addr = "0.0.0.0:8084"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[llm]
+enabled = false
+base_url = "http://host.docker.internal:11434/v1"
+api_key = ""
+model = "qwen2.5:7b"
+embed_base_url = ""
+embed_model = "bge-m3"
+embed_dims = 512
+timeout_secs = 60
+
+[kb]
+dir = "data/kb"
+chunk_size = 500
+chunk_overlap = 80
+max_doc_mb = 32
+top_k = 5

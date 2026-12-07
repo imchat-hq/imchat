@@ -26,6 +26,7 @@ const PRESENCE_TTL: Duration = Duration::from_secs(90);
 pub fn router(state: GatewayState) -> Router {
     let protected = Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/me", get(me))
         // 在线用户列表（调用本身即刷新当前用户心跳）
         .route("/api/v1/presence", get(presence))
@@ -104,6 +105,9 @@ pub fn router(state: GatewayState) -> Router {
         .merge(protected)
         .merge(upstream_proxy)
         .merge(public_proxy)
+        // WebSocket 代理：客户端只连网关同源 /ws，网关按注册表选择 im-service 副本
+        // （JWT 仍由 im-service 在握手时校验，token 走查询参数）
+        .route("/ws", get(crate::ws_proxy::ws_proxy))
         // 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
         .route("/api/v1/system/stats", get(system_stats))
         .fallback(spa_or_placeholder)
@@ -111,15 +115,22 @@ pub fn router(state: GatewayState) -> Router {
 }
 
 /// 本节点指标（admin-service 聚合采集）
-async fn system_stats(State(state): State<GatewayState>) -> Json<common::metrics::SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<GatewayState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = std::collections::BTreeMap::new();
     details.insert("web_dist".into(), state.settings.web_dist.clone());
-    Json(common::metrics::snapshot(
+    Ok(    Json(common::metrics::snapshot(
         "gateway",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// 在线用户 id 列表（员工端头像在线点；遍历鉴权请求自动续期）

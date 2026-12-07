@@ -13,8 +13,8 @@ use common::capability::{
 use common::config::{AdminSettings, AuthSettings, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
-    BrandConfigStore, LdapConfigStore, MailConfigStore, SecurityPolicy, SecurityPolicyStore,
-    ServiceInstance, ServiceRegistryStore,
+    BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore, MeetServiceConfig,
+    SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
 };
 use std::sync::Arc;
 
@@ -25,6 +25,10 @@ async fn main() -> anyhow::Result<()> {
     let config_path =
         std::env::var("EIM_ADMIN_CONFIG").unwrap_or_else(|_| "config/admin.toml".into());
     let settings = AdminSettings::load_or_default(&config_path)?;
+    common::security::secure_startup(
+        "admin-service",
+        &[("jwt.secret", settings.jwt.secret.as_str())],
+    )?;
 
     // 模块（菜单）注册表：data/modules.json 唯一事实源；首启以 TOML 为种子并迁移旧 overrides
     let modules_settings = ModulesSettings::load_or_default(&settings.modules_config)?;
@@ -51,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
                 step: a.auth.mfa.totp.step,
                 digits: a.auth.mfa.totp.digits,
                 window: a.auth.mfa.totp.window,
+                bind_prompt_limit: 3,
             },
         })
         .unwrap_or_default();
@@ -63,6 +68,18 @@ async fn main() -> anyhow::Result<()> {
     let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
     let brand = Arc::new(BrandConfigStore::load(settings.brand_config_path()));
     let ldap = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
+
+    // 会议服务（LiveKit 接入）配置：默认值取自 config/meet.toml（同机部署约定）；
+    // 管理后台保存后写入 data/meet-config.json，meet-service 按 mtime 热加载
+    let meet_defaults = common::config::MeetSettings::load_or_default(
+        std::env::var("EIM_MEET_CONFIG").unwrap_or_else(|_| "config/meet.toml".into()),
+    )
+    .map(|s| MeetServiceConfig::from(&s.livekit))
+    .unwrap_or_default();
+    let meet = Arc::new(MeetConfigStore::load(
+        settings.meet_config_path(),
+        meet_defaults,
+    ));
 
     // 服务实例注册表：首次启动用静态配置上游做种子（之后以文件为准，
     // 管理后台新增的扩容节点跨重启存活；网关轮询本服务获取路由）
@@ -144,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
         mail,
         brand,
         ldap,
+        meet,
         registry,
         deployment,
         bus,
@@ -152,15 +170,13 @@ async fn main() -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
-    let app = routes::router(state);
+    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "admin-service 就绪（管理后台）");
     tracing::warn!("管理后台仅限内网管理网段访问；jwt.secret 须与 auth-service/gateway 一致");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(common::shutdown::signal())
         .await?;
     Ok(())
 }

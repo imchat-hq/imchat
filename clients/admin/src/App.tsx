@@ -12,6 +12,7 @@ import ServicesPage from './pages/ServicesPage';
 import SecurityPage from './pages/SecurityPage';
 import MailPage from './pages/MailPage';
 import LdapPage from './pages/LdapPage';
+import MeetPage from './pages/MeetPage';
 import BrandPage from './pages/BrandPage';
 import DeploymentPage from './pages/DeploymentPage';
 
@@ -79,6 +80,7 @@ export default function App() {
           <Route path="config/mail" element={<MailPage />} />
           <Route path="config/security" element={<SecurityPage />} />
           <Route path="config/ldap" element={<LdapPage />} />
+          <Route path="config/meet" element={<MeetPage />} />
           <Route path="config/deployment" element={<DeploymentPage />} />
           <Route path="config/brand" element={<BrandPage />} />
           {/* 旧路径重定向 */}

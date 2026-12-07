@@ -1,40 +1,60 @@
 /**
- * 安全设置：动码令（TOTP）绑定管理（登录后）
+ * 安全设置：动码令（TOTP）绑定（登录后，用登录态鉴权）
  *
- * - POST /api/v1/auth/totp/setup（需账号 + 密码）→ 返回种子与 otpauth URI
- * - 绑定即时生效：MFA 开关开启时，下次登录需输入 6 位动态码；重复获取会覆盖旧种子
- * - 页面内置浏览器端 TOTP 生成器（TotpLiveCode），实时展示当前验证码，
- *   方便与手机验证器 App 核对绑定结果
+ * - POST /api/v1/auth/totp/bind    → 生成种子与 otpauth URI（不再需要账号密码）
+ * - POST /api/v1/auth/totp/confirm → 提交手机验证器当前 6 位码确认绑定
  *
- * 注：首次绑定（账号还没有种子）在 MFA 强制模式下由登录页引导完成。
+ * 绑定策略（管理员在管理后台「动码令服务」配置）：
+ * - 未要求动码令：无需绑定；
+ * - 已要求但未绑定：登录放行并提醒 N 次，用尽后必须由管理员下发绑定信息；
+ * - 绑定确认后，后续登录必须输入动码令。
  */
-import { useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import { useAuth } from '../auth/AuthContext';
-import { totpSetup } from '../api/auth';
+import { totpBind, totpConfirm } from '../api/auth';
 import { formatSecret } from '../auth/totp';
 import Icon from '../components/Icons';
 import TotpLiveCode from '../components/TotpLiveCode';
 import type { TotpSetupResponse } from '../types';
 
 export default function SecuritySettingsPage({ embedded = false }: { embedded?: boolean }) {
-  const { me } = useAuth();
-  const [password, setPassword] = useState('');
+  const { clearMfaBindPrompt } = useAuth();
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
+  const [code, setCode] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!me || busy) return;
+  const startBind = async () => {
+    if (busy) return;
     setError(null);
     setBusy(true);
     try {
-      const resp = await totpSetup(me.username, password);
-      setSetup(resp);
-      setPassword('');
+      setSetup(await totpBind());
+      setConfirmed(false);
+      setCode('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '绑定失败');
+      setError(err instanceof Error ? err.message : '生成绑定信息失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirm = async () => {
+    if (busy) return;
+    if (!/^\d{6}$/.test(code.trim())) {
+      setError('请输入手机验证器上的 6 位数字');
+      return;
+    }
+    setError(null);
+    setBusy(true);
+    try {
+      await totpConfirm(code.trim());
+      setConfirmed(true);
+      clearMfaBindPrompt();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '验证码校验失败');
     } finally {
       setBusy(false);
     }
@@ -67,41 +87,28 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
           <span className="pill b">MFA</span>
         </div>
         <p className="security-note" style={{ marginTop: 0 }}>
-          绑定后，当服务端开启 MFA 时，登录除账号密码外还需输入验证器 App 生成的
-          6 位动态码（30 秒刷新）。支持 Google Authenticator、1Password、微软 Authenticator 等。
+          动码令由管理员统一启用。启用后，登录除账号密码外还需输入手机验证器生成的
+          6 位动态码（30 秒刷新）。绑定信息只展示一次，请立即用手机验证器扫码或手工录入。
         </p>
 
-        {!setup ? (
-          <form onSubmit={submit} style={{ marginTop: 12 }}>
+        {!setup && !confirmed && (
+          <div style={{ marginTop: 12 }}>
             {error && <div className="login-error">{error}</div>}
-            <label className="field">
-              <Icon name="user" size="sm" />
-              <input value={me?.username ?? ''} disabled />
-            </label>
-            <label className="field">
-              <Icon name="lock" size="sm" />
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="密码（确认身份）"
-                autoComplete="current-password"
-                required
-              />
-            </label>
-            <button type="submit" className="btn block" disabled={busy}>
-              {busy ? '生成中…' : '获取绑定信息'}
+            <button className="btn block" onClick={() => void startBind()} disabled={busy}>
+              {busy ? '生成中…' : '生成绑定信息'}
             </button>
             <p className="security-note">
-              ⚠️ 点击后将立即生成新种子并<b>即时生效</b>；重复获取会覆盖旧种子（旧种子立即失效）。
+              点击后生成新的动码令种子（旧种子立即失效）。若已绑定过，请确认可以替换后再操作。
             </p>
-          </form>
-        ) : (
+          </div>
+        )}
+
+        {setup && !confirmed && (
           <div style={{ marginTop: 12 }}>
             <TotpLiveCode secret={setup.secret} />
 
             <div className="totp-field">
-              <span className="totp-field-label">密钥（Base32）</span>
+              <span className="totp-field-label">密钥（Base32，可手工录入）</span>
               <div className="totp-secret">
                 <code>{formatSecret(setup.secret)}</code>
                 <button className="btn ghost sm" onClick={() => copy(setup.secret, 'secret')}>
@@ -124,14 +131,38 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
 
             {error && <div className="login-error">{error}</div>}
 
+            <label className="field" style={{ marginTop: 8 }}>
+              <Icon name="lock" size="sm" />
+              <input
+                value={code}
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="输入手机验证器上的 6 位验证码"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+              />
+            </label>
+            <button className="btn block" onClick={() => void confirm()} disabled={busy}>
+              {busy ? '校验中…' : '确认绑定'}
+            </button>
             <div className="security-bound-actions">
               <button className="btn ghost sm" onClick={() => setSetup(null)}>
-                重新绑定
+                取消
               </button>
-              <span className="security-note" style={{ marginTop: 0 }}>
-                绑定已生效：MFA 开启后下次登录需要动态码。请妥善保管密钥（服务端仅存加密后的种子）。
-              </span>
+              <button className="btn ghost sm" onClick={() => void startBind()} disabled={busy}>
+                重新生成
+              </button>
             </div>
+          </div>
+        )}
+
+        {confirmed && (
+          <div style={{ marginTop: 12 }}>
+            <div className="form-notice" style={{ marginBottom: 8 }}>
+              ✅ 动码令绑定成功：下次登录需要输入手机验证器上的 6 位动态码。
+            </div>
+            <button className="btn ghost sm" onClick={() => void startBind()} disabled={busy}>
+              重新绑定
+            </button>
           </div>
         )}
       </div>

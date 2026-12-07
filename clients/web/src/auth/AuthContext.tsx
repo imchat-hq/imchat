@@ -1,5 +1,5 @@
 /**
- * 认证上下文：token 持久化 + 会话恢复 + 全局 401 登出
+ * 认证上下文：token 持久化 + 会话恢复 + 全局 401 登出 + 动码令绑定提醒状态
  */
 import {
   createContext,
@@ -11,16 +11,30 @@ import {
   type ReactNode,
 } from 'react';
 import { clearToken, getToken, setToken, UNAUTHORIZED_EVENT } from '../api/client';
-import { fetchMe, login as apiLogin } from '../api/auth';
+import { fetchMe, login as apiLogin, totpStatus } from '../api/auth';
 import { clearDesktopSession, pushSession } from '../api/tauriBridge';
 import type { MeInfo } from '../types';
+
+/** 绑定提醒状态：null = 无需绑定；number = 剩余提醒次数（0 表示再登录将被强制） */
+const BIND_KEY = 'eim_mfa_bind_remaining';
+
+function readBindRemaining(): number | null {
+  const raw = sessionStorage.getItem(BIND_KEY);
+  if (raw === null) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
 
 interface AuthContextValue {
   me: MeInfo | null;
   /** 初始会话恢复中（刷新页面后静默校验 token） */
   loading: boolean;
+  /** 管理员已要求动码令但当前用户未绑定时的剩余提醒次数 */
+  mfaBindRemaining: number | null;
   login: (username: string, password: string, totpCode?: string) => Promise<void>;
   logout: () => void;
+  /** 绑定完成 / 用户关闭提示后清除横幅 */
+  clearMfaBindPrompt: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -28,6 +42,14 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<MeInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [mfaBindRemaining, setMfaBindRemaining] = useState<number | null>(
+    readBindRemaining,
+  );
+
+  const clearMfaBindPrompt = useCallback(() => {
+    sessionStorage.removeItem(BIND_KEY);
+    setMfaBindRemaining(null);
+  }, []);
 
   // 启动时：有 token 则静默恢复会话
   useEffect(() => {
@@ -44,6 +66,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // 桌面客户端：会话恢复也推送给原生层（后台消息通知）
           const token = getToken();
           if (token) pushSession(token, info.user_id);
+          // 会话恢复不经过登录接口：单独查询动码令状态以决定是否提示绑定
+          try {
+            const st = await totpStatus();
+            if (cancelled) return;
+            if (st.required && !st.bound) {
+              sessionStorage.setItem(BIND_KEY, String(st.prompts_remaining));
+              setMfaBindRemaining(st.prompts_remaining);
+            } else {
+              sessionStorage.removeItem(BIND_KEY);
+              setMfaBindRemaining(null);
+            }
+          } catch {
+            /* 状态查询失败不影响登录 */
+          }
         }
       } catch {
         clearToken();
@@ -62,10 +98,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       clearToken();
       setMe(null);
       clearDesktopSession();
+      clearMfaBindPrompt();
     };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-  }, []);
+  }, [clearMfaBindPrompt]);
 
   const login = useCallback(async (username: string, password: string, totpCode?: string) => {
     const resp = await apiLogin(username, password, totpCode);
@@ -73,6 +110,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // 以网关 /api/v1/me 为准（roles/department 权威来源）
     const info = await fetchMe();
     setMe(info);
+    // 动码令绑定提醒：管理员已要求但用户尚未绑定
+    if (resp.mfa_bind_required) {
+      const remaining = resp.mfa_bind_prompts_remaining ?? 0;
+      sessionStorage.setItem(BIND_KEY, String(remaining));
+      setMfaBindRemaining(remaining);
+    } else {
+      sessionStorage.removeItem(BIND_KEY);
+      setMfaBindRemaining(null);
+    }
     // 桌面客户端：推送登录态，启动原生后台消息监听
     pushSession(resp.token, info.user_id);
   }, []);
@@ -81,11 +127,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearToken();
     setMe(null);
     clearDesktopSession();
-  }, []);
+    clearMfaBindPrompt();
+  }, [clearMfaBindPrompt]);
 
   const value = useMemo(
-    () => ({ me, loading, login, logout }),
-    [me, loading, login, logout],
+    () => ({ me, loading, login, logout, mfaBindRemaining, clearMfaBindPrompt }),
+    [me, loading, login, logout, mfaBindRemaining, clearMfaBindPrompt],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

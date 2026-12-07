@@ -7,6 +7,7 @@
 //! - `memory::MemoryStore`：内存版（开发/测试）
 //! - `postgres::PgStore`：PostgreSQL 版（生产）
 
+pub mod filestore;
 pub mod memory;
 pub mod model;
 pub mod postgres;
@@ -21,4 +22,6 @@ use std::sync::Arc;
 pub struct AppState {
     pub store: Arc<dyn store::MeetingStore>,
     pub settings: Arc<MeetSettings>,
+    /// LiveKit 接入配置（data/meet-config.json；管理后台可改，按 mtime 热加载）
+    pub livekit: Arc<common::runtime_config::MeetConfigStore>,
 }

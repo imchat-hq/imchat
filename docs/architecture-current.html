@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>企业通讯助手（EIM）· 当前架构图</title>
+<style>
+  :root {
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #475569;
+    --bg: #f8fafc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1540px; margin: 0 auto; }
+  .diagram {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 10px 12px 4px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
+    overflow-x: auto;
+  }
+  svg { display: block; width: 100%; min-width: 1100px; height: auto; }
+  .sec-title { font-size: 14px; font-weight: 700; margin: 22px 0 8px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    overflow: hidden;
+    font-size: 13px;
+  }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #eef2f7; vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 600; color: #334155; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #0f172a; }
+  .note {
+    margin-top: 14px;
+    padding: 12px 14px;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-left: 3px solid #6366f1;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #334155;
+    line-height: 1.8;
+  }
+  ul.flow { margin: 6px 0 0; padding-left: 20px; line-height: 1.9; font-size: 13px; }
+  .k { display: inline-flex; width: 18px; height: 18px; border-radius: 50%; background: #1e293b; color: #fff; font-size: 11px; align-items: center; justify-content: center; margin-right: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="diagram">
+    <svg viewBox="0 0 1500 1010" role="img" aria-label="企业通讯助手当前架构图">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+        </marker>
+        <marker id="arrow-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9" />
+        </marker>
+        <marker id="arrow-mon" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#f59e0b" />
+        </marker>
+      </defs>
+
+      <!-- 标题 -->
+      <text x="60" y="46" font-size="24" font-weight="700" fill="#0f172a">企业通讯助手（EIM）· 当前架构</text>
+      <text x="60" y="72" font-size="13" fill="#64748b">提交 c19eb8f · M1/M2 + 会议音视频 · 单机开发拓扑（9 个后端进程 + LiveKit）</text>
+
+      <!-- ================= 客户端 ================= -->
+      <text x="60" y="118" font-size="13" font-weight="600" fill="#334155">客户端</text>
+
+      <rect x="180" y="130" width="220" height="70" rx="10" fill="#e0f2fe" stroke="#38bdf8" stroke-width="1.5" />
+      <text x="290" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4a6e">Web 员工端</text>
+      <text x="290" y="180" text-anchor="middle" font-size="11" fill="#0369a1">React + Vite · 网关托管</text>
+      <text x="290" y="194" text-anchor="middle" font-size="10.5" fill="#0369a1">http://localhost:8080</text>
+
+      <rect x="460" y="130" width="200" height="70" rx="10" fill="#e0f2fe" stroke="#38bdf8" stroke-width="1.5" />
+      <text x="560" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4a6e">管理后台</text>
+      <text x="560" y="180" text-anchor="middle" font-size="11" fill="#0369a1">React · admin-service 托管</text>
+      <text x="560" y="194" text-anchor="middle" font-size="10.5" fill="#0369a1">http://localhost:8090</text>
+
+      <rect x="720" y="130" width="250" height="70" rx="10" fill="#e0f2fe" stroke="#38bdf8" stroke-width="1.5" />
+      <text x="845" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#0c4a6e">桌面端（Tauri 2）</text>
+      <text x="845" y="180" text-anchor="middle" font-size="11" fill="#0369a1">WebView2 · 托盘/通知/截图</text>
+      <text x="845" y="194" text-anchor="middle" font-size="10.5" fill="#0369a1">--profile 多开（独立登录态）</text>
+
+      <!-- ================= 接入层 ================= -->
+      <text x="60" y="248" font-size="13" font-weight="600" fill="#334155">接入层</text>
+
+      <rect x="260" y="260" width="700" height="70" rx="10" fill="#eef2ff" stroke="#6366f1" stroke-width="1.5" />
+      <text x="610" y="288" text-anchor="middle" font-size="14" font-weight="700" fill="#3730a3">API 网关 :8080</text>
+      <text x="610" y="310" text-anchor="middle" font-size="11" fill="#4338ca">JWT 校验 · SPA 托管 · 反向代理（轮询注册表）· 在线心跳（presence 90s）</text>
+
+      <!-- 客户端 → 网关 -->
+      <line x1="290" y1="200" x2="418" y2="258" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" />
+      <line x1="560" y1="200" x2="600" y2="258" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" />
+      <line x1="845" y1="200" x2="802" y2="258" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" />
+      <circle cx="452" cy="228" r="9" fill="#1e293b" />
+      <text x="452" y="232" text-anchor="middle" font-size="10" fill="#fff">1</text>
+
+      <!-- 网关 → 业务服务 -->
+      <text x="60" y="388" font-size="13" font-weight="600" fill="#334155">业务服务（控制面）</text>
+
+      <g stroke="#475569" stroke-width="1.3" marker-end="url(#arrow)">
+        <line x1="610" y1="330" x2="140" y2="398" />
+        <line x1="610" y1="330" x2="314" y2="398" />
+        <line x1="610" y1="330" x2="488" y2="398" />
+        <line x1="610" y1="330" x2="662" y2="398" />
+        <line x1="610" y1="330" x2="836" y2="398" />
+        <line x1="610" y1="330" x2="1010" y2="398" />
+        <line x1="610" y1="330" x2="1184" y2="398" />
+        <line x1="610" y1="330" x2="1358" y2="398" />
+      </g>
+      <circle cx="596" cy="368" r="9" fill="#1e293b" />
+      <text x="596" y="372" text-anchor="middle" font-size="10" fill="#fff">2</text>
+
+      <!-- 服务盒 -->
+      <g>
+        <rect x="60" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="140" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">im-service</text>
+        <text x="140" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8082 · WS + REST</text>
+        <text x="140" y="458" text-anchor="middle" font-size="10.5" fill="#166534">会话/消息/已读</text>
+        <text x="140" y="478" text-anchor="middle" font-size="10" fill="#64748b">内存/PG · 总线 Redis 可选</text>
+
+        <rect x="234" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="314" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">auth-service</text>
+        <text x="314" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8081</text>
+        <text x="314" y="458" text-anchor="middle" font-size="10.5" fill="#166534">登录 · TOTP · 目录</text>
+        <text x="314" y="478" text-anchor="middle" font-size="10" fill="#64748b">内存 / PG</text>
+
+        <rect x="408" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="488" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">file-service</text>
+        <text x="488" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8083</text>
+        <text x="488" y="458" text-anchor="middle" font-size="10.5" fill="#166534">上传 · sha256 去重</text>
+        <text x="488" y="478" text-anchor="middle" font-size="10" fill="#64748b">本地 data/files</text>
+
+        <rect x="582" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="662" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">ai-service</text>
+        <text x="662" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8084</text>
+        <text x="662" y="458" text-anchor="middle" font-size="10.5" fill="#166534">RAG · 知识库</text>
+        <text x="662" y="478" text-anchor="middle" font-size="10" fill="#64748b">data/kb · LLM 可选</text>
+
+        <rect x="756" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="836" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">task-service</text>
+        <text x="836" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8085</text>
+        <text x="836" y="458" text-anchor="middle" font-size="10.5" fill="#166534">待办 CRUD</text>
+        <text x="836" y="478" text-anchor="middle" font-size="10" fill="#64748b">内存 / PG</text>
+
+        <rect x="930" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="1010" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">mail-service</text>
+        <text x="1010" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8086</text>
+        <text x="1010" y="458" text-anchor="middle" font-size="10.5" fill="#166534">演示邮箱</text>
+        <text x="1010" y="478" text-anchor="middle" font-size="10" fill="#64748b">IMAP/SMTP 待接入</text>
+
+        <rect x="1104" y="400" width="160" height="100" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4" />
+        <text x="1184" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#14532d">meet-service</text>
+        <text x="1184" y="440" text-anchor="middle" font-size="11" fill="#15803d">:8087</text>
+        <text x="1184" y="458" text-anchor="middle" font-size="10.5" fill="#166534">会议 · 入会令牌</text>
+        <text x="1184" y="478" text-anchor="middle" font-size="10" fill="#64748b">内存 / PG</text>
+
+        <rect x="1278" y="400" width="160" height="100" rx="9" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.4" />
+        <text x="1358" y="424" text-anchor="middle" font-size="13" font-weight="700" fill="#78350f">admin-service</text>
+        <text x="1358" y="440" text-anchor="middle" font-size="11" fill="#b45309">:8090</text>
+        <text x="1358" y="458" text-anchor="middle" font-size="10.5" fill="#92400e">菜单·角色·监控·配置</text>
+        <text x="1358" y="478" text-anchor="middle" font-size="10" fill="#64748b">data/*.json</text>
+      </g>
+
+      <!-- ③ WS 经网关代理 -->
+      <path d="M180,200 L140,200 L140,398" fill="none" stroke="#0ea5e9" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrow-dash)" />
+      <circle cx="140" cy="300" r="9" fill="#0ea5e9" />
+      <text x="140" y="304" text-anchor="middle" font-size="10" fill="#fff">3</text>
+      <text x="64" y="334" font-size="10.5" fill="#0369a1">WS 经网关</text>
+      <text x="64" y="348" font-size="10.5" fill="#0369a1">/ws 代理</text>
+
+      <!-- ④ WebRTC 客户端 → LiveKit -->
+      <path d="M970,165 L1460,165 L1460,640 L1332,640" fill="none" stroke="#0ea5e9" stroke-width="1.5" stroke-dasharray="6 4" marker-end="url(#arrow-dash)" />
+      <circle cx="1460" cy="520" r="9" fill="#0ea5e9" />
+      <text x="1460" y="524" text-anchor="middle" font-size="10" fill="#fff">4</text>
+      <text x="1474" y="420" font-size="10.5" fill="#0369a1" transform="rotate(90 1474 420)">WebRTC 媒体 · UDP 7882</text>
+
+      <!-- 媒体面 -->
+      <text x="60" y="588" font-size="13" font-weight="600" fill="#334155">媒体面</text>
+      <rect x="1030" y="600" width="300" height="80" rx="10" fill="#fdf2f8" stroke="#ec4899" stroke-width="1.5" />
+      <text x="1180" y="628" text-anchor="middle" font-size="14" font-weight="700" fill="#831843">LiveKit SFU</text>
+      <text x="1180" y="648" text-anchor="middle" font-size="11" fill="#9d174d">7880 信令 · 7881 TCP 兜底 · 7882 UDP</text>
+      <text x="1180" y="666" text-anchor="middle" font-size="10.5" fill="#9d174d">密钥与 meet-service 一致（devkey/devsecret）</text>
+
+      <!-- ⑤ meet → LiveKit -->
+      <line x1="1184" y1="500" x2="1184" y2="598" stroke="#475569" stroke-width="1.4" marker-end="url(#arrow)" />
+      <circle cx="1184" cy="556" r="9" fill="#1e293b" />
+      <text x="1184" y="560" text-anchor="middle" font-size="10" fill="#fff">5</text>
+      <text x="1198" y="586" font-size="10" fill="#64748b">签发令牌 / DeleteRoom / Webhook</text>
+
+      <!-- ⑥ 监控采集（admin → 所有实例） -->
+      <path d="M1358,500 L1358,545 L60,545" fill="none" stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="5 4" />
+      <g stroke="#f59e0b" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#arrow-mon)">
+        <line x1="140" y1="545" x2="140" y2="502" />
+        <line x1="314" y1="545" x2="314" y2="502" />
+        <line x1="488" y1="545" x2="488" y2="502" />
+        <line x1="662" y1="545" x2="662" y2="502" />
+        <line x1="836" y1="545" x2="836" y2="502" />
+        <line x1="1010" y1="545" x2="1010" y2="502" />
+        <line x1="1184" y1="545" x2="1184" y2="502" />
+      </g>
+      <circle cx="640" cy="545" r="9" fill="#f59e0b" />
+      <text x="640" y="549" text-anchor="middle" font-size="10" fill="#fff">6</text>
+      <text x="676" y="573" font-size="10.5" fill="#b45309" paint-order="stroke" stroke="#ffffff" stroke-width="3">监控采集（每 3s）· 停用实例只登记不探测</text>
+
+      <!-- 网关 ← admin 注册表轮询 -->
+      <path d="M960,295 L1250,295 L1250,378 L1358,378 L1358,398" fill="none" stroke="#0ea5e9" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#arrow-dash)" />
+      <text x="966" y="286" font-size="10" fill="#0369a1">网关每 3s 拉取注册表 /api/v1/internal/registry</text>
+
+      <!-- ================= 基础设施 ================= -->
+      <text x="60" y="742" font-size="13" font-weight="600" fill="#334155">基础设施 / 外部依赖（按配置启用）</text>
+      <rect x="170" y="756" width="1040" height="96" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="6 4" />
+
+      <rect x="190" y="774" width="240" height="60" rx="8" fill="#fff" stroke="#cbd5e1" />
+      <text x="310" y="798" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">PostgreSQL 16</text>
+      <text x="310" y="818" text-anchor="middle" font-size="10.5" fill="#64748b">可选 · auth/im/task/meet 生产存储</text>
+
+      <rect x="470" y="774" width="220" height="60" rx="8" fill="#fff" stroke="#cbd5e1" />
+      <text x="580" y="798" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">Redis</text>
+      <text x="580" y="818" text-anchor="middle" font-size="10.5" fill="#64748b">可选 · im 跨节点消息总线</text>
+
+      <rect x="730" y="774" width="300" height="60" rx="8" fill="#fff" stroke="#cbd5e1" />
+      <text x="880" y="798" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">data/ 本地目录</text>
+      <text x="880" y="818" text-anchor="middle" font-size="10.5" fill="#64748b">JSON 配置 · 上传文件 · 知识库</text>
+
+      <text x="1060" y="792" font-size="10.5" fill="#64748b">默认全部走内存 / 本地盘；</text>
+      <text x="1060" y="810" font-size="10.5" fill="#64748b">配置连接串后切换为外部依赖。</text>
+
+      <!-- 图例 -->
+      <line x1="60" y1="900" x2="120" y2="900" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)" />
+      <text x="132" y="904" font-size="12" fill="#334155">HTTP 同步调用（经网关）</text>
+
+      <line x1="360" y1="900" x2="420" y2="900" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#arrow-dash)" />
+      <text x="432" y="904" font-size="12" fill="#334155">长连接 / 轮询 / 可选依赖</text>
+
+      <line x1="720" y1="900" x2="780" y2="900" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#arrow-mon)" />
+      <text x="792" y="904" font-size="12" fill="#334155">管理面监控采集</text>
+
+      <text x="60" y="936" font-size="11.5" fill="#64748b">JWT secret 统一：auth-service / gateway / im-service / file-service / ai-service / task-service / mail-service / meet-service / admin-service</text>
+      <text x="60" y="958" font-size="11.5" fill="#64748b">客户端 HTTP 与 WebSocket 全部走网关单源（/ws 代理到 im-service，按注册表轮询）；会议音视频由客户端直连 LiveKit（媒体面不经网关）。</text>
+    </svg>
+  </div>
+
+  <div class="sec-title">关键链路</div>
+  <table>
+    <thead>
+      <tr><th style="width:48px">标记</th><th style="width:280px">链路</th><th>说明</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><span class="k">1</span></td><td>客户端 → 网关 <code>:8080</code></td><td>HTTP 单源：Web 端 SPA 由网关托管；所有 <code>/api/v1/*</code> 请求经网关做 JWT 校验后反向代理到各服务</td></tr>
+      <tr><td><span class="k">2</span></td><td>网关 → 各业务服务</td><td>按服务名查本地注册表缓存轮询转发（每 3s 从 admin-service 拉取一次）；注册表不可达时回退静态上游</td></tr>
+      <tr><td><span class="k">3</span></td><td>客户端 → 网关 <code>/ws</code> → im-service <code>:8082</code></td><td>WebSocket 经网关代理（按注册表轮询 im-service 副本，token 走查询参数）；断线指数退避重连 + 心跳</td></tr>
+      <tr><td><span class="k">4</span></td><td>客户端 → LiveKit <code>:7880/7882</code></td><td>meet-service 签发短期令牌后，客户端直连 SFU 传输音视频（UDP），媒体不经过网关</td></tr>
+      <tr><td><span class="k">5</span></td><td>meet-service → LiveKit</td><td>令牌签发、取消会议时 DeleteRoom、接收 LiveKit Webhook（签名校验）回写会议状态</td></tr>
+      <tr><td><span class="k">6</span></td><td>admin-service → 全部实例</td><td>每 3s 采集 <code>/api/v1/system/stats</code> 做监控；停用实例保留在列表但标记“已停用”，不发探测</td></tr>
+    </tbody>
+  </table>
+
+  <div class="sec-title">端口与职责</div>
+  <table>
+    <thead>
+      <tr><th style="width:220px">进程</th><th style="width:100px">端口</th><th>职责</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>gateway</td><td><code>8080</code></td><td>JWT 校验、Web 端 SPA 托管、反向代理、注册表轮询、在线心跳（presence）</td></tr>
+      <tr><td>auth-service</td><td><code>8081</code></td><td>登录（本地/目录）、动码令 TOTP、用户目录、注册审核</td></tr>
+      <tr><td>im-service</td><td><code>8082</code></td><td>WebSocket 收发、会话/历史/已读、离线补发；内存或 PostgreSQL 存储</td></tr>
+      <tr><td>file-service</td><td><code>8083</code></td><td>聊天文件/截图上传下载，sha256 内容寻址去重</td></tr>
+      <tr><td>ai-service</td><td><code>8084</code></td><td>知识库 RAG 问答（SSE）、文档摄取、部门权限过滤</td></tr>
+      <tr><td>task-service</td><td><code>8085</code></td><td>工作待办 CRUD、评论</td></tr>
+      <tr><td>mail-service</td><td><code>8086</code></td><td>演示邮箱（IMAP/SMTP 桥接待接入）</td></tr>
+      <tr><td>meet-service</td><td><code>8087</code></td><td>会议 CRUD、邀请/RSVP、LiveKit 入会令牌、Webhook 回写</td></tr>
+      <tr><td>admin-service</td><td><code>8090</code></td><td>管理后台 SPA、菜单/角色、安全策略、邮件/LDAP/会议配置、服务注册表、监控聚合</td></tr>
+      <tr><td>LiveKit SFU</td><td><code>7880 / 7881 / 7882</code></td><td>信令（HTTP/WS）、WebRTC over TCP 兜底、UDP 媒体</td></tr>
+    </tbody>
+  </table>
+
+  <div class="note">
+    <b>当前拓扑说明：</b>单机开发形态——9 个后端进程 + 1 个 LiveKit，数据默认落内存或 <code>data/</code> 本地目录，重启会丢（除 TSV/文件与 JSON 配置）。
+    HTTP 服务已支持 <b>同名多实例</b>：在「服务管理」按同一名称登记多个地址即可被网关轮询，监控列表与注册表同源（按类型分组）。
+    扩容时需注意：im-service 的 WS 是客户端直连，跨节点消息依赖 Redis 消息总线；会议音视频扩容建议使用 LiveKit 集群（共享 Redis + 统一入口）。
+  </div>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,38 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: eim
+
+resources:
+  - 00-namespace.yaml
+  - 01-pvc.yaml
+  - 02-configmap-placeholder.yaml
+  - 03-secrets.example.yaml
+  - 10-deployments.yaml
+  - 20-services.yaml
+  - 30-hpa.yaml
+  - 40-ingress.yaml
+  - 50-pdb.yaml
+  - 60-livekit.yaml
+
+# 发布时替换镜像：
+#   kubectl kustomize deploy/k8s | sed 's#eim/\(.*\):0.1.0#registry.example.com/eim/\1:2026.12.07#' | kubectl apply -f -
+images:
+  - name: eim/gateway
+    newTag: 0.1.0
+  - name: eim/auth-service
+    newTag: 0.1.0
+  - name: eim/im-service
+    newTag: 0.1.0
+  - name: eim/file-service
+    newTag: 0.1.0
+  - name: eim/ai-service
+    newTag: 0.1.0
+  - name: eim/task-service
+    newTag: 0.1.0
+  - name: eim/mail-service
+    newTag: 0.1.0
+  - name: eim/meet-service
+    newTag: 0.1.0
+  - name: eim/admin-service
+    newTag: 0.1.0

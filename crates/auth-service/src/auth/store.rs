@@ -34,6 +34,8 @@ pub struct StoredUser {
     pub status: UserStatus,
     /// 动码令策略：None = 跟随管理端全局策略；Some(true) = 强制接入；Some(false) = 豁免
     pub mfa_required: Option<bool>,
+    /// 动码令绑定提醒已用次数（要求接入但未绑定时递增；绑定成功后清零）
+    pub mfa_bind_prompts: u32,
     /// 本地账号密码哈希（argon2id PHC；LDAP 账号为 None）
     pub password_hash: Option<String>,
     // ---- 用户自助资料（仅本人/admin 可改；登录目录同步不覆盖）----
@@ -72,6 +74,7 @@ impl StoredUser {
             source: UserSource::Ldap,
             status: UserStatus::Active,
             mfa_required: None,
+            mfa_bind_prompts: 0,
             password_hash: None,
             gender: String::new(),
             birthday: String::new(),
@@ -105,6 +108,7 @@ impl StoredUser {
             source: UserSource::Local,
             status: UserStatus::Pending,
             mfa_required: None,
+            mfa_bind_prompts: 0,
             password_hash: Some(password_hash),
             gender: String::new(),
             birthday: String::new(),
@@ -212,6 +216,12 @@ pub trait UserStore: Send + Sync {
 
     /// 清除 TOTP 绑定（重置流程用）
     async fn delete_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError>;
+
+    /// 动码令绑定提醒计数 +1，返回累计已提醒次数
+    async fn incr_bind_prompts(&self, id: Uuid) -> Result<u32, UserStoreError>;
+
+    /// 动码令绑定提醒计数清零（绑定成功 / 管理员重置）
+    async fn reset_bind_prompts(&self, id: Uuid) -> Result<(), UserStoreError>;
 }
 
 // ==================== 内存实现 ====================
@@ -413,6 +423,20 @@ impl UserStore for MemoryUserStore {
         if self.secrets.lock().unwrap().remove(&id).is_none() {
             return Err(UserStoreError::NotFound(id));
         }
+        Ok(())
+    }
+
+    async fn incr_bind_prompts(&self, id: Uuid) -> Result<u32, UserStoreError> {
+        let mut users = self.users.lock().unwrap();
+        let u = users.get_mut(&id).ok_or(UserStoreError::NotFound(id))?;
+        u.mfa_bind_prompts = u.mfa_bind_prompts.saturating_add(1);
+        Ok(u.mfa_bind_prompts)
+    }
+
+    async fn reset_bind_prompts(&self, id: Uuid) -> Result<(), UserStoreError> {
+        let mut users = self.users.lock().unwrap();
+        let u = users.get_mut(&id).ok_or(UserStoreError::NotFound(id))?;
+        u.mfa_bind_prompts = 0;
         Ok(())
     }
 }

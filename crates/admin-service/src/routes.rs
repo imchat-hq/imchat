@@ -25,7 +25,7 @@ use common::modules::{ModulePatch, ModuleStoreError, ModuleView};
 use common::roles::{effective_modules, Role, RoleError};
 use common::runtime_config::{
     BrandConfig, BrandConfigPatch, LdapConfigPatch, LdapConfigView, LdapProviderKind,
-    MailConfigPatch, MailConfigView, SecurityPolicy,
+    MailConfigPatch, MailConfigView, MeetConfigPatch, MeetConfigView, SecurityPolicy,
 };
 use protocol::api::{HealthResponse, MeResponse};
 use protocol::claims::SessionClaims;
@@ -39,6 +39,7 @@ pub fn router(state: AdminState) -> Router {
     // 与 system/stats 同级信任——仅限内网，网关与 admin-service 同网段）
     let public = Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/auth/login", post(login_proxy))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/internal/registry", get(internal_registry))
@@ -104,6 +105,12 @@ pub fn router(state: AdminState) -> Router {
             get(admin_get_ldap).put(admin_set_ldap),
         )
         .route("/api/v1/admin/ldap/test", post(admin_test_ldap))
+        // 会议服务（LiveKit 接入）：保存 + 连通测试
+        .route(
+            "/api/v1/admin/meet",
+            get(admin_get_meet).patch(admin_set_meet),
+        )
+        .route("/api/v1/admin/meet/test", post(admin_test_meet))
         // 服务实例注册表（扩容节点管理：新增/启停/删除）
         .route(
             "/api/v1/admin/services",
@@ -111,6 +118,8 @@ pub fn router(state: AdminState) -> Router {
                 .post(admin_upsert_service)
                 .delete(admin_delete_service),
         )
+        // 新增实例前的连通性测试（任意地址，TCP 可达性）
+        .route("/api/v1/admin/services/test", post(admin_test_service))
         // 部署模式 / 消息总线能力配置（部署模式重启生效，总线参数热更新）
         .route(
             "/api/v1/admin/capabilities/{name}",
@@ -157,7 +166,14 @@ async fn health(State(state): State<AdminState>) -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板 / admin-service 聚合采集用）
-async fn system_stats(State(state): State<AdminState>) -> Json<SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AdminState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = BTreeMap::new();
     details.insert("listen".into(), state.settings.server.addr.clone());
     details.insert("data_dir".into(), state.settings.data_dir.clone());
@@ -165,12 +181,12 @@ async fn system_stats(State(state): State<AdminState>) -> Json<SystemStatsRespon
     details.insert("modules_config".into(), state.settings.modules_config.clone());
     details.insert("auth_url".into(), state.settings.upstream.auth_url.clone());
     details.insert("gateway_url".into(), state.settings.upstream.gateway_url.clone());
-    Json(metrics::snapshot(
+    Ok(    Json(metrics::snapshot(
         "admin-service",
         &state.version,
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// 登录代理：转发 auth-service 校验账号，并校验返回 JWT 携带 admin 角色。
@@ -636,6 +652,65 @@ async fn admin_set_mail(
     })
 }
 
+/// 读取会议服务（LiveKit）配置（API Secret 脱敏）
+async fn admin_get_meet(State(state): State<AdminState>) -> Json<MeetConfigView> {
+    Json(state.meet.view())
+}
+
+/// 更新会议服务配置（部分更新；api_secret 空串 = 保持原值）
+async fn admin_set_meet(
+    State(state): State<AdminState>,
+    Json(patch): Json<MeetConfigPatch>,
+) -> Result<Json<MeetConfigView>, ApiErr> {
+    state.meet.apply_patch(&patch).map(Json).map_err(|e| {
+        tracing::warn!(err = %e, "会议服务配置保存失败");
+        ApiErr::bad_request(e.to_string())
+    })
+}
+
+/// LiveKit 连通性测试结果
+#[derive(Debug, Serialize)]
+struct MeetTestResult {
+    reachable: bool,
+    detail: String,
+}
+
+/// 测试 LiveKit 连通性：按配置的 ws(s):// 地址解析 host:port 做 TCP 连接（3s 超时）
+async fn admin_test_meet(State(state): State<AdminState>) -> Json<MeetTestResult> {
+    let cfg = state.meet.get();
+    let url = cfg.url.trim();
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host_port = rest.split('/').next().unwrap_or(rest).trim();
+    let has_port = host_port
+        .rsplit_once(':')
+        .map(|(_, p)| p.parse::<u16>().is_ok())
+        .unwrap_or(false);
+    let addr = if has_port {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:7880")
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Json(MeetTestResult {
+            reachable: true,
+            detail: format!("已连接 {addr}"),
+        }),
+        Ok(Err(e)) => Json(MeetTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 失败：{e}"),
+        }),
+        Err(_) => Json(MeetTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 超时（3s）"),
+        }),
+    }
+}
+
 /// 监控总览（各服务指标聚合）
 async fn system_overview(State(state): State<AdminState>) -> Json<SystemOverview> {
     Json(system::collect_overview(&state).await)
@@ -742,15 +817,19 @@ async fn admin_test_ldap(State(state): State<AdminState>) -> Result<Json<LdapTes
 // ==================== 服务实例注册表 ====================
 
 /// 内部端点（网关轮询）：启用实例清单 → 动态路由数据源
-async fn internal_registry(State(state): State<AdminState>) -> Json<ServicesResponse> {
-    Json(ServicesResponse {
+async fn internal_registry(
+    State(state): State<AdminState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<ServicesResponse>, axum::response::Response> {
+    common::security::require_internal(&headers)?;
+    Ok(Json(ServicesResponse {
         instances: state
             .registry
             .list()
             .into_iter()
             .filter(|i| i.enabled)
             .collect(),
-    })
+    }))
 }
 
 #[derive(Serialize)]
@@ -808,12 +887,79 @@ async fn admin_upsert_service(
 }
 
 #[derive(Deserialize)]
-struct ServiceDeleteRequest {
-    service: String,
+struct ServiceTestRequest {
+    /// 待测试的实例地址（http(s)://、redis://、rtmp:// 等）
     url: String,
 }
 
-/// 删除服务实例（缩容下线；条目不存在 → 404）
+#[derive(Serialize)]
+struct ServiceTestResult {
+    reachable: bool,
+    detail: String,
+}
+
+/// 连通性测试：解析地址的 host:port 做 TCP 连接（3s 超时）。
+/// 新增实例前先测一次，避免把不可达节点登记进注册表（网关会向它路由流量）。
+async fn admin_test_service(Json(req): Json<ServiceTestRequest>) -> Json<ServiceTestResult> {
+    let raw = req.url.trim();
+    if raw.is_empty() {
+        return Json(ServiceTestResult {
+            reachable: false,
+            detail: "请填写实例地址".into(),
+        });
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => ("http", raw),
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest).trim();
+    if host_port.is_empty() {
+        return Json(ServiceTestResult {
+            reachable: false,
+            detail: "地址缺少主机名".into(),
+        });
+    }
+    let default_port: u16 = match scheme {
+        "https" | "wss" => 443,
+        "redis" | "rediss" => 6379,
+        "rtmp" | "rtmps" => 1935,
+        _ => 80,
+    };
+    let has_port = host_port
+        .rsplit_once(':')
+        .map(|(_, p)| p.parse::<u16>().is_ok())
+        .unwrap_or(false);
+    let addr = if has_port {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{default_port}")
+    };
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Json(ServiceTestResult {
+            reachable: true,
+            detail: format!("已连接 {addr}"),
+        }),
+        Ok(Err(e)) => Json(ServiceTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 失败：{e}"),
+        }),
+        Err(_) => Json(ServiceTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 超时（3s）"),
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+struct ServiceDeleteRequest {
+    service: String,
+    url: String,
+}/// 删除服务实例（缩容下线；条目不存在 → 404）
 async fn admin_delete_service(
     State(state): State<AdminState>,
     Json(req): Json<ServiceDeleteRequest>,

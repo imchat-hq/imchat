@@ -121,6 +121,20 @@ export default function SecurityPage() {
             />
             <span className="form-sub">容忍设备时钟漂移，默认 ±1 步（0~3）</span>
           </label>
+          <label className="form-field">
+            <span className="form-label">绑定提醒次数</span>
+            <input
+              className="input"
+              type="number"
+              min={0}
+              max={99}
+              value={policy.totp.bind_prompt_limit}
+              onChange={(e) => setTotp({ bind_prompt_limit: Number(e.target.value) || 0 })}
+            />
+            <span className="form-sub">
+              已要求动码令但用户未绑定时，登录后最多提醒 N 次；用尽后登录被拒（0 = 不提醒直接强制）
+            </span>
+          </label>
         </div>
       </div>
 

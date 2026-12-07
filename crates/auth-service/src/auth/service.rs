@@ -10,10 +10,63 @@ use common::config::{AuthSection, JwtConfig};
 use common::runtime_config::SecurityPolicyStore;
 use protocol::api::{
     LoginRequest, LoginResponse, RegisterRequest, RegisterResponse, TotpSetupRequest,
-    TotpSetupResponse, UserInfo, UserStatus,
+    TotpSetupResponse, TotpStatusResponse, UserInfo, UserStatus,
 };
+use std::net::IpAddr;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// 登录入口 IP 级限流（审计 S6）：固定窗口，默认 30 次/分钟/IP。
+/// 账号级锁定仍由 LockoutRegistry 负责；两层互补防撞库。
+struct IpRateLimiter {
+    inner: std::sync::Mutex<std::collections::HashMap<IpAddr, (std::time::Instant, u32)>>,
+    limit: u32,
+    window: std::time::Duration,
+}
+
+impl IpRateLimiter {
+    fn new() -> Self {
+        let limit = std::env::var("EIM_LOGIN_IP_RATE")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(30)
+            .max(1);
+        Self {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            limit,
+            window: std::time::Duration::from_secs(60),
+        }
+    }
+
+    /// Ok = 放行；Err(秒) = 需等待
+    fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        use std::time::Instant;
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 4096 {
+            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 0);
+        }
+        if entry.1 >= self.limit {
+            return Err(self
+                .window
+                .as_secs()
+                .saturating_sub(now.duration_since(entry.0).as_secs()));
+        }
+        entry.1 += 1;
+        Ok(())
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ip);
+    }
+}
 
 pub struct AuthService {
     provider: Arc<dyn AuthProvider>,
@@ -23,6 +76,8 @@ pub struct AuthService {
     jwt: JwtConfig,
     /// 安全策略（管理端运行时可配：动码令强制 / 会话时长；文件变更热加载）
     policy: Arc<SecurityPolicyStore>,
+    /// 登录 IP 限流（审计 S6）
+    ip_limiter: IpRateLimiter,
 }
 
 impl AuthService {
@@ -44,6 +99,7 @@ impl AuthService {
             lockouts: LockoutRegistry::new(section.lockout.clone()),
             jwt: section.jwt.clone(),
             policy,
+            ip_limiter: IpRateLimiter::new(),
         }
     }
 
@@ -152,8 +208,23 @@ impl AuthService {
         })
     }
 
-    /// 登录：主认证 + 状态门控 + 可选 MFA
+    /// 登录：主认证 + 状态门控 + 可选 MFA（不启用 IP 限流，供内部/测试调用）
     pub async fn login(&self, req: &LoginRequest) -> Result<LoginResponse, AuthError> {
+        self.login_with_ip(req, None).await
+    }
+
+    /// 登录（带来源 IP：启用 IP 级限流）
+    pub async fn login_with_ip(
+        &self,
+        req: &LoginRequest,
+        ip: Option<IpAddr>,
+    ) -> Result<LoginResponse, AuthError> {
+        if let Some(ip) = ip {
+            if let Err(retry_after_secs) = self.ip_limiter.check(ip) {
+                tracing::warn!(%ip, "登录被拒：IP 请求频率超限");
+                return Err(AuthError::RateLimited { retry_after_secs });
+            }
+        }
         let key = format!("user:{}", req.username);
 
         // 1. 锁定检查（FR-AUTH-05）
@@ -200,26 +271,67 @@ impl AuthService {
         };
 
         // 4. MFA：动码令（按用户策略优先，未配置则跟随管理端全局策略；策略文件变更热加载）
+        //
+        // 登录策略（2026-12 调整）：
+        // - 未要求动码令 → 只验密码；
+        // - 要求但尚未绑定 → 放行登录，返回 mfa_bind_required=true，客户端登录后提示绑定；
+        //   提醒次数用尽后登录将被拒绝（MfaRequired），需管理员下发绑定信息；
+        // - 已绑定 → 必须携带并校验 6 位验证码。
+        //
+        // 首次登录的 LDAP 账号尚未落目录：先建档，绑定提醒计数才能持久化。
+        if stored.is_none() {
+            let rec = StoredUser::from_profile(&profile);
+            if let Err(e) = self.users.upsert_profile(&rec).await {
+                tracing::warn!("首次登录建档失败（不影响登录）: {e}");
+            }
+        }
         let policy = self.policy.current();
         let mfa_needed = stored
             .as_ref()
             .and_then(|u| u.mfa_required)
             .unwrap_or(policy.mfa_force);
+        let mut mfa_bind_required = false;
+        let mut mfa_bind_prompts_remaining = 0u32;
         if mfa_needed {
             if !self.totp.has_seed(&profile.id).await? {
-                return Err(AuthError::MfaRequired);
-            }
-            match &req.totp_code {
-                Some(code) if self.totp.verify(&profile.id, code).await? => {}
-                _ => {
-                    self.lockouts.record_failure(&key);
-                    return Err(AuthError::InvalidMfaCode);
+                let limit = policy.totp.bind_prompt_limit;
+                let used = stored
+                    .as_ref()
+                    .map(|u| u.mfa_bind_prompts)
+                    .unwrap_or(0);
+                if used >= limit {
+                    tracing::warn!(
+                        user = %profile.username,
+                        used,
+                        limit,
+                        "动码令绑定提醒次数已用完：强制绑定后才能登录"
+                    );
+                    return Err(AuthError::MfaRequired);
+                }
+                let used = self
+                    .users
+                    .incr_bind_prompts(profile.id)
+                    .await
+                    .map_err(|e| AuthError::Internal(e.to_string()))?;
+                mfa_bind_prompts_remaining = limit.saturating_sub(used);
+                mfa_bind_required = true;
+                tracing::info!(user = %profile.username, remaining = mfa_bind_prompts_remaining, "已要求动码令但未绑定：放行登录并提示绑定");
+            } else {
+                match &req.totp_code {
+                    Some(code) if self.totp.verify(&profile.id, code).await? => {}
+                    _ => {
+                        self.lockouts.record_failure(&key);
+                        return Err(AuthError::InvalidMfaCode);
+                    }
                 }
             }
         }
 
-        // 5. 成功：清除失败计数；LDAP 账号同步目录（本地账号已在库中），签发 JWT
+        // 5. 成功：清除失败计数（登录 IP 计数同步清零）；LDAP 账号同步目录（本地账号已在库中），签发 JWT
         self.lockouts.clear(&key);
+        if let Some(ip) = ip {
+            self.ip_limiter.clear(ip);
+        }
         if from_provider {
             if let Err(e) = self.users.upsert_profile(&StoredUser::from_profile(&profile)).await {
                 tracing::warn!("用户目录同步失败（不影响登录）: {e}");
@@ -238,7 +350,7 @@ impl AuthService {
         )
         .map_err(|e| AuthError::Internal(e.to_string()))?;
 
-        tracing::info!(user = %profile.username, mfa = mfa_needed, "登录成功");
+        tracing::info!(user = %profile.username, mfa = mfa_needed, bind_required = mfa_bind_required, "登录成功");
         Ok(LoginResponse {
             token,
             expires_at: claims.exp,
@@ -249,7 +361,84 @@ impl AuthService {
                 department: profile.department,
                 roles,
             },
+            mfa_bind_required,
+            mfa_bind_prompts_remaining,
         })
+    }
+
+    /// 当前登录用户的动码令状态（会话恢复时客户端据此提示绑定）
+    pub async fn totp_status(&self, user_id: Uuid) -> Result<TotpStatusResponse, AuthError> {
+        let user = self
+            .users
+            .get_by_id(user_id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        let policy = self.policy.current();
+        let required = user
+            .as_ref()
+            .and_then(|u| u.mfa_required)
+            .unwrap_or(policy.mfa_force);
+        let bound = self.totp.has_seed(&user_id).await?;
+        let prompts_remaining = if required && !bound {
+            let used = user.as_ref().map(|u| u.mfa_bind_prompts).unwrap_or(0);
+            policy.totp.bind_prompt_limit.saturating_sub(used)
+        } else {
+            0
+        };
+        Ok(TotpStatusResponse {
+            required,
+            bound,
+            prompts_remaining,
+        })
+    }
+
+    /// 已登录用户绑定动码令：用登录态（JWT）生成种子，不再要求账号密码。
+    /// 种子立即加密落库；用户用手机 App 扫码后调用 `totp_confirm` 校验一次即可。
+    pub async fn totp_bind_for(
+        &self,
+        user_id: uuid::Uuid,
+        username: &str,
+    ) -> Result<TotpSetupResponse, AuthError> {
+        let (secret, uri) = self.totp.generate_setup(user_id, username).await?;
+        tracing::info!(user = %username, "动码令绑定种子已生成（待确认）");
+        Ok(TotpSetupResponse {
+            secret,
+            otpauth_uri: uri,
+            issuer: self.totp.issuer().to_string(),
+        })
+    }
+
+    /// 确认绑定：校验一次验证码（证明手机 App 已正确录入），成功后清零提醒计数
+    pub async fn totp_confirm(
+        &self,
+        user_id: &uuid::Uuid,
+        code: &str,
+    ) -> Result<(), AuthError> {
+        if !self.totp.has_seed(user_id).await? {
+            return Err(AuthError::MfaRequired);
+        }
+        if !self.totp.verify(user_id, code).await? {
+            return Err(AuthError::InvalidMfaCode);
+        }
+        self.users
+            .reset_bind_prompts(*user_id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        tracing::info!(user_id = %user_id, "动码令绑定已确认，提醒计数清零");
+        Ok(())
+    }
+
+    /// 管理员重置动码令：清除种子并清零提醒计数（用户下次登录会再次收到绑定提示）
+    pub async fn totp_reset(&self, user_id: &uuid::Uuid) -> Result<(), AuthError> {
+        self.totp
+            .reset(user_id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        self.users
+            .reset_bind_prompts(*user_id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        Ok(())
     }
 
     /// 绑定动码令：先验证主凭据（混合认证），再下发种子
@@ -446,13 +635,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn login_with_mfa_requires_bound_seed() {
+    async fn login_with_mfa_prompts_then_forces_bind() {
         let svc = service(true);
-        // 未绑定动码令 → MfaRequired
+        let store = svc.user_store().clone();
+        // 未绑定但管理员已要求：先放行登录并消耗提醒次数（默认上限 3）
+        for expected_remaining in [2u32, 1, 0] {
+            let resp = svc
+                .login(&login_req("admin", "admin123", None))
+                .await
+                .unwrap();
+            assert!(resp.mfa_bind_required, "未绑定时应提示绑定");
+            assert_eq!(resp.mfa_bind_prompts_remaining, expected_remaining);
+        }
+        // 提醒次数用尽：强制绑定后才能登录
         assert!(matches!(
             svc.login(&login_req("admin", "admin123", None)).await,
             Err(AuthError::MfaRequired)
         ));
+
+        // 管理员下发绑定信息 → 用户生成验证码 → 可正常登录，提醒计数清零
+        let uid = store
+            .get_by_username("admin")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let setup = svc.totp_bind_for(uid, "admin").await.unwrap();
+        let totp = otpauth::TOTP::from_base32(&setup.secret).unwrap();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let code = format!("{:06}", totp.generate(30, now));
+        svc.totp_confirm(&uid, &code).await.unwrap();
+        let resp = svc
+            .login(&login_req("admin", "admin123", Some(&code)))
+            .await
+            .unwrap();
+        assert!(!resp.mfa_bind_required);
+        assert_eq!(resp.mfa_bind_prompts_remaining, 0);
     }
 
     #[tokio::test]
@@ -755,7 +973,7 @@ mod tests {
             .unwrap()
             .id;
 
-        // 个人强制（全局关）→ MfaRequired
+        // 个人强制（全局关）→ 未绑定：放行登录并提示绑定
         store
             .apply_admin_patch(
                 uid,
@@ -766,12 +984,12 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            svc_off
-                .login(&login_req("admin", "admin123", None))
-                .await,
-            Err(AuthError::MfaRequired)
-        ));
+        let resp = svc_off
+            .login(&login_req("admin", "admin123", None))
+            .await
+            .unwrap();
+        assert!(resp.mfa_bind_required);
+        assert_eq!(resp.mfa_bind_prompts_remaining, 2);
 
         // 全局 MFA 开 + 个人豁免 → 无需验证码直接登录
         let svc_on = service_with_store(true, store.clone());
@@ -791,7 +1009,7 @@ mod tests {
             .unwrap();
         assert!(!resp.token.is_empty());
 
-        // 恢复跟随全局（null）→ 全局开时重新要求 MFA
+        // 恢复跟随全局（null）→ 全局开时重新提示绑定（未超过提醒次数前放行）
         store
             .apply_admin_patch(
                 uid,
@@ -802,12 +1020,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(matches!(
-            svc_on
-                .login(&login_req("admin", "admin123", None))
-                .await,
-            Err(AuthError::MfaRequired)
-        ));
+        let resp = svc_on
+            .login(&login_req("admin", "admin123", None))
+            .await
+            .unwrap();
+        assert!(resp.mfa_bind_required);
     }
 
     /// 构造指定角色的演示画像（测试用）

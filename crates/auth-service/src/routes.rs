@@ -12,7 +12,7 @@
 use crate::auth::service::AuthService;
 use crate::auth::{password, AuthError};
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -20,19 +20,19 @@ use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
     AdminUserPatch, AdminUserView, CreateAdminUserRequest, HealthResponse, LoginRequest,
-    LoginResponse, RegisterRequest, RegisterResponse, ResetPasswordRequest, TotpSetupRequest,
-    TotpSetupResponse, UserSource,
+    LoginResponse, RegisterRequest, RegisterResponse, ResetPasswordRequest, TotpConfirmRequest,
+    TotpSetupResponse, TotpStatusResponse, UserSource,
 };
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
 const PUBLIC_PATHS: &[&str] = &[
     "/healthz",
+    "/metrics",
     "/api/v1/auth/",
     "/api/v1/system/stats",
 ];
@@ -50,9 +50,13 @@ pub struct AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/register", post(register))
-        .route("/api/v1/auth/totp/setup", post(totp_setup))
+        // 动码令绑定（需登录态；不再用账号密码换种子）
+        .route("/api/v1/auth/totp/bind", post(totp_bind))
+        .route("/api/v1/auth/totp/confirm", post(totp_confirm))
+        .route("/api/v1/auth/totp/status", get(totp_status))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/users", get(list_users))
         .route(
@@ -73,7 +77,16 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/reset-password",
             post(admin_reset_password),
         )
-        .layer(CorsLayer::permissive())
+        // 动码令：管理员下发绑定信息 / 重置（清除种子与提醒计数）
+        .route(
+            "/api/v1/admin/users/{id}/totp/bind",
+            post(admin_totp_bind),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/totp/reset",
+            post(admin_totp_reset),
+        )
+        .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -133,22 +146,54 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
-async fn system_stats(State(state): State<AppState>) -> Json<SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = state.details.clone();
     details.insert("listen".into(), state.listen.clone());
-    Json(metrics::snapshot(
+    Ok(    Json(metrics::snapshot(
         "auth-service",
         &state.version,
         &state.listen,
         details,
-    ))
+    )))
+}
+
+/// 从连接信息提取来源 IP（测试或未启用 ConnectInfo 时为 None）
+struct ClientIp(Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0.ip()),
+        ))
+    }
 }
 
 async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    state.service.login(&req).await.map(Json).map_err(ApiError)
+    state
+        .service
+        .login_with_ip(&req, ip)
+        .await
+        .map(Json)
+        .map_err(ApiError)
 }
 
 /// 自助注册（本地账号；默认待管理员审核）
@@ -160,16 +205,68 @@ async fn register(
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
-async fn totp_setup(
+/// 从 Authorization 头解析会话（用于 `/api/v1/auth/*` 公开前缀下的“需登录”端点）
+fn claims_from_headers(state: &AppState, headers: &HeaderMap) -> Result<SessionClaims, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .ok_or(ApiError(AuthError::InvalidCredentials))?;
+    common::jwt::decode(state.service.jwt_config(), token)
+        .map_err(|_| ApiError(AuthError::InvalidCredentials))
+}
+
+/// 已登录用户生成绑定种子（扫码/录入手机 App），不校验密码
+async fn totp_bind(
     State(state): State<AppState>,
-    Json(req): Json<TotpSetupRequest>,
+    headers: HeaderMap,
 ) -> Result<Json<TotpSetupResponse>, ApiError> {
+    let claims = claims_from_headers(&state, &headers)?;
+    let uid = claims
+        .user_id()
+        .map_err(|_| ApiError(AuthError::UserNotFound))?;
     state
         .service
-        .totp_setup(&req)
+        .totp_bind_for(uid, &claims.username)
         .await
         .map(Json)
         .map_err(ApiError)
+}
+
+/// 当前登录用户的动码令状态（会话恢复时客户端据此决定是否提示绑定）
+async fn totp_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<TotpStatusResponse>, ApiError> {
+    let claims = claims_from_headers(&state, &headers)?;
+    let uid = claims
+        .user_id()
+        .map_err(|_| ApiError(AuthError::UserNotFound))?;
+    state
+        .service
+        .totp_status(uid)
+        .await
+        .map(Json)
+        .map_err(ApiError)
+}
+
+/// 已登录用户确认绑定（校验一次验证码，成功后清零提醒计数）
+async fn totp_confirm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TotpConfirmRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = claims_from_headers(&state, &headers)?;
+    let uid = claims
+        .user_id()
+        .map_err(|_| ApiError(AuthError::UserNotFound))?;
+    state
+        .service
+        .totp_confirm(&uid, req.code.trim())
+        .await
+        .map_err(ApiError)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 用户目录摘要（Web 端联系人选择用；不暴露 roles 以外的敏感字段）
@@ -804,4 +901,51 @@ async fn admin_reset_password(
     })?;
     tracing::info!(user = %user.username, "管理员重置本地账号密码");
     Ok(Json(serde_json::json!({ "status": "ok" })))
+}
+
+/// 管理员为用户下发动码令绑定信息（生成种子，供手机扫码/手工录入）。
+/// 用于“绑定提醒次数用尽后登录被拒”的场景：管理员生成后发给用户，用户绑定后即可用验证码登录。
+async fn admin_totp_bind(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<Json<TotpSetupResponse>, CodeError> {
+    require_admin(&claims)?;
+    let target = Uuid::parse_str(&id).map_err(|_| CodeError(ErrorCode::BadRequest, None))?;
+    let user = state
+        .service
+        .user_store()
+        .get_by_id(target)
+        .await
+        .map_err(|e| {
+            tracing::warn!(err = %e, "用户目录查询失败");
+            CodeError(ErrorCode::Internal, None)
+        })?
+        .ok_or(CodeError(ErrorCode::NotFound, None))?;
+    let resp = state
+        .service
+        .totp_bind_for(target, &user.username)
+        .await
+        .map_err(|e| {
+            tracing::warn!(err = %e, "生成动码令种子失败");
+            CodeError(ErrorCode::Internal, None)
+        })?;
+    tracing::info!(user = %user.username, by = %claims.username, "管理员下发动码令绑定信息");
+    Ok(Json(resp))
+}
+
+/// 管理员重置动码令：清除种子与绑定提醒计数
+async fn admin_totp_reset(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, CodeError> {
+    require_admin(&claims)?;
+    let target = Uuid::parse_str(&id).map_err(|_| CodeError(ErrorCode::BadRequest, None))?;
+    state.service.totp_reset(&target).await.map_err(|e| {
+        tracing::warn!(err = %e, "重置动码令失败");
+        CodeError(ErrorCode::Internal, None)
+    })?;
+    tracing::info!(user_id = %target, by = %claims.username, "管理员重置用户动码令");
+    Ok(StatusCode::NO_CONTENT)
 }

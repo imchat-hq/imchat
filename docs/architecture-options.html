@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>企业通讯助手（EIM）· 应用交互与架构方案</title>
+<style>
+  :root {
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #475569;
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --a: #16a34a;
+    --b: #2563eb;
+    --c: #7c3aed;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 22px 60px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    line-height: 1.55;
+  }
+  .wrap { max-width: 1540px; margin: 0 auto; }
+  header.top {
+    background: linear-gradient(135deg, #0f172a, #1e293b);
+    color: #fff;
+    border-radius: 16px;
+    padding: 26px 30px;
+  }
+  header.top h1 { margin: 0 0 6px; font-size: 26px; letter-spacing: .3px; }
+  header.top p { margin: 0; color: #cbd5e1; font-size: 13.5px; }
+  .chips { margin-top: 14px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .chip {
+    padding: 4px 12px; border-radius: 999px; font-size: 12.5px;
+    background: rgba(255, 255, 255, .1); border: 1px solid rgba(255, 255, 255, .22);
+  }
+  .chip b { color: #93c5fd; font-weight: 600; }
+  section.card {
+    background: var(--card);
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 18px 20px 14px;
+    margin-top: 20px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .05);
+  }
+  section.card > h2 {
+    margin: 0 0 4px;
+    font-size: 19px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  section.card > h2 .num {
+    width: 28px; height: 28px; border-radius: 8px; background: #1e293b; color: #fff;
+    font-size: 14px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .sub { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+  .diagram { overflow-x: auto; }
+  svg { display: block; width: 100%; min-width: 1100px; height: auto; }
+  .pros-cons { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+  @media (max-width: 900px) { .pros-cons { grid-template-columns: 1fr; } }
+  .pc { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; background: #fbfdff; }
+  .pc h4 { margin: 0 0 8px; font-size: 13.5px; }
+  .pc ul { margin: 0; padding-left: 18px; font-size: 13px; color: #334155; }
+  .pc li { margin-bottom: 5px; }
+  .good h4 { color: #15803d; }
+  .bad h4 { color: #b91c1c; }
+  table {
+    width: 100%; border-collapse: collapse; background: #fff;
+    border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; font-size: 13px;
+    margin-top: 10px;
+  }
+  th, td { padding: 9px 12px; border-bottom: 1px solid #eef2f7; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; color: #334155; font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; margin-right: 4px; }
+  .t-a { background: #dcfce7; color: #166534; }
+  .t-b { background: #dbeafe; color: #1e40af; }
+  .t-c { background: #ede9fe; color: #5b21b6; }
+  .note {
+    border-left: 3px solid #6366f1; background: #fbfdff;
+    padding: 10px 14px; border-radius: 8px; font-size: 13px; color: #334155; margin-top: 12px;
+  }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-size: 12px; color: #475569; margin-top: 8px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 26px; height: 0; border-top: 2px solid #475569; display: inline-block; }
+  .sw.dash { border-top: 2px dashed #0ea5e9; }
+  .sw.mon { border-top: 2px dashed #f59e0b; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <h1>企业通讯助手（EIM）· 应用交互结构 与 框架设计</h1>
+    <p>面向「可扩展 · 高可用 · 高性能」的三套架构方案对比（基于现有 Rust 服务 + React 客户端 + LiveKit 媒体面）</p>
+    <div class="chips">
+      <span class="chip"><b>可扩展</b> 无状态多副本 · 注册表轮询 · 分片</span>
+      <span class="chip"><b>高可用</b> 多活 · 主备 · 故障隔离</span>
+      <span class="chip"><b>高性能</b> 直连媒体 · 缓存 · 读写分离</span>
+      <span class="chip">规模基线：500–1000 人 / 集群化部署</span>
+    </div>
+  </header>
+
+  <!-- ================= 1. 应用交互结构图 ================= -->
+  <section class="card">
+    <h2><span class="num">1</span> 应用交互结构图（业务链路 × 分层）</h2>
+    <p class="sub">每条业务链路经过的客户端模块、接入方式、后端服务与依赖数据；实线为同步调用，虚线为长连接/直连。</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1500 830" role="img" aria-label="应用交互结构图">
+        <defs>
+          <marker id="i-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+          </marker>
+          <marker id="i-arrow-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9" />
+          </marker>
+        </defs>
+
+        <!-- 表头 -->
+        <text x="175" y="30" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">使用方 / 入口</text>
+        <text x="450" y="30" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">接入方式</text>
+        <text x="760" y="30" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">业务服务</text>
+        <text x="1075" y="30" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">依赖 / 存储</text>
+        <text x="1310" y="30" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">说明</text>
+
+        <!-- 行 1 登录 -->
+        <rect x="60" y="46" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="72" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">员工端 Web · 登录页</text>
+        <text x="175" y="92" text-anchor="middle" font-size="10.5" fill="#0369a1">账号密码 / 动码令</text>
+        <rect x="350" y="46" width="200" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" />
+        <text x="450" y="72" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">网关 :8080</text>
+        <text x="450" y="92" text-anchor="middle" font-size="10.5" fill="#4338ca">/api/v1/auth/*</text>
+        <rect x="640" y="46" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="72" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">auth-service :8081</text>
+        <text x="760" y="92" text-anchor="middle" font-size="10.5" fill="#166534">主认证 · TOTP · 签发 JWT</text>
+        <rect x="950" y="46" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="72" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">PG / 内存</text>
+        <text x="1075" y="92" text-anchor="middle" font-size="10.5" fill="#64748b">用户目录 · TOTP 种子（AES-GCM）</text>
+        <text x="1220" y="78" font-size="10.5" fill="#64748b">JWT 存 localStorage</text>
+        <text x="1220" y="94" font-size="10.5" fill="#64748b">后续请求统一携带</text>
+
+        <!-- 行 2 IM -->
+        <rect x="60" y="134" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="160" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web / 桌面端 · 聊天</text>
+        <text x="175" y="180" text-anchor="middle" font-size="10.5" fill="#0369a1">会话 · 历史 · 已读</text>
+        <rect x="350" y="134" width="200" height="72" rx="9" fill="#ecfeff" stroke="#06b6d4" stroke-dasharray="5 4" />
+        <text x="450" y="158" text-anchor="middle" font-size="12" font-weight="700" fill="#155e75">REST 经网关</text>
+        <text x="450" y="176" text-anchor="middle" font-size="10.5" fill="#0e7490">WS 经网关 /ws</text>
+        <rect x="640" y="134" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="160" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">im-service :8082</text>
+        <text x="760" y="180" text-anchor="middle" font-size="10.5" fill="#166534">投递 · conv_seq · 离线补发</text>
+        <rect x="950" y="134" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="160" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">PG / 内存</text>
+        <text x="1075" y="180" text-anchor="middle" font-size="10.5" fill="#64748b">Redis 总线（多节点时）</text>
+        <text x="1220" y="166" font-size="10.5" fill="#64748b">WS 经网关代理，</text>
+        <text x="1220" y="182" font-size="10.5" fill="#64748b">跨节点靠消息总线</text>
+
+        <!-- 行 3 文件 -->
+        <rect x="60" y="222" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="248" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">聊天文件 / 桌面截图</text>
+        <text x="175" y="268" text-anchor="middle" font-size="10.5" fill="#0369a1">粘贴 · 拖拽 · 截图</text>
+        <rect x="350" y="222" width="200" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" />
+        <text x="450" y="248" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">网关 :8080</text>
+        <text x="450" y="268" text-anchor="middle" font-size="10.5" fill="#4338ca">流式透传（大文件）</text>
+        <rect x="640" y="222" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="248" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">file-service :8083</text>
+        <text x="760" y="268" text-anchor="middle" font-size="10.5" fill="#166534">上传 · 下载 · sha256 去重</text>
+        <rect x="950" y="222" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="248" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">data/files</text>
+        <text x="1075" y="268" text-anchor="middle" font-size="10.5" fill="#64748b">生产建议 MinIO / 对象存储</text>
+        <text x="1220" y="254" font-size="10.5" fill="#64748b">聊天内卡片 +</text>
+        <text x="1220" y="270" font-size="10.5" fill="#64748b">「我的文件」汇总</text>
+
+        <!-- 行 4 AI -->
+        <rect x="60" y="310" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="336" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web · AI 助手</text>
+        <text x="175" y="356" text-anchor="middle" font-size="10.5" fill="#0369a1">知识库问答</text>
+        <rect x="350" y="310" width="200" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" />
+        <text x="450" y="336" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">网关 :8080</text>
+        <text x="450" y="356" text-anchor="middle" font-size="10.5" fill="#4338ca">SSE 流式响应</text>
+        <rect x="640" y="310" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="336" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">ai-service :8084</text>
+        <text x="760" y="356" text-anchor="middle" font-size="10.5" fill="#166534">检索 · 引用 · 部门权限</text>
+        <rect x="950" y="310" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="336" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">data/kb + LLM</text>
+        <text x="1075" y="356" text-anchor="middle" font-size="10.5" fill="#64748b">vLLM / Ollama / 企业 API</text>
+        <text x="1220" y="342" font-size="10.5" fill="#64748b">LLM 不可用时</text>
+        <text x="1220" y="358" font-size="10.5" fill="#64748b">降级摘录式回答</text>
+
+        <!-- 行 5 待办/邮件 -->
+        <rect x="60" y="398" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="424" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web · 待办 / 邮件</text>
+        <text x="175" y="444" text-anchor="middle" font-size="10.5" fill="#0369a1">任务 · 收件箱</text>
+        <rect x="350" y="398" width="200" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" />
+        <text x="450" y="424" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">网关 :8080</text>
+        <text x="450" y="444" text-anchor="middle" font-size="10.5" fill="#4338ca">/tasks · /mail</text>
+        <rect x="640" y="398" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="420" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">task :8085</text>
+        <text x="760" y="438" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">mail :8086</text>
+        <text x="760" y="458" text-anchor="middle" font-size="10.5" fill="#166534">待办 CRUD · 演示邮箱</text>
+        <rect x="950" y="398" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="424" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">PG / 内存</text>
+        <text x="1075" y="444" text-anchor="middle" font-size="10.5" fill="#64748b">邮件 IMAP/SMTP 待接入</text>
+        <text x="1220" y="430" font-size="10.5" fill="#64748b">模块由菜单管理</text>
+        <text x="1220" y="446" font-size="10.5" fill="#64748b">控制启用/可见角色</text>
+
+        <!-- 行 6 会议控制面 -->
+        <rect x="60" y="486" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="512" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web / 桌面 · 会议页</text>
+        <text x="175" y="532" text-anchor="middle" font-size="10.5" fill="#0369a1">预约 · 邀请 · RSVP</text>
+        <rect x="350" y="486" width="200" height="72" rx="9" fill="#eef2ff" stroke="#6366f1" />
+        <text x="450" y="512" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">网关 :8080</text>
+        <text x="450" y="532" text-anchor="middle" font-size="10.5" fill="#4338ca">/api/v1/meetings</text>
+        <rect x="640" y="486" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="512" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">meet-service :8087</text>
+        <text x="760" y="532" text-anchor="middle" font-size="10.5" fill="#166534">会议 CRUD · 入会令牌</text>
+        <rect x="950" y="486" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="512" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">PG / 内存</text>
+        <text x="1075" y="532" text-anchor="middle" font-size="10.5" fill="#64748b">LiveKit 配置（data/meet-config.json）</text>
+        <text x="1220" y="518" font-size="10.5" fill="#64748b">邀请卡片经 IM</text>
+        <text x="1220" y="534" font-size="10.5" fill="#64748b">私聊消息投递</text>
+
+        <!-- 行 7 会议媒体 -->
+        <rect x="60" y="574" width="230" height="72" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="175" y="600" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web / 桌面 · 会议中</text>
+        <text x="175" y="620" text-anchor="middle" font-size="10.5" fill="#0369a1">音视频 · 共享屏</text>
+        <rect x="350" y="574" width="200" height="72" rx="9" fill="#ecfeff" stroke="#06b6d4" stroke-dasharray="5 4" />
+        <text x="450" y="600" text-anchor="middle" font-size="12" font-weight="700" fill="#155e75">直连 :7880</text>
+        <text x="450" y="620" text-anchor="middle" font-size="10.5" fill="#0e7490">不经网关</text>
+        <rect x="640" y="574" width="240" height="72" rx="9" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="760" y="600" text-anchor="middle" font-size="12" font-weight="700" fill="#831843">LiveKit SFU</text>
+        <text x="760" y="620" text-anchor="middle" font-size="10.5" fill="#9d174d">房间 · 转发 · 屏幕共享</text>
+        <rect x="950" y="574" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="600" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">UDP 7882 · TCP 7881</text>
+        <text x="1075" y="620" text-anchor="middle" font-size="10.5" fill="#64748b">TURN 由 LiveKit 内置</text>
+        <text x="1220" y="606" font-size="10.5" fill="#64748b">媒体面独立扩容，</text>
+        <text x="1220" y="622" font-size="10.5" fill="#64748b">与控制面解耦</text>
+
+        <!-- 行 8 管理后台 -->
+        <rect x="60" y="662" width="230" height="72" rx="9" fill="#fef3c7" stroke="#f59e0b" />
+        <text x="175" y="688" text-anchor="middle" font-size="12.5" font-weight="700" fill="#78350f">管理后台 SPA</text>
+        <text x="175" y="708" text-anchor="middle" font-size="10.5" fill="#b45309">独立 React 应用</text>
+        <rect x="350" y="662" width="200" height="72" rx="9" fill="#fef9c3" stroke="#eab308" />
+        <text x="450" y="688" text-anchor="middle" font-size="12" font-weight="700" fill="#713f12">admin-service :8090</text>
+        <text x="450" y="708" text-anchor="middle" font-size="10.5" fill="#854d0e">登录代理 · 管理 API</text>
+        <rect x="640" y="662" width="240" height="72" rx="9" fill="#f0fdf4" stroke="#22c55e" />
+        <text x="760" y="684" text-anchor="middle" font-size="11.5" font-weight="700" fill="#14532d">auth 代理 · 各服务监控</text>
+        <text x="760" y="704" text-anchor="middle" font-size="10.5" fill="#166534">注册表 · 菜单 · 角色 · 配置</text>
+        <rect x="950" y="662" width="250" height="72" rx="9" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1075" y="688" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">data/*.json</text>
+        <text x="1075" y="708" text-anchor="middle" font-size="10.5" fill="#64748b">菜单 · 角色 · 策略 · 配置</text>
+        <text x="1220" y="694" font-size="10.5" fill="#64748b">仅内网；与员工端</text>
+        <text x="1220" y="710" font-size="10.5" fill="#64748b">完全隔离部署</text>
+
+        <!-- 行间箭头 -->
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="82" x2="346" y2="82" />
+          <line x1="552" y1="82" x2="636" y2="82" />
+          <line x1="882" y1="82" x2="946" y2="82" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="170" x2="346" y2="170" />
+          <line x1="552" y1="170" x2="636" y2="170" />
+          <line x1="882" y1="170" x2="946" y2="170" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="258" x2="346" y2="258" />
+          <line x1="552" y1="258" x2="636" y2="258" />
+          <line x1="882" y1="258" x2="946" y2="258" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="346" x2="346" y2="346" />
+          <line x1="552" y1="346" x2="636" y2="346" />
+          <line x1="882" y1="346" x2="946" y2="346" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="434" x2="346" y2="434" />
+          <line x1="552" y1="434" x2="636" y2="434" />
+          <line x1="882" y1="434" x2="946" y2="434" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="522" x2="346" y2="522" />
+          <line x1="552" y1="522" x2="636" y2="522" />
+          <line x1="882" y1="522" x2="946" y2="522" />
+        </g>
+        <g stroke="#0ea5e9" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#i-arrow-dash)">
+          <line x1="292" y1="610" x2="346" y2="610" />
+          <line x1="552" y1="610" x2="636" y2="610" />
+          <line x1="882" y1="610" x2="946" y2="610" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#i-arrow)">
+          <line x1="292" y1="698" x2="346" y2="698" />
+          <line x1="552" y1="698" x2="636" y2="698" />
+          <line x1="882" y1="698" x2="946" y2="698" />
+        </g>
+
+        <!-- 图例 -->
+        <line x1="60" y1="790" x2="110" y2="790" stroke="#475569" stroke-width="1.6" marker-end="url(#i-arrow)" />
+        <text x="120" y="794" font-size="11.5" fill="#475569">同步 HTTP 调用</text>
+        <line x1="300" y1="790" x2="350" y2="790" stroke="#0ea5e9" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#i-arrow-dash)" />
+        <text x="360" y="794" font-size="11.5" fill="#475569">长连接 / 媒体直连（不经网关）</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- ================= 2. 方案对比总览 ================= -->
+  <section class="card">
+    <h2><span class="num">2</span> 三套方案总览</h2>
+    <p class="sub">同一套应用代码（无状态服务 + 网关 + LiveKit），差异在部署拓扑、数据层与跨节点协同方式。</p>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:150px">方案</th>
+          <th>拓扑</th>
+          <th style="width:150px">可扩展性</th>
+          <th style="width:150px">高可用</th>
+          <th style="width:160px">性能</th>
+          <th style="width:130px">复杂度</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="tag t-a">A</span>单集群多副本</td>
+          <td>单 K8s 集群（3 节点）+ PG 主从 + Redis + LiveKit 2 节点 + 网关多副本</td>
+          <td>★★★☆☆ 服务副本/HPA</td>
+          <td>★★★★☆ 机房内多副本</td>
+          <td>★★★★☆ 直连媒体 + 本地内网</td>
+          <td>★★☆☆☆ 低</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-b">B</span>同城双活</td>
+          <td>两套集群（同城 A/B）+ GSLB + PG 主备同步 + Redis 跨 AZ + LiveKit 各集群化</td>
+          <td>★★★★☆ 集群级扩展</td>
+          <td>★★★★★ 机房级容灾</td>
+          <td>★★★★☆ 就近接入</td>
+          <td>★★★★☆ 中高</td>
+        </tr>
+        <tr>
+          <td><span class="tag t-c">C</span>单元化多机房</td>
+          <td>全局路由 + N 个自包含单元（服务+DB+Redis+边缘 SFU）+ 全局事件总线</td>
+          <td>★★★★★ 近线性扩展</td>
+          <td>★★★★★ 故障隔离/异地</td>
+          <td>★★★★★ 就近低延迟</td>
+          <td>★★★★★ 高</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="note">
+      三套方案共用同一份应用架构：Web/管理后台/桌面端 → 网关（JWT/路由）→ 8 个业务服务；IM 的 WS 与会议媒体直连；数据层 PostgreSQL/Redis/对象存储；LiveKit 负责媒体面。
+      差异在**网关怎么部署、数据库怎么复制、跨节点消息怎么走、媒体怎么扩**。
+    </div>
+  </section>
+
+  <!-- ================= 3. 方案 A ================= -->
+  <section class="card">
+    <h2><span class="num">A</span> 方案 A：单集群多副本（务实起步 · 推荐当前阶段）</h2>
+    <p class="sub">一套 K8s 集群内把每个服务跑成多副本；网关做入口并轮询后端；PG 主从 + Redis 哨兵；LiveKit 双节点集群。</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1500 690" role="img" aria-label="方案A 单集群多副本架构图">
+        <defs>
+          <marker id="a-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+          </marker>
+          <marker id="a-arrow-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9" />
+          </marker>
+        </defs>
+
+        <!-- 客户端 -->
+        <rect x="120" y="24" width="220" height="64" rx="10" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="230" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0c4a6e">Web 员工端</text>
+        <text x="230" y="70" text-anchor="middle" font-size="10.5" fill="#0369a1">React SPA</text>
+        <rect x="420" y="24" width="200" height="64" rx="10" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="520" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0c4a6e">管理后台</text>
+        <text x="520" y="70" text-anchor="middle" font-size="10.5" fill="#0369a1">React SPA</text>
+        <rect x="700" y="24" width="240" height="64" rx="10" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="820" y="50" text-anchor="middle" font-size="13" font-weight="700" fill="#0c4a6e">桌面端 Tauri</text>
+        <text x="820" y="70" text-anchor="middle" font-size="10.5" fill="#0369a1">WebView2 · 多开 profile</text>
+
+        <!-- LB -->
+        <rect x="300" y="128" width="660" height="52" rx="10" fill="#f1f5f9" stroke="#94a3b8" />
+        <text x="630" y="150" text-anchor="middle" font-size="13" font-weight="700" fill="#334155">负载均衡 / Ingress（七层 · 健康检查）</text>
+        <text x="630" y="168" text-anchor="middle" font-size="10.5" fill="#64748b">静态资源 + /api 统一入口；WS 升级透传</text>
+
+        <!-- 网关副本 -->
+        <rect x="230" y="216" width="800" height="96" rx="12" fill="#eef2ff" stroke="#818cf8" stroke-dasharray="6 4" />
+        <text x="630" y="236" text-anchor="middle" font-size="11" fill="#4338ca">K8s Deployment（HPA 2→N）</text>
+        <rect x="270" y="246" width="220" height="52" rx="9" fill="#e0e7ff" stroke="#6366f1" />
+        <text x="380" y="268" text-anchor="middle" font-size="12.5" font-weight="700" fill="#3730a3">gateway-1 :8080</text>
+        <text x="380" y="286" text-anchor="middle" font-size="10.5" fill="#4338ca">JWT · SPA · 反代 · 注册表</text>
+        <rect x="520" y="246" width="220" height="52" rx="9" fill="#e0e7ff" stroke="#6366f1" />
+        <text x="630" y="268" text-anchor="middle" font-size="12.5" font-weight="700" fill="#3730a3">gateway-2 :8080</text>
+        <text x="630" y="286" text-anchor="middle" font-size="10.5" fill="#4338ca">WS 代理 · 轮询上游</text>
+        <rect x="770" y="246" width="220" height="52" rx="9" fill="#e0e7ff" stroke="#6366f1" stroke-dasharray="5 4" />
+        <text x="880" y="268" text-anchor="middle" font-size="12.5" font-weight="700" fill="#3730a3">gateway-N</text>
+        <text x="880" y="286" text-anchor="middle" font-size="10.5" fill="#4338ca">按 CPU/连接数扩容</text>
+
+        <!-- 服务副本 -->
+        <rect x="60" y="360" width="1380" height="118" rx="12" fill="#f0fdf4" stroke="#86efac" stroke-dasharray="6 4" />
+        <text x="750" y="380" text-anchor="middle" font-size="11" fill="#15803d">业务服务（各自 Deployment，2+ 副本；无状态）</text>
+
+        <g font-size="11" fill="#14532d" text-anchor="middle">
+          <rect x="90" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="165" y="414" font-weight="700">auth ×2</text>
+          <text x="165" y="434" fill="#166534">登录/TOTP</text>
+          <text x="165" y="450" fill="#166534">8081</text>
+
+          <rect x="256" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="331" y="414" font-weight="700">im ×2</text>
+          <text x="331" y="434" fill="#166534">WS/REST</text>
+          <text x="331" y="450" fill="#166534">8082</text>
+
+          <rect x="422" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="497" y="414" font-weight="700">file ×2</text>
+          <text x="497" y="434" fill="#166534">上传/下载</text>
+          <text x="497" y="450" fill="#166534">8083</text>
+
+          <rect x="588" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="663" y="414" font-weight="700">ai ×2</text>
+          <text x="663" y="434" fill="#166534">RAG/SSE</text>
+          <text x="663" y="450" fill="#166534">8084</text>
+
+          <rect x="754" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="829" y="414" font-weight="700">task ×2</text>
+          <text x="829" y="434" fill="#166534">待办</text>
+          <text x="829" y="450" fill="#166534">8085</text>
+
+          <rect x="920" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="995" y="414" font-weight="700">mail ×2</text>
+          <text x="995" y="434" fill="#166534">邮件</text>
+          <text x="995" y="450" fill="#166534">8086</text>
+
+          <rect x="1086" y="394" width="150" height="66" rx="8" fill="#dcfce7" stroke="#22c55e" />
+          <text x="1161" y="414" font-weight="700">meet ×2</text>
+          <text x="1161" y="434" fill="#166534">会议/令牌</text>
+          <text x="1161" y="450" fill="#166534">8087</text>
+
+          <rect x="1252" y="394" width="150" height="66" rx="8" fill="#fef3c7" stroke="#f59e0b" />
+          <text x="1327" y="414" font-weight="700" fill="#78350f">admin ×2</text>
+          <text x="1327" y="434" fill="#b45309">管理面</text>
+          <text x="1327" y="450" fill="#b45309">8090</text>
+        </g>
+
+        <!-- 数据层 -->
+        <rect x="120" y="540" width="260" height="80" rx="10" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="250" y="566" text-anchor="middle" font-size="12.5" font-weight="700" fill="#334155">PostgreSQL 主从</text>
+        <text x="250" y="586" text-anchor="middle" font-size="10.5" fill="#64748b">主库写 · 从库读（可选）</text>
+        <text x="250" y="604" text-anchor="middle" font-size="10.5" fill="#64748b">流复制 + 自动故障切换</text>
+
+        <rect x="420" y="540" width="220" height="80" rx="10" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="530" y="566" text-anchor="middle" font-size="12.5" font-weight="700" fill="#334155">Redis 哨兵</text>
+        <text x="530" y="586" text-anchor="middle" font-size="10.5" fill="#64748b">跨节点消息总线</text>
+        <text x="530" y="604" text-anchor="middle" font-size="10.5" fill="#64748b">在线状态 / 缓存</text>
+
+        <rect x="680" y="540" width="240" height="80" rx="10" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="800" y="566" text-anchor="middle" font-size="12.5" font-weight="700" fill="#334155">对象存储</text>
+        <text x="800" y="586" text-anchor="middle" font-size="10.5" fill="#64748b">MinIO / S3（替代 data/files）</text>
+        <text x="800" y="604" text-anchor="middle" font-size="10.5" fill="#64748b">多副本 / 生命周期</text>
+
+        <rect x="960" y="540" width="380" height="80" rx="10" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="1150" y="566" text-anchor="middle" font-size="12.5" font-weight="700" fill="#831843">LiveKit 集群（2 节点 + Redis）</text>
+        <text x="1150" y="586" text-anchor="middle" font-size="10.5" fill="#9d174d">7880 信令统一入口 · 7881/7882 直连节点</text>
+        <text x="1150" y="604" text-anchor="middle" font-size="10.5" fill="#9d174d">同房间固定单节点（房间容量上限）</text>
+
+        <!-- 连接线 -->
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#a-arrow)">
+          <line x1="230" y1="88" x2="430" y2="126" />
+          <line x1="520" y1="88" x2="600" y2="126" />
+          <line x1="820" y1="88" x2="760" y2="126" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#a-arrow)">
+          <line x1="380" y1="180" x2="380" y2="244" />
+          <line x1="630" y1="180" x2="630" y2="244" />
+          <line x1="880" y1="180" x2="880" y2="244" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#a-arrow)">
+          <line x1="630" y1="312" x2="165" y2="392" />
+          <line x1="630" y1="312" x2="331" y2="392" />
+          <line x1="630" y1="312" x2="497" y2="392" />
+          <line x1="630" y1="312" x2="663" y2="392" />
+          <line x1="630" y1="312" x2="829" y2="392" />
+          <line x1="630" y1="312" x2="995" y2="392" />
+          <line x1="630" y1="312" x2="1161" y2="392" />
+          <line x1="630" y1="312" x2="1327" y2="392" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#a-arrow)">
+          <line x1="300" y1="478" x2="250" y2="538" />
+          <line x1="430" y1="478" x2="480" y2="538" />
+          <line x1="560" y1="478" x2="760" y2="538" />
+          <line x1="1161" y1="478" x2="1150" y2="538" />
+        </g>
+        <path d="M820,88 L1450,88 L1450,580 L1346,580" fill="none" stroke="#0ea5e9" stroke-width="1.4" stroke-dasharray="6 4" marker-end="url(#a-arrow-dash)" />
+        <text x="1432" y="330" font-size="10.5" fill="#0369a1" transform="rotate(90 1432 330)">客户端媒体直连 LiveKit</text>
+      </svg>
+    </div>
+
+    <div class="pros-cons">
+      <div class="pc good">
+        <h4>✅ 优点</h4>
+        <ul>
+          <li>改造成本最低：现有代码已按无状态服务 + 注册表轮询设计，只需补 WS 网关代理与 Redis 总线配置；</li>
+          <li>同机房高可用：任一服务副本挂掉，LB/网关自动切到其他副本；K8s 滚动发布不中断；</li>
+          <li>扩容直接加副本（HPA），网关轮询 + 注册表 ≤3s 生效，无需改客户端；</li>
+          <li>数据层简单：PG 主从 + Redis 哨兵 + 对象存储，运维门槛低；</li>
+          <li>性能好：服务同机房内网直连，媒体面 LiveKit 集群独立扩容。</li>
+        </ul>
+      </div>
+      <div class="pc bad">
+        <h4>⚠️ 缺点 / 边界</h4>
+        <ul>
+          <li>单机房故障即整体不可用（RTO 取决于重建集群）；</li>
+          <li>多副本下跨节点消息依赖 Redis 总线（WS 已由网关代理，无需 LB 会话保持）；</li>
+          <li>单个 LiveKit 节点有房间容量上限，大会需按最大房间规划机器；</li>
+          <li>PG 单主写是写扩展上限，超大规模需分库/分表；</li>
+          <li>扩容副本数受 DB 连接池与外部依赖（LLM、邮件、对象存储）限制。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="note"><b>适用：</b>当前 500–1000 人规模、单办公区/单机房、要求同机房高可用与弹性扩容。<b>关键改造：</b>Redis 总线接线 + PG 持久化 + LiveKit 集群 + K8s 清单/HPA（网关 WS 代理已完成）。</div>
+  </section>
+
+  <!-- ================= 4. 方案 B ================= -->
+  <section class="card">
+    <h2><span class="num">B</span> 方案 B：同城双活（机房级高可用）</h2>
+    <p class="sub">同城两套独立集群（A/B），全局负载按健康/权重分流；PG 主备同步复制（或托管多可用区），Redis 跨 AZ；两套网关双活，IM 跨集群走全局总线。</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1500 700" role="img" aria-label="方案B 同城双活架构图">
+        <defs>
+          <marker id="b-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+          </marker>
+          <marker id="b-arrow-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#0ea5e9" />
+          </marker>
+          <marker id="b-arrow-rep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed" />
+          </marker>
+        </defs>
+
+        <!-- 客户端 -->
+        <rect x="150" y="20" width="200" height="56" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="250" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web 员工端</text>
+        <rect x="400" y="20" width="180" height="56" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="490" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">管理后台</text>
+        <rect x="630" y="20" width="220" height="56" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="740" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">桌面端</text>
+
+        <!-- GSLB -->
+        <rect x="300" y="108" width="620" height="52" rx="10" fill="#ede9fe" stroke="#8b5cf6" />
+        <text x="610" y="130" text-anchor="middle" font-size="13" font-weight="700" fill="#5b21b6">GSLB / 全局流量入口（DNS 权重 · 健康检查 · 故障切换）</text>
+        <text x="610" y="148" text-anchor="middle" font-size="10.5" fill="#6d28d9">按机房就近/权重分流；单机房故障时 30–60s 摘除</text>
+
+        <!-- 集群 A -->
+        <rect x="60" y="196" width="660" height="330" rx="12" fill="#eff6ff" stroke="#60a5fa" stroke-width="1.6" />
+        <text x="90" y="220" font-size="12.5" font-weight="700" fill="#1e40af">集群 A（同城主 AZ）</text>
+        <rect x="90" y="234" width="180" height="52" rx="8" fill="#dbeafe" stroke="#3b82f6" />
+        <text x="180" y="254" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">gateway ×2</text>
+        <text x="180" y="272" text-anchor="middle" font-size="10" fill="#1d4ed8">JWT · 路由 · WS 代理</text>
+        <rect x="290" y="234" width="400" height="52" rx="8" fill="#dbeafe" stroke="#3b82f6" />
+        <text x="490" y="254" text-anchor="middle" font-size="12" font-weight="700" fill="#1e3a8a">业务服务 ×2（auth/im/file/ai/task/mail/meet/admin）</text>
+        <text x="490" y="272" text-anchor="middle" font-size="10" fill="#1d4ed8">无状态，读本集群 Redis / 共享 PG</text>
+
+        <rect x="90" y="310" width="180" height="64" rx="8" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="180" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#831843">LiveKit 节点</text>
+        <text x="180" y="350" text-anchor="middle" font-size="10" fill="#9d174d">7880/7881/7882</text>
+        <text x="180" y="364" text-anchor="middle" font-size="10" fill="#9d174d">与 B 共享 Redis</text>
+
+        <rect x="290" y="310" width="190" height="64" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="385" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">Redis（本 AZ）</text>
+        <text x="385" y="350" text-anchor="middle" font-size="10" fill="#64748b">总线 · 缓存</text>
+        <text x="385" y="364" text-anchor="middle" font-size="10" fill="#64748b">与 B 组集群</text>
+
+        <rect x="500" y="310" width="190" height="64" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="595" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">对象存储</text>
+        <text x="595" y="350" text-anchor="middle" font-size="10" fill="#64748b">跨 AZ 复制</text>
+        <text x="595" y="364" text-anchor="middle" font-size="10" fill="#64748b">MinIO / S3</text>
+
+        <rect x="90" y="400" width="600" height="96" rx="10" fill="#ffffff" stroke="#93c5fd" />
+        <text x="390" y="424" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e40af">PostgreSQL 主库（AZ-A）</text>
+        <text x="390" y="444" text-anchor="middle" font-size="10.5" fill="#64748b">同步复制 → AZ-B 备库（同城，RPO=0 / 亚秒级）</text>
+        <text x="390" y="462" text-anchor="middle" font-size="10.5" fill="#64748b">自动故障切换（Patroni / 托管 RDS 多可用区）</text>
+        <text x="390" y="480" text-anchor="middle" font-size="10.5" fill="#64748b">写请求固定主库；读请求可走备库（读扩展）</text>
+
+        <!-- 集群 B -->
+        <rect x="780" y="196" width="660" height="330" rx="12" fill="#f0fdf4" stroke="#4ade80" stroke-width="1.6" />
+        <text x="810" y="220" font-size="12.5" font-weight="700" fill="#166534">集群 B（同城备 AZ）</text>
+        <rect x="810" y="234" width="180" height="52" rx="8" fill="#dcfce7" stroke="#22c55e" />
+        <text x="900" y="254" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">gateway ×2</text>
+        <text x="900" y="272" text-anchor="middle" font-size="10" fill="#166534">JWT · 路由 · WS 代理</text>
+        <rect x="1010" y="234" width="400" height="52" rx="8" fill="#dcfce7" stroke="#22c55e" />
+        <text x="1210" y="254" text-anchor="middle" font-size="12" font-weight="700" fill="#14532d">业务服务 ×2（同 A）</text>
+        <text x="1210" y="272" text-anchor="middle" font-size="10" fill="#166534">共享同一 PG；本集群 Redis</text>
+
+        <rect x="810" y="310" width="180" height="64" rx="8" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="900" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#831843">LiveKit 节点</text>
+        <text x="900" y="350" text-anchor="middle" font-size="10" fill="#9d174d">与 A 组成集群</text>
+        <text x="900" y="364" text-anchor="middle" font-size="10" fill="#9d174d">同 Key/Secret</text>
+
+        <rect x="1010" y="310" width="190" height="64" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1105" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">Redis（本 AZ）</text>
+        <text x="1105" y="350" text-anchor="middle" font-size="10" fill="#64748b">与 A 组集群</text>
+        <text x="1105" y="364" text-anchor="middle" font-size="10" fill="#64748b">跨机房复制</text>
+
+        <rect x="1220" y="310" width="190" height="64" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="1315" y="332" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">对象存储</text>
+        <text x="1315" y="350" text-anchor="middle" font-size="10" fill="#64748b">副本 2</text>
+
+        <rect x="810" y="400" width="600" height="96" rx="10" fill="#ffffff" stroke="#86efac" />
+        <text x="1110" y="424" text-anchor="middle" font-size="12.5" font-weight="700" fill="#166534">PostgreSQL 备库（AZ-B）</text>
+        <text x="1110" y="444" text-anchor="middle" font-size="10.5" fill="#64748b">实时同步复制，可承接只读流量 / 报表</text>
+        <text x="1110" y="462" text-anchor="middle" font-size="10.5" fill="#64748b">A 故障时提升为主库，30–60s 内完成切换</text>
+
+        <!-- 跨集群总线 -->
+        <rect x="300" y="560" width="900" height="60" rx="10" fill="#faf5ff" stroke="#a78bfa" />
+        <text x="750" y="584" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5b21b6">全局消息总线（跨集群 Redis / NATS / Kafka）</text>
+        <text x="750" y="604" text-anchor="middle" font-size="10.5" fill="#6d28d9">IM 跨节点投递 · 会议状态同步 · 缓存失效广播</text>
+
+        <!-- 连接线 -->
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#b-arrow)">
+          <line x1="250" y1="76" x2="450" y2="106" />
+          <line x1="490" y1="76" x2="580" y2="106" />
+          <line x1="740" y1="76" x2="720" y2="106" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#b-arrow)">
+          <line x1="500" y1="160" x2="300" y2="232" />
+          <line x1="620" y1="160" x2="700" y2="232" />
+          <line x1="760" y1="160" x2="960" y2="232" />
+          <line x1="830" y1="160" x2="1160" y2="232" />
+        </g>
+        <line x1="722" y1="452" x2="804" y2="452" stroke="#7c3aed" stroke-width="1.6" stroke-dasharray="6 4" marker-start="url(#b-arrow-rep)" marker-end="url(#b-arrow-rep)" />
+        <text x="763" y="442" text-anchor="middle" font-size="10" fill="#6d28d9">同步复制</text>
+
+        <path d="M90,342 L40,342 L40,590 L296,590" fill="none" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#b-arrow-rep)" />
+        <path d="M990,342 L1460,342 L1460,590 L1204,590" fill="none" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#b-arrow-rep)" />
+      </svg>
+    </div>
+
+    <div class="pros-cons">
+      <div class="pc good">
+        <h4>✅ 优点</h4>
+        <ul>
+          <li>机房级高可用：单机房整体故障时 GSLB 切到另一套集群，RTO 可做到分钟级；</li>
+          <li>集群级扩展：两套集群可各自扩容，峰值容量翻倍；</li>
+          <li>读扩展：PG 备库承接只读查询（通讯录、历史消息列表、报表）；</li>
+          <li>媒体就近：两套 LiveKit 节点组成集群，客户端可就近接入，降低跨机房 RTT；</li>
+          <li>发布可灰度：先切 5% 流量到 B 验证，再逐步放大。</li>
+        </ul>
+      </div>
+      <div class="pc bad">
+        <h4>⚠️ 缺点 / 边界</h4>
+        <ul>
+          <li>成本接近翻倍（两套集群 + 跨机房专线 + PG 同步复制带宽）；</li>
+          <li>PG 同步复制跨机房有写延迟，写吞吐受网络 RTT 限制；异步复制则 RPO&gt;0；</li>
+          <li>IM 的 WS 连接仍绑定单个集群，跨集群消息必须走全局总线，消息顺序/幂等要额外处理；</li>
+          <li>双活流量切换需要演练，缓存/本地文件可能出现短暂不一致；</li>
+          <li>运维复杂度显著上升（两套监控、两套发布、故障切换预案）。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="note"><b>适用：</b>对可用性有 SLA 要求（如 99.9%+）、同城可提供双机房/双 AZ 的 1000 人以上规模。<b>关键改造：</b>GSLB/全局流量、PG 同步复制与自动切换、跨集群消息总线、双套发布与演练。</div>
+  </section>
+
+  <!-- ================= 5. 方案 C ================= -->
+  <section class="card">
+    <h2><span class="num">C</span> 方案 C：单元化多机房（Cell 架构 · 异地多活）</h2>
+    <p class="sub">按租户/部门/用户 ID 分片到自包含「单元」，单元内闭环（服务 + 数据库 + Redis + 边缘 SFU）；全局只做路由与跨单元事件；新增单元即可线性扩容。</p>
+    <div class="diagram">
+      <svg viewBox="0 0 1500 700" role="img" aria-label="方案C 单元化多机房架构图">
+        <defs>
+          <marker id="c-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+          </marker>
+          <marker id="c-arrow-ev" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#7c3aed" />
+          </marker>
+        </defs>
+
+        <!-- 客户端 -->
+        <rect x="120" y="20" width="200" height="54" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="220" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">Web / 桌面端</text>
+        <rect x="370" y="20" width="180" height="54" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="460" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">管理后台</text>
+        <rect x="620" y="20" width="220" height="54" rx="9" fill="#e0f2fe" stroke="#38bdf8" />
+        <text x="730" y="44" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c4a6e">移动端 / 其他端</text>
+
+        <!-- 全局路由 -->
+        <rect x="250" y="104" width="700" height="56" rx="10" fill="#ede9fe" stroke="#8b5cf6" />
+        <text x="600" y="126" text-anchor="middle" font-size="13" font-weight="700" fill="#5b21b6">全局路由层（GSLB + 单元路由）</text>
+        <text x="600" y="145" text-anchor="middle" font-size="10.5" fill="#6d28d9">按 tenant / 部门 / user_id 哈希路由到单元；单元故障时按策略迁移或降级</text>
+
+        <!-- 单元 1 -->
+        <rect x="60" y="196" width="420" height="300" rx="12" fill="#faf5ff" stroke="#c4b5fd" stroke-width="1.5" />
+        <text x="86" y="220" font-size="12.5" font-weight="700" fill="#5b21b6">单元 1（华东 · 自包含）</text>
+        <rect x="86" y="236" width="368" height="46" rx="8" fill="#f3e8ff" stroke="#a78bfa" />
+        <text x="270" y="256" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5b21b6">gateway + 全部业务服务 ×2</text>
+        <text x="270" y="272" text-anchor="middle" font-size="10" fill="#6d28d9">im / auth / file / ai / task / mail / meet / admin</text>
+
+        <rect x="86" y="298" width="180" height="58" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="176" y="320" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">单元 PG</text>
+        <text x="176" y="338" text-anchor="middle" font-size="10" fill="#64748b">本单元数据归属</text>
+        <text x="176" y="352" text-anchor="middle" font-size="10" fill="#64748b">主从 / 跨机房备</text>
+
+        <rect x="278" y="298" width="176" height="58" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="366" y="320" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">单元 Redis</text>
+        <text x="366" y="338" text-anchor="middle" font-size="10" fill="#64748b">本单元总线</text>
+        <text x="366" y="352" text-anchor="middle" font-size="10" fill="#64748b">无跨机房依赖</text>
+
+        <rect x="86" y="372" width="368" height="58" rx="8" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="270" y="394" text-anchor="middle" font-size="11.5" font-weight="700" fill="#831843">边缘 SFU（LiveKit）</text>
+        <text x="270" y="412" text-anchor="middle" font-size="10" fill="#9d174d">就近接入 · 本地房间 · 录制集中回传</text>
+        <text x="270" y="426" text-anchor="middle" font-size="10" fill="#9d174d">本单元会议不外溢</text>
+
+        <rect x="86" y="446" width="368" height="36" rx="8" fill="#f1f5f9" stroke="#cbd5e1" />
+        <text x="270" y="469" text-anchor="middle" font-size="10.5" fill="#475569">单元内闭环：故障不外溢，容量独立扩缩</text>
+
+        <!-- 单元 2 -->
+        <rect x="540" y="196" width="420" height="300" rx="12" fill="#faf5ff" stroke="#c4b5fd" stroke-width="1.5" />
+        <text x="566" y="220" font-size="12.5" font-weight="700" fill="#5b21b6">单元 2（华南 · 自包含）</text>
+        <rect x="566" y="236" width="368" height="46" rx="8" fill="#f3e8ff" stroke="#a78bfa" />
+        <text x="750" y="256" text-anchor="middle" font-size="11.5" font-weight="700" fill="#5b21b6">gateway + 全部业务服务 ×2</text>
+        <text x="750" y="272" text-anchor="middle" font-size="10" fill="#6d28d9">同构部署，版本一致</text>
+
+        <rect x="566" y="298" width="180" height="58" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="656" y="320" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">单元 PG</text>
+        <text x="656" y="338" text-anchor="middle" font-size="10" fill="#64748b">本单元数据归属</text>
+        <text x="656" y="352" text-anchor="middle" font-size="10" fill="#64748b">跨单元只读同步（可选）</text>
+
+        <rect x="758" y="298" width="176" height="58" rx="8" fill="#f8fafc" stroke="#94a3b8" />
+        <text x="846" y="320" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">单元 Redis</text>
+        <text x="846" y="338" text-anchor="middle" font-size="10" fill="#64748b">本单元总线</text>
+
+        <rect x="566" y="372" width="368" height="58" rx="8" fill="#fdf2f8" stroke="#ec4899" />
+        <text x="750" y="394" text-anchor="middle" font-size="11.5" font-weight="700" fill="#831843">边缘 SFU（LiveKit）</text>
+        <text x="750" y="412" text-anchor="middle" font-size="10" fill="#9d174d">就近接入 · 本地房间</text>
+
+        <rect x="566" y="446" width="368" height="36" rx="8" fill="#f1f5f9" stroke="#cbd5e1" />
+        <text x="750" y="469" text-anchor="middle" font-size="10.5" fill="#475569">单元内闭环：故障不外溢，容量独立扩缩</text>
+
+        <!-- 单元 N -->
+        <rect x="1020" y="196" width="420" height="300" rx="12" fill="#faf5ff" stroke="#c4b5fd" stroke-width="1.5" stroke-dasharray="7 5" />
+        <text x="1046" y="220" font-size="12.5" font-weight="700" fill="#5b21b6">单元 N（按需扩展）</text>
+        <text x="1230" y="270" text-anchor="middle" font-size="12" fill="#6d28d9">新增单元 = 复制一套自包含栈</text>
+        <text x="1230" y="292" text-anchor="middle" font-size="10.5" fill="#64748b">容量近线性增长；故障域隔离</text>
+        <text x="1230" y="314" text-anchor="middle" font-size="10.5" fill="#64748b">可部署在不同城市/机房</text>
+        <text x="1230" y="336" text-anchor="middle" font-size="10.5" fill="#64748b">按租户/部门迁移用户数据</text>
+
+        <!-- 全局层 -->
+        <rect x="120" y="540" width="1260" height="120" rx="12" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="7 5" />
+        <text x="150" y="566" font-size="12.5" font-weight="700" fill="#334155">全局共享层（跨单元）</text>
+
+        <rect x="150" y="580" width="300" height="62" rx="8" fill="#fff" stroke="#cbd5e1" />
+        <text x="300" y="604" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">全局事件总线</text>
+        <text x="300" y="622" text-anchor="middle" font-size="10" fill="#64748b">Kafka / NATS：跨单元通知、目录变更</text>
+
+        <rect x="480" y="580" width="300" height="62" rx="8" fill="#fff" stroke="#cbd5e1" />
+        <text x="630" y="604" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">全局用户/租户索引</text>
+        <text x="630" y="622" text-anchor="middle" font-size="10" fill="#64748b">user → 单元 路由表（缓存 + 持久化）</text>
+
+        <rect x="810" y="580" width="300" height="62" rx="8" fill="#fff" stroke="#cbd5e1" />
+        <text x="960" y="604" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">集中运维 / 可观测</text>
+        <text x="960" y="622" text-anchor="middle" font-size="10" fill="#64748b">指标 · 日志 · 链路追踪 · 发布编排</text>
+
+        <rect x="1140" y="580" width="220" height="62" rx="8" fill="#fff" stroke="#cbd5e1" />
+        <text x="1250" y="604" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">对象存储（全局）</text>
+        <text x="1250" y="622" text-anchor="middle" font-size="10" fill="#64748b">文件跨单元共享</text>
+
+        <!-- 连接线 -->
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#c-arrow)">
+          <line x1="220" y1="74" x2="330" y2="102" />
+          <line x1="460" y1="74" x2="520" y2="102" />
+          <line x1="730" y1="74" x2="700" y2="102" />
+        </g>
+        <g stroke="#475569" stroke-width="1.3" marker-end="url(#c-arrow)">
+          <line x1="400" y1="160" x2="270" y2="194" />
+          <line x1="560" y1="160" x2="750" y2="194" />
+          <line x1="850" y1="160" x2="1230" y2="194" />
+        </g>
+        <g stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="5 4" marker-end="url(#c-arrow-ev)">
+          <line x1="270" y1="482" x2="300" y2="578" />
+          <line x1="750" y1="482" x2="630" y2="578" />
+          <line x1="1230" y1="482" x2="960" y2="578" />
+        </g>
+      </svg>
+    </div>
+
+    <div class="pros-cons">
+      <div class="pc good">
+        <h4>✅ 优点</h4>
+        <ul>
+          <li>近线性扩展：新增单元即增加容量，无共享数据库写瓶颈；</li>
+          <li>故障隔离：单单元故障只影响该单元用户，其他单元不受影响；</li>
+          <li>异地多活：用户可以按地域就近接入，媒体走本地 SFU，延迟最低；</li>
+          <li>发布与升级可按单元灰度，风险可控；</li>
+          <li>数据主权/合规友好：数据按单元归属存储。</li>
+        </ul>
+      </div>
+      <div class="pc bad">
+        <h4>⚠️ 缺点 / 边界</h4>
+        <ul>
+          <li>架构最复杂：路由层、单元索引、跨单元事件、数据迁移都要自建；</li>
+          <li>跨单元功能受限：跨单元群聊、跨单元会议、全局搜索需要额外设计；</li>
+          <li>运维成本最高：N 套栈、N 套监控、版本一致性、容量均衡；</li>
+          <li>用户迁移（换部门/换地域）需要数据搬迁与路由切换；</li>
+          <li>对 1000 人规模属于过度设计，更适合数千到数万人/集团多地域。</li>
+        </ul>
+      </div>
+    </div>
+    <div class="note"><b>适用：</b>数千人以上、集团多地域/多租户、有异地容灾或数据主权要求。<b>关键改造：</b>单元路由与 user→cell 索引、单元化数据迁移、全局事件总线、跨单元功能取舍。</div>
+  </section>
+
+  <!-- ================= 6. 对比与建议 ================= -->
+  <section class="card">
+    <h2><span class="num">3</span> 对比、推荐与落地清单</h2>
+    <p class="sub">按你的三个诉求（可扩展 / 高可用 / 高性能）打分，结合当前 500–1000 人规模给出建议。</p>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:170px">维度</th>
+          <th>方案 A 单集群多副本</th>
+          <th>方案 B 同城双活</th>
+          <th>方案 C 单元化多机房</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>可扩展性</td><td>副本/HPA 横向扩；受 PG 单主写限制</td><td>集群级扩展；读扩展好，写仍单主</td><td>近线性扩展（单元数）</td></tr>
+        <tr><td>高可用</td><td>机房内多副本，单机房故障不可用</td><td>机房级容灾，RTO 分钟级</td><td>单元隔离 + 异地，故障域最小</td></tr>
+        <tr><td>性能</td><td>同机房内网，延迟低；媒体直连</td><td>就近接入；跨机房写有 RTT 成本</td><td>本地闭环，延迟最低</td></tr>
+        <tr><td>复杂度 / 成本</td><td>低 / 低</td><td>中高 / 约 2×</td><td>高 / 按单元线性增长</td></tr>
+        <tr><td>交付周期</td><td>2–4 周（补总线、PG、K8s；WS 代理已完成）</td><td>2–3 个月</td><td>3–6 个月</td></tr>
+        <tr><td>适用规模</td><td>500–2000 人 · 单地域</td><td>1000–5000 人 · 同城双机房</td><td>数千人以上 · 多地域/多租户</td></tr>
+      </tbody>
+    </table>
+
+    <div class="note" style="border-left-color:#16a34a">
+      <b>建议路线：先 A，预留 B。</b>以当前 500–1000 人规模，方案 A 的收益/成本最优：
+      <ul style="margin:8px 0 0; padding-left:20px">
+        <li>应用代码已支持无状态多副本与注册表轮询，落地成本最低；</li>
+        <li>先补齐「WS 网关代理 / Redis 总线 / PG 持久化 / LiveKit 集群」四件事，即可获得同机房高可用与弹性扩容；</li>
+        <li>数据层选托管 PostgreSQL（多可用区）+ 对象存储，天然具备升级到 B 的基础；</li>
+        <li>当 SLA 要求机房级容灾或用户跨地域时，再按 B 增加第二套集群与 GSLB，应用层几乎不用改；</li>
+        <li>C 仅在数千人以上、多地域/多租户时考虑，否则是过度设计。</li>
+      </ul>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th style="width:230px">落地项（方案 A 必做）</th><th>说明</th><th style="width:110px">现状</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>WS 网关代理</td><td>网关代理 <code>/ws</code>，按注册表轮询 im-service 副本；客户端同源连接</td><td>已实现（Web/桌面端均走 /ws）</td></tr>
+        <tr><td>Redis 消息总线接线</td><td>im-service 已内置 RedisPubSubBus，配 <code>admin_url/internal_token</code> + 「部署与总线」启用</td><td>代码已有，默认关闭</td></tr>
+        <tr><td>PostgreSQL 持久化</td><td>auth/im/task/meet 配 <code>[database].url</code>；生产托管多可用区</td><td>默认内存存储</td></tr>
+        <tr><td>LiveKit 集群</td><td>Redis + 相同 keys + 统一入口；<code>deploy/livekit/livekit.yaml</code> 加 redis 段</td><td>单节点</td></tr>
+        <tr><td>K8s 清单 / HPA / PDB</td><td>Deployment + HPA + 探针 + 优雅停机；网关 Ingress</td><td>未提供（deploy/ 为空）</td></tr>
+        <tr><td>列表分页 / 索引</td><td>会议、消息列表加分页与时间窗查询，避免历史数据拖慢</td><td>部分未分页</td></tr>
+        <tr><td>监控与告警</td><td>指标/日志/追踪接入；管理后台已有服务监控，补 Prometheus + 告警</td><td>基础监控已有</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+</div>
+</body>
+</html>

@@ -1,0 +1,14 @@
+# 服务配置：用 deploy/compose/config 下同一套 TOML（服务名与 K8s Service 同名）
+#
+# 部署前创建：
+#   kubectl -n eim create configmap eim-config --from-file=deploy/compose/config
+#
+# 密钥类字段（jwt.secret / 数据库密码 / internal_token）生产请改用 Secret
+# 并配合 Kustomize/Helm 注入；此处仅为最小可运行示例。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eim-config
+  namespace: eim
+data:
+  README: "由 kubectl create configmap eim-config --from-file=deploy/compose/config 生成（见部署指南）"

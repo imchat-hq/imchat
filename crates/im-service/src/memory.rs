@@ -30,6 +30,125 @@ impl MemoryStore {
         Self::default()
     }
 }
+/// 可序列化快照（文件存储用；避免 HashMap 元组键的 JSON 限制）
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ImSnapshot {
+    #[serde(default)]
+    pub convs: Vec<Conversation>,
+    #[serde(default)]
+    pub messages: Vec<SnapshotMessages>,
+    #[serde(default)]
+    pub seqs: Vec<SnapshotSeq>,
+    #[serde(default)]
+    pub last_read: Vec<SnapshotRead>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotMessages {
+    pub conv_id: Uuid,
+    pub messages: Vec<StoredMessage>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotSeq {
+    pub conv_id: Uuid,
+    pub seq: u64,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct SnapshotRead {
+    pub conv_id: Uuid,
+    pub user_id: Uuid,
+    pub seq: u64,
+}
+
+impl MemoryStore {
+    /// 生成可持久化快照（文件存储每次变更后调用）
+    pub async fn snapshot(&self) -> ImSnapshot {
+        let convs: Vec<Conversation> = self.convs.read().await.values().cloned().collect();
+        let messages: Vec<SnapshotMessages> = self
+            .messages
+            .read()
+            .await
+            .iter()
+            .map(|(conv_id, msgs)| SnapshotMessages {
+                conv_id: *conv_id,
+                messages: msgs.clone(),
+            })
+            .collect();
+        let seqs: Vec<SnapshotSeq> = self
+            .seqs
+            .read()
+            .await
+            .iter()
+            .map(|(conv_id, seq)| SnapshotSeq {
+                conv_id: *conv_id,
+                seq: *seq,
+            })
+            .collect();
+        let last_read: Vec<SnapshotRead> = self
+            .last_read
+            .read()
+            .await
+            .iter()
+            .map(|((conv_id, user_id), seq)| SnapshotRead {
+                conv_id: *conv_id,
+                user_id: *user_id,
+                seq: *seq,
+            })
+            .collect();
+        ImSnapshot {
+            convs,
+            messages,
+            seqs,
+            last_read,
+        }
+    }
+
+    /// 从快照恢复（重建单聊索引与幂等表）
+    pub fn from_snapshot(snapshot: ImSnapshot) -> Self {
+        let mut convs = HashMap::new();
+        let mut dm_index = HashMap::new();
+        for c in snapshot.convs {
+            if c.kind == ConversationKind::Dm && c.members.len() == 2 {
+                let (a, b) = (c.members[0], c.members[1]);
+                dm_index.insert(if a < b { (a, b) } else { (b, a) }, c.id);
+            }
+            convs.insert(c.id, c);
+        }
+
+        let mut messages = HashMap::new();
+        let mut seqs = HashMap::new();
+        let mut idempotency = HashMap::new();
+        for entry in snapshot.messages {
+            for m in &entry.messages {
+                idempotency.insert((m.conv_id, m.client_msg_id), m.msg_id);
+            }
+            let max_seq = entry.messages.iter().map(|m| m.seq).max().unwrap_or(0);
+            seqs.insert(entry.conv_id, max_seq);
+            messages.insert(entry.conv_id, entry.messages);
+        }
+        for s in snapshot.seqs {
+            let entry = seqs.entry(s.conv_id).or_insert(0);
+            if s.seq > *entry {
+                *entry = s.seq;
+            }
+        }
+        let mut last_read = HashMap::new();
+        for r in snapshot.last_read {
+            last_read.insert((r.conv_id, r.user_id), r.seq);
+        }
+
+        Self {
+            convs: RwLock::new(convs),
+            dm_index: RwLock::new(dm_index),
+            messages: RwLock::new(messages),
+            seqs: RwLock::new(seqs),
+            idempotency: RwLock::new(idempotency),
+            last_read: RwLock::new(last_read),
+        }
+    }
+}
 
 #[async_trait]
 impl ImStore for MemoryStore {

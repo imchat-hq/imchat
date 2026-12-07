@@ -19,6 +19,8 @@ pub enum AuthError {
     InvalidCredentials,
     #[error("account locked, retry after {retry_after_secs}s")]
     AccountLocked { retry_after_secs: u64 },
+    #[error("too many requests, retry after {retry_after_secs}s")]
+    RateLimited { retry_after_secs: u64 },
     #[error("mfa required")]
     MfaRequired,
     #[error("invalid mfa code")]
@@ -44,6 +46,7 @@ impl AuthError {
         match self {
             AuthError::InvalidCredentials => E::InvalidCredentials,
             AuthError::AccountLocked { .. } => E::AccountLocked,
+            AuthError::RateLimited { .. } => E::RateLimited,
             AuthError::MfaRequired => E::MfaRequired,
             AuthError::InvalidMfaCode => E::InvalidMfaCode,
             AuthError::UserNotFound => E::NotFound,

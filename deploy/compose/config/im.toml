@@ -1,0 +1,16 @@
+# Docker Compose 环境配置：im-service
+# admin_url + internal_token：轮询部署模式/消息总线能力（集群 + Redis）
+admin_url = "http://admin-service:8090"
+internal_token = "dev-internal-token"
+
+[server]
+addr = "0.0.0.0:8082"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[database]
+url = "postgres://eim:eim@postgres:5432/eim"
+max_connections = 20

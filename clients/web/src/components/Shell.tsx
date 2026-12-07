@@ -38,7 +38,7 @@ export const useOnline = () => useContext(OnlineContext);
 export { avColor };
 
 export default function Shell() {
-  const { me, logout } = useAuth();
+  const { me, logout, mfaBindRemaining, clearMfaBindPrompt } = useAuth();
   const brand = useBrand();
   const myProfile = useMyProfile();
   const navigate = useNavigate();
@@ -140,6 +140,22 @@ export default function Shell() {
     <MsgBadgeContext.Provider value={setBadge}>
      <SettingsOpenContext.Provider value={settingsCtx}>
       <div className="app">
+        {mfaBindRemaining !== null && (
+          <div className="mfa-bind-banner" role="alert">
+            <span>
+              ⚠️ 管理员已要求启用动码令，你尚未绑定。
+              {mfaBindRemaining > 0
+                ? `剩余提醒 ${mfaBindRemaining} 次，用尽后需管理员下发绑定信息才能登录。`
+                : '绑定提醒已用尽，下次登录将被强制要求绑定。'}
+            </span>
+            <button className="btn ghost sm" onClick={() => openSettings('security')}>
+              去绑定
+            </button>
+            <button className="linkbtn" onClick={clearMfaBindPrompt}>
+              关闭
+            </button>
+          </div>
+        )}
         <aside className="rail">
           <div className="logo" onClick={() => navigate('/chat')} title={brand.app_name}>
             {brand.logo ? (

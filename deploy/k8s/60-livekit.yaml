@@ -1,0 +1,67 @@
+# 方案 A：LiveKit 媒体节点（K8s 单节点基线）
+#
+# 生产多节点：每个媒体节点一台机器/一个 DaemonSet Pod（hostNetwork），共享 Redis，
+# 统一 wss 入口指向所有节点的 7880（LB/Ingress TCP），客户端连任意节点后由
+# LiveKit 路由到房间所在节点；媒体 UDP 7882 必须直连节点，不能经过七层 LB。
+# 多节点配置见 deploy/livekit/livekit-cluster.example.yaml。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: livekit-config
+  namespace: eim
+data:
+  livekit.yaml: |
+    port: 7880
+    rtc:
+      tcp_port: 7881
+      udp_port: 7882
+      use_external_ip: true
+    keys:
+      devkey: devsecret
+    room:
+      auto_create: true
+    logging:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: livekit
+  namespace: eim
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: livekit } }
+  template:
+    metadata: { labels: { app: livekit } }
+    spec:
+      # 媒体端口需要每 Pod 独占宿主机端口
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+        - name: livekit
+          image: livekit/livekit-server:v1.13.11
+          args: ["--config", "/etc/livekit/livekit.yaml"]
+          ports:
+            - { containerPort: 7880, hostPort: 7880 }
+            - { containerPort: 7881, hostPort: 7881 }
+            - { containerPort: 7882, hostPort: 7882, protocol: UDP }
+          volumeMounts:
+            - { name: config, mountPath: /etc/livekit }
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "4", memory: 4Gi }
+      volumes:
+        - name: config
+          configMap: { name: livekit-config }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit
+  namespace: eim
+spec:
+  selector: { app: livekit }
+  ports:
+    - { name: signal, port: 7880, targetPort: 7880 }
+    - { name: rtc-tcp, port: 7881, targetPort: 7881 }
+    - { name: rtc-udp, port: 7882, targetPort: 7882, protocol: UDP }

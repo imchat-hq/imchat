@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS eim_meetings (
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_organizer ON eim_meetings (organizer_user_id, start_at);
 CREATE INDEX IF NOT EXISTS idx_meetings_room ON eim_meetings (room_name);
+-- 列表分页 / 时间冲突检测按 start_at 范围查询
+CREATE INDEX IF NOT EXISTS idx_meetings_start ON eim_meetings (start_at);
 CREATE TABLE IF NOT EXISTS eim_meeting_participants (
     meeting_id UUID NOT NULL,
     user_id TEXT NOT NULL,

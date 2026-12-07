@@ -5,7 +5,7 @@
 //! 存储：配置 [database].url 时使用 PostgreSQL；留空则用内存存储（重启丢数据）
 
 use common::config::ImSettings;
-use im_service::memory::MemoryStore;
+use im_service::filestore::FileStore;
 use im_service::postgres::PgStore;
 use im_service::routes;
 use im_service::store::ImStore;
@@ -18,10 +18,19 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path = std::env::var("EIM_IM_CONFIG").unwrap_or_else(|_| "config/im.toml".into());
     let settings = ImSettings::load_or_default(&config_path)?;
+    common::security::secure_startup(
+        "im-service",
+        &[("jwt.secret", settings.jwt.secret.as_str())],
+    )?;
 
     let store: Arc<dyn ImStore> = if settings.database.url.is_empty() {
-        tracing::warn!("未配置 [database].url，使用内存存储（重启丢数据，仅限开发）");
-        Arc::new(MemoryStore::new())
+        let data_dir = std::env::var("EIM_DATA_DIR").unwrap_or_else(|_| "data".into());
+        let path = std::path::Path::new(&data_dir).join("im.json");
+        tracing::warn!(
+            path = %path.display(),
+            "未配置 [database].url，使用文件存储（重启不丢；多副本部署请配置 PostgreSQL）"
+        );
+        Arc::new(FileStore::load(path))
     } else {
         tracing::info!("连接 PostgreSQL: {}", common::config::redact_url(&settings.database.url));
         Arc::new(
@@ -57,14 +66,12 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let app = routes::router(state);
+    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "im-service 就绪");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(common::shutdown::signal())
         .await?;
     Ok(())
 }

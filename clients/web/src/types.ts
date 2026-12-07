@@ -55,12 +55,23 @@ export interface LoginResponse {
   token: string;
   expires_at: number;
   user: UserSummary & { roles?: string[] };
+  /** 管理员已要求动码令但尚未绑定：登录放行，客户端提示绑定 */
+  mfa_bind_required?: boolean;
+  /** 剩余绑定提醒次数（0 = 下次登录将被强制要求绑定） */
+  mfa_bind_prompts_remaining?: number;
 }
 
 export interface TotpSetupResponse {
   secret: string;
   otpauth_uri: string;
   issuer: string;
+}
+
+/** 当前登录用户的动码令状态（会话恢复时用于提示绑定） */
+export interface TotpStatus {
+  required: boolean;
+  bound: boolean;
+  prompts_remaining: number;
 }
 
 /** 自助注册请求（本地账号；LDAP 目录账号无需注册） */

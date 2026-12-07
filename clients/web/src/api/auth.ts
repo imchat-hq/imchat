@@ -6,6 +6,7 @@ import type {
   RegisterRequest,
   RegisterResponse,
   TotpSetupResponse,
+  TotpStatus,
 } from '../types';
 
 export function login(
@@ -27,13 +28,21 @@ export function fetchMe(): Promise<MeInfo> {
   return api<MeInfo>('/api/v1/me');
 }
 
-export function totpSetup(
-  username: string,
-  password: string,
-): Promise<TotpSetupResponse> {
-  return api<TotpSetupResponse>('/api/v1/auth/totp/setup', {
+/** 当前登录用户的动码令状态（是否要求、是否已绑定、剩余提醒次数） */
+export function totpStatus(): Promise<TotpStatus> {
+  return api<TotpStatus>('/api/v1/auth/totp/status');
+}
+
+/** 已登录用户生成动码令绑定种子（不再需要账号密码；用登录态鉴权） */
+export function totpBind(): Promise<TotpSetupResponse> {
+  return api<TotpSetupResponse>('/api/v1/auth/totp/bind', { method: 'POST' });
+}
+
+/** 确认绑定：提交手机验证器生成的 6 位验证码 */
+export function totpConfirm(code: string): Promise<void> {
+  return api<void>('/api/v1/auth/totp/confirm', {
     method: 'POST',
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ code }),
   });
 }
 

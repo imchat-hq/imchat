@@ -22,7 +22,7 @@ use sha2::Digest;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
-const PUBLIC_PATHS: &[&str] = &["/healthz", "/api/v1/system/stats"];
+const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/api/v1/system/stats"];
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -37,6 +37,7 @@ pub fn router(state: AppState) -> Router {
         .unwrap_or(usize::MAX);
     Router::new()
         .route("/healthz", get(health))
+        .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route(
             "/api/v1/files/upload",
@@ -46,7 +47,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/files/{id}", get(download_file))
         .route("/api/v1/files/{id}/meta", get(file_meta))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
-        .layer(tower_http::cors::CorsLayer::permissive())
+        .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -127,19 +128,26 @@ async fn health() -> Json<HealthResponse> {
 }
 
 /// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
-async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+async fn system_stats(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+
     let mut details = std::collections::BTreeMap::new();
     details.insert("storage_dir".into(), state.settings.storage.dir.clone());
     details.insert(
         "max_size_mb".into(),
         state.settings.storage.max_size_mb.to_string(),
     );
-    Json(common::metrics::snapshot(
+    Ok(    Json(common::metrics::snapshot(
         "file-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
-    ))
+    )))
 }
 
 /// multipart 流式上传：边收边写暂存文件，增量算 sha256 并截取前 16 字节

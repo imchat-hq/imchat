@@ -98,6 +98,14 @@ impl TotpManager {
             .is_some())
     }
 
+    /// 清除种子（管理员重置动码令）
+    pub async fn reset(&self, user_id: &Uuid) -> Result<(), crate::auth::AuthError> {
+        self.store
+            .delete_totp_secret(*user_id)
+            .await
+            .map_err(store_err)
+    }
+
     /// 校验验证码（含时间窗容差）。存储故障时返回 Err（fail-closed，不放行）
     pub async fn verify(&self, user_id: &Uuid, code: &str) -> Result<bool, crate::auth::AuthError> {
         match self
@@ -189,6 +197,7 @@ mod tests {
                 source: protocol::api::UserSource::Ldap,
                 status: protocol::api::UserStatus::Active,
                 mfa_required: None,
+                mfa_bind_prompts: 0,
                 password_hash: None,
                 gender: String::new(),
                 birthday: String::new(),

@@ -1,0 +1,14 @@
+{
+  "name": "bus",
+  "enabled": true,
+  "version": 1,
+  "updated_at": 0,
+  "updated_by": "system",
+  "apply": "hot",
+  "params": {
+    "mode": "pubsub",
+    "channel": "im:events",
+    "redis_url": "redis://redis:6379/0",
+    "allow_degraded": true
+  }
+}

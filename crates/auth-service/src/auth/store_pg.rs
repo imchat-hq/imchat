@@ -34,6 +34,8 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
 -- 存量库迁移（幂等）：动码令按用户策略（NULL = 跟随全局）
 ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_required BOOLEAN;
+-- 存量库迁移（幂等）：动码令绑定提醒计数
+ALTER TABLE users ADD COLUMN IF NOT EXISTS mfa_bind_prompts INT NOT NULL DEFAULT 0;
 -- 存量库迁移（幂等）：用户自助资料（昵称之外的常规个人信息 + 头像）
 ALTER TABLE users ADD COLUMN IF NOT EXISTS gender TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS birthday TEXT NOT NULL DEFAULT '';
@@ -47,7 +49,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT ''
 "#;
 
 /// SELECT 列清单（UserRow 字段顺序与之对应）
-const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at";
+const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at";
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -59,6 +61,7 @@ struct UserRow {
     source: String,
     status: String,
     mfa_required: Option<bool>,
+    mfa_bind_prompts: i32,
     password_hash: Option<String>,
     gender: String,
     birthday: String,
@@ -91,6 +94,7 @@ impl TryFrom<UserRow> for StoredUser {
             source,
             status,
             mfa_required: r.mfa_required,
+            mfa_bind_prompts: r.mfa_bind_prompts.max(0) as u32,
             password_hash: r.password_hash,
             gender: r.gender,
             birthday: r.birthday,
@@ -434,6 +438,38 @@ impl UserStore for PgUserStore {
         }
         Ok(())
     }
+
+    async fn incr_bind_prompts(&self, id: Uuid) -> Result<u32, UserStoreError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let row: Option<(i32,)> = sqlx::query_as(
+            "UPDATE users SET mfa_bind_prompts = mfa_bind_prompts + 1, updated_at = $2 \
+             WHERE id = $1 RETURNING mfa_bind_prompts",
+        )
+        .bind(id)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(backend_err)?;
+        row.map(|(n,)| n.max(0) as u32)
+            .ok_or(UserStoreError::NotFound(id))
+    }
+
+    async fn reset_bind_prompts(&self, id: Uuid) -> Result<(), UserStoreError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected = sqlx::query(
+            "UPDATE users SET mfa_bind_prompts = 0, updated_at = $2 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(backend_err)?
+        .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::NotFound(id));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -465,6 +501,7 @@ mod tests {
             source: UserSource::Ldap,
             status: UserStatus::Active,
             mfa_required: None,
+            mfa_bind_prompts: 0,
             password_hash: None,
             gender: String::new(),
             birthday: String::new(),
