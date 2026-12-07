@@ -5,6 +5,7 @@
  * 尺寸约定：不传 size 时由外部 CSS 控制（.av 默认 32px，容器内 100% 拉伸场景）；
  * 传 size 时内联固定宽高（列表/消息等固定尺寸场景）。
  */
+import type { MouseEvent } from 'react';
 import { avColor } from './avatarColor';
 
 interface Props {
@@ -17,23 +18,27 @@ interface Props {
   /** 边长像素；缺省交给 CSS */
   size?: number;
   className?: string;
+  /** 在线状态；传入时渲染右下角状态点，离线头像置灰 */
+  online?: boolean;
+  /** 点击回调（如打开个人资料卡） */
+  onClick?: (e: MouseEvent<HTMLElement>) => void;
 }
 
-export default function Avatar({ name, avatar, color, size, className }: Props) {
+export default function Avatar({ name, avatar, color, size, className, online, onClick }: Props) {
   const cls = `av${className ? ` ${className}` : ''}`;
-  if (avatar) {
-    return (
-      <img
-        className={`${cls} av-img`}
-        src={avatar}
-        alt={name}
-        style={size ? { width: size, height: size } : undefined}
-        draggable={false}
-      />
-    );
-  }
-  const initial = (name || '?').charAt(0).toUpperCase();
-  return (
+  const clickStyle = onClick ? { cursor: 'pointer' as const } : undefined;
+  // 有在线状态点时由外层容器承接点击，避免事件冒泡重复触发
+  const innerClick = online === undefined ? onClick : undefined;
+  const inner = avatar ? (
+    <img
+      className={`${cls} av-img`}
+      src={avatar}
+      alt={name}
+      style={{ ...(size ? { width: size, height: size } : null), ...clickStyle }}
+      draggable={false}
+      onClick={innerClick}
+    />
+  ) : (
     <div
       className={cls}
       style={{
@@ -41,9 +46,24 @@ export default function Avatar({ name, avatar, color, size, className }: Props) 
         ...(size
           ? { width: size, height: size, fontSize: Math.round(size * 0.375) }
           : null),
+        ...clickStyle,
       }}
+      onClick={innerClick}
     >
-      {initial}
+      {(name || '?').charAt(0).toUpperCase()}
     </div>
+  );
+
+  if (online === undefined) return inner;
+  return (
+    <span
+      className={`av-slot${online ? ' online' : ' offline'}`}
+      style={size ? { width: size, height: size } : undefined}
+      title={online ? '在线' : '离线'}
+      onClick={onClick}
+    >
+      {inner}
+      <i className={`presence-dot${online ? ' on' : ''}`} aria-hidden="true" />
+    </span>
   );
 }

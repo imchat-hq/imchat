@@ -10,11 +10,12 @@ const NAV_TOP = [
   { to: '/services', label: '服务管理', end: false, icon: '🖥' },
 ];
 
-/** 「服务配置」分组：邮件 / 动码令 / LDAP / 客户端品牌 */
+/** 「服务配置」分组：邮件 / 动码令 / LDAP / 部署与总线 / 客户端品牌 */
 const NAV_CONFIG = [
   { to: '/config/mail', label: '邮件服务', icon: '✉' },
   { to: '/config/security', label: '动码令服务', icon: '🛡' },
   { to: '/config/ldap', label: 'LDAP 服务', icon: '🗂' },
+  { to: '/config/deployment', label: '部署与总线', icon: '🔀' },
   { to: '/config/brand', label: '客户端配置', icon: '🎨' },
 ];
 

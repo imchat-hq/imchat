@@ -127,6 +127,18 @@ pub async fn proxy_mail(
     proxy_http(&upstream, req).await
 }
 
+/// /api/v1/meetings/* → 会议服务（控制面；媒体 RTP 直连 LiveKit，不经过网关）
+pub async fn proxy_meet(
+    axum::extract::State(state): axum::extract::State<crate::GatewayState>,
+    req: Request,
+) -> Response {
+    let upstream = state
+        .registry
+        .pick("meet-service")
+        .unwrap_or_else(|| state.settings.upstream.meet_url.clone());
+    proxy_http(&upstream, req).await
+}
+
 /// /api/v1/conversations/* → IM 服务
 pub async fn proxy_im(
     axum::extract::State(state): axum::extract::State<crate::GatewayState>,

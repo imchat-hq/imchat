@@ -4,18 +4,18 @@
  * - 左栏：搜索框 + 按拼音首字母分组的人名列表（pinyin-pro 取首字母，
  *   zh-CN collator 组内排序）+ 右侧 A-Z 快速索引（点击滚动到分组）
  * - 右栏：选中的同事资料卡——公开字段（账号/部门/职务）始终可见；
- *   隐私字段（性别/生日/手机/座机/邮箱/签名）仅 admin 或本人经
- *   GET /users/{id}/profile 拉取展示，普通用户不可见（与后端隐私契约一致）
+ *   同事联系卡片经 GET /users/{id}/card 获取（手机号/生日掩码，座机/邮箱可见）；
+ *   本人或 admin 经 GET /users/{id}/profile 获取完整资料（含未掩码隐私字段）。
  * - 单击选中看资料，双击（或卡片「发消息」）发起私聊：createDm → 跳转会话
  */
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { pinyin } from 'pinyin-pro';
-import { getProfile, listUsers } from '../api/users';
+import { getProfile, getUserCard, listUsers } from '../api/users';
 import { createDm } from '../api/im';
 import { useAuth } from '../auth/AuthContext';
 import Icon from '../components/Icons';
-import { avColor } from '../components/Shell';
+import { avColor, useOnline } from '../components/Shell';
 import Avatar from '../components/Avatar';
 import type { ProfileView, UserSummary } from '../types';
 
@@ -40,11 +40,12 @@ function genderLabel(g: string): string {
   return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
 }
 
-type DetailState = 'idle' | 'loading' | 'ok' | 'forbidden';
+type DetailState = 'idle' | 'loading' | 'ok' | 'card' | 'forbidden';
 
 export default function ContactsPage() {
   const { me } = useAuth();
   const navigate = useNavigate();
+  const online = useOnline();
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -83,9 +84,23 @@ export default function ContactsPage() {
       return;
     }
     if (!isAdmin && selected.id !== me?.user_id) {
-      setProfile(null);
-      setDetailState('forbidden');
-      return;
+      // 同事可见联系卡片：手机号/生日由服务端掩码，座机/邮箱保留
+      let alive = true;
+      setDetailState('loading');
+      getUserCard(selected.id)
+        .then((p) => {
+          if (!alive) return;
+          setProfile(p);
+          setDetailState('card');
+        })
+        .catch(() => {
+          if (!alive) return;
+          setProfile(null);
+          setDetailState('forbidden');
+        });
+      return () => {
+        alive = false;
+      };
     }
     let alive = true;
     setDetailState('loading');
@@ -201,6 +216,7 @@ export default function ContactsPage() {
                     color={u.avatar_color || avColor(u.username)}
                     size={38}
                     className="ct-av"
+                    online={online.has(u.id)}
                   />
                   <span className="ct-row-name">{u.display_name}</span>
                 </div>
@@ -240,11 +256,16 @@ export default function ContactsPage() {
                 color={selected.avatar_color || avColor(selected.username)}
                 size={72}
                 className="ct-card-av"
+                online={online.has(selected.id)}
               />
               <div className="ct-card-id">
                 <div className="ct-card-name">{selected.display_name}</div>
                 <div className="ct-card-line">账号：{selected.username}</div>
-                {detailState === 'ok' && profile && (
+                <div className={`ct-status${online.has(selected.id) ? ' on' : ''}`}>
+                  <i />
+                  {online.has(selected.id) ? '在线' : '离线'}
+                </div>
+                {(detailState === 'ok' || detailState === 'card') && profile && (
                   <div className="ct-card-line">性别：{genderLabel(profile.gender)}</div>
                 )}
               </div>
@@ -267,7 +288,7 @@ export default function ContactsPage() {
                   <b>{selected.title}</b>
                 </div>
               )}
-              {detailState === 'ok' && profile && (
+              {(detailState === 'ok' || detailState === 'card') && profile && (
                 <>
                   <div className="ct-info-row">
                     <span>性别</span>
@@ -291,19 +312,22 @@ export default function ContactsPage() {
                   </div>
                 </>
               )}
-              {detailState === 'ok' && profile?.bio ? (
+              {(detailState === 'ok' || detailState === 'card') && profile?.bio ? (
                 <div className="ct-info-row ct-info-bio">
                   <span>签名</span>
                   <b>{profile.bio}</b>
                 </div>
               ) : null}
+              {detailState === 'card' && (
+                <div className="ct-info-note">
+                  手机号与生日已掩码；座机、邮箱对同事可见，便于工作协同
+                </div>
+              )}
               {detailState === 'loading' && (
                 <div className="ct-info-note">资料加载中…</div>
               )}
               {detailState === 'forbidden' && (
-                <div className="ct-info-note">
-                  手机号 / 座机 / 邮箱 / 生日 / 签名仅本人与管理员可见
-                </div>
+                <div className="ct-info-note">资料加载失败，请稍后重试</div>
               )}
             </div>
 

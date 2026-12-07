@@ -7,7 +7,6 @@
 use common::config::ImSettings;
 use im_service::memory::MemoryStore;
 use im_service::postgres::PgStore;
-use im_service::registry::Registry;
 use im_service::routes;
 use im_service::store::ImStore;
 use im_service::AppState;
@@ -30,11 +29,33 @@ async fn main() -> anyhow::Result<()> {
         )
     };
 
-    let state = AppState {
-        store,
-        registry: Registry::default(),
-        settings: Arc::new(settings.clone()),
-    };
+    let state = AppState::new(store, settings.clone());
+
+    // 能力配置轮询：admin_url + 内部令牌齐备时启用（部署模式/消息总线热更新）
+    let admin_url = std::env::var("EIM_ADMIN_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| settings.admin_url.clone());
+    let internal_token = std::env::var("EIM_INTERNAL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            settings
+                .internal_token
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    match (&admin_url, &internal_token) {
+        (url, Some(_)) if !url.trim().is_empty() => {
+            tracing::info!(admin = %url, "启用能力配置轮询（部署模式 / 消息总线）");
+            state.bus.spawn_config_watcher(admin_url.clone(), internal_token.clone().unwrap());
+        }
+        _ => {
+            tracing::info!("未配置 admin_url / internal_token，使用本地默认配置（单机内存总线）");
+        }
+    }
 
     let app = routes::router(state);
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;

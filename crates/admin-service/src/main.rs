@@ -7,6 +7,9 @@
 //! jwt.secret 必须与 auth-service / gateway 一致（共享签发密钥）。
 
 use admin_service::routes;
+use common::capability::{
+    BusParams, CapabilityApply, CapabilityStore, DeploymentParams,
+};
 use common::config::{AdminSettings, AuthSettings, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
@@ -75,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         ("im-service", &u.im_url),
         ("file-service", &u.file_url),
         ("ai-service", &u.ai_url),
+        ("meet-service", &u.meet_url),
         ("admin-service", &self_url),
     ]
     .into_iter()
@@ -83,12 +87,47 @@ async fn main() -> anyhow::Result<()> {
         url: url.clone(),
         enabled: true,
         label: None,
+        kind: common::runtime_config::ServiceKind::Http,
+        region: None,
+        zone: None,
+        weight: None,
     })
     .collect();
     let registry = Arc::new(ServiceRegistryStore::load(
         settings.service_registry_path(),
         seed,
     ));
+
+    // 部署模式/消息总线能力配置：admin 单写，其他服务经内部端点只读
+    let deployment = Arc::new(CapabilityStore::load(
+        settings.capability_path("deployment"),
+        "deployment",
+        CapabilityApply::Restart,
+        DeploymentParams::default(),
+    ));
+    let bus = Arc::new(CapabilityStore::load(
+        settings.capability_path("bus"),
+        "bus",
+        CapabilityApply::Hot,
+        BusParams::default(),
+    ));
+    // 内部令牌：优先环境变量（部署注入），其次 admin.toml；未配置则内部能力端点拒绝所有请求
+    let internal_token = std::env::var("EIM_INTERNAL_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            settings
+                .internal_token
+                .clone()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    if internal_token.is_none() {
+        tracing::warn!(
+            "未配置内部令牌（EIM_INTERNAL_TOKEN / admin.toml internal_token），内部能力端点将拒绝所有请求"
+        );
+    }
 
     // 角色库（RBAC）：首次加载按当前模块清单播种内置角色 admin/user
     let module_ids: Vec<String> = modules.all().iter().map(|m| m.id.clone()).collect();
@@ -106,6 +145,9 @@ async fn main() -> anyhow::Result<()> {
         brand,
         ldap,
         registry,
+        deployment,
+        bus,
+        internal_token,
         http: admin_service::AdminState::build_http_client(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     };

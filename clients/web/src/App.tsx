@@ -2,6 +2,7 @@ import { useEffect, type ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { useAuth } from './auth/AuthContext';
 import { useBrand } from './config/brand';
+import { applyTheme, getTheme } from './theme';
 import Shell from './components/Shell';
 import { IconSprite } from './components/Icons';
 import Icon from './components/Icons';
@@ -13,6 +14,8 @@ import AiPage from './pages/AiPage';
 import FilesPage from './pages/FilesPage';
 import MailPage from './pages/MailPage';
 import TodoPage from './pages/TodoPage';
+import MeetingsPage from './pages/MeetingsPage';
+import MeetingRoomPage from './pages/MeetingRoomPage';
 import ModulePlaceholder from './components/ModulePlaceholder';
 import CustomMenuPlaceholder from './components/CustomMenuPlaceholder';
 
@@ -35,6 +38,22 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 export default function App() {
   const brand = useBrand();
+  // 挂载后再读一次主题：WebView 场景下 localStorage 可能晚于模块脚本就绪
+  useEffect(() => {
+    applyTheme(getTheme());
+    // WebView 的存储恢复可能是异步的，做几次延迟校准
+    const timers = [120, 400, 900].map((ms) =>
+      window.setTimeout(() => applyTheme(getTheme()), ms),
+    );
+    const sync = (event: StorageEvent) => {
+      if (event.key === 'eim-theme') applyTheme(getTheme());
+    };
+    window.addEventListener('storage', sync);
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      window.removeEventListener('storage', sync);
+    };
+  }, []);
   // 浏览器标题跟随品牌配置（登录前/后一致）
   useEffect(() => {
     document.title = brand.app_name;
@@ -44,6 +63,15 @@ export default function App() {
       <IconSprite />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
+        {/* 会中页面：独立全屏，不套用导航外壳 */}
+        <Route
+          path="/meetings/room/:id"
+          element={
+            <RequireAuth>
+              <MeetingRoomPage />
+            </RequireAuth>
+          }
+        />
         <Route
           element={
             <RequireAuth>
@@ -60,17 +88,7 @@ export default function App() {
           <Route path="/files" element={<FilesPage />} />
           <Route path="/mail" element={<MailPage />} />
           <Route path="/todos" element={<TodoPage />} />
-          <Route
-            path="/meetings"
-            element={
-              <ModulePlaceholder
-                title="会议"
-                iconName="video"
-                desc="基于 LiveKit 自托管的音视频会议：屏幕共享、录制、聊天室联动。"
-                features={['预约会议 / 日程集成（M3）', '音视频会议 + 屏幕共享（M3）', '会议录制与纪要（M3）']}
-              />
-            }
-          />
+          <Route path="/meetings" element={<MeetingsPage />} />
           <Route
             path="/toolbox"
             element={

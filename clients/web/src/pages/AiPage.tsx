@@ -11,6 +11,8 @@ import { askAi, deleteKbDoc, listKbDocs, uploadKbDoc } from '../api/ai';
 import { fmtSize } from '../api/files';
 import type { AiCitation, KbDoc } from '../types';
 import Icon from '../components/Icons';
+import PageHeader from '../components/PageHeader';
+import { useAuth } from '../auth/AuthContext';
 
 interface ChatTurn {
   id: number;
@@ -26,6 +28,9 @@ interface ChatTurn {
 let turnSeq = 1;
 
 export default function AiPage() {
+  const { me } = useAuth();
+  // 知识库仅管理员可维护；普通用户只能查询问答
+  const isAdmin = (me?.roles ?? []).includes('admin');
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
@@ -158,15 +163,14 @@ export default function AiPage() {
 
   return (
     <div className="ai-panel">
+      <PageHeader
+        icon="ai"
+        title="AI 助手"
+        subtitle="基于企业知识库 · 回答均附引用来源 · 按部门权限隔离"
+      />
+      <div className="ai-panel-body">
       {/* ================= 对话区 ================= */}
       <div className="ai-chat">
-        <div className="ai-head">
-          <div className="ph">
-            <Icon name="ai" /> AI 助手
-          </div>
-          <div className="psub">基于企业知识库 · 回答均附引用来源 · 按部门权限隔离</div>
-        </div>
-
         <div className="ai-scroll" ref={scrollRef}>
           {turns.length === 0 && (
             <div className="ai-empty">
@@ -236,34 +240,38 @@ export default function AiPage() {
         </div>
 
         <div className="ai-inputbar">
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                send();
-              }
-            }}
-            placeholder="向 AI 助手提问…（Enter 发送，Shift+Enter 换行）"
-            rows={2}
-            disabled={busy}
-          />
-          {busy ? (
-            <button
-              className="ai-send stop"
-              onClick={() => {
-                abortRef.current?.abort();
-                setBusy(false);
+          <div className="ai-inputbox">
+            <textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  send();
+                }
               }}
-            >
-              <Icon name="close" size="xs" /> 停止
-            </button>
-          ) : (
-            <button className="ai-send" onClick={send} disabled={!input.trim()}>
-              <Icon name="send" size="xs" /> 发送
-            </button>
-          )}
+              placeholder="向 AI 助手提问…（Enter 发送，Shift+Enter 换行）"
+              rows={2}
+              disabled={busy}
+            />
+            <div className="ai-input-actions">
+              {busy ? (
+                <button
+                  className="ai-send stop"
+                  onClick={() => {
+                    abortRef.current?.abort();
+                    setBusy(false);
+                  }}
+                >
+                  <Icon name="close" size="xs" /> 停止
+                </button>
+              ) : (
+                <button className="ai-send" onClick={send} disabled={!input.trim()}>
+                  <Icon name="send" size="xs" /> 发送
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -290,66 +298,77 @@ export default function AiPage() {
                     {d.chunk_count} 块 · {fmtSize(d.size)} · <span className={v.cls}>{v.text}</span>
                   </div>
                 </div>
-                <button
-                  className="kbd-doc-del"
-                  title="删除文档"
-                  onClick={() => void doDelete(d)}
-                >
-                  <Icon name="close" size="xs" />
-                </button>
+                {isAdmin && (
+                  <button
+                    className="kbd-doc-del"
+                    title="删除文档"
+                    onClick={() => void doDelete(d)}
+                  >
+                    <Icon name="close" size="xs" />
+                  </button>
+                )}
               </div>
             );
           })}
         </div>
 
         <div className="ai-upload">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".md,.markdown,.txt,.log,.csv,.tsv,.json,.yaml,.yml,.ini,.conf,.pdf"
-            hidden
-            onChange={onPickFile}
-          />
-          <button
-            className="btn ghost ai-upload-btn"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploadPct !== null}
-          >
-            <Icon name="plus" size="xs" /> 上传文档
-          </button>
-          {pickFile && (
-            <div className="ai-upload-pick">
-              <div className="ai-upload-name">
-                <Icon name="file" size="xs" /> {pickFile.name}（{fmtSize(pickFile.size)}）
-              </div>
+          {isAdmin ? (
+            <>
               <input
-                className="ai-upload-depts"
-                placeholder="可见部门，逗号分隔（空 = 全员）"
-                value={depts}
-                onChange={(e) => setDepts(e.target.value)}
+                ref={fileInputRef}
+                type="file"
+                accept=".md,.markdown,.txt,.log,.csv,.tsv,.json,.yaml,.yml,.ini,.conf,.pdf,.docx,.xlsx,.pptx"
+                hidden
+                onChange={onPickFile}
               />
-              <div className="ai-upload-actions">
-                <button className="btn sm" onClick={doUpload} disabled={uploadPct !== null}>
-                  {uploadPct === null ? '开始摄取' : `摄取中 ${uploadPct}%`}
-                </button>
-                <button
-                  className="btn ghost sm"
-                  onClick={() => {
-                    setPickFile(null);
-                    setUploadError('');
-                  }}
-                  disabled={uploadPct !== null}
-                >
-                  取消
-                </button>
+              <button
+                className="btn ghost ai-upload-btn"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={uploadPct !== null}
+              >
+                <Icon name="plus" size="xs" /> 上传文档
+              </button>
+              {pickFile && (
+                <div className="ai-upload-pick">
+                  <div className="ai-upload-name">
+                    <Icon name="file" size="xs" /> {pickFile.name}（{fmtSize(pickFile.size)}）
+                  </div>
+                  <input
+                    className="ai-upload-depts"
+                    placeholder="可见部门，逗号分隔（空 = 全员）"
+                    value={depts}
+                    onChange={(e) => setDepts(e.target.value)}
+                  />
+                  <div className="ai-upload-actions">
+                    <button className="btn sm" onClick={doUpload} disabled={uploadPct !== null}>
+                      {uploadPct === null ? '开始摄取' : `摄取中 ${uploadPct}%`}
+                    </button>
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => {
+                        setPickFile(null);
+                        setUploadError('');
+                      }}
+                      disabled={uploadPct !== null}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              )}
+              {uploadError && <div className="ai-side-err">{uploadError}</div>}
+              <div className="ai-side-note">
+                支持 Markdown / 文本 / PDF / Word / Excel / PPT（docx/xlsx/pptx）；仅管理员可上传维护
               </div>
+            </>
+          ) : (
+            <div className="ai-side-note">
+              知识库由管理员维护；你可以直接提问，答案仅基于你有权访问的文档
             </div>
           )}
-          {uploadError && <div className="ai-side-err">{uploadError}</div>}
-          <div className="ai-side-note">
-            支持 Markdown / 文本 / PDF；答案仅基于你有权访问的文档（权限随组织架构联动）
-          </div>
         </div>
+      </div>
       </div>
     </div>
   );

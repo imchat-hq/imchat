@@ -91,6 +91,20 @@ impl WsFrame {
         }
     }
 
+    /// 已读回执帧：客户端上报会话内最后看到的序号（不产生 HTTP 请求）
+    pub fn read_receipt(conv_id: Uuid, seq: u64) -> Self {
+        Self {
+            msg_type: WsMessageType::ReadReceipt,
+            msg_id: None,
+            conv_id: Some(conv_id),
+            conv_seq: Some(seq),
+            client_msg_id: None,
+            sender_id: None,
+            payload: serde_json::Value::Null,
+            ts: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
     pub fn pong() -> Self {
         Self {
             msg_type: WsMessageType::Pong,

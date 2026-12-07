@@ -10,7 +10,8 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://127.0.0.1:8080',
+        // 本机 8080 可能被其他项目占用，开发网关默认使用 8180（scripts/open-multi.sh 同）
+        target: 'http://127.0.0.1:8180',
         changeOrigin: true,
       },
     },

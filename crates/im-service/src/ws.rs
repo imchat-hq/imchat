@@ -88,6 +88,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: SessionClaims
                         WsMessageType::Ping => {
                             let _ = tx.send(WsFrame::pong());
                         }
+                        // 已读回执：推进 last_read_seq，不产生 HTTP 请求
+                        WsMessageType::ReadReceipt => {
+                            if let (Some(conv_id), Some(seq)) = (frame.conv_id, frame.conv_seq) {
+                                if seq > 0 {
+                                    if let Err(e) =
+                                        state.store.mark_read(conv_id, user_id, seq).await
+                                    {
+                                        tracing::warn!(
+                                            ?conv_id,
+                                            ?user_id,
+                                            "WS 已读位点推进失败: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         other => {
                             let _ = tx.send(WsFrame::error(&format!(
                                 "不支持的消息类型: {other:?}"
@@ -131,12 +147,13 @@ async fn handle_chat(
     {
         Ok(msg) => {
             let out = chat_frame_from_stored(&msg);
-            // 广播给会话全体成员（含发送者：客户端以 client_msg_id 匹配确认）
-            if let Ok(members) = state.store.members(conv_id).await {
-                for m in members {
-                    state.registry.send(&m, &out);
-                }
-            }
+            // 经总线广播（含发送者：客户端以 client_msg_id 匹配确认）。
+            // 发送方节点同样走总线，避免"本地直发 + 总线"双路径重复投递。
+            let members = state.store.members(conv_id).await.unwrap_or_default();
+            state
+                .bus
+                .publish(crate::bus::BusEvent::chat(conv_id, msg.seq, members, out))
+                .await;
         }
         Err(e) => {
             tracing::warn!(?sender_id, ?conv_id, "消息投递失败: {e}");

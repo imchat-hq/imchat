@@ -1,10 +1,20 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口/设置窗口默认能力：核心 IPC（自定义命令不受 ACL 限制，插件权限按需最小化）",
-  "windows": ["main", "settings"],
+  "description": "主窗口/设置窗口默认能力：核心 IPC + 通知；允许远程加载的员工端页面调用自定义命令（截图等）",
+  "windows": ["main", "settings", "meeting"],
+  "remote": {
+    "urls": ["http://*:*", "https://*", "https://*:*"]
+  },
   "permissions": [
     "core:default",
-    "notification:default"
+    "notification:default",
+    "allow-get-server-state",
+    "allow-set-server-urls",
+    "allow-set-session",
+    "allow-clear-session",
+    "allow-capture-screen",
+    "allow-open-meeting-window",
+    "allow-close-meeting-window"
   ]
 }

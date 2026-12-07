@@ -154,11 +154,21 @@ impl ImStore for MemoryStore {
         conv_id: Uuid,
         user: Uuid,
         before_seq: Option<u64>,
+        after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         self.assert_member(conv_id, user).await?;
         let msgs = self.messages.read().await;
         let all = msgs.get(&conv_id).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(after) = after_seq {
+            // 缺口补拉：从 after 之后按升序取最早 limit 条
+            return Ok(all
+                .iter()
+                .filter(|m| m.seq > after)
+                .take(limit)
+                .cloned()
+                .collect());
+        }
         let filtered: Vec<&StoredMessage> = all
             .iter()
             .filter(|m| before_seq.map_or(true, |b| m.seq < b))
@@ -247,7 +257,7 @@ mod tests {
         let m2 = s.append(conv.id, a, cmid, payload("hello-retry")).await.unwrap();
         assert_eq!(m1.msg_id, m2.msg_id, "应返回原消息");
         assert_eq!(m1.seq, m2.seq);
-        let history = s.history(conv.id, a, None, 10).await.unwrap();
+        let history = s.history(conv.id, a, None, None, 10).await.unwrap();
         assert_eq!(history.len(), 1, "幂等去重后只有一条");
     }
 
@@ -261,7 +271,7 @@ mod tests {
             Err(StoreError::NotMember)
         );
         assert_eq!(
-            s.history(conv.id, outsider, None, 10).await,
+            s.history(conv.id, outsider, None, None, 10).await,
             Err(StoreError::NotMember)
         );
         assert_eq!(
@@ -281,14 +291,19 @@ mod tests {
                 .unwrap();
         }
         // 最新 2 条
-        let page1 = s.history(conv.id, a, None, 2).await.unwrap();
+        let page1 = s.history(conv.id, a, None, None, 2).await.unwrap();
         assert_eq!(page1.len(), 2);
         assert_eq!(page1[0].seq, 4);
         assert_eq!(page1[1].seq, 5);
         // 翻页：seq < 4 的最近 2 条
-        let page2 = s.history(conv.id, a, Some(4), 2).await.unwrap();
+        let page2 = s.history(conv.id, a, Some(4), None, 2).await.unwrap();
         assert_eq!(page2[0].seq, 2);
         assert_eq!(page2[1].seq, 3);
+        // 缺口补拉：seq > 2 的升序前 2 条
+        let after = s.history(conv.id, a, None, Some(2), 2).await.unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].seq, 3);
+        assert_eq!(after[1].seq, 4);
     }
 
     #[tokio::test]

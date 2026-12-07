@@ -56,6 +56,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/users", get(list_users))
         .route(
+            "/api/v1/users/{id}/card",
+            get(get_user_card),
+        )
+        .route(
             "/api/v1/users/{id}/profile",
             get(get_profile).put(update_profile),
         )
@@ -220,6 +224,62 @@ impl From<&crate::auth::store::StoredUser> for ProfileView {
             gender: u.gender.clone(),
             birthday: u.birthday.clone(),
             phone: u.phone.clone(),
+            landline: u.landline.clone(),
+            email: u.email.clone(),
+            bio: u.bio.clone(),
+        }
+    }
+}
+
+/// 同事可见的联系卡片：手机号 / 生日掩码，座机 / 邮箱保留（便于工作协同）
+#[derive(Debug, Serialize)]
+pub struct UserCardView {
+    #[serde(flatten)]
+    pub summary: UserSummary,
+    /// 性别：""（未设置）| male | female
+    pub gender: String,
+    /// 生日（已掩码；"" = 未设置）
+    pub birthday: String,
+    /// 手机号（已掩码；"" = 未设置）
+    pub phone: String,
+    pub landline: String,
+    pub email: String,
+    /// 个性签名
+    pub bio: String,
+}
+
+/// 手机号掩码：保留前 3 位与后 4 位（不足 8 位仅保留后 2 位）
+fn mask_phone(raw: &str) -> String {
+    let n = raw.chars().count();
+    if n == 0 {
+        return String::new();
+    }
+    if n >= 8 {
+        let head: String = raw.chars().take(3).collect();
+        let tail: String = raw.chars().skip(n - 4).collect();
+        format!("{head}****{tail}")
+    } else {
+        let tail: String = raw.chars().skip(n.saturating_sub(2)).collect();
+        format!("****{tail}")
+    }
+}
+
+/// 生日掩码：只标记已设置，不暴露具体日期
+fn mask_birthday(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        String::new()
+    } else {
+        "****-**-**".into()
+    }
+}
+
+impl From<&crate::auth::store::StoredUser> for UserCardView {
+    fn from(u: &crate::auth::store::StoredUser) -> Self {
+        Self {
+            summary: u.into(),
+            gender: u.gender.clone(),
+            birthday: mask_birthday(&u.birthday),
+            phone: mask_phone(&u.phone),
             landline: u.landline.clone(),
             email: u.email.clone(),
             bio: u.bio.clone(),
@@ -465,6 +525,26 @@ fn build_profile_patch(req: UpdateProfileRequest) -> Result<crate::auth::store::
         return Err(CodeError::bad_request("没有需要更新的字段"));
     }
     Ok(p)
+}
+
+/// 读取同事联系卡片：任意登录用户可读；手机号/生日服务端掩码，座机/邮箱可见
+async fn get_user_card(
+    State(state): State<AppState>,
+    Extension(_claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<Json<UserCardView>, CodeError> {
+    let target = Uuid::parse_str(&id).map_err(|_| CodeError(ErrorCode::BadRequest, None))?;
+    let user = state
+        .service
+        .user_store()
+        .get_by_id(target)
+        .await
+        .map_err(|e| {
+            tracing::warn!(err = %e, "用户目录查询失败");
+            CodeError(ErrorCode::Internal, None)
+        })?
+        .ok_or(CodeError(ErrorCode::NotFound, None))?;
+    Ok(Json(UserCardView::from(&user)))
 }
 
 /// 读取完整个人资料：本人可查自己；admin 可查任何人

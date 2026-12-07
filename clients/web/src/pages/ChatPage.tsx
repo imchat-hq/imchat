@@ -30,9 +30,11 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { getToken, wsUrl } from '../api/client';
-import { createDm, createGroup, getHistory, listConversations, markRead } from '../api/im';
-import { uploadFile } from '../api/files';
+import { createDm, createGroup, getHistory, listConversations } from '../api/im';
+import { fmtSize, uploadFile } from '../api/files';
 import { listUsers } from '../api/users';
+import { captureScreenNative, isDesktopShell } from '../api/tauriBridge';
+import MeetingInviteCard from '../components/MeetingInviteCard';
 
 /** 会话置顶（个人中心 → 聊天；localStorage 持久化，置顶会话恒排在列表最前） */
 const PIN_KEY = 'eim-pinned-chats';
@@ -53,8 +55,11 @@ import {
 } from '../alerts/notify';
 import Icon from '../components/Icons';
 import { FileCard } from '../components/FileCard';
+import ImageViewerModal from '../components/ImageViewerModal';
+import ScreenshotCropModal from '../components/ScreenshotCropModal';
 import ToastStack, { type ToastItem } from '../components/Toasts';
-import { avColor, useMsgBadge } from '../components/Shell';
+import UserProfileModal from '../components/UserProfileModal';
+import { avColor, useMsgBadge, useOnline } from '../components/Shell';
 import { useMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
 import type { ChatMessage, Conversation, MsgPayload, UserSummary, WsFrame } from '../types';
@@ -79,6 +84,7 @@ function errMessage(e: unknown): string {
 
 /** 会话列表预览文本：文字消息 → 文本；文件消息 → [文件] 文件名 */
 function previewOf(payload: MsgPayload): string {
+  if (payload.meeting_invite) return `[会议邀请] ${payload.meeting_invite.title}`;
   if (payload.text) return payload.text.replace(/[\r\n\t]+/g, ' '); // 列表单行预览：换行折叠
   if (payload.file) return `[文件] ${payload.file.name}`;
   return '[消息]';
@@ -89,11 +95,19 @@ interface ConvPreview {
   ts: number;
 }
 
+/** 待发送附件（图片先放入输入框，可补充文字后一起发送） */
+interface PendingFile {
+  id: string;
+  file: File;
+  url: string;
+}
+
 export default function ChatPage() {
   const { me } = useAuth();
   const meId = me?.user_id ?? '';
   const myProfile = useMyProfile(); // 自己消息的头像/昵称（个人中心保存后即时同步）
   const reportBadge = useMsgBadge();
+  const online = useOnline();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -113,12 +127,25 @@ export default function ChatPage() {
   const [showGroup, setShowGroup] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
   const [groupSel, setGroupSel] = useState<Set<string>>(new Set());
+  /** 会话信息抽屉（群聊：群名/成员/在线状态） */
+  const [showInfo, setShowInfo] = useState(false);
+  /** 群成员搜索关键词 */
+  const [infoQuery, setInfoQuery] = useState('');
+  /** 个人资料卡（点击头像打开） */
+  const [profileUser, setProfileUser] = useState<UserSummary | null>(null);
   /** 进行中的文件上传（输入框上方进度条） */
   const [uploads, setUploads] = useState<
     { id: string; name: string; pct: number; error?: string }[]
   >([]);
   /** 文件拖拽悬停（聊天区投放遮罩） */
   const [dragOver, setDragOver] = useState(false);
+  /** 待发送图片：在输入框中预览，可补充文字后一起发送 */
+  const [pending, setPending] = useState<PendingFile[]>([]);
+  /** 截图预览：先框选区域，再标注发送 */
+  const [shotPick, setShotPick] = useState<{ url: string; name: string } | null>(null);
+  const [shot, setShot] = useState<{ url: string; name: string } | null>(null);
+  /** 截图方式选择（仅 macOS 桌面壳）：隐藏当前窗口 / 直接截图 */
+  const [shotMenu, setShotMenu] = useState(false);
   const [contactQuery, setContactQuery] = useState('');
   const [convQuery, setConvQuery] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -137,6 +164,10 @@ export default function ChatPage() {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeRef = useRef<string | null>(null);
   const seenRef = useRef<Set<string>>(new Set());
+  /** 每个会话已上报的已读序号（去重，避免重复帧） */
+  const reportedReadRef = useRef<Record<string, number>>({});
+  /** WS 尚未就绪时暂存的已读位点，连接建立后统一补发 */
+  const pendingReadRef = useRef<Record<string, number>>({});
   /** 本地已发送、等待回显的 client_msg_id 集合（用于区分"自己的回显"与"对方发来"） */
   const pendingCmidRef = useRef<Set<string>>(new Set());
   /** 会话元信息解析器（applyFrame 定义在前，用 ref 桥接）：提醒/气泡显示名 + 是否群聊 */
@@ -153,10 +184,26 @@ export default function ChatPage() {
   const dragDepthRef = useRef(0);
   const lastFrameAt = useRef(Date.now());
   const oldestSeqRef = useRef<number | null>(null);
+  /** 各会话已见过的最大 conv_seq（缺口检测基线） */
+  const lastSeqRef = useRef<Record<string, number>>({});
+  /** 正在补拉缺口的会话（避免并发重复请求） */
+  const gapFillRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     oldestSeqRef.current = oldestSeq;
   }, [oldestSeq]);
+
+  // 待发送图片预览 URL 清理
+  const pendingRef = useRef<PendingFile[]>([]);
+  useEffect(() => {
+    pendingRef.current = pending;
+  }, [pending]);
+  useEffect(
+    () => () => {
+      pendingRef.current.forEach((p) => URL.revokeObjectURL(p.url));
+    },
+    [],
+  );
 
   // 导航栏"消息"图标未读角标 + 标签页 favicon 未读角标
   const unreadTotal = useMemo(
@@ -190,6 +237,41 @@ export default function ChatPage() {
     const timers = toastTimers;
     return () => timers.current.forEach((t) => window.clearTimeout(t));
   }, []);
+
+  /**
+   * 上报已读：走 WebSocket（协议已定义 read_receipt），不再产生 HTTP 请求，
+   * 避免刷新/关闭页面时被浏览器取消（net::ERR_ABORTED）。
+   * WS 未就绪时先暂存，连接建立后补发。
+   */
+  const flushReads = useCallback(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const pending = pendingReadRef.current;
+    pendingReadRef.current = {};
+    for (const [convId, seq] of Object.entries(pending)) {
+      ws.send(
+        JSON.stringify({
+          msg_type: 'read_receipt',
+          conv_id: convId,
+          conv_seq: seq,
+          payload: null,
+          ts: Date.now(),
+        }),
+      );
+    }
+  }, []);
+
+  const reportRead = useCallback(
+    (convId: string, seq: number) => {
+      if (!convId || seq <= 0) return;
+      const last = reportedReadRef.current[convId] ?? 0;
+      if (seq <= last) return;
+      reportedReadRef.current[convId] = seq;
+      pendingReadRef.current[convId] = seq;
+      flushReads();
+    },
+    [flushReads],
+  );
 
   /** 服务端聊天帧 → 状态更新（全局 msg_id 去重；活跃会话对账乐观消息） */
   const applyFrame = useCallback(
@@ -225,6 +307,37 @@ export default function ChatPage() {
       const previewText = previewOf(frame.payload as MsgPayload);
       setPreviews((prev) => ({ ...prev, [convId]: { text: previewText, ts: frame.ts } }));
 
+      // 可靠投递兜底：检测 conv_seq 缺口（Pub/Sub 丢事件）→ after_seq 补拉一次
+      const seq = frame.conv_seq ?? 0;
+      if (isActive && seq > 0) {
+        const seenMax = lastSeqRef.current[convId] ?? 0;
+        if (seenMax > 0 && seq > seenMax + 1 && !gapFillRef.current.has(convId)) {
+          gapFillRef.current.add(convId);
+          void getHistory(convId, { afterSeq: seenMax, limit: 200 })
+            .then((page) => {
+              if (!page.messages.length) return;
+              for (const m of page.messages) seenRef.current.add(m.msg_id);
+              setMessages((prev) => {
+                const known = new Set(prev.map((m) => m.msg_id));
+                const fresh = page.messages.filter((m) => !known.has(m.msg_id));
+                if (!fresh.length) return prev;
+                return [...prev, ...fresh].sort(
+                  (a, b) =>
+                    (a.seq || Number.MAX_SAFE_INTEGER) -
+                    (b.seq || Number.MAX_SAFE_INTEGER),
+                );
+              });
+              const mx = page.messages.reduce((m, x) => Math.max(m, x.seq), 0);
+              if (mx > (lastSeqRef.current[convId] ?? 0)) {
+                lastSeqRef.current[convId] = mx;
+              }
+            })
+            .catch(() => undefined)
+            .finally(() => gapFillRef.current.delete(convId));
+        }
+        if (seq > seenMax) lastSeqRef.current[convId] = seq;
+      }
+
       setMessages((prev) => {
         if (!isActive) return prev;
         const idx = frame.client_msg_id
@@ -235,9 +348,16 @@ export default function ChatPage() {
           if (frame.client_msg_id) pendingCmidRef.current.delete(frame.client_msg_id);
           const next = prev.slice();
           next[idx] = { ...incoming, sender_id: frame.sender_id ?? meId };
-          return next;
+          return next.sort(
+            (a, b) =>
+              (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
+          );
         }
-        return [...prev, incoming];
+        // 按 conv_seq 有序插入（跨节点广播可能乱序到达）
+        return [...prev, incoming].sort(
+          (a, b) =>
+            (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
+        );
       });
 
       // 对方「抖一抖」→ 自己窗口也跟着抖（QQ 式互动）。
@@ -286,10 +406,10 @@ export default function ChatPage() {
         setUnread((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
       } else {
         const seq = frame.conv_seq ?? 0;
-        if (seq > 0) void markRead(convId, seq).catch(() => undefined);
+        if (seq > 0) reportRead(convId, seq);
       }
     },
-    [meId, notifyOn, pushToast],
+    [meId, notifyOn, pushToast, reportRead],
   );
 
   const applyFrameRef = useRef(applyFrame);
@@ -353,8 +473,9 @@ export default function ChatPage() {
         retry = 0;
         setWsStatus('open');
         lastFrameAt.current = Date.now();
-        // 重连后刷新会话列表（对方可能新建了私聊）
+        // 重连后刷新会话列表（对方可能新建了私聊），并补发暂存的已读位点
         void refreshConvs();
+        flushReads();
       };
       ws.onmessage = (ev) => {
         lastFrameAt.current = Date.now();
@@ -397,7 +518,7 @@ export default function ChatPage() {
       wsRef.current = null;
       ws?.close();
     };
-  }, [me, refreshConvs]);
+  }, [me, refreshConvs, flushReads]);
 
   /** 切换会话 → 加载历史 + 清未读 + 推进已读位点 */
   useEffect(() => {
@@ -437,7 +558,11 @@ export default function ChatPage() {
           return next;
         });
         const maxSeq = msgs.reduce((mx, m) => Math.max(mx, m.seq), 0);
-        if (maxSeq > 0) void markRead(activeId, maxSeq).catch(() => undefined);
+        lastSeqRef.current[activeId] = Math.max(
+          lastSeqRef.current[activeId] ?? 0,
+          maxSeq,
+        );
+        if (maxSeq > 0) reportRead(activeId, maxSeq);
       } catch (e) {
         if (!cancelled) setNotice(errMessage(e));
       }
@@ -445,7 +570,7 @@ export default function ChatPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeId]);
+  }, [activeId, reportRead]);
 
   // 新消息滚动到底部
   useEffect(() => {
@@ -483,7 +608,23 @@ export default function ChatPage() {
 
   const doSend = () => {
     const text = draft.trim();
-    if (!text || !activeId || !me) return;
+    if (!activeId || !me) return;
+
+    // 有待发送图片：逐张上传，文字作为最后一张的说明一起发出
+    if (pending.length > 0) {
+      const items = pending.slice();
+      setPending([]);
+      items.forEach((p) => URL.revokeObjectURL(p.url));
+      setDraft('');
+      const el = inputRef.current;
+      if (el && manualHeightRef.current === null) el.style.height = '';
+      items.forEach((p, idx) => {
+        void sendFile(p.file, idx === items.length - 1 ? text : undefined);
+      });
+      return;
+    }
+
+    if (!text) return;
     if (!sendPayload({ text })) {
       setNotice('连接已断开，正在重连，请稍后重试');
       return;
@@ -614,9 +755,26 @@ export default function ChatPage() {
     }
   };
 
+  /** 图片放入输入框（不立即发送，可补充文字） */
+  const addPending = useCallback((file: File) => {
+    const item: PendingFile = {
+      id: crypto.randomUUID(),
+      file,
+      url: URL.createObjectURL(file),
+    };
+    setPending((prev) => [...prev, item]);
+    window.setTimeout(() => inputRef.current?.focus(), 30);
+  }, []);
+
+  const removePending = (id: string) => {
+    const hit = pending.find((p) => p.id === id);
+    if (hit) URL.revokeObjectURL(hit.url);
+    setPending((prev) => prev.filter((p) => p.id !== id));
+  };
+
   /** 上传文件并作为文件消息发送（进度显示在输入框上方；FR-FILE-02/03 共用） */
   const sendFile = useCallback(
-    async (file: File) => {
+    async (file: File, text?: string) => {
       if (!activeId) return;
       const id = crypto.randomUUID();
       setUploads((prev) => [...prev, { id, name: file.name, pct: 0 }]);
@@ -627,6 +785,7 @@ export default function ChatPage() {
         setUploads((prev) => prev.filter((u) => u.id !== id));
         sendPayload({
           file: { file_id: meta.file_id, name: meta.name, size: meta.size, mime: meta.mime },
+          ...(text ? { text } : {}),
         });
       } catch (e) {
         const msg = errMessage(e);
@@ -641,20 +800,58 @@ export default function ChatPage() {
   const onFilePicked = useCallback(
     (e: ChangeEvent<HTMLInputElement>) => {
       const f = e.target.files?.[0];
-      if (f) void sendFile(f);
+      if (f) {
+        if (f.type.startsWith('image/')) addPending(f);
+        else void sendFile(f);
+      }
       e.target.value = '';
     },
     [sendFile],
   );
 
-  /** 截图：getDisplayMedia 选屏/窗口后截取一帧，作为 PNG 发送 */
-  const takeScreenshot = useCallback(async () => {
+  useEffect(() => {
+    if (!shot) return;
+    const url = shot.url;
+    return () => URL.revokeObjectURL(url);
+  }, [shot]);
+
+  useEffect(() => {
+    if (!shotPick) return;
+    const url = shotPick.url;
+    return () => URL.revokeObjectURL(url);
+  }, [shotPick]);
+
+  /** 截图：macOS 桌面壳走系统原生框选；浏览器 / Windows WebView2 走 getDisplayMedia */
+  const takeScreenshot = useCallback(async (hideWindow = false) => {
+    const p2 = (n: number) => String(n).padStart(2, '0');
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+
+    // 桌面壳（macOS）：WKWebView 不支持 getDisplayMedia，调用系统 screencapture
+    if (isDesktopShell() && /Mac/i.test(navigator.platform)) {
+      try {
+        const dataUrl = await captureScreenNative(hideWindow);
+        if (dataUrl) setShot({ url: dataUrl, name: `截图-${stamp}.png` });
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
+      }
+      return;
+    }
+
     if (!navigator.mediaDevices?.getDisplayMedia) {
-      setNotice('当前浏览器不支持截图（需 Chrome/Edge，且页面为 localhost 或 HTTPS）');
+      setNotice(
+        isDesktopShell()
+          ? '当前系统不支持截图，请手动粘贴图片（Ctrl/Cmd+V）'
+          : '当前浏览器不支持截图（需 Chrome/Edge，且页面为 localhost 或 HTTPS）',
+      );
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      // 选屏后浏览器可能切到被截取的标签页/窗口，这里把焦点拉回应用再继续框选
+      window.focus();
+      window.setTimeout(() => window.focus(), 60);
       const video = document.createElement('video');
       video.srcObject = stream;
       video.muted = true;
@@ -674,15 +871,12 @@ export default function ChatPage() {
           setNotice('截图失败');
           return;
         }
-        const d = new Date();
-        const p = (n: number) => String(n).padStart(2, '0');
-        const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-        void sendFile(new File([blob], `截图-${stamp}.png`, { type: 'image/png' }));
+        setShotPick({ url: URL.createObjectURL(blob), name: `截图-${stamp}.png` });
       }, 'image/png');
     } catch {
       /* 用户取消选屏，静默 */
     }
-  }, [sendFile]);
+  }, []);
 
   // Ctrl+V 粘贴剪贴板图片/文件直接发送（FR-FILE-02）
   useEffect(() => {
@@ -702,7 +896,8 @@ export default function ChatPage() {
             : new File([file], `粘贴图片-${Date.now()}.png`, {
                 type: file.type || 'image/png',
               });
-        void sendFile(named);
+        if (named.type.startsWith('image/')) addPending(named);
+        else void sendFile(named);
         return;
       }
     };
@@ -799,6 +994,43 @@ export default function ChatPage() {
   const activeConv = convs.find((c) => c.id === activeId) ?? null;
   const activePeer = activeConv ? peerOf(activeConv) : null;
 
+  /** 群成员（含自己）：自己置顶，在线优先，其余按姓名排序 */
+  const activeMembers = useMemo(() => {
+    if (!activeConv) return [];
+    const collator = new Intl.Collator('zh-CN', { sensitivity: 'base' });
+    return activeConv.members
+      .map((id) => contactMap.get(id))
+      .filter((u): u is UserSummary => Boolean(u))
+      .sort((a, b) => {
+        if (a.id === meId) return -1;
+        if (b.id === meId) return 1;
+        const ao = online.has(a.id) ? 0 : 1;
+        const bo = online.has(b.id) ? 0 : 1;
+        if (ao !== bo) return ao - bo;
+        return collator.compare(a.display_name, b.display_name);
+      });
+  }, [activeConv, contactMap, meId, online]);
+
+  const activeOnlineCount = activeMembers.filter((u) => online.has(u.id)).length;
+
+  /** 群成员搜索：姓名 / 账号 / 部门 / 职务 */
+  const shownMembers = useMemo(() => {
+    const q = infoQuery.trim().toLowerCase();
+    if (!q) return activeMembers;
+    return activeMembers.filter(
+      (u) =>
+        u.display_name.toLowerCase().includes(q) ||
+        u.username.toLowerCase().includes(q) ||
+        u.department.toLowerCase().includes(q) ||
+        u.title.toLowerCase().includes(q),
+    );
+  }, [activeMembers, infoQuery]);
+
+  useEffect(() => {
+    setShowInfo(false);
+    setInfoQuery('');
+  }, [activeId]);
+
   /** 抖一抖：窗口抖动动画 + 向当前会话发送 shake 消息 */
   const triggerShake = useCallback(() => {
     if (!activeConv) return;
@@ -877,6 +1109,20 @@ export default function ChatPage() {
         ? senderLabel(m.sender_id)
         : (activePeer?.username ?? (activeConv ? convName(activeConv) : '?'));
       const senderUser = contactMap.get(m.sender_id);
+      // 自己不在通讯录缓存时，用当前登录资料兜底（点头像也可查看）
+      const profileTarget: UserSummary | undefined =
+        senderUser ??
+        (mine
+          ? {
+              id: meId,
+              username: me?.username ?? '',
+              display_name: myProfile?.display_name || me?.username || '我',
+              department: me?.department ?? '',
+              avatar: myProfile?.avatar || '',
+              avatar_color: myProfile?.avatar_color || '',
+              title: myProfile?.title || '',
+            }
+          : undefined);
       // 微信桌面版样式：发送方与接收方一致——头像恒在左，气泡在右
       nodes.push(
         <div key={m.msg_id} className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}`}>
@@ -893,17 +1139,38 @@ export default function ChatPage() {
                 : (isGroup ? senderUser?.avatar_color : activePeer?.avatar_color) ||
                   avColor(othersAv)
             }
+            onClick={profileTarget ? () => setProfileUser(profileTarget) : undefined}
           />
           {!mine && isGroup ? (
             <div className="bub-wrap">
               <div className="sender-name">{senderLabel(m.sender_id)}</div>
               <div className="bub">
-                <div className="bub-text">{m.payload.file ? <FileCard file={m.payload.file} /> : (m.payload.text ?? '[不支持的消息]')}</div>
+                <div className="bub-text">
+                  {m.payload.file ? (
+                    <>
+                      <FileCard file={m.payload.file} onSend={addPending} />
+                      {m.payload.text ? <div className="bub-caption">{m.payload.text}</div> : null}
+                    </>
+                  ) : m.payload.meeting_invite ? (
+                    <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
+                  ) : (
+                    m.payload.text ?? '[不支持的消息]'
+                  )}
+                </div>
               </div>
             </div>
           ) : (
             <div className="bub">
-              <div className="bub-text">{m.payload.file ? <FileCard file={m.payload.file} /> : (m.payload.text ?? '[不支持的消息]')}</div>
+              <div className="bub-text">
+                {m.payload.file ? (
+                  <>
+                    <FileCard file={m.payload.file} onSend={addPending} />
+                    {m.payload.text ? <div className="bub-caption">{m.payload.text}</div> : null}
+                  </>
+                ) : (
+                  m.payload.text ?? '[不支持的消息]'
+                )}
+              </div>
               <div className="meta">
                 <span>{fmtTime(m.ts)}</span>
                 {mine && <span>{m.pending ? '发送中…' : '已送达 ✓'}</span>}
@@ -952,6 +1219,9 @@ export default function ChatPage() {
             const pv = previews[conv.id];
             const name = convName(conv);
             const isPinned = pinnedIds.includes(conv.id);
+            const groupOnline = isGroup
+              ? conv.members.filter((id) => online.has(id)).length
+              : 0;
             return (
               <div
                 key={conv.id}
@@ -978,6 +1248,15 @@ export default function ChatPage() {
                     name={name}
                     avatar={peer?.avatar || ''}
                     color={peer?.avatar_color || avColor(peer?.username ?? conv.title ?? conv.id)}
+                    online={peer ? online.has(peer.id) : undefined}
+                    onClick={
+                      peer
+                        ? (e) => {
+                            e.stopPropagation();
+                            setProfileUser(peer);
+                          }
+                        : undefined
+                    }
                   />
                 )}
                 <div className="t">
@@ -986,7 +1265,13 @@ export default function ChatPage() {
                     {n > 0 && <span className="unread">{n > 99 ? '99+' : n}</span>}
                   </div>
                   <div className="m">
-                    {pv ? pv.text : isGroup ? `${conv.members.length} 名成员` : peer ? `${peer.department}` : '暂无消息'}
+                    {pv
+                      ? pv.text
+                      : isGroup
+                        ? `${conv.members.length} 名成员 · ${groupOnline} 在线`
+                        : peer
+                          ? `${peer.department}`
+                          : '暂无消息'}
                   </div>
                 </div>
                 <div className="right">
@@ -1026,7 +1311,10 @@ export default function ChatPage() {
           e.preventDefault();
           dragDepthRef.current = 0;
           setDragOver(false);
-          Array.from(e.dataTransfer.files).forEach((f) => void sendFile(f));
+          Array.from(e.dataTransfer.files).forEach((f) => {
+            if (f.type.startsWith('image/')) addPending(f);
+            else void sendFile(f);
+          });
         }}
       >
         {dragOver && (
@@ -1039,11 +1327,19 @@ export default function ChatPage() {
         {activeConv ? (
           <>
             <div className="top">
-              <div className="title-wrap">
+              <div
+                className={`title-wrap${activeConv.kind === 'group' ? ' clickable' : ''}`}
+                onClick={
+                  activeConv.kind === 'group' ? () => setShowInfo(true) : undefined
+                }
+                title={activeConv.kind === 'group' ? '查看群聊信息与成员' : undefined}
+              >
                 <span>{convName(activeConv)}</span>
                 {activePeer && <span className="dept">{activePeer.department}</span>}
                 {activeConv.kind === 'group' && (
-                  <span className="dept">{activeConv.members.length} 名成员</span>
+                  <span className="dept">
+                    {activeMembers.length} 名成员 · {activeOnlineCount} 在线
+                  </span>
                 )}
                 <span className={`conn ${wsBadge.cls}`}>
                   <span className="dot" />
@@ -1065,9 +1361,119 @@ export default function ChatPage() {
                 </span>
                 <span className="ops-btn soon" title="语音通话（M3 开放）"><Icon name="phone" size="sm" /></span>
                 <span className="ops-btn soon" title="发起会议（M3 开放）"><Icon name="video" size="sm" /></span>
-                <span className="ops-btn soon" title="会话设置（M2 开放）"><Icon name="dots" size="sm" /></span>
+                {activeConv.kind === 'group' ? (
+                  <span
+                    className="ops-btn"
+                    title="群聊信息"
+                    onClick={() => setShowInfo((v) => !v)}
+                  >
+                    <Icon name="dots" size="sm" />
+                  </span>
+                ) : (
+                  <span className="ops-btn soon" title="会话设置（M2 开放）"><Icon name="dots" size="sm" /></span>
+                )}
               </div>
             </div>
+
+            {/* 消息区容器：群信息抽屉只覆盖顶栏下方的聊天内容，不遮挡顶栏 */}
+            <div className="chat-body">
+            {/* 群聊信息抽屉：群名 / 成员 / 在线状态，可点击成员发起私聊 */}
+            {showInfo && activeConv.kind === 'group' && (
+              <>
+                <div className="ci-mask" onClick={() => setShowInfo(false)} />
+                <aside className="conv-info" aria-label="群聊信息">
+                <div className="ci-head">
+                  <span>群聊信息</span>
+                  <button onClick={() => setShowInfo(false)} title="关闭">
+                    <Icon name="close" size="sm" />
+                  </button>
+                </div>
+                <div className="ci-body">
+                  <div className="ci-hero">
+                    <div
+                      className="ci-av group"
+                      style={{ background: avColor(activeConv.title ?? activeConv.id) }}
+                    >
+                      <Icon name="users" size="sm" />
+                    </div>
+                    <div className="ci-name">{convName(activeConv)}</div>
+                    <div className="ci-sub">
+                      {activeMembers.length} 名成员 · {activeOnlineCount} 人在线
+                    </div>
+                    <div className="ci-sub">
+                      创建于 {new Date(activeConv.created_at).toLocaleDateString('zh-CN')}
+                    </div>
+                  </div>
+                  <div className="ci-search">
+                    <Icon name="search" size="xs" />
+                    <input
+                      value={infoQuery}
+                      onChange={(e) => setInfoQuery(e.target.value)}
+                      placeholder="搜索群成员"
+                    />
+                  </div>
+                  <div className="ci-section">
+                    <span>群成员</span>
+                    <small>
+                      {infoQuery.trim()
+                        ? `${shownMembers.length} 人匹配`
+                        : `${activeOnlineCount}/${activeMembers.length} 在线`}
+                    </small>
+                  </div>
+                  <div className="ci-members">
+                    {shownMembers.map((u) => {
+                      const isMe = u.id === meId;
+                      const isOnline = online.has(u.id);
+                      return (
+                        <div
+                          key={u.id}
+                          className="ci-member"
+                          onClick={() => setProfileUser(u)}
+                          title={`查看 ${u.display_name} 的资料`}
+                        >
+                          <Avatar
+                            name={u.display_name}
+                            avatar={u.avatar || ''}
+                            color={u.avatar_color || avColor(u.username)}
+                            size={32}
+                            online={isOnline}
+                          />
+                          <div className="ci-m-main">
+                            <div className="ci-m-name">
+                              {u.display_name}
+                              {isMe && <span className="ci-me">我</span>}
+                            </div>
+                            <div className="ci-m-sub">
+                              {u.department}
+                              {u.title ? ` · ${u.title}` : ''}
+                            </div>
+                          </div>
+                          {!isMe && (
+                            <button
+                              className="ci-m-msg"
+                              title={`与 ${u.display_name} 私聊`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setShowInfo(false);
+                                void startDm(u);
+                              }}
+                            >
+                              <Icon name="msg" size="sm" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {shownMembers.length === 0 && (
+                      <div className="modal-empty">
+                        {activeMembers.length === 0 ? '成员信息加载中…' : '没有匹配的成员'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                </aside>
+              </>
+            )}
 
             <div className="msgs" ref={listRef}>
               {hasMore && (
@@ -1086,6 +1492,7 @@ export default function ChatPage() {
               )}
               {renderMessages()}
             </div>
+            </div>
 
             <form className="inputbar" onSubmit={(e) => { e.preventDefault(); doSend(); }}>
               <input ref={fileInputRef} type="file" hidden onChange={onFilePicked} />
@@ -1102,6 +1509,27 @@ export default function ChatPage() {
                           <div className="uc-fill" style={{ width: `${u.pct}%` }} />
                         </div>
                       )}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {pending.length > 0 && (
+                <div className="pending-files" aria-label="待发送图片">
+                  {pending.map((p) => (
+                    <div className="pending-file" key={p.id}>
+                      <img src={p.url} alt={p.file.name} />
+                      <div className="pf-meta">
+                        <span title={p.file.name}>{p.file.name}</span>
+                        <small>{fmtSize(p.file.size)}</small>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removePending(p.id)}
+                        title="移除附件"
+                        aria-label="移除附件"
+                      >
+                        <Icon name="close" size="xs" />
+                      </button>
                     </div>
                   ))}
                 </div>
@@ -1125,8 +1553,14 @@ export default function ChatPage() {
                 <button
                   type="button"
                   className="tbtn"
-                  title="截图（选择屏幕/窗口后截取一帧发送）"
-                  onClick={() => void takeScreenshot()}
+                  title="截图（选择隐藏窗口或直接截图，框选后可标注发送）"
+                  onClick={() => {
+                    if (isDesktopShell() && /Mac/i.test(navigator.platform)) {
+                      setShotMenu(true);
+                    } else {
+                      void takeScreenshot();
+                    }
+                  }}
                 >
                   <Icon name="scissors" size="sm" />
                 </button>
@@ -1164,7 +1598,13 @@ export default function ChatPage() {
                     autoGrow();
                   }}
                   onKeyDown={onInputKeyDown}
-                  placeholder={wsStatus === 'open' ? '输入消息，Enter 发送，Shift+Enter 换行' : '连接中…'}
+                  placeholder={
+                    wsStatus === 'open'
+                      ? pending.length > 0
+                        ? '可补充说明，Enter 发送'
+                        : '输入消息，Enter 发送，Shift+Enter 换行'
+                      : '连接中…'
+                  }
                   disabled={wsStatus !== 'open'}
                   maxLength={2000}
                   rows={2}
@@ -1172,7 +1612,7 @@ export default function ChatPage() {
                 <button
                   type="submit"
                   className="sendbtn"
-                  disabled={!draft.trim() || wsStatus !== 'open'}
+                  disabled={(!draft.trim() && pending.length === 0) || wsStatus !== 'open'}
                 >
                   <Icon name="send" size="xs" />
                   发送
@@ -1218,6 +1658,7 @@ export default function ChatPage() {
                     avatar={c.avatar || ''}
                     color={c.avatar_color || avColor(c.username)}
                     className="sm"
+                    online={online.has(c.id)}
                   />
                   <div className="mi-main">
                     <div className="mi-name">{c.display_name}</div>
@@ -1302,6 +1743,83 @@ export default function ChatPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* 个人资料卡：点击会话/消息/群成员头像打开 */}
+      {profileUser && (
+        <UserProfileModal
+          user={profileUser}
+          online={online.has(profileUser.id)}
+          onClose={() => setProfileUser(null)}
+          onMessage={(u) => {
+            setProfileUser(null);
+            void startDm(u);
+          }}
+        />
+      )}
+
+      {/* 截图区域选择 */}
+      {/* 截图方式选择（桌面端，仿微信：可隐藏当前窗口） */}
+      {shotMenu && (
+        <div className="modal-mask" onClick={() => setShotMenu(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <span>截图方式</span>
+            </div>
+            <div className="modal-list">
+              <button
+                className="modal-item"
+                onClick={() => {
+                  setShotMenu(false);
+                  void takeScreenshot(true);
+                }}
+              >
+                <span>隐藏当前窗口截图</span>
+                <small>截图里不会出现聊天窗口（推荐）</small>
+              </button>
+              <button
+                className="modal-item"
+                onClick={() => {
+                  setShotMenu(false);
+                  void takeScreenshot(false);
+                }}
+              >
+                <span>直接截图</span>
+                <small>保留当前窗口画面</small>
+              </button>
+            </div>
+            <div className="modal-foot" style={{ textAlign: 'right' }}>
+              <button className="btn ghost" onClick={() => setShotMenu(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {shotPick && (
+        <ScreenshotCropModal
+          src={shotPick.url}
+          name={shotPick.name}
+          onCancel={() => setShotPick(null)}
+          onConfirm={(blob) => {
+            setShot({ url: URL.createObjectURL(blob), name: shotPick.name });
+            setShotPick(null);
+          }}
+        />
+      )}
+
+      {/* 截图 / 图片标注弹窗 */}
+      {shot && (
+        <ImageViewerModal
+          src={shot.url}
+          name={shot.name}
+          onClose={() => setShot(null)}
+          onSend={(file) => {
+            addPending(file);
+            setShot(null);
+          }}
+        />
       )}
 
       {/* 右上角消息气泡 */}

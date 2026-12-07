@@ -10,11 +10,16 @@
 use crate::middleware;
 use crate::system::{self, SystemOverview};
 use crate::AdminState;
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post, put};
 use axum::{Extension, Json, Router};
+use common::capability::{
+    mask_url_secret, validate_bus, validate_deployment, BusParams, CapabilityConfig,
+    DeploymentParams,
+};
 use common::metrics::{self, SystemStatsResponse};
 use common::modules::{ModulePatch, ModuleStoreError, ModuleView};
 use common::roles::{effective_modules, Role, RoleError};
@@ -37,6 +42,11 @@ pub fn router(state: AdminState) -> Router {
         .route("/api/v1/auth/login", post(login_proxy))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/internal/registry", get(internal_registry))
+        // 能力配置分发（部署模式/消息总线；内部令牌校验，服务轮询读取）
+        .route(
+            "/api/v1/internal/capabilities/{name}",
+            get(internal_capability),
+        )
         // 品牌配置（员工端登录页/侧边栏/标题；登录前即可读取）
         .route("/api/v1/brand", get(public_brand))
         .with_state(state.clone());
@@ -100,6 +110,16 @@ pub fn router(state: AdminState) -> Router {
             get(admin_list_services)
                 .post(admin_upsert_service)
                 .delete(admin_delete_service),
+        )
+        // 部署模式 / 消息总线能力配置（部署模式重启生效，总线参数热更新）
+        .route(
+            "/api/v1/admin/capabilities/{name}",
+            get(admin_get_capability).put(admin_put_capability),
+        )
+        // Redis 总线连通测试（TCP + PING）
+        .route(
+            "/api/v1/admin/capabilities/bus/test",
+            post(admin_test_bus),
         )
         // 监控总览
         .route("/api/v1/admin/system/overview", get(system_overview))
@@ -746,6 +766,15 @@ struct ServiceUpsertRequest {
     enabled: Option<bool>,
     #[serde(default)]
     label: Option<String>,
+    /// 服务类型：http（默认）/ redis / rtmp / sfu / asr-worker
+    #[serde(default)]
+    kind: Option<common::runtime_config::ServiceKind>,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    zone: Option<String>,
+    #[serde(default)]
+    weight: Option<u32>,
 }
 
 /// 服务实例列表（管理后台"服务管理"页）
@@ -767,6 +796,10 @@ async fn admin_upsert_service(
             url: req.url,
             enabled: req.enabled.unwrap_or(true),
             label: req.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            kind: req.kind.unwrap_or_default(),
+            region: req.region,
+            zone: req.zone,
+            weight: req.weight,
         })
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     Ok(Json(ServicesResponse {
@@ -795,6 +828,266 @@ async fn admin_delete_service(
     Ok(Json(ServicesResponse {
         instances: state.registry.list(),
     }))
+}
+
+// ==================== 能力配置（部署模式 / 消息总线） ====================
+
+/// 管理端读取：总线参数中的 Redis 密码脱敏后返回
+fn capability_view(cfg: &CapabilityConfig<BusParams>) -> CapabilityConfig<BusParams> {
+    let mut v = cfg.clone();
+    v.params.redis_url = mask_url_secret(&v.params.redis_url);
+    v
+}
+
+async fn admin_get_capability(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    match name.as_str() {
+        "deployment" => {
+            let v = serde_json::to_value(state.deployment.get())
+                .map_err(|_| ApiErr(ErrorCode::Internal, None))?;
+            Ok(Json(v))
+        }
+        "bus" => {
+            let v = serde_json::to_value(capability_view(&state.bus.get()))
+                .map_err(|_| ApiErr(ErrorCode::Internal, None))?;
+            Ok(Json(v))
+        }
+        other => Err(ApiErr(
+            ErrorCode::NotFound,
+            Some(format!("未知能力配置：{other}")),
+        )),
+    }
+}
+
+/// 管理端写入：{ "enabled": bool, "params": {...} }（params 省略 = 沿用当前值）
+async fn admin_put_capability(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiErr> {
+    let enabled_req = body.get("enabled").and_then(|v| v.as_bool());
+    let params_val = body.get("params").cloned();
+
+    match name.as_str() {
+        "deployment" => {
+            let params: DeploymentParams = match params_val {
+                Some(v) => serde_json::from_value(v)
+                    .map_err(|e| ApiErr::bad_request(format!("参数格式错误：{e}")))?,
+                None => state.deployment.get().params,
+            };
+            validate_deployment(&params).map_err(ApiErr::bad_request)?;
+            let enabled = enabled_req.unwrap_or_else(|| state.deployment.get().enabled);
+            let cfg = state
+                .deployment
+                .update(enabled, params, &claims.username)
+                .map_err(persist_err)?;
+            serde_json::to_value(cfg)
+                .map(Json)
+                .map_err(|_| ApiErr(ErrorCode::Internal, None))
+        }
+        "bus" => {
+            let current = state.bus.get();
+            let mut params: BusParams = match params_val {
+                Some(v) => serde_json::from_value(v)
+                    .map_err(|e| ApiErr::bad_request(format!("参数格式错误：{e}")))?,
+                None => current.params.clone(),
+            };
+            // 前端回传脱敏地址（含 ***）时保留原密码
+            if params.redis_url.contains("***") {
+                params.redis_url = current.params.redis_url.clone();
+            }
+            let mode = state.deployment.current().params.mode;
+            validate_bus(&params, mode).map_err(ApiErr::bad_request)?;
+            let enabled = enabled_req.unwrap_or(current.enabled);
+            let cfg = state
+                .bus
+                .update(enabled, params, &claims.username)
+                .map_err(persist_err)?;
+            serde_json::to_value(capability_view(&cfg))
+                .map(Json)
+                .map_err(|_| ApiErr(ErrorCode::Internal, None))
+        }
+        other => Err(ApiErr(
+            ErrorCode::NotFound,
+            Some(format!("未知能力配置：{other}")),
+        )),
+    }
+}
+
+fn persist_err(e: anyhow::Error) -> ApiErr {
+    tracing::warn!(err = %e, "能力配置持久化失败");
+    ApiErr(ErrorCode::Internal, None)
+}
+
+/// 解析 redis://user:pass@host:port/db → (host, port, tls)
+fn parse_redis_addr(url: &str) -> Option<(String, u16, bool)> {
+    let u = url.trim();
+    let (rest, tls) = if let Some(r) = u.strip_prefix("rediss://") {
+        (r, true)
+    } else if let Some(r) = u.strip_prefix("redis://") {
+        (r, false)
+    } else {
+        return None;
+    };
+    let rest = rest.split('/').next().unwrap_or(rest);
+    let hostport = rest.rsplit('@').next().unwrap_or(rest);
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().ok()?),
+        None => (hostport, 6379),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port, tls))
+}
+
+#[derive(Serialize)]
+struct BusTestResult {
+    reachable: bool,
+    detail: String,
+}
+
+/// 总线连通测试：TCP 连接 + PING（rediss 仅做 TCP 可达探测）
+async fn admin_test_bus(
+    State(state): State<AdminState>,
+) -> Result<Json<BusTestResult>, ApiErr> {
+    let cfg = state.bus.get();
+    if !cfg.enabled || cfg.params.mode == common::capability::BusMode::Memory {
+        return Ok(Json(BusTestResult {
+            reachable: true,
+            detail: "当前为本地内存总线（memory），无需 Redis 连接".into(),
+        }));
+    }
+    let raw = cfg.params.redis_url.trim();
+    let resolved = common::capability::interpolate_env(raw);
+    let (host, port, tls) = parse_redis_addr(&resolved)
+        .ok_or_else(|| ApiErr::bad_request("Redis 地址格式不正确（示例 redis://10.0.0.20:6379/0）"))?;
+    let addr = format!("{host}:{port}");
+    let dur = std::time::Duration::from_secs(3);
+    match tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr)).await {
+        Err(_) => Ok(Json(BusTestResult {
+            reachable: false,
+            detail: format!("连接 {addr} 超时（3s）"),
+        })),
+        Ok(Err(e)) => Ok(Json(BusTestResult {
+            reachable: false,
+            detail: format!("无法连接 {addr}：{e}"),
+        })),
+        Ok(Ok(mut stream)) => {
+            if tls {
+                return Ok(Json(BusTestResult {
+                    reachable: true,
+                    detail: format!("TCP 可达 {addr}（rediss 需 TLS 握手，PING 由服务端连接时验证）"),
+                }));
+            }
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let ping = b"PING\r\n";
+            if tokio::time::timeout(dur, stream.write_all(ping)).await.is_err() {
+                return Ok(Json(BusTestResult {
+                    reachable: false,
+                    detail: format!("{addr} 已连接但写入超时"),
+                }));
+            }
+            let mut buf = [0u8; 64];
+            match tokio::time::timeout(dur, stream.read(&mut buf)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    let reply = String::from_utf8_lossy(&buf[..n]);
+                    if reply.starts_with("+PONG") {
+                        Ok(Json(BusTestResult {
+                            reachable: true,
+                            detail: format!("{addr} PING 成功（+PONG）"),
+                        }))
+                    } else {
+                        Ok(Json(BusTestResult {
+                            reachable: false,
+                            detail: format!("{addr} 返回异常：{}", reply.trim()),
+                        }))
+                    }
+                }
+                Ok(Ok(_)) => Ok(Json(BusTestResult {
+                    reachable: false,
+                    detail: format!("{addr} 已连接但未返回数据"),
+                })),
+                Ok(Err(e)) => Ok(Json(BusTestResult {
+                    reachable: false,
+                    detail: format!("{addr} 读取失败：{e}"),
+                })),
+                Err(_) => Ok(Json(BusTestResult {
+                    reachable: false,
+                    detail: format!("{addr} 等待 PING 响应超时"),
+                })),
+            }
+        }
+    }
+}
+
+/// 内部端点（服务轮询）：完整配置（含 Redis 地址），需内部令牌
+///
+/// 响应头 `ETag: "<name>-<version>"`；请求带 `If-None-Match` 且版本一致时返回 304。
+async fn internal_capability(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let expected = state.internal_token.as_deref().filter(|s| !s.is_empty());
+    let provided = headers
+        .get("x-internal-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if expected.is_none() || provided != expected {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorBody::new(
+                ErrorCode::Unauthorized,
+                "内部令牌缺失或无效",
+            )),
+        )
+            .into_response();
+    }
+
+    let (version, payload) = match name.as_str() {
+        "deployment" => {
+            let cfg = state.deployment.current();
+            (cfg.version, serde_json::to_value(cfg))
+        }
+        "bus" => {
+            let cfg = state.bus.current();
+            (cfg.version, serde_json::to_value(cfg))
+        }
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ApiErrorBody::new(ErrorCode::NotFound, "未知能力配置")),
+            )
+                .into_response()
+        }
+    };
+    let payload = match payload {
+        Ok(v) => v,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR).into_response(),
+    };
+    let etag = format!("\"{name}-{version}\"");
+    let not_modified = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == etag)
+        .unwrap_or(false);
+    if not_modified {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::NOT_MODIFIED.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ETAG, etag)
+        .body(Body::from(payload.to_string()))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 /// 统一 API 错误（ErrorCode → HTTP 状态 + 错误体；可选自定义 message）

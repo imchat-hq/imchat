@@ -7,6 +7,7 @@
 //! - `memory::MemoryStore`：单副本内存版（开发/测试）
 //! - `postgres::PgStore`：PostgreSQL 版（生产；多副本集群方案见《03-架构设计文档》2.2）
 
+pub mod bus;
 pub mod memory;
 pub mod postgres;
 pub mod registry;
@@ -14,6 +15,7 @@ pub mod routes;
 pub mod store;
 pub mod ws;
 
+use bus::{BusSupervisor, EventHandler};
 use common::config::ImSettings;
 use registry::Registry;
 use std::sync::Arc;
@@ -22,5 +24,23 @@ use std::sync::Arc;
 pub struct AppState {
     pub store: Arc<dyn store::ImStore>,
     pub registry: Registry,
+    /// 跨节点消息总线（默认内存；管理端配置 Redis 后热切换）
+    pub bus: Arc<BusSupervisor>,
     pub settings: Arc<ImSettings>,
+}
+
+impl AppState {
+    /// 构造状态：注册表 + 内存总线，并启动本地投递循环
+    pub fn new(store: Arc<dyn store::ImStore>, settings: ImSettings) -> Self {
+        let registry = Registry::default();
+        let local = registry.clone();
+        let handler: EventHandler = Arc::new(move |event| bus::dispatch_local(&local, event));
+        let bus = BusSupervisor::new(handler);
+        Self {
+            store,
+            registry,
+            bus,
+            settings: Arc::new(settings),
+        }
+    }
 }

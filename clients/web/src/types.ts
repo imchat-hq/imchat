@@ -97,10 +97,23 @@ export interface Conversation {
   created_at: number;
 }
 
+/** 会议邀请卡片（IM 消息 payload） */
+export interface MeetingInvitePayload {
+  meeting_id: string;
+  title: string;
+  start_at: number;
+  end_at: number;
+  organizer_name: string;
+  location_type: 'online' | 'offline';
+  location: string;
+}
+
 export interface MsgPayload {
   text?: string;
   /** 文件消息附件（file-service 上传产物） */
   file?: FileRef;
+  /** 会议邀请卡片 */
+  meeting_invite?: MeetingInvitePayload;
   [key: string]: unknown;
 }
 

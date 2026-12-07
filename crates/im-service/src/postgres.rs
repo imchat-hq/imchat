@@ -395,6 +395,7 @@ impl ImStore for PgStore {
         conv_id: Uuid,
         user: Uuid,
         before_seq: Option<u64>,
+        after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         let mut tx = self
@@ -406,34 +407,51 @@ impl ImStore for PgStore {
         tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
 
         let limit_i = i64::try_from(limit).map_err(|e| StoreError::Backend(Box::new(e)))?;
-        let rows = match before_seq {
-            Some(b) => {
-                let b = i64::try_from(b).map_err(|e| StoreError::Backend(Box::new(e)))?;
-                sqlx::query_as::<_, MsgRow>(
-                    "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
-                     FROM messages WHERE conv_id = $1 AND seq < $2 \
-                     ORDER BY seq DESC LIMIT $3",
-                )
-                .bind(conv_id)
-                .bind(b)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-            }
-            None => {
-                sqlx::query_as::<_, MsgRow>(
-                    "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
-                     FROM messages WHERE conv_id = $1 ORDER BY seq DESC LIMIT $2",
-                )
-                .bind(conv_id)
-                .bind(limit_i)
-                .fetch_all(&self.pool)
-                .await
-            }
-        }
-        .map_err(PgStore::err)?;
+        let (rows, reverse) = if let Some(a) = after_seq {
+            // 缺口补拉：seq > after，升序取最早 limit 条
+            let a = i64::try_from(a).map_err(|e| StoreError::Backend(Box::new(e)))?;
+            let rows = sqlx::query_as::<_, MsgRow>(
+                "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+                 FROM messages WHERE conv_id = $1 AND seq > $2 \
+                 ORDER BY seq ASC LIMIT $3",
+            )
+            .bind(conv_id)
+            .bind(a)
+            .bind(limit_i)
+            .fetch_all(&self.pool)
+            .await;
+            (rows, false)
+        } else if let Some(b) = before_seq {
+            let b = i64::try_from(b).map_err(|e| StoreError::Backend(Box::new(e)))?;
+            let rows = sqlx::query_as::<_, MsgRow>(
+                "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+                 FROM messages WHERE conv_id = $1 AND seq < $2 \
+                 ORDER BY seq DESC LIMIT $3",
+            )
+            .bind(conv_id)
+            .bind(b)
+            .bind(limit_i)
+            .fetch_all(&self.pool)
+            .await;
+            (rows, true)
+        } else {
+            let rows = sqlx::query_as::<_, MsgRow>(
+                "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+                 FROM messages WHERE conv_id = $1 ORDER BY seq DESC LIMIT $2",
+            )
+            .bind(conv_id)
+            .bind(limit_i)
+            .fetch_all(&self.pool)
+            .await;
+            (rows, true)
+        };
+        let rows = rows.map_err(PgStore::err)?;
 
-        rows.into_iter().rev().map(StoredMessage::try_from).collect()
+        if reverse {
+            rows.into_iter().rev().map(StoredMessage::try_from).collect()
+        } else {
+            rows.into_iter().map(StoredMessage::try_from).collect()
+        }
     }
 
     async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError> {
@@ -552,7 +570,7 @@ mod tests {
         // 幂等重发
         let m1b = s.append(conv.id, a, cmid, payload("1-retry")).await.unwrap();
         assert_eq!(m1.msg_id, m1b.msg_id);
-        assert_eq!(s.history(conv.id, a, None, 10).await.unwrap().len(), 2);
+        assert_eq!(s.history(conv.id, a, None, None, 10).await.unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -566,7 +584,7 @@ mod tests {
             Err(StoreError::NotMember)
         );
         assert_eq!(
-            s.history(conv.id, outsider, None, 10).await,
+            s.history(conv.id, outsider, None, None, 10).await,
             Err(StoreError::NotMember)
         );
         assert_eq!(
@@ -606,9 +624,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let page1 = s.history(conv.id, a, None, 2).await.unwrap();
+        let page1 = s.history(conv.id, a, None, None, 2).await.unwrap();
         assert_eq!((page1[0].seq, page1[1].seq), (4, 5));
-        let page2 = s.history(conv.id, a, Some(4), 2).await.unwrap();
+        let page2 = s.history(conv.id, a, Some(4), None, 2).await.unwrap();
         assert_eq!((page2[0].seq, page2[1].seq), (2, 3));
     }
 
@@ -632,7 +650,7 @@ mod tests {
         }
         {
             let s2 = PgStore::connect(&url, 2).await.unwrap();
-            let hist = s2.history(conv_id, a, None, 10).await.unwrap();
+            let hist = s2.history(conv_id, a, None, None, 10).await.unwrap();
             assert_eq!(hist.len(), 1);
             assert_eq!(hist[0].payload["text"], "persist-me");
         }

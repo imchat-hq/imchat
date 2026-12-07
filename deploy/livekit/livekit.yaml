@@ -1,0 +1,25 @@
+# LiveKit 开发环境配置（本地单节点 SFU）
+#
+# 启动：scripts/dev-livekit.sh（docker 挂载本文件）
+# 生产请改用 TLS + 正式 API Key/Secret，并通过部署系统注入。
+
+port: 7880
+
+rtc:
+  # WebRTC over TCP 兜底端口
+  tcp_port: 7881
+  # 媒体 UDP 端口（单端口模式；防火墙只需放行这一个 UDP 端口）
+  udp_port: 7882
+  # 本地开发不做外部 IP 探测；生产按公网/NAT 场景配置
+  use_external_ip: false
+
+# 开发密钥必须与 meet-service [livekit].api_key/api_secret 一致
+keys:
+  devkey: devsecret
+
+room:
+  # 首个参会人入会时自动建房（无需服务端预创建）
+  auto_create: true
+
+logging:
+  level: info

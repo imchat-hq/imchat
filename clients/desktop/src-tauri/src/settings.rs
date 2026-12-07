@@ -13,8 +13,8 @@ pub struct DesktopSettings {
     pub ws_url: String,
 }
 
-/// 由网关地址推导 IM WS 地址：http→ws / https→wss，端口 +2（8080→8082），路径 /ws。
-/// 部署端口不规则时用户在设置页手工覆盖。
+/// 由网关地址推导 IM WS 地址：默认 `ws://<host>:8082/ws`，与 Web 端保持一致
+/// （Web 端固定 `ws://<hostname>:8082`）。网关端口不参与推导；非常规部署请在设置页手工覆盖。
 pub fn derive_ws_url(server_url: &str) -> String {
     let s = server_url.trim_end_matches('/');
     let (scheme, rest) = match s.split_once("://") {
@@ -26,15 +26,14 @@ pub fn derive_ws_url(server_url: &str) -> String {
         _ => "ws",
     };
     // rest = host:port 或 host
-    let (host, port) = match rest.rsplit_once(':') {
+    let (host, _port) = match rest.rsplit_once(':') {
         Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse::<u16>().unwrap()),
         _ => (rest, if scheme == "https" { 443 } else { 80 }),
     };
-    let ws_port = port + 2; // 约定：网关 8080 → IM 8082
     if host.is_empty() {
         String::new()
     } else {
-        format!("{ws_scheme}://{host}:{ws_port}/ws")
+        format!("{ws_scheme}://{host}:8082/ws")
     }
 }
 
@@ -101,8 +100,12 @@ mod tests {
             "ws://127.0.0.1:8082/ws"
         );
         assert_eq!(
+            derive_ws_url("http://127.0.0.1:8180"),
+            "ws://127.0.0.1:8082/ws"
+        );
+        assert_eq!(
             derive_ws_url("https://im.corp.com"),
-            "wss://im.corp.com:445/ws" // 443+2 约定；不规则端口用户可手工覆盖
+            "wss://im.corp.com:8082/ws"
         );
         assert_eq!(derive_ws_url("http://10.0.0.5:8080/"), "ws://10.0.0.5:8082/ws");
         assert_eq!(derive_ws_url("not-a-url"), "");

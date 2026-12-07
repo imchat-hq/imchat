@@ -105,6 +105,9 @@ pub struct HistoryResponse {
 pub struct HistoryQuery {
     #[serde(default)]
     pub before_seq: Option<u64>,
+    /// 缺口补拉：返回 seq > after_seq 的最早 limit 条（与 before_seq 互斥）
+    #[serde(default)]
+    pub after_seq: Option<u64>,
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -139,6 +142,17 @@ async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::Sy
             "postgres".into()
         },
     );
+    let bus_status = state.bus.status();
+    details.insert("bus".into(), bus_status.bus);
+    details.insert("bus_version".into(), bus_status.bus_version.to_string());
+    details.insert("deploy_mode".into(), bus_status.mode.as_str().into());
+    details.insert(
+        "config_version".into(),
+        bus_status.deployment_version.to_string(),
+    );
+    if bus_status.degraded {
+        details.insert("bus_degraded".into(), "true".into());
+    }
     Json(common::metrics::snapshot(
         "im-service",
         &env!("CARGO_PKG_VERSION").to_string(),
@@ -155,8 +169,8 @@ async fn create_dm(
 ) -> Result<Json<Conversation>, ApiError> {
     let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     let conv = state.store.open_dm(me, req.peer_id).await;
-    // 新会话推送：在线成员实时看到会话出现（SystemNotice）
-    notify_conversation_created(&state, &conv);
+    // 新会话推送：在线成员实时看到会话出现（SystemNotice，经总线跨节点）
+    notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
 }
 
@@ -182,19 +196,20 @@ async fn create_group(
         return Err(ApiError(ErrorCode::BadRequest));
     }
     let conv = state.store.create_group(title, me, others).await;
-    notify_conversation_created(&state, &conv);
+    notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
 }
 
 /// 向会话全体成员推送"新会话已创建"系统通知（在线成员实时刷新会话列表）
-fn notify_conversation_created(state: &AppState, conv: &Conversation) {
+async fn notify_conversation_created(state: &AppState, conv: &Conversation) {
     let frame = protocol::ws::WsFrame::system_notice(
         conv.id,
         serde_json::json!({ "event": "conversation_created", "conversation": conv }),
     );
-    for m in &conv.members {
-        state.registry.send(m, &frame);
-    }
+    state
+        .bus
+        .publish(crate::bus::BusEvent::notice(conv.members.clone(), frame))
+        .await;
 }
 
 async fn list_conversations(
@@ -213,7 +228,11 @@ async fn history(
 ) -> Result<Json<HistoryResponse>, ApiError> {
     let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     let limit = q.limit.min(200);
-    match state.store.history(conv_id, me, q.before_seq, limit).await {
+    match state
+        .store
+        .history(conv_id, me, q.before_seq, q.after_seq, limit)
+        .await
+    {
         Ok(messages) => Ok(Json(HistoryResponse { messages })),
         Err(e) => Err(ApiError::from_store(e)),
     }
@@ -233,13 +252,13 @@ async fn send_message(
         .await
     {
         Ok(msg) => {
-            // 实时广播给在线成员
+            // 实时广播给在线成员（经总线，支持跨节点）
             let frame = crate::ws::chat_frame_from_stored(&msg);
-            if let Ok(members) = state.store.members(conv_id).await {
-                for m in members {
-                    state.registry.send(&m, &frame);
-                }
-            }
+            let members = state.store.members(conv_id).await.unwrap_or_default();
+            state
+                .bus
+                .publish(crate::bus::BusEvent::chat(conv_id, msg.seq, members, frame))
+                .await;
             Ok(Json(msg))
         }
         Err(e) => Err(ApiError::from_store(e)),

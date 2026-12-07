@@ -26,3 +26,4 @@ public_paths = ["/healthz", "/api/v1/auth/", "/api/v1/brand"]
 # admin_url = "http://127.0.0.1:8090"
 # task_url = "http://127.0.0.1:8085"
 # mail_url = "http://127.0.0.1:8086"
+# meet_url = "http://127.0.0.1:8087"

@@ -108,11 +108,18 @@ pub trait ImStore: Send + Sync {
     ) -> Result<StoredMessage, StoreError>;
 
     /// 历史消息（seq 升序）。before_seq 为翻页游标（取小于它的最近 limit 条）
+    /// 拉取历史消息。
+    ///
+    /// - `before_seq`：向前翻页（seq < before，取最近 limit 条，升序返回）；
+    /// - `after_seq`：缺口补拉（seq > after，取最早 limit 条，升序返回）。
+    ///
+    /// 两者互斥；同时给出时 `after_seq` 优先（在线缺口场景）。
     async fn history(
         &self,
         conv_id: Uuid,
         user: Uuid,
         before_seq: Option<u64>,
+        after_seq: Option<u64>,
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError>;
 

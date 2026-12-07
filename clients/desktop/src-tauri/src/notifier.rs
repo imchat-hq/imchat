@@ -29,7 +29,7 @@ const RECONNECT_SECS: u64 = 3;
 struct NotifierInner {
     token: Option<String>,
     user_id: Option<Uuid>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tauri::async_runtime::JoinHandle<()>>,
     /// 停止信号发送端（重启/登出时广播停止）
     stop_tx: Option<watch::Sender<bool>>,
 }
@@ -67,7 +67,9 @@ impl Notifier {
             inner.stop_tx = Some(stop_tx);
         }
         let notifier = self.clone();
-        let task = tokio::spawn(async move {
+        // 命令层可能运行在非 Tokio 上下文（Tauri IPC 主线程），
+        // 必须用 Tauri 管理的运行时 spawn，直接 tokio::spawn 会 panic。
+        let task = tauri::async_runtime::spawn(async move {
             notifier.ws_loop(app, token, user_id, stop_rx).await;
         });
         self.lock().task = Some(task);

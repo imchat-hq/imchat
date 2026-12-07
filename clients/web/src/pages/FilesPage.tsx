@@ -15,6 +15,7 @@ import {
   type FileMeta,
 } from '../api/files';
 import Icon from '../components/Icons';
+import PageHeader from '../components/PageHeader';
 
 function fmtDate(ms: number): string {
   const d = new Date(ms);
@@ -145,48 +146,44 @@ export default function FilesPage() {
 
   return (
     <div className="files-page">
-      <div className="td-head">
-        <div>
-          <div className="ph">
-            <Icon name="folder" />
-            文件
-          </div>
-          <div className="psub" style={{ marginBottom: 0 }}>
-            我上传的文件 · 共 {total} 个（聊天中收发的文件同样落库）
-          </div>
-        </div>
-        <div className="fl-head-actions">
-          <form
-            className="td-search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              setQuery(searchInput.trim());
-            }}
-          >
-            <Icon name="search" size="sm" />
+      <PageHeader
+        icon="folder"
+        title="文件"
+        subtitle={`我上传的文件 · 共 ${total} 个（聊天中收发的文件同样落库）`}
+        actions={
+          <div className="fl-head-actions">
+            <form
+              className="td-search"
+              onSubmit={(e) => {
+                e.preventDefault();
+                setQuery(searchInput.trim());
+              }}
+            >
+              <Icon name="search" size="sm" />
+              <input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                onBlur={() => setQuery(searchInput.trim())}
+                placeholder="搜索文件名"
+              />
+            </form>
+            <button
+              className="btn"
+              disabled={uploading !== null}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon name="plus" size="xs" />
+              {uploading !== null ? `上传中 ${uploading}%` : '上传文件'}
+            </button>
             <input
-              value={searchInput}
-              onChange={(e) => setSearchInput(e.target.value)}
-              onBlur={() => setQuery(searchInput.trim())}
-              placeholder="搜索文件名"
+              ref={fileInputRef}
+              type="file"
+              style={{ display: 'none' }}
+              onChange={(e) => void onUploadChosen(e)}
             />
-          </form>
-          <button
-            className="btn"
-            disabled={uploading !== null}
-            onClick={() => fileInputRef.current?.click()}
-          >
-            <Icon name="plus" size="xs" />
-            {uploading !== null ? `上传中 ${uploading}%` : '上传文件'}
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            style={{ display: 'none' }}
-            onChange={(e) => void onUploadChosen(e)}
-          />
-        </div>
-      </div>
+          </div>
+        }
+      />
 
       {notice && (
         <div className={`td-notice ${notice.kind}`}>

@@ -10,7 +10,6 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use im_service::memory::MemoryStore;
 use im_service::postgres::PgStore;
-use im_service::registry::Registry;
 use im_service::routes;
 use im_service::store::ImStore;
 use im_service::AppState;
@@ -50,15 +49,16 @@ fn mem_store() -> Arc<dyn ImStore> {
 }
 
 fn build_state(store: Arc<dyn ImStore>) -> AppState {
-    AppState {
+    AppState::new(
         store,
-        registry: Registry::default(),
-        settings: Arc::new(ImSettings {
+        ImSettings {
             server: Default::default(),
             jwt: jwt_cfg(),
             database: Default::default(),
-        }),
-    }
+            admin_url: String::new(),
+            internal_token: None,
+        },
+    )
 }
 
 /// 真实监听随机端口，返回地址（供 WS 客户端连接）
@@ -243,16 +243,9 @@ async fn run_full_flow(state: AppState) {
     assert_eq!(f2.conv_seq, Some(3));
     assert_eq!(f2.payload["text"], "离线消息2");
 
-    // ---- 6. 已读位点：B 标记已读后重连不再补发 ----
-    let (status, _) = rest(
-        &rest_router,
-        axum::http::Method::POST,
-        &format!("/api/v1/conversations/{conv_id}/read"),
-        Some(&token_b),
-        Some(json!({"seq": 3})),
-    )
-    .await;
-    assert_eq!(status, 204);
+    // ---- 6. 已读位点：B 通过 WS read_receipt 上报后重连不再补发 ----
+    ws_send(&mut ws_b2, &WsFrame::read_receipt(conv_id, 3)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     drop(ws_b2);
 
     let mut ws_b3 = ws_connect(addr, &token_b).await;

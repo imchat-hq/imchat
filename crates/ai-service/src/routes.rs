@@ -122,6 +122,18 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// 知识库管理权限：仅管理员（上传/删除）；查询问答对所有登录用户开放
+fn require_admin(claims: &SessionClaims) -> Result<(), ApiError> {
+    if claims.roles.iter().any(|r| r == "admin") {
+        Ok(())
+    } else {
+        Err(ApiError::msg(
+            ErrorCode::Forbidden,
+            "仅管理员可管理知识库，普通用户可直接提问查询",
+        ))
+    }
+}
+
 async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         service: "ai-service".into(),
@@ -171,6 +183,8 @@ async fn ingest_document(
     Extension(claims): Extension<SessionClaims>,
     multipart: Multipart,
 ) -> Result<(StatusCode, Json<IngestResponse>), ApiError> {
+    // 知识库只允许管理员维护；普通用户仅可查询问答
+    require_admin(&claims)?;
     let uploader = claims
         .user_id()
         .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
@@ -221,7 +235,7 @@ async fn ingest_document(
         .map_err(|e| match e {
             ErrorCode::FileTypeRejected => ApiError::msg(
                 ErrorCode::FileTypeRejected,
-                "暂不支持该文档类型（当前支持 Markdown/文本/PDF；Office 解析 M2.5 接入）",
+                "暂不支持该文档类型（支持 Markdown/文本/PDF/Word/Excel/PPT）",
             ),
             other => ApiError::new(other),
         })?;
@@ -241,8 +255,11 @@ async fn list_documents(State(state): State<AppState>) -> Json<ListResponse> {
 
 async fn delete_document(
     State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    // 删除同样属于知识库管理操作
+    require_admin(&claims)?;
     let doc_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     if state.kb.delete(doc_id).await {
         Ok(StatusCode::NO_CONTENT)

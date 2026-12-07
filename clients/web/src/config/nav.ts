@@ -30,7 +30,7 @@ export const NAV_REGISTRY: NavItem[] = [
   { id: 'files', to: '/files', icon: 'folder', label: '文件', defaultVisible: true },
   { id: 'mail', to: '/mail', icon: 'mail', label: '邮件', defaultVisible: true },
   { id: 'todos', to: '/todos', icon: 'todo', label: '待办', defaultVisible: true },
-  { id: 'meetings', to: '/meetings', icon: 'video', label: '会议', defaultVisible: true },
+  { id: 'meetings', to: '/meetings', icon: 'video', label: '会议', defaultVisible: true, ready: true },
   { id: 'toolbox', to: '/toolbox', icon: 'toolbox', label: '工具箱', defaultVisible: true },
   { id: 'ai', to: '/ai', icon: 'ai', label: 'AI 助手', defaultVisible: true, ready: true },
 ];

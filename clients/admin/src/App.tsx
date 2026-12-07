@@ -13,6 +13,7 @@ import SecurityPage from './pages/SecurityPage';
 import MailPage from './pages/MailPage';
 import LdapPage from './pages/LdapPage';
 import BrandPage from './pages/BrandPage';
+import DeploymentPage from './pages/DeploymentPage';
 
 type GuardState =
   | { status: 'loading' }
@@ -78,6 +79,7 @@ export default function App() {
           <Route path="config/mail" element={<MailPage />} />
           <Route path="config/security" element={<SecurityPage />} />
           <Route path="config/ldap" element={<LdapPage />} />
+          <Route path="config/deployment" element={<DeploymentPage />} />
           <Route path="config/brand" element={<BrandPage />} />
           {/* 旧路径重定向 */}
           <Route path="security" element={<Navigate to="/config/security" replace />} />

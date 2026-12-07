@@ -1,8 +1,9 @@
-/** 文件消息卡片：图片 → 缩略图（点击新窗口打开）；其他 → 图标 + 名称 + 大小 + 下载 */
+/** 文件消息卡片：图片 → 缩略图（点击弹窗查看/标注）；其他 → 图标 + 名称 + 大小 + 下载 */
 import { useEffect, useState } from 'react';
 import { downloadFile, fetchFileUrl, fmtSize } from '../api/files';
 import type { FileRef } from '../types';
 import Icon from './Icons';
+import ImageViewerModal from './ImageViewerModal';
 
 /** 按 MIME/扩展名选一个图标（仅用已注册图标） */
 function fileIcon(ref: FileRef): string {
@@ -14,10 +15,18 @@ function fileIcon(ref: FileRef): string {
   return 'file';
 }
 
-export function FileCard({ file }: { file: FileRef }) {
+export function FileCard({
+  file,
+  onSend,
+}: {
+  file: FileRef;
+  /** 传入后图片弹窗显示「确认」：确认标注结果并放入输入框 */
+  onSend?: (file: File) => void | Promise<void>;
+}) {
   const isImage = file.mime.startsWith('image/');
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [viewerOpen, setViewerOpen] = useState(false);
 
   useEffect(() => {
     if (!isImage) return;
@@ -36,25 +45,42 @@ export function FileCard({ file }: { file: FileRef }) {
 
   if (isImage) {
     return (
-      <div className="file-card image">
-        {thumbUrl ? (
-          <img
-            className="file-thumb"
-            src={thumbUrl}
-            alt={file.name}
-            title="点击打开原图"
-            onClick={() => window.open(thumbUrl, '_blank', 'noopener')}
-          />
-        ) : (
-          <div className="file-thumb placeholder">
-            {thumbFailed ? '预览加载失败' : '加载中…'}
+      <>
+        <div className="file-card image">
+          {thumbUrl ? (
+            <img
+              className="file-thumb"
+              src={thumbUrl}
+              alt={file.name}
+              title="点击查看 / 标注图片"
+              onClick={() => setViewerOpen(true)}
+            />
+          ) : (
+            <div className="file-thumb placeholder">
+              {thumbFailed ? '预览加载失败' : '加载中…'}
+            </div>
+          )}
+          <div className="file-meta">
+            <span className="file-name" title={file.name}>{file.name}</span>
+            <span className="file-size">{fmtSize(file.size)}</span>
           </div>
-        )}
-        <div className="file-meta">
-          <span className="file-name" title={file.name}>{file.name}</span>
-          <span className="file-size">{fmtSize(file.size)}</span>
         </div>
-      </div>
+        {viewerOpen && thumbUrl && (
+          <ImageViewerModal
+            src={thumbUrl}
+            name={file.name}
+            onClose={() => setViewerOpen(false)}
+            onSend={
+              onSend
+                ? async (f) => {
+                    await onSend(f);
+                    setViewerOpen(false);
+                  }
+                : undefined
+            }
+          />
+        )}
+      </>
     );
   }
 

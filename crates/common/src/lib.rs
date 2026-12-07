@@ -1,5 +1,6 @@
 //! common — 公共库
 
+pub mod capability;
 pub mod config;
 pub mod jwt;
 pub mod metrics;

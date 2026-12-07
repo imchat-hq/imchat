@@ -69,6 +69,7 @@ fn test_state(auth_url: &str) -> AdminState {
         im_url: auth_url.into(),
         file_url: auth_url.into(),
         ai_url: auth_url.into(),
+        meet_url: auth_url.into(),
     };
     let overrides = tmp_path("modules-overrides");
     let modules = Arc::new(ModuleRegistry::load(
@@ -96,11 +97,27 @@ fn test_state(auth_url: &str) -> AdminState {
         url,
         enabled: true,
         label: None,
+        kind: common::runtime_config::ServiceKind::Http,
+        region: None,
+        zone: None,
+        weight: None,
     })
     .collect();
     let registry = Arc::new(ServiceRegistryStore::load(
         settings.service_registry_path(),
         seed,
+    ));
+    let deployment = Arc::new(common::capability::CapabilityStore::load(
+        settings.capability_path("deployment"),
+        "deployment",
+        common::capability::CapabilityApply::Restart,
+        common::capability::DeploymentParams::default(),
+    ));
+    let bus = Arc::new(common::capability::CapabilityStore::load(
+        settings.capability_path("bus"),
+        "bus",
+        common::capability::CapabilityApply::Hot,
+        common::capability::BusParams::default(),
     ));
     // 角色库（RBAC）：按当前模块清单播种内置角色 admin/user
     let module_ids: Vec<String> = modules.all().iter().map(|m| m.id.clone()).collect();
@@ -121,6 +138,9 @@ fn test_state(auth_url: &str) -> AdminState {
             data_dir.join("ldap-config.json"),
         )),
         registry,
+        deployment,
+        bus,
+        internal_token: Some("test-internal-token".into()),
         http: AdminState::build_http_client(),
         version: "test".into(),
     }
@@ -1357,4 +1377,163 @@ async fn brand_and_ldap_config_endpoints() {
     )
     .await;
     assert_eq!(status, 400);
+}
+
+// ==================== 部署模式 / 消息总线能力配置 ====================
+
+/// 内部能力端点（携带可选内部令牌），返回 (状态码, ETag, JSON)
+async fn internal_capability_req(
+    app: &axum::Router,
+    name: &str,
+    token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> (u16, Option<String>, serde_json::Value) {
+    let uri = format!("/api/v1/internal/capabilities/{name}");
+    let mut builder = axum::http::Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(uri);
+    if let Some(t) = token {
+        builder = builder.header("x-internal-token", t);
+    }
+    if let Some(tag) = if_none_match {
+        builder = builder.header("if-none-match", tag);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, etag, v)
+}
+
+#[tokio::test]
+async fn capability_config_internal_and_admin_flow() {
+    let state = test_state(&dead_addr());
+    let admin = token_for("admin", &["admin"]);
+    let app = build(state);
+
+    // 未携带内部令牌 → 拒绝
+    let (status, _, _) = internal_capability_req(&app, "deployment", None, None).await;
+    assert_eq!(status, 401);
+    // 错误令牌 → 拒绝
+    let (status, _, _) = internal_capability_req(&app, "deployment", Some("bad"), None).await;
+    assert_eq!(status, 401);
+
+    // 正确令牌 → 默认 standalone v1
+    let (status, etag, v) =
+        internal_capability_req(&app, "deployment", Some("test-internal-token"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(v["params"]["mode"], "standalone");
+    assert_eq!(v["version"], 1);
+    let etag = etag.expect("应返回 ETag");
+
+    // ETag 命中 → 304
+    let (status, _, _) = internal_capability_req(
+        &app,
+        "deployment",
+        Some("test-internal-token"),
+        Some(&etag),
+    )
+    .await;
+    assert_eq!(status, 304);
+
+    // 管理端切换到 cluster（重启生效）
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/deployment",
+        Some(&admin),
+        Some(serde_json::json!({"enabled": true, "params": {"mode": "cluster", "site_id": "dc-a"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["version"], 2);
+    assert_eq!(v["updated_by"], "admin");
+    assert_eq!(v["params"]["mode"], "cluster");
+
+    // 内部端点读取到新版本
+    let (status, _, v) =
+        internal_capability_req(&app, "deployment", Some("test-internal-token"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(v["version"], 2);
+    assert_eq!(v["params"]["site_id"], "dc-a");
+
+    // 总线配置：pubsub + Redis 密码 → 管理端返回掩码，内部端点返回明文
+    let secret_url = "redis://eim:top-secret@10.0.0.20:6379/0";
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/bus",
+        Some(&admin),
+        Some(serde_json::json!({
+            "enabled": true,
+            "params": {"mode": "pubsub", "channel": "im:events", "redis_url": secret_url, "allow_degraded": true}
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["params"]["redis_url"]
+        .as_str()
+        .unwrap()
+        .contains("***"), "管理端视图必须掩码密码");
+    assert!(!v.to_string().contains("top-secret"));
+
+    let (status, _, internal) =
+        internal_capability_req(&app, "bus", Some("test-internal-token"), None).await;
+    assert_eq!(status, 200);
+    assert_eq!(internal["params"]["redis_url"], secret_url);
+
+    // 非法组合：standalone 下启用 pubsub 被拒绝
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/deployment",
+        Some(&admin),
+        Some(serde_json::json!({"params": {"mode": "standalone"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/bus",
+        Some(&admin),
+        Some(serde_json::json!({"params": {"mode": "pubsub", "channel": "im:events", "redis_url": "redis://10.0.0.20:6379/0"}})),
+    )
+    .await;
+    assert_eq!(status, 400, "standalone 不允许 pubsub: {v}");
+
+    // Stream 预留：明确拒绝
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/bus",
+        Some(&admin),
+        Some(serde_json::json!({"params": {"mode": "stream", "channel": "im:events", "redis_url": "redis://10.0.0.20:6379/0"}})),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+
+    // 未知能力 → 404
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/capabilities/nope",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
 }

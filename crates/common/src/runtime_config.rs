@@ -319,6 +319,30 @@ impl MailConfigStore {
 
 // ==================== 服务实例注册表（扩容路由） ====================
 
+/// 服务类型：决定网关是否参与 HTTP 轮询、监控如何探活
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ServiceKind {
+    /// 常规 HTTP 服务（默认；旧注册表数据无此字段时按此处理）
+    #[default]
+    Http,
+    /// Redis（消息总线；网关不参与 HTTP 轮询）
+    Redis,
+    /// 流媒体推流节点（预留）
+    Rtmp,
+    /// 视频会议 SFU/TURN 节点（预留）
+    Sfu,
+    /// 会议记录 ASR 转写节点（预留）
+    AsrWorker,
+}
+
+impl ServiceKind {
+    /// 是否为网关可路由的 HTTP 服务
+    pub fn is_http(&self) -> bool {
+        matches!(self, Self::Http)
+    }
+}
+
 /// 服务实例（注册表条目）：同一服务可有多个实例（扩容节点）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ServiceInstance {
@@ -331,6 +355,36 @@ pub struct ServiceInstance {
     /// 备注（节点位置/机房等，可选）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 服务类型（旧数据缺省 http；非 http 条目网关不参与 HTTP 轮询）
+    #[serde(default)]
+    pub kind: ServiceKind,
+    /// 区域/机房（预留：多机房与边缘接入）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// 可用区（预留）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// 路由权重（预留；当前网关为轮询，权重后续启用）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+}
+
+/// 注册表地址校验：不同服务类型允许的协议不同
+fn validate_instance_url(kind: ServiceKind, url: &str) -> anyhow::Result<()> {
+    let ok = match kind {
+        ServiceKind::Http => url.starts_with("http://") || url.starts_with("https://"),
+        ServiceKind::Redis => url.starts_with("redis://") || url.starts_with("rediss://"),
+        ServiceKind::Rtmp => url.starts_with("rtmp://") || url.starts_with("rtmps://"),
+        // SFU/ASR 可能使用 tcp/udp/http 等多种形态：只做基本非空校验
+        ServiceKind::Sfu | ServiceKind::AsrWorker => {
+            !url.is_empty() && !url.chars().any(char::is_whitespace)
+        }
+    };
+    anyhow::ensure!(
+        ok,
+        "地址协议与服务类型不匹配（http→http(s)、redis→redis(s)、rtmp→rtmp(s)）"
+    );
+    Ok(())
 }
 
 /// 内部注册表端点响应体（网关轮询 GET /api/v1/internal/registry）
@@ -377,11 +431,13 @@ impl ServiceRegistryStore {
         v
     }
 
-    /// 指定服务的启用实例地址列表（排序稳定，供轮询路由）
+    /// 指定服务的启用 HTTP 实例地址列表（排序稳定，供轮询路由）
+    ///
+    /// 非 HTTP 类型（redis/sfu/asr-worker 等）不参与网关路由，自动排除。
     pub fn enabled_urls(&self, service: &str) -> Vec<String> {
         lock(&self.data)
             .iter()
-            .filter(|i| i.service == service && i.enabled)
+            .filter(|i| i.service == service && i.enabled && i.kind.is_http())
             .map(|i| i.url.clone())
             .collect()
     }
@@ -391,21 +447,26 @@ impl ServiceRegistryStore {
         let service = inst.service.trim().to_string();
         let url = inst.url.trim().trim_end_matches('/').to_string();
         anyhow::ensure!(!service.is_empty(), "服务名不能为空");
-        anyhow::ensure!(
-            url.starts_with("http://") || url.starts_with("https://"),
-            "地址必须以 http:// 或 https:// 开头"
-        );
+        validate_instance_url(inst.kind, &url)?;
         let mut guard = lock(&self.data);
         match guard.iter_mut().find(|i| i.service == service && i.url == url) {
             Some(existing) => {
                 existing.enabled = inst.enabled;
-                existing.label = inst.label;
+                existing.label = inst.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                existing.kind = inst.kind;
+                existing.region = inst.region.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                existing.zone = inst.zone.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                existing.weight = inst.weight;
             }
             None => guard.push(ServiceInstance {
                 service,
                 url,
                 enabled: inst.enabled,
-                label: inst.label,
+                label: inst.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                kind: inst.kind,
+                region: inst.region.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                zone: inst.zone.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                weight: inst.weight,
             }),
         }
         drop(guard);
@@ -903,7 +964,56 @@ mod tests {
             url: url.into(),
             enabled,
             label: None,
+            kind: ServiceKind::Http,
+            region: None,
+            zone: None,
+            weight: None,
         }
+    }
+
+    #[test]
+    fn registry_legacy_json_defaults_to_http() {
+        // 旧版注册表（无 kind/region/zone/weight）必须能反序列化
+        let legacy = r#"[{"service":"im-service","url":"http://127.0.0.1:8082","enabled":true,"label":"节点1"}]"#;
+        let list: Vec<ServiceInstance> = serde_json::from_str(legacy).unwrap();
+        assert_eq!(list[0].kind, ServiceKind::Http);
+        assert_eq!(list[0].region, None);
+        assert_eq!(list[0].weight, None);
+    }
+
+    #[test]
+    fn registry_non_http_kind_excluded_from_routing() {
+        let dir = TempDir::new();
+        let store = ServiceRegistryStore::load(dir.path.join("registry.json"), vec![]);
+        store
+            .upsert(ServiceInstance {
+                service: "bus".into(),
+                url: "redis://127.0.0.1:6379/0".into(),
+                enabled: true,
+                label: None,
+                kind: ServiceKind::Redis,
+                region: Some("dc-a".into()),
+                zone: None,
+                weight: None,
+            })
+            .unwrap();
+        assert!(
+            store.enabled_urls("bus").is_empty(),
+            "redis 类型不应参与网关 HTTP 轮询"
+        );
+        // 协议与类型不匹配应拒绝
+        assert!(store
+            .upsert(ServiceInstance {
+                service: "bus".into(),
+                url: "http://127.0.0.1:6379".into(),
+                enabled: true,
+                label: None,
+                kind: ServiceKind::Redis,
+                region: None,
+                zone: None,
+                weight: None,
+            })
+            .is_err());
     }
 
     #[test]

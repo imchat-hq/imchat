@@ -22,6 +22,10 @@ idle_ttl_secs = 1800
 # 模块注册表基础配置（TOML；员工端导航经网关代理到这里）
 # modules_config = "config/modules.toml"
 
+# 内部端点令牌：im-service 轮询能力配置（部署模式/消息总线）时携带
+# 未配置时 /api/v1/internal/capabilities/* 拒绝所有请求；生产从环境变量注入
+# internal_token = "change-me-internal-token"
+
 [upstream]
 # auth-service：登录代理 + 用户管理代理 + 监控采集
 auth_url = "http://127.0.0.1:8081"
@@ -30,3 +34,4 @@ gateway_url = "http://127.0.0.1:8080"
 im_url = "http://127.0.0.1:8082"
 file_url = "http://127.0.0.1:8083"
 ai_url = "http://127.0.0.1:8084"
+meet_url = "http://127.0.0.1:8087"

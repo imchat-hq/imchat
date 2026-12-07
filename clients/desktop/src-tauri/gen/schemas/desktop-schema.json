@@ -177,6 +177,90 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the capture_screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-capture-screen",
+          "markdownDescription": "Enables the capture_screen command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clear_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-clear-session",
+          "markdownDescription": "Enables the clear_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the close_meeting_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-close-meeting-window",
+          "markdownDescription": "Enables the close_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_server_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-server-state",
+          "markdownDescription": "Enables the get_server_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_meeting_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-meeting-window",
+          "markdownDescription": "Enables the open_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_server_urls command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-server-urls",
+          "markdownDescription": "Enables the set_server_urls command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-session",
+          "markdownDescription": "Enables the set_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the capture_screen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-capture-screen",
+          "markdownDescription": "Denies the capture_screen command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-clear-session",
+          "markdownDescription": "Denies the clear_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the close_meeting_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-close-meeting-window",
+          "markdownDescription": "Denies the close_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_server_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-server-state",
+          "markdownDescription": "Denies the get_server_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_meeting_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-meeting-window",
+          "markdownDescription": "Denies the open_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_server_urls command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-server-urls",
+          "markdownDescription": "Denies the set_server_urls command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-session",
+          "markdownDescription": "Denies the set_session command without any pre-configured scope."
+        },
+        {
           "description": "This permission set configures if your\napplication can enable or disable auto\nstarting the application on boot.\n\n#### Granted Permissions\n\nIt allows all to check, enable and\ndisable the automatic start on boot.\n\n\n#### This default permission set includes:\n\n- `allow-enable`\n- `allow-disable`\n- `allow-is-enabled`",
           "type": "string",
           "const": "autostart:default",

@@ -112,18 +112,18 @@ function GeneralTab() {
       </p>
       <div className="theme-opt-row">
         <button
-          className={`theme-opt${theme === 'dark' ? ' on' : ''}`}
-          onClick={() => pick('dark')}
-        >
-          <div className="theme-swatch dark" />
-          深色（默认）
-        </button>
-        <button
           className={`theme-opt${theme === 'light' ? ' on' : ''}`}
           onClick={() => pick('light')}
         >
           <div className="theme-swatch light" />
-          浅色
+          浅色（默认）
+        </button>
+        <button
+          className={`theme-opt${theme === 'dark' ? ' on' : ''}`}
+          onClick={() => pick('dark')}
+        >
+          <div className="theme-swatch dark" />
+          深色
         </button>
       </div>
     </div>

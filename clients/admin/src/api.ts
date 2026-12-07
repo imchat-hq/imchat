@@ -192,13 +192,23 @@ export interface SystemOverview {
 
 // ==================== 服务实例注册表（扩容节点管理） ====================
 
+export type ServiceKind = 'http' | 'redis' | 'rtmp' | 'sfu' | 'asr-worker';
+
 export interface ServiceInstance {
   /** 服务名（gateway / auth-service / im-service / file-service / ai-service / admin-service） */
   service: string;
-  /** 访问地址（http://host:port） */
+  /** 访问地址（http://host:port；Redis 为 redis://host:port/db） */
   url: string;
   enabled: boolean;
   label?: string | null;
+  /** 服务类型；缺省 http（网关只对 http 类型做轮询路由） */
+  kind?: ServiceKind;
+  /** 区域/机房（预留） */
+  region?: string | null;
+  /** 可用区（预留） */
+  zone?: string | null;
+  /** 路由权重（预留） */
+  weight?: number | null;
 }
 
 export interface ServicesResponse {
@@ -216,6 +226,10 @@ export function upsertService(inst: {
   url: string;
   enabled?: boolean;
   label?: string | null;
+  kind?: ServiceKind;
+  region?: string | null;
+  zone?: string | null;
+  weight?: number | null;
 }): Promise<ServicesResponse> {
   return api<ServicesResponse>('/api/v1/admin/services', {
     method: 'POST',
@@ -229,6 +243,62 @@ export function removeService(service: string, url: string): Promise<ServicesRes
     method: 'DELETE',
     body: JSON.stringify({ service, url }),
   });
+}
+
+// ==================== 能力配置（部署模式 / 消息总线） ====================
+
+export type DeploymentMode = 'standalone' | 'cluster' | 'ha-pair' | 'edge-core';
+
+export interface DeploymentParams {
+  mode: DeploymentMode;
+  site_id?: string | null;
+}
+
+export type BusMode = 'memory' | 'pubsub' | 'stream';
+
+export interface BusParams {
+  mode: BusMode;
+  channel: string;
+  /** Redis 地址；管理端读取时为掩码形式（含 ***） */
+  redis_url: string;
+  allow_degraded: boolean;
+}
+
+export interface CapabilityConfig<T> {
+  name: string;
+  enabled: boolean;
+  version: number;
+  updated_at: number;
+  updated_by: string;
+  /** hot = 热更新；restart = 重启生效 */
+  apply: 'hot' | 'restart';
+  params: T;
+}
+
+export interface BusTestResult {
+  reachable: boolean;
+  detail: string;
+}
+
+/** 读取能力配置（密码字段已掩码） */
+export function getCapability<T>(name: 'deployment' | 'bus'): Promise<CapabilityConfig<T>> {
+  return api<CapabilityConfig<T>>(`/api/v1/admin/capabilities/${name}`);
+}
+
+/** 写入能力配置（params 省略 = 沿用当前值） */
+export function putCapability<T>(
+  name: 'deployment' | 'bus',
+  body: { enabled?: boolean; params?: T },
+): Promise<CapabilityConfig<T>> {
+  return api<CapabilityConfig<T>>(`/api/v1/admin/capabilities/${name}`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+/** Redis 总线连通测试（TCP + PING） */
+export function testBus(): Promise<BusTestResult> {
+  return api<BusTestResult>('/api/v1/admin/capabilities/bus/test', { method: 'POST' });
 }
 
 // ==================== 用户管理（auth-service 经 admin-service 代理） ====================

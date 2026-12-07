@@ -36,6 +36,10 @@ pub async fn require_auth(
 
     match jwt::decode(&state.settings.jwt, &token) {
         Ok(claims) => {
+            // 任意鉴权请求都视为一次活跃心跳（在线状态来源）
+            if let Ok(uid) = claims.user_id() {
+                state.presence.touch(&uid.to_string());
+            }
             req.extensions_mut().insert(claims);
             next.run(req).await
         }

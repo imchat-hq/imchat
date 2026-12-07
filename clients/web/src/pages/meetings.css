@@ -1,0 +1,599 @@
+/* 会议页面：列表 + 详情 + 预约弹窗（沿用全局设计变量） */
+
+.meeting-desk {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px 24px;
+  background: var(--app-bg);
+  /* 列表/详情滚动条颜色随主题 */
+  --meeting-scroll-thumb: #33405f;
+  --meeting-scroll-thumb-hover: #47598a;
+}
+[data-theme="light"] .meeting-desk {
+  --meeting-scroll-thumb: #cbd5e1;
+  --meeting-scroll-thumb-hover: #94a3b8;
+}
+
+/* ---------- 工具栏 ---------- */
+.meeting-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.meeting-views {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+}
+.meeting-view {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.meeting-view:hover { color: var(--text); }
+.meeting-view.active {
+  background: rgba(79, 140, 255, .14);
+  color: var(--accent);
+  font-weight: 600;
+}
+.meeting-view-count {
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--panel2);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+}
+.meeting-view.active .meeting-view-count {
+  background: rgba(79, 140, 255, .2);
+  color: var(--accent);
+}
+.meeting-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 200px;
+  max-width: 360px;
+  margin-left: auto;
+  padding: 7px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+}
+.meeting-search:focus-within { border-color: var(--accent); }
+.meeting-search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* ---------- 提示 ---------- */
+.meeting-notice,
+.meeting-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12px;
+}
+.meeting-notice {
+  border: 1px solid rgba(56, 211, 159, .35);
+  background: rgba(56, 211, 159, .08);
+  color: var(--text);
+}
+.meeting-notice .si { color: var(--accent2); }
+.meeting-notice button {
+  margin-left: auto;
+  display: flex;
+  padding: 2px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.meeting-error {
+  border: 1px solid rgba(255, 107, 107, .35);
+  background: rgba(255, 107, 107, .08);
+  color: var(--red);
+}
+.meeting-error .btn { margin-left: auto; }
+
+/* ---------- 主体两栏 ---------- */
+.meeting-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 400px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 18px 44px -34px rgba(15, 23, 42, .22);
+}
+
+.meeting-list {
+  min-width: 0;
+  overflow-y: auto;
+  padding: 10px;
+}
+
+/* 列表与详情统一使用细滚动条 */
+.meeting-list,
+.meeting-detail {
+  scrollbar-width: thin;
+  scrollbar-color: var(--meeting-scroll-thumb) transparent;
+}
+.meeting-list::-webkit-scrollbar,
+.meeting-detail::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+.meeting-list::-webkit-scrollbar-track,
+.meeting-detail::-webkit-scrollbar-track {
+  background: transparent;
+}
+.meeting-list::-webkit-scrollbar-thumb,
+.meeting-detail::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background-clip: padding-box;
+  background-color: var(--meeting-scroll-thumb);
+}
+.meeting-list::-webkit-scrollbar-thumb:hover,
+.meeting-detail::-webkit-scrollbar-thumb:hover {
+  background-color: var(--meeting-scroll-thumb-hover);
+}
+
+.meeting-group + .meeting-group { margin-top: 8px; }
+.meeting-group-title {
+  padding: 10px 12px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+
+.meeting-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.meeting-card:hover { background: var(--conv-hover); }
+.meeting-card.active {
+  background: rgba(79, 140, 255, .09);
+  border-color: rgba(79, 140, 255, .35);
+}
+.meeting-card-time {
+  flex: none;
+  width: 66px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.meeting-card-time b { font-size: 15px; font-weight: 700; }
+.meeting-card-time span { color: var(--muted); font-size: 11px; }
+.meeting-card-main { flex: 1; min-width: 0; }
+.meeting-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meeting-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+}
+.meeting-card-meta .dot { opacity: .6; }
+.meeting-card-meta span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- 状态徽标 ---------- */
+.meeting-status {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.meeting-status.upcoming { background: rgba(79, 140, 255, .15); color: var(--accent); }
+.meeting-status.ongoing { background: rgba(56, 211, 159, .15); color: var(--accent2); }
+.meeting-status.ended { background: rgba(139, 152, 184, .15); color: var(--muted); }
+.meeting-status.cancelled { background: rgba(255, 107, 107, .15); color: var(--red); }
+
+/* ---------- 会议 / 会议记录 视图切换 ---------- */
+.meeting-tabs {
+  display: flex;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+}
+.meeting-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.meeting-tab::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 2px;
+  background: transparent;
+}
+.meeting-tab:hover { color: var(--text); }
+.meeting-tab.active { color: var(--accent); }
+.meeting-tab.active::after { background: var(--accent); }
+.meeting-tab-tag {
+  padding: 0 6px;
+  border-radius: 8px;
+  background: rgba(167, 139, 250, .15);
+  color: var(--purple);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+/* ---------- 会议记录 ---------- */
+.meeting-records {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.meeting-records-count {
+  color: var(--muted);
+  font-size: 12px;
+}
+.meeting-record-tag {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 10px;
+  background: rgba(167, 139, 250, .15);
+  color: var(--purple);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.meeting-record-summary {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.8;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.meeting-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.meeting-action-item {
+  display: flex;
+  gap: 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel);
+}
+.meeting-action-item > .si { margin-top: 2px; color: var(--warn); }
+.meeting-action-item.done > .si { color: var(--accent2); }
+.meeting-action-item p { color: var(--text); font-size: 12px; line-height: 1.55; }
+.meeting-action-item.done p { color: var(--muted); text-decoration: line-through; }
+.meeting-action-item span { color: var(--muted); font-size: 11px; }
+.meeting-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.meeting-transcript-line {
+  padding-left: 10px;
+  border-left: 2px solid var(--line);
+}
+.meeting-transcript-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.meeting-transcript-time {
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.meeting-transcript-speaker {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+.meeting-transcript-line p {
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+/* ---------- 详情 ---------- */
+.meeting-detail {
+  min-width: 0;
+  overflow-y: auto;
+  padding: 20px 24px 22px;
+  border-left: 1px solid var(--line);
+  background: var(--app-bg);
+}
+.meeting-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.meeting-detail-back {
+  display: none;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 7px 3px 3px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.meeting-detail-title {
+  margin: 12px 0 18px;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -.01em;
+}
+.meeting-detail-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--line);
+}
+.meeting-detail-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.meeting-detail-row > .si { margin-top: 2px; color: var(--muted); }
+.meeting-detail-row div { display: flex; flex-direction: column; min-width: 0; }
+.meeting-detail-row b { font-size: 13px; font-weight: 600; }
+.meeting-detail-row span { color: var(--muted); font-size: 12px; }
+.meeting-detail-section { padding-top: 18px; }
+.meeting-detail-label {
+  margin-bottom: 9px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.meeting-people { display: flex; flex-wrap: wrap; gap: 10px 14px; }
+.meeting-person {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+.meeting-rsvp {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-style: normal;
+}
+.meeting-rsvp.pending {
+  background: color-mix(in srgb, var(--warn, #f5a623) 16%, transparent);
+  color: var(--warn, #f5a623);
+}
+.meeting-rsvp.declined {
+  background: color-mix(in srgb, var(--danger, #e04848) 14%, transparent);
+  color: var(--danger, #e04848);
+}
+.meeting-agenda {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.meeting-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.btn.ghost.danger { color: var(--red); border-color: rgba(255, 107, 107, .4); }
+.btn.ghost.danger:hover { color: var(--red); background: rgba(255, 107, 107, .08); }
+
+/* ---------- 空态 ---------- */
+.meeting-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 260px;
+  padding: 32px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.meeting-empty .si { color: var(--muted); opacity: .7; }
+
+/* ---------- 预约弹窗 ---------- */
+/* 用双类名提高优先级，避免被全局 .modal 的 360px 覆盖 */
+.modal.meeting-modal {
+  width: min(720px, 94vw);
+  max-width: 94vw;
+  max-height: 90vh;
+}
+.meeting-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  overflow-y: auto;
+}
+.meeting-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.meeting-field.grow { flex: 2; }
+.meeting-field input,
+.meeting-field select,
+.meeting-field textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: none;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+}
+.meeting-field textarea { resize: vertical; line-height: 1.5; }
+.meeting-field input:focus,
+.meeting-field select:focus,
+.meeting-field textarea:focus { border-color: var(--accent); }
+.meeting-field-row { display: flex; gap: 10px; }
+.meeting-picker-search { margin-top: 2px; }
+.meeting-picker {
+  max-height: 220px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--app-bg);
+}
+.meeting-picker-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.meeting-picker-item:hover { background: var(--conv-hover); }
+.meeting-picker-item.sel { background: rgba(79, 140, 255, .09); }
+.meeting-picker-name {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meeting-picker-dept {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+.meeting-picker-item .check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  color: #fff;
+}
+.meeting-picker-item .check.on { background: var(--accent); border-color: var(--accent); }
+.meeting-picker-empty {
+  padding: 18px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.meeting-form-error {
+  padding: 7px 10px;
+  border: 1px solid rgba(255, 107, 107, .35);
+  border-radius: 8px;
+  background: rgba(255, 107, 107, .08);
+  color: var(--red);
+  font-size: 11px;
+}
+.meeting-form-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+/* ---------- 响应式：窄屏详情改为抽屉 ---------- */
+@media (max-width: 900px) {
+  .meeting-desk { padding: 12px; }
+  .meeting-body { grid-template-columns: minmax(0, 1fr); }
+  .meeting-detail {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    transform: translateX(100%);
+    transition: transform .2s ease;
+    border-left: none;
+  }
+  .meeting-body.detail-open .meeting-detail { transform: translateX(0); }
+  .meeting-detail-back { display: inline-flex; }
+  .meeting-search { max-width: none; }
+}

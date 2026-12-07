@@ -17,11 +17,18 @@ use protocol::api::{HealthResponse, MeResponse};
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// 在线状态有效期：前端每 15s 心跳，90s 未活动视为离线
+/// （容忍浏览器后台标签页定时器节流，避免频繁误判离线）
+const PRESENCE_TTL: Duration = Duration::from_secs(90);
 
 pub fn router(state: GatewayState) -> Router {
     let protected = Router::new()
         .route("/healthz", get(health))
         .route("/api/v1/me", get(me))
+        // 在线用户列表（调用本身即刷新当前用户心跳）
+        .route("/api/v1/presence", get(presence))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -65,6 +72,15 @@ pub fn router(state: GatewayState) -> Router {
             "/api/v1/mail/{*rest}",
             axum::routing::any(crate::proxy::proxy_mail),
         )
+        // 会议控制面（会议 CRUD / 入会令牌）
+        .route(
+            "/api/v1/meetings",
+            axum::routing::any(crate::proxy::proxy_meet),
+        )
+        .route(
+            "/api/v1/meetings/{*rest}",
+            axum::routing::any(crate::proxy::proxy_meet),
+        )
         .route(
             "/api/v1/ai/{*rest}",
             axum::routing::any(crate::proxy::proxy_ai),
@@ -75,9 +91,19 @@ pub fn router(state: GatewayState) -> Router {
         ))
         .with_state(state.clone());
 
+    // LiveKit Webhook：不经业务 JWT（由 meet-service 校验 LiveKit 签名），
+    // 必须单独注册在免鉴权路由中；静态路径优先于 `/api/v1/meetings/{*rest}`。
+    let public_proxy = Router::new()
+        .route(
+            "/api/v1/meetings/livekit/webhook",
+            axum::routing::any(crate::proxy::proxy_meet),
+        )
+        .with_state(state.clone());
+
     Router::new()
         .merge(protected)
         .merge(upstream_proxy)
+        .merge(public_proxy)
         // 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
         .route("/api/v1/system/stats", get(system_stats))
         .fallback(spa_or_placeholder)
@@ -94,6 +120,20 @@ async fn system_stats(State(state): State<GatewayState>) -> Json<common::metrics
         &state.settings.server.addr,
         details,
     ))
+}
+
+/// 在线用户 id 列表（员工端头像在线点；遍历鉴权请求自动续期）
+#[derive(serde::Serialize)]
+struct PresenceResponse {
+    user_ids: Vec<String>,
+    ttl_secs: u64,
+}
+
+async fn presence(State(state): State<GatewayState>) -> Json<PresenceResponse> {
+    Json(PresenceResponse {
+        user_ids: state.presence.online(PRESENCE_TTL),
+        ttl_secs: PRESENCE_TTL.as_secs(),
+    })
 }
 
 async fn health(State(_state): State<GatewayState>) -> Json<HealthResponse> {
@@ -225,5 +265,6 @@ pub fn build_state(settings: GatewaySettings) -> GatewayState {
     GatewayState {
         settings: Arc::new(settings),
         registry: Arc::new(crate::registry::RegistryCache::new()),
+        presence: crate::PresenceTracker::default(),
     }
 }

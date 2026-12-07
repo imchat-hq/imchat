@@ -1,0 +1,762 @@
+/* ============================================================
+   邮箱工作台 · 暖色编辑风（对齐原型 index.html）
+   模块内使用独立配色，不随全局深浅主题变化。
+   ============================================================ */
+.maildesk,
+.maildesk-compose {
+  --md-paper: #f2f4f9;
+  --md-panel: #ffffff;
+  --md-surface: #ffffff;
+  --md-ink: #0f172a;
+  --md-ink-2: #475569;
+  --md-muted: #94a3b8;
+  --md-line: #e7eaf2;
+  --md-line-2: #eff2f7;
+  --md-accent: #4f46e5;
+  --md-accent-soft: #eef0ff;
+  --md-ok: #0e9f6e;
+  --md-danger: #e11d48;
+  --md-star: #f59e0b;
+  --md-tint: rgba(79, 70, 229, .09);
+  --md-hover: rgba(15, 23, 42, .045);
+  --md-font-display: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  --md-font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --md-shadow-sm: 0 1px 2px rgba(15, 23, 42, .04);
+  --md-shadow-md: 0 10px 26px -16px rgba(15, 23, 42, .28);
+  --md-shadow-lg: 0 40px 90px -30px rgba(15, 23, 42, .4);
+  color: var(--md-ink);
+  font-size: 13px;
+  box-sizing: border-box;
+}
+.maildesk *,
+.maildesk-compose * { box-sizing: border-box; }
+:is(.maildesk, .maildesk-compose) button { font: inherit; color: inherit; cursor: pointer; border: 0; background: transparent; }
+:is(.maildesk, .maildesk-compose) button:disabled { cursor: default; opacity: .5; }
+:is(.maildesk, .maildesk-compose) input,
+:is(.maildesk, .maildesk-compose) textarea,
+:is(.maildesk, .maildesk-compose) select { font: inherit; color: var(--md-ink); }
+:is(.maildesk, .maildesk-compose) :focus-visible { outline: 2px solid var(--md-accent); outline-offset: 2px; }
+/* 文本输入由外层容器 focus-within 提供高亮，避免点击后出现叠加的深色内框 */
+:is(.maildesk, .maildesk-compose) :is(input:not([type="checkbox"]):not([type="radio"]), textarea, [contenteditable="true"]):focus-visible { outline: none; }
+.maildesk ::-webkit-scrollbar { width: 10px; height: 10px; }
+.maildesk ::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, .14); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+.maildesk kbd {
+  font-family: var(--md-font-mono); font-size: 9.5px; color: var(--md-muted);
+  border: 1px solid var(--md-line); border-radius: 4px; padding: 1px 4px; line-height: 1.4;
+}
+
+.maildesk {
+  flex: 1; min-width: 0; min-height: 0; height: 100%;
+  padding: 16px 18px 16px;
+  display: grid; grid-template-rows: auto minmax(0, 1fr); row-gap: 12px;
+  background:
+    radial-gradient(1100px 620px at -5% -12%, rgba(99, 102, 241, .14), transparent 55%),
+    radial-gradient(900px 560px at 105% 108%, rgba(14, 165, 233, .1), transparent 55%),
+    var(--md-paper);
+  container: maildesk / inline-size;
+}
+
+/* ==================== 顶部 ==================== */
+/* 顶部标题栏使用通用 .page-titlebar（PageHeader 组件） */
+.maildesk-address {
+  display: inline-block; max-width: 240px; vertical-align: middle;
+  margin-right: 7px; overflow: hidden; text-overflow: ellipsis;
+  font-family: var(--md-font-mono); color: #7c8798;
+}
+.maildesk-environment {
+  display: inline-block; vertical-align: middle; flex: none;
+  border: 1px solid rgba(15, 23, 42, .14); border-radius: 4px;
+  padding: 0 4px; font-size: 10px; color: #7c8798;
+}
+.maildesk-search {
+  width: clamp(190px, 24vw, 340px);
+  min-width: 0; min-height: 38px; display: flex; align-items: center; gap: 8px; padding: 0 11px;
+  border: 1px solid var(--md-line); border-radius: 11px; background: #ffffff;
+  color: var(--md-muted);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .03);
+  transition: border-color .18s, background .18s, box-shadow .18s;
+}
+.maildesk-search:focus-within { border-color: rgba(79, 70, 229, .35); background: var(--md-surface); box-shadow: 0 0 0 4px rgba(79, 70, 229, .1); }
+.maildesk-search .si { width: 15px; height: 15px; }
+.maildesk-search input { flex: 1; min-width: 0; min-height: 34px; outline: none; border: 0; background: transparent; font-size: 12.5px; }
+.maildesk-search input::placeholder { color: #a3aec0; }
+.maildesk-search .maildesk-action { width: 24px; height: 24px; }
+:is(.maildesk, .maildesk-compose) :is(.maildesk-primary, .maildesk-secondary) {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 36px; padding: 6px 13px; border: 1px solid var(--md-line); border-radius: 9px;
+  font-weight: 500; line-height: 1.35; white-space: nowrap;
+}
+:is(.maildesk, .maildesk-compose) .maildesk-primary {
+  background: linear-gradient(135deg, #4f46e5, #7c3aed); border-color: transparent; color: #fff;
+  box-shadow: 0 16px 28px -16px rgba(79, 70, 229, .85);
+}
+:is(.maildesk, .maildesk-compose) .maildesk-primary:hover:enabled { filter: brightness(1.05); }
+:is(.maildesk, .maildesk-compose) .maildesk-secondary { background: transparent; }
+:is(.maildesk, .maildesk-compose) .maildesk-secondary:hover:enabled { background: var(--md-hover); }
+:is(.maildesk, .maildesk-compose) .maildesk-action,
+.maildesk-star {
+  display: inline-grid; place-items: center; width: 30px; height: 30px; flex: none;
+  border: 0; border-radius: 7px; background: transparent; color: var(--md-muted);
+  transition: background .16s, color .16s;
+}
+:is(.maildesk, .maildesk-compose) .maildesk-action:hover:enabled,
+.maildesk-star:hover { background: var(--md-hover); color: var(--md-ink); }
+.maildesk-action[aria-pressed="true"] { background: var(--md-tint); color: var(--md-accent); }
+.maildesk-star[aria-pressed="true"] { color: var(--md-star); }
+.maildesk-star[aria-pressed="true"] svg { fill: currentColor; stroke: currentColor; }
+
+/* ==================== 工作区 ==================== */
+.maildesk-workspace {
+  display: grid;
+  grid-template-columns: 280px minmax(280px, 360px) minmax(0, 1fr);
+  gap: 12px; min-height: 0; overflow: hidden;
+}
+.maildesk-rail {
+  min-width: 0; min-height: 0; overflow: auto;
+  padding: 10px 12px 12px;
+  display: flex; flex-direction: column;
+  border: 1px solid var(--md-line); border-radius: 16px;
+  background: var(--md-panel);
+  box-shadow: 0 22px 46px -38px rgba(15, 23, 42, .32);
+}
+.maildesk-rail > * { flex: none; }
+.maildesk-nav-label {
+  font-family: var(--md-font-mono); font-size: 9px; letter-spacing: .18em;
+  text-transform: uppercase; color: var(--md-muted); padding: 10px 8px 6px;
+}
+.maildesk-folders { display: flex; flex-direction: column; gap: 1px; }
+.maildesk-folders > button {
+  display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 38px;
+  padding: 6px 10px; border-radius: 10px; text-align: left; color: var(--md-ink-2); font-size: 13.5px;
+  position: relative;
+  transition: background .16s, color .16s, box-shadow .16s;
+}
+.maildesk-folders > button:hover { background: var(--md-hover); color: var(--md-ink); }
+.maildesk-folders > button[aria-current="page"] {
+  background: linear-gradient(135deg, #eef0ff, #f7f5ff);
+  color: var(--md-ink); font-weight: 500;
+  box-shadow: 0 1px 0 #fff inset, 0 10px 20px -16px rgba(79, 70, 229, .55);
+}
+.maildesk-folders > button[aria-current="page"]::before {
+  content: ""; position: absolute; left: -2px; top: 9px; bottom: 9px; width: 3px;
+  border-radius: 3px; background: var(--md-accent);
+}
+.maildesk-folder-ico {
+  width: 26px; height: 26px; flex: none; display: grid; place-items: center;
+  border-radius: 8px; background: rgba(15, 23, 42, .045); color: var(--md-muted);
+  transition: background .16s, color .16s, box-shadow .16s;
+}
+.maildesk-folders > button > .maildesk-folder-ico { flex: none; }
+.maildesk-folder-ico .si { width: 14px; height: 14px; }
+.maildesk-folder-ico.inbox { background: #eef0ff; color: #4f46e5; }
+.maildesk-folder-ico.starred { background: #fff6e5; color: #d97706; }
+.maildesk-folder-ico.sent { background: #e6f8f0; color: #0e9f6e; }
+.maildesk-folder-ico.drafts { background: #f3e8ff; color: #7c3aed; }
+.maildesk-folder-ico.archive { background: #e8f2ff; color: #0ea5e9; }
+.maildesk-folder-ico.trash { background: #ffe9ee; color: #e11d48; }
+.maildesk-folders > button[aria-current="page"] .maildesk-folder-ico { box-shadow: 0 0 0 2px rgba(79, 70, 229, .12); }
+.maildesk-folders > button > span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.maildesk-folders > button > small {
+  font-family: var(--md-font-mono); font-size: 10px; line-height: 1; padding: 3px 6px;
+  border-radius: 20px; background: rgba(15, 23, 42, .06); color: var(--md-ink-2);
+}
+.maildesk-folders > button > small.hot { background: var(--md-accent); color: #fff6f0; font-weight: 500; }
+.maildesk-folders > button > .maildesk-swatch { flex: none; width: 13px; height: 13px; }
+.maildesk-write kbd { color: rgba(251, 247, 238, .72); border-color: rgba(251, 247, 238, .25); }
+.maildesk-label-head { display: flex; align-items: center; justify-content: space-between; padding-right: 8px; }
+.maildesk-label-form {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 8px; margin: 2px 0 6px;
+  background: #f8fafc; border: 1px solid var(--md-line); border-radius: 10px;
+}
+.maildesk-label-form input {
+  flex: 1; min-width: 0; height: 30px; border: 1px solid var(--md-line); border-radius: 7px;
+  background: var(--md-surface); padding: 0 8px; font-size: 11.5px; outline: 0;
+}
+.maildesk-label-form .maildesk-secondary { padding-inline: 9px; min-height: 30px; }
+.maildesk-swatches { display: flex; align-items: center; gap: 6px; padding: 2px 2px 0; }
+.maildesk-swatch {
+  width: 13px; height: 13px; border-radius: 50%; border: 0; padding: 0;
+  background: var(--sw); box-shadow: 0 0 0 1px rgba(15, 23, 42, .09) inset;
+}
+.maildesk-swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--md-surface), 0 0 0 3px var(--sw); }
+.maildesk-overview {
+  margin: auto 0 0; padding: 12px; border: 1px solid #e3e2fb;
+  border-radius: 14px;
+  background: linear-gradient(150deg, #eef0ff, #f7f5ff 55%, #eef6ff);
+  box-shadow: 0 16px 34px -28px rgba(79, 70, 229, .55);
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 10px; align-items: center;
+}
+.maildesk-overview-ring {
+  width: 52px; height: 52px; border-radius: 50%; display: grid; place-items: center;
+  position: relative;
+  background: conic-gradient(var(--md-accent) calc(var(--p, 0) * 1%), rgba(79, 70, 229, .14) 0);
+}
+.maildesk-overview-ring::before { content: ""; position: absolute; inset: 5px; border-radius: 50%; background: #fff; }
+.maildesk-overview-ring span { position: relative; z-index: 1; font-family: var(--md-font-mono); font-size: 15px; font-weight: 700; color: var(--md-accent); }
+.maildesk-overview-body { min-width: 0; }
+.maildesk-overview-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; margin-bottom: 7px; }
+.maildesk-overview-title { font-size: 11px; color: #4b4a75; white-space: nowrap; }
+.maildesk-overview-num { font-family: var(--md-font-mono); font-size: 9.5px; color: #6b6a93; white-space: nowrap; }
+.maildesk-bar { height: 4px; border-radius: 4px; background: rgba(79, 70, 229, .14); overflow: hidden; }
+.maildesk-bar-fill { height: 100%; border-radius: 4px; background: linear-gradient(90deg, #818cf8, var(--md-accent)); transition: width .8s cubic-bezier(.2, .9, .3, 1); }
+.maildesk-overview-note { font-size: 10px; color: #6b6a93; margin-top: 7px; line-height: 1.55; }
+
+/* ==================== 列表 ==================== */
+.maildesk-list, .maildesk-reader {
+  min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden;
+  border: 1px solid var(--md-line); border-radius: 16px;
+  box-shadow: 0 22px 46px -38px rgba(15, 23, 42, .32);
+}
+.maildesk-list { background: var(--md-panel); position: relative; }
+.maildesk-list-head { flex: none; padding: 20px 16px 10px; }
+.maildesk-list-main { display: flex; align-items: center; gap: 4px; }
+.maildesk-folder-title { display: flex; flex: 1; align-items: baseline; gap: 9px; min-width: 0; }
+.maildesk-folder-title h2 {
+  font-family: var(--md-font-display); font-size: 28px; font-weight: 700;
+  letter-spacing: -.03em; line-height: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.maildesk-count { flex: none; color: #7c8798; font-size: 10px; font-family: var(--md-font-mono); }
+.maildesk-folder-switch, .maildesk-compact-label { display: none; }
+.maildesk-list-controls { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.maildesk-filters { display: flex; align-items: center; gap: 5px; }
+.maildesk-chip {
+  height: 25px; padding: 0 11px; border-radius: 20px;
+  background: rgba(15, 23, 42, .045); color: var(--md-ink-2); font-size: 11.5px;
+  display: inline-flex; align-items: center; gap: 5px;
+  transition: background .16s, color .16s;
+}
+.maildesk-chip:hover { background: rgba(15, 23, 42, .08); }
+.maildesk-chip[aria-pressed="true"] {
+  background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff;
+  box-shadow: 0 8px 16px -12px rgba(79, 70, 229, .75);
+}
+.maildesk-chip small { font-family: var(--md-font-mono); font-size: 9px; opacity: .55; }
+.maildesk-select-all { display: grid; place-items: center; width: 18px; height: 28px; }
+.maildesk input[type="checkbox"] { width: 14px; height: 14px; flex: none; accent-color: var(--md-accent); cursor: pointer; }
+
+.maildesk-list-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 2px 10px 96px; }
+.maildesk-group-label {
+  display: flex; align-items: center; gap: 10px; padding: 16px 10px 8px;
+  font-family: var(--md-font-mono); font-size: 9px; letter-spacing: .18em;
+  text-transform: uppercase; color: var(--md-muted);
+}
+.maildesk-group-label::after { content: ""; flex: 1; height: 1px; background: var(--md-line-2); }
+.maildesk-group-label small { font-size: 9px; opacity: .8; }
+
+.maildesk-row {
+  position: relative; display: flex; align-items: center; gap: 9px;
+  padding: 11px 9px; margin-bottom: 1px; border-radius: 12px;
+  border: 1px solid transparent;
+  transition: background .16s, border-color .16s, box-shadow .18s;
+}
+.maildesk-row:hover { background: rgba(255, 255, 255, .7); }
+.maildesk-row[data-unread="true"] { background: linear-gradient(90deg, rgba(79, 70, 229, .05), rgba(79, 70, 229, 0) 72%); }
+.maildesk-row[data-unread="true"]:hover { background: linear-gradient(90deg, rgba(79, 70, 229, .08), rgba(79, 70, 229, .015) 72%); }
+.maildesk-row[data-selected="true"] {
+  background: linear-gradient(135deg, #ffffff, #f6f6ff); border-color: #dfe1fb;
+  box-shadow: 0 10px 22px -18px rgba(79, 70, 229, .55);
+}
+.maildesk-row[data-selected="true"]::before {
+  content: ""; position: absolute; left: 0; top: 13px; bottom: 13px; width: 2px;
+  border-radius: 2px; background: var(--md-accent);
+}
+.maildesk-row > input { margin-top: 0; opacity: 0; transition: opacity .16s; }
+.maildesk-row:hover > input, .maildesk-row > input:checked, .maildesk-row[data-selected="true"] > input { opacity: 1; }
+.maildesk-row-content {
+  display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0;
+  text-align: left; padding: 0; border-radius: 3px;
+}
+.maildesk-avatar { width: 34px; height: 34px; flex: none; margin-top: 0; }
+.maildesk-avatar .av, .maildesk-avatar > * { width: 34px; height: 34px; border-radius: 10px; font-size: 13px; }
+.maildesk-row-text { flex: 1; min-width: 0; display: block; }
+.maildesk-row-head { display: flex; align-items: center; gap: 6px; min-height: 16px; }
+.maildesk-row-head strong {
+  font-size: 12.8px; font-weight: 500; color: var(--md-ink-2);
+  max-width: 58%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.maildesk-row-head time {
+  margin-left: auto; font-family: var(--md-font-mono); font-size: 9.5px;
+  color: #7c8798; white-space: nowrap;
+}
+.maildesk-subject {
+  display: flex; align-items: center; gap: 6px; margin-top: 3px;
+  font-size: 13.2px; line-height: 1.45; color: var(--md-ink-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.maildesk-subject i { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--md-accent); }
+.maildesk-snippet {
+  display: block; margin-top: 3px; margin-right: 20px;
+  font-size: 11.5px; color: #7c8798; line-height: 1.4;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.maildesk-row[data-unread="true"] .maildesk-row-head strong { color: var(--md-ink); font-weight: 600; }
+.maildesk-row[data-unread="true"] .maildesk-subject { color: var(--md-ink); font-weight: 500; }
+.maildesk-tag {
+  flex: none; padding: 2px 5px; border-radius: 4px; font-size: 9px; line-height: 1;
+  background: rgba(15, 23, 42, .055); color: var(--md-muted); letter-spacing: .02em;
+  max-width: 34%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.maildesk-tag.clay { background: #eef0ff; color: #4338ca; }
+.maildesk-tag.olive { background: #e7f8f1; color: #0b7a56; }
+.maildesk-tag.slate { background: #e8f2ff; color: #1d4ed8; }
+.maildesk-tag.plum { background: #f3e8ff; color: #6d28d9; }
+.maildesk-row > .maildesk-star { position: absolute; width: 24px; height: 24px; right: 5px; bottom: 3px; color: #cbd5e1; opacity: .3; }
+.maildesk-row:hover .maildesk-star, .maildesk-row[data-starred="true"] .maildesk-star { opacity: 1; }
+.maildesk-row[data-starred="true"] .maildesk-star { color: var(--md-star); }
+.maildesk-row[data-starred="true"] .maildesk-star svg { fill: currentColor; }
+
+.maildesk-draft {
+  width: 100%; margin-top: 5px; padding: 10px; border-radius: 8px;
+  display: flex; align-items: center; gap: 9px; text-align: left;
+  transition: background .16s;
+}
+.maildesk-draft:hover { background: var(--md-hover); }
+.maildesk-draft > span { flex: 1; min-width: 0; }
+.maildesk-draft strong { display: block; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.maildesk-draft small { display: block; font-size: 11.5px; color: var(--md-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+.maildesk-draft time { font-family: var(--md-font-mono); font-size: 9.5px; color: var(--md-muted); }
+.maildesk-empty { color: var(--md-muted); text-align: center; padding: 60px 20px; }
+.maildesk-empty b { display: block; font-size: 13px; color: var(--md-ink-2); font-weight: 500; margin-bottom: 6px; }
+.maildesk-empty span { font-size: 11.5px; line-height: 1.7; }
+
+.maildesk-bulk {
+  position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 5;
+  display: flex; align-items: center; gap: 4px;
+  background: var(--md-ink); color: #f7f2e8; border-radius: 12px;
+  padding: 7px 8px 7px 14px;
+  box-shadow: 0 18px 30px -16px rgba(15, 23, 42, .9);
+  animation: maildeskRise .25s both;
+}
+@keyframes maildeskRise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+.maildesk-bulk strong { font-size: 12px; margin-right: auto; white-space: nowrap; }
+.maildesk-bulk strong b { font-family: var(--md-font-mono); margin: 0 3px; }
+.maildesk-bulk .maildesk-action { color: rgba(247, 242, 232, .78); width: 30px; height: 30px; }
+.maildesk-bulk .maildesk-action:hover { background: rgba(255, 255, 255, .12); color: #fff; }
+
+/* ==================== 阅读区 ==================== */
+.maildesk-reader { background: var(--md-surface); position: relative; }
+.maildesk-reader-tools {
+  flex: none; min-height: 54px; padding: 6px 14px 6px 20px;
+  display: flex; align-items: center; gap: 4px;
+  border-bottom: 1px solid var(--md-line-2);
+  background: rgba(255, 255, 255, .94);
+}
+.maildesk-crumb { display: flex; align-items: center; gap: 8px; min-width: 0; font-family: var(--md-font-mono); font-size: 9.5px; letter-spacing: .1em; text-transform: uppercase; color: var(--md-muted); }
+.maildesk-crumb b { font-weight: 500; color: var(--md-ink-2); letter-spacing: .06em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.maildesk-message-position, .maildesk-message-actions { display: flex; align-items: center; gap: 2px; }
+.maildesk-message-position span { color: var(--md-muted); min-width: 44px; text-align: center; font-family: var(--md-font-mono); font-size: 9.5px; }
+.maildesk-message-actions { margin-left: auto; }
+.maildesk-tool-divider { width: 1px; height: 16px; margin: 0 5px; background: var(--md-line-2); }
+.maildesk-back { display: none; }
+
+.maildesk-reader-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 30px; }
+.maildesk-letter { max-width: 760px; margin: 0 auto; padding: 32px 46px 4px; animation: maildeskPaper .5s cubic-bezier(.2, .8, .3, 1) both; }
+@keyframes maildeskPaper { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+.maildesk-letter-labels { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
+.maildesk-letter-labels .maildesk-tag { max-width: none; font-size: 9.5px; padding: 4px 7px; border-radius: 5px; }
+.maildesk-subject-line { display: flex; align-items: flex-start; gap: 14px; }
+.maildesk-reader-subject {
+  flex: 1; margin: 0;
+  font-family: var(--md-font-display); font-size: 34px; font-weight: 700;
+  line-height: 1.24; letter-spacing: -.03em; overflow-wrap: anywhere;
+}
+.maildesk-subject-star { width: 34px; height: 34px; margin-top: 6px; color: #cbd5e1; }
+.maildesk-subject-star .si { width: 19px; height: 19px; fill: none; stroke: currentColor; }
+.maildesk-subject-star[aria-pressed="true"] { color: var(--md-accent); }
+.maildesk-subject-star[aria-pressed="true"] .si { fill: var(--md-accent); stroke: var(--md-accent); }
+.maildesk-sender {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center;
+  margin: 20px 0 24px; padding-bottom: 20px; border-bottom: 1px solid var(--md-line-2);
+}
+.maildesk-sender .maildesk-sender-avatar { width: 40px; height: 40px; border-radius: 12px; font-size: 14px; }
+.maildesk-sender-details { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+.maildesk-sender-details strong { display: block; font-size: 13.5px; font-weight: 600; }
+.maildesk-sender-details > span { font-family: var(--md-font-mono); font-size: 10.5px; color: var(--md-muted); }
+.maildesk-sender time { text-align: right; font-family: var(--md-font-mono); font-size: 9.5px; color: var(--md-muted); white-space: nowrap; }
+.maildesk-recipient-line { color: var(--md-muted); font-size: 11px; margin-top: 3px; }
+.maildesk-recipient-line span { color: var(--md-ink-2); margin-left: 2px; }
+.maildesk-body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.88; color: var(--md-ink-2); }
+.maildesk-tag-chooser { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc; }
+.maildesk-tag-chooser label { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
+
+.maildesk-quick-reply {
+  max-width: 760px; margin: 22px auto 0; overflow: hidden; display: grid;
+  border: 1px solid var(--md-line); border-radius: 13px; background: #f8fafc;
+  transition: box-shadow .2s, border-color .2s, background .2s;
+}
+.maildesk-quick-reply:focus-within { border-color: rgba(79, 70, 229, .35); box-shadow: 0 0 0 4px rgba(79, 70, 229, .08); background: var(--md-surface); }
+.maildesk-quick-reply label { padding: 11px 14px 0; font-size: 11px; color: var(--md-muted); }
+.maildesk-quick-reply label strong { color: var(--md-ink-2); font-weight: 500; margin-left: 3px; }
+.maildesk-quick-reply textarea {
+  width: 100%; min-height: 64px; padding: 9px 14px 12px; resize: vertical;
+  background: transparent; border: 0; outline-offset: -2px; font-size: 13px; line-height: 1.7;
+}
+.maildesk-quick-reply textarea::placeholder { color: #a3aec0; }
+.maildesk-quick-reply p { color: var(--md-danger); padding: 0 14px 6px; }
+.maildesk-reply-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; border-top: 1px solid var(--md-line-2); }
+.maildesk-reply-actions span { color: var(--md-muted); padding-left: 4px; font-family: var(--md-font-mono); font-size: 9px; }
+.maildesk-reply-actions button { min-height: 30px; }
+.maildesk-reader-empty {
+  position: relative; overflow: hidden;
+  flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  padding: 40px; color: var(--md-muted); text-align: center;
+  background:
+    radial-gradient(520px 320px at 50% 14%, rgba(99, 102, 241, .09), transparent 62%),
+    radial-gradient(420px 280px at 84% 92%, rgba(14, 165, 233, .07), transparent 60%);
+}
+.maildesk-reader-empty::before {
+  content: ""; position: absolute; width: 360px; height: 360px; border-radius: 50%;
+  border: 1px dashed rgba(79, 70, 229, .16); top: -150px; right: -120px;
+}
+.maildesk-reader-empty::after {
+  content: ""; position: absolute; width: 240px; height: 240px; border-radius: 50%;
+  border: 1px solid rgba(14, 165, 233, .12); bottom: -120px; left: -80px;
+}
+.maildesk-empty-art { position: relative; width: 132px; height: 92px; margin-bottom: 6px; }
+.maildesk-empty-art i {
+  position: absolute; left: 16px; right: 16px; top: 10px; height: 64px; border-radius: 14px;
+  background: linear-gradient(180deg, #ffffff, #fafaff);
+  border: 1px solid #e5e6f8;
+  box-shadow: 0 14px 26px -22px rgba(15, 23, 42, .5);
+}
+.maildesk-empty-art i:nth-child(1) { transform: rotate(-7deg) translate(-8px, 6px); opacity: .7; }
+.maildesk-empty-art i:nth-child(2) { transform: rotate(6deg) translate(8px, 4px); opacity: .9; }
+.maildesk-empty-glyph {
+  position: absolute; z-index: 2; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: 54px; height: 54px; display: grid; place-items: center; border-radius: 17px; color: #fff;
+  background: linear-gradient(135deg, #6366f1, #7c3aed 60%, #a855f7);
+  box-shadow: 0 18px 32px -16px rgba(79, 70, 229, .7);
+}
+.maildesk-empty-glyph .si { width: 24px; height: 24px; }
+.maildesk-reader-empty b {
+  position: relative; z-index: 1;
+  font-family: var(--md-font-display); font-size: 21px; font-weight: 700;
+  letter-spacing: -.02em; color: var(--md-ink);
+}
+.maildesk-reader-empty p { position: relative; z-index: 1; font-size: 12px; line-height: 1.7; }
+.maildesk-empty-stats { position: relative; z-index: 1; display: flex; gap: 9px; margin-top: 8px; }
+.maildesk-empty-stats div {
+  min-width: 84px; padding: 9px 14px; border: 1px solid var(--md-line); border-radius: 12px;
+  background: rgba(255, 255, 255, .72); backdrop-filter: blur(8px);
+  box-shadow: 0 10px 20px -20px rgba(15, 23, 42, .4);
+}
+.maildesk-empty-stats strong { display: block; font-family: var(--md-font-mono); font-size: 19px; font-weight: 600; color: var(--md-ink); }
+.maildesk-empty-stats span { font-size: 10px; color: var(--md-muted); }
+.maildesk .maildesk-empty-cta {
+  position: relative; z-index: 1; margin-top: 6px;
+  display: inline-flex; align-items: center; gap: 5px; height: 36px; padding: 0 16px;
+  border-radius: 10px; background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff;
+  font-size: 12px; font-weight: 500;
+  box-shadow: 0 16px 28px -16px rgba(79, 70, 229, .8);
+  transition: filter .16s, transform .16s;
+}
+.maildesk .maildesk-empty-cta:hover { filter: brightness(1.06); transform: translateY(-1px); }
+.maildesk-empty-cta .si { width: 14px; height: 14px; }
+
+.maildesk-notice {
+  position: fixed; right: 20px; bottom: 22px; z-index: 10;
+  display: flex; align-items: center; gap: 9px; max-width: calc(100vw - 40px);
+  background: var(--md-ink); color: #f8f3e9; border-radius: 10px;
+  padding: 10px 10px 10px 16px; font-size: 12px;
+  box-shadow: 0 20px 40px -18px rgba(0, 0, 0, .7); overflow-wrap: anywhere;
+}
+.maildesk-notice .maildesk-action { color: rgba(248, 250, 252, .8); }
+.maildesk-notice .maildesk-action:hover { background: rgba(255, 255, 255, .14); color: #fff; }
+
+/* ==================== 写信 ==================== */
+.maildesk-compose {
+  position: fixed; inset: 0; margin: auto; padding: 0;
+  width: min(960px, calc(100% - 44px)); height: min(82dvh, 780px);
+  background: var(--md-surface); border: 1px solid var(--md-line);
+  border-radius: 18px; overflow: hidden;
+  box-shadow: var(--md-shadow-lg);
+}
+.maildesk-compose[open] { display: flex; flex-direction: column; }
+.maildesk-compose::backdrop { background: rgba(15, 23, 42, .3); backdrop-filter: blur(7px); }
+.maildesk-compose header, .maildesk-compose footer {
+  display: flex; align-items: center; gap: 9px; padding: 16px 24px; flex: none;
+}
+.maildesk-compose header { justify-content: space-between; border-bottom: 1px solid var(--md-line-2); }
+.maildesk-compose header h2 { font-family: var(--md-font-display); font-size: 21px; font-weight: 700; letter-spacing: -.02em; }
+.maildesk-compose header h2::after {
+  content: "COMPOSE"; font-family: var(--md-font-mono); font-size: 9px; letter-spacing: .16em;
+  color: var(--md-muted); margin-left: 9px; vertical-align: middle;
+}
+.maildesk-compose footer { border-top: 1px solid var(--md-line-2); background: #f8fafc; flex-wrap: wrap; }
+.maildesk-compose footer .maildesk-discard { margin-left: auto; color: var(--md-muted); }
+.maildesk-compose form { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.maildesk-compose fieldset { display: flex; flex: 1; min-height: 0; flex-direction: column; overflow: auto; border: 0; margin: 0; padding: 4px 26px 12px; }
+.maildesk-compose :is(input, textarea, [contenteditable="true"]):focus-visible { outline: none; }
+.maildesk-compose-meta { display: flex; flex-direction: column; flex: none; }
+.maildesk-compose-field {
+  display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 12px; align-items: center;
+  min-height: 48px; padding: 4px 10px; margin-bottom: 4px;
+  border: 1px solid transparent; border-bottom-color: var(--md-line-2); border-radius: 10px;
+  transition: background .16s, border-color .16s, box-shadow .16s;
+}
+.maildesk-compose-field:focus-within {
+  border-color: rgba(79, 70, 229, .28); background: #f8f9ff;
+  box-shadow: 0 0 0 3px rgba(79, 70, 229, .06);
+}
+.maildesk-compose-field > label {
+  font-family: var(--md-font-mono); font-size: 9px; letter-spacing: .12em;
+  text-transform: uppercase; color: var(--md-muted); font-weight: 500;
+}
+.maildesk-compose :is(input, textarea) { width: 100%; min-width: 0; background: transparent; border: 0; outline: 0; padding: 7px 0; font-size: 13px; }
+.maildesk-compose :is(input, textarea)::placeholder { color: #a3aec0; }
+.maildesk-compose #maildesk-subject { font-family: var(--md-font-display); font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+.maildesk-compose .maildesk-cc-toggle {
+  flex: none; height: 26px; padding: 0 9px; border-radius: 7px;
+  color: var(--md-muted); font-size: 11px; white-space: nowrap;
+}
+.maildesk-compose .maildesk-cc-toggle:hover { background: var(--md-hover); color: var(--md-accent); }
+
+/* 正文编辑区 */
+.maildesk-editor {
+  flex: 1; min-height: 260px; display: flex; flex-direction: column; overflow: hidden;
+  margin-top: 6px; border: 1px solid var(--md-line); border-radius: 13px;
+  background: var(--md-surface);
+  transition: border-color .16s, box-shadow .16s;
+}
+.maildesk-editor:focus-within { border-color: rgba(79, 70, 229, .35); box-shadow: 0 0 0 3px rgba(79, 70, 229, .07); }
+.maildesk-editor-toolbar {
+  flex: none; display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  padding: 7px 10px; border-bottom: 1px solid var(--md-line-2); background: #fafbff;
+}
+.maildesk-editor-toolbar select {
+  height: 28px; border: 1px solid var(--md-line); border-radius: 7px;
+  background: #fff; padding: 0 6px; font-size: 11.5px; color: var(--md-ink-2);
+}
+.maildesk-compose .maildesk-tool {
+  min-width: 28px; height: 28px; padding: 0 6px; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  color: var(--md-ink-2); font-size: 12px; font-weight: 500;
+  transition: background .14s, color .14s;
+}
+.maildesk-compose .maildesk-tool:hover { background: var(--md-hover); color: var(--md-ink); }
+.maildesk-compose .maildesk-tool.on { background: var(--md-accent-soft); color: var(--md-accent); }
+.maildesk-compose .maildesk-tool.bold { font-weight: 800; }
+.maildesk-compose .maildesk-tool.italic { font-style: italic; }
+.maildesk-compose .maildesk-tool.underline { text-decoration: underline; }
+.maildesk-compose .maildesk-tool.strike { text-decoration: line-through; }
+.maildesk-compose .maildesk-tool-text { font-size: 11px; }
+.maildesk-tool-divider { width: 1px; height: 18px; background: var(--md-line); margin: 0 3px; }
+.maildesk-colors { display: flex; align-items: center; gap: 5px; padding: 0 2px; }
+.maildesk-compose .maildesk-color {
+  width: 15px; height: 15px; border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, .12) inset;
+}
+.maildesk-compose .maildesk-color:hover { transform: scale(1.15); }
+.maildesk-editor-body {
+  flex: 1; min-height: 180px; overflow: auto; padding: 14px 16px;
+  outline: none; white-space: pre-wrap; overflow-wrap: anywhere;
+  font-size: 14px; line-height: 1.8; color: var(--md-ink);
+}
+.maildesk-editor-body:empty::before { content: attr(data-placeholder); color: #a3aec0; pointer-events: none; }
+.maildesk-editor-signature {
+  flex: none; padding: 10px 16px 13px; border-top: 1px dashed var(--md-line);
+  color: var(--md-muted); font-size: 11px; line-height: 1.5;
+}
+.maildesk-editor-signature strong { display: block; color: var(--md-ink-2); font-weight: 600; font-size: 12.5px; }
+.maildesk-editor-signature span { display: block; font-family: var(--md-font-mono); font-size: 10.5px; }
+.maildesk-editor-signature small { display: block; margin-top: 3px; font-size: 9.5px; }
+.maildesk-label-picker {
+  display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; padding: 8px 10px;
+  border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc;
+}
+.maildesk-compose .maildesk-label-picker button {
+  height: 26px; padding: 0 10px; border-radius: 20px; font-size: 11px;
+  background: var(--md-surface); color: var(--md-ink-2); border: 1px solid var(--md-line);
+}
+.maildesk-compose .maildesk-label-picker button.on {
+  background: var(--md-accent-soft); color: var(--md-accent); border-color: transparent;
+}
+.maildesk-attachments { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
+.maildesk-attachments > span {
+  display: inline-flex; align-items: center; gap: 6px; padding: 5px 6px 5px 9px;
+  border: 1px solid var(--md-line); border-radius: 8px; background: #f8fafc;
+  font-size: 11px; color: var(--md-ink-2);
+}
+.maildesk-attachments small { color: var(--md-muted); font-family: var(--md-font-mono); font-size: 9.5px; }
+.maildesk-compose .maildesk-attachments .maildesk-action { width: 20px; height: 20px; }
+.maildesk-compose-labels { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 8px; }
+.maildesk-compose-labels span {
+  padding: 3px 8px; border-radius: 5px; background: var(--md-accent-soft);
+  color: var(--md-accent); font-size: 10px;
+}
+.maildesk-recipients { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 3px 0; min-height: 32px; }
+.maildesk-recipients span {
+  display: inline-flex; align-items: center; gap: 5px; border-radius: 20px; padding: 3px 5px 3px 10px;
+  color: #4338ca; background: #eef0ff; border: 1px solid var(--md-line);
+  overflow-wrap: anywhere; font-size: 11.5px;
+}
+.maildesk-recipients .maildesk-action { width: 20px; height: 20px; color: var(--md-muted); }
+.maildesk-recipients input { flex: 1; min-width: min(160px, 100%); }
+.maildesk-suggestions {
+  display: grid; padding: 4px; margin: 3px 0 0 64px; list-style: none;
+  border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc;
+}
+.maildesk-suggestions button { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; text-align: left; padding: 7px 9px; border-radius: 6px; }
+.maildesk-suggestions button:hover { background: var(--md-hover); }
+.maildesk-suggestions small { color: var(--md-muted); font-family: var(--md-font-mono); font-size: 10px; }
+.maildesk-error { padding: 6px 26px 10px; color: var(--md-danger); font-size: 12px; }
+
+/* ==================== 响应式 ==================== */
+@container maildesk (max-width: 1120px) {
+  .maildesk-workspace { grid-template-columns: clamp(258px, 40%, 362px) minmax(0, 1fr); }
+  .maildesk-rail, .maildesk-folder-title h2 { display: none; }
+  .maildesk-compact-label { display: block; }
+  .maildesk-folder-switch { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) 12px; min-width: 0; }
+  .maildesk-folder-switch select {
+    grid-area: 1 / 1 / 2 / 3; appearance: none; width: 100%; min-width: 0;
+    padding: 2px 20px 2px 0; border: 0; background: transparent; color: var(--md-ink);
+    font-family: var(--md-font-display); font-size: 27px; font-weight: 700; cursor: pointer;
+  }
+  .maildesk-folder-switch .si { grid-area: 1 / 2; pointer-events: none; color: var(--md-muted); }
+  .maildesk-folder-switch option { color: var(--md-ink); background: var(--md-surface); font-family: "PingFang SC", sans-serif; font-size: 13px; }
+}
+@container maildesk (max-width: 820px) {
+  .maildesk-environment { display: none; }
+  .maildesk-search { width: 190px; }
+  .maildesk-letter { padding: 28px 30px 4px; }
+  .maildesk-reader-subject { font-size: 28px; }
+}
+@container maildesk (max-width: 660px) {
+  .maildesk .page-titlebar { flex-wrap: wrap; min-height: 0; padding: 9px 12px; row-gap: 8px; }
+  .maildesk .page-titlebar-actions { width: 100%; margin-left: 0; }
+  .maildesk-search { flex: 1; width: auto; }
+  .maildesk-workspace { grid-template-columns: minmax(0, 1fr); }
+  .maildesk-reader, .maildesk-reading .maildesk-list { display: none; }
+  .maildesk-reading .maildesk-reader { display: flex; }
+  .maildesk-back { display: inline-grid; border-right: 1px solid var(--md-line-2); padding-right: 3px; margin-right: 3px; }
+  .maildesk-reader-tools { padding-inline: 7px; flex-wrap: wrap; }
+  .maildesk-letter { padding: 20px 16px 4px; }
+  .maildesk-sender { grid-template-columns: auto minmax(0, 1fr); }
+  .maildesk-sender time { grid-column: 2; text-align: left; }
+  .maildesk-quick-reply { margin: 20px 16px 0; }
+  .maildesk-message-position { display: none; }
+}
+@media (max-width: 720px) {
+  .maildesk { padding: 8px; }
+  .maildesk-compose { width: calc(100% - 16px); height: calc(100dvh - 16px); border-radius: 0; }
+  .maildesk-compose :is(header, footer, fieldset) { padding-inline: 14px; }
+  .maildesk-suggestions { margin-left: 0; }
+}
+
+/* ============================================================
+   深色主题：与全局深色配色保持一致
+   ============================================================ */
+[data-theme="dark"] .maildesk,
+[data-theme="dark"] .maildesk-compose {
+  --md-paper: #0c111c;
+  --md-panel: #171e2e;
+  --md-surface: #171e2e;
+  --md-ink: #e8edf7;
+  --md-ink-2: #c2cde3;
+  --md-muted: #8b98b8;
+  --md-line: #2a3552;
+  --md-line-2: #23304b;
+  --md-accent: #818cf8;
+  --md-accent-soft: #252c4a;
+  --md-ok: #34d399;
+  --md-danger: #fb7185;
+  --md-star: #fbbf24;
+  --md-tint: rgba(129, 140, 248, .14);
+  --md-hover: rgba(255, 255, 255, .05);
+  --md-shadow-sm: 0 1px 2px rgba(0, 0, 0, .35);
+  --md-shadow-md: 0 10px 26px -16px rgba(0, 0, 0, .6);
+  --md-shadow-lg: 0 40px 90px -30px rgba(0, 0, 0, .75);
+}
+[data-theme="dark"] .maildesk {
+  background:
+    radial-gradient(1100px 620px at -5% -12%, rgba(99, 102, 241, .2), transparent 55%),
+    radial-gradient(900px 560px at 105% 108%, rgba(14, 165, 233, .12), transparent 55%),
+    var(--md-paper);
+}
+[data-theme="dark"] .maildesk-rail { box-shadow: 0 22px 46px -38px rgba(0, 0, 0, .6); }
+[data-theme="dark"] .maildesk-search { background: #1b2438; }
+[data-theme="dark"] .maildesk-search:focus-within { background: #141b2b; border-color: rgba(129, 140, 248, .45); box-shadow: 0 0 0 4px rgba(99, 102, 241, .16); }
+[data-theme="dark"] .maildesk-folders > button[aria-current="page"] {
+  background: linear-gradient(135deg, #242c47, #211d36);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, .04) inset;
+}
+[data-theme="dark"] .maildesk-folder-ico { background: rgba(255, 255, 255, .06); }
+[data-theme="dark"] .maildesk-folder-ico.inbox { background: #252c4a; color: #c7d2fe; }
+[data-theme="dark"] .maildesk-folder-ico.starred { background: #332a15; color: #fcd34d; }
+[data-theme="dark"] .maildesk-folder-ico.sent { background: #143329; color: #6ee7b7; }
+[data-theme="dark"] .maildesk-folder-ico.drafts { background: #2a1c3d; color: #d8b4fe; }
+[data-theme="dark"] .maildesk-folder-ico.archive { background: #152a40; color: #7dd3fc; }
+[data-theme="dark"] .maildesk-folder-ico.trash { background: #3a1b26; color: #fda4af; }
+[data-theme="dark"] .maildesk-folders > button[aria-current="page"] .maildesk-folder-ico { box-shadow: 0 0 0 2px rgba(129, 140, 248, .18); }
+[data-theme="dark"] .maildesk-folders > button > small { background: rgba(255, 255, 255, .08); color: #c2cde3; }
+[data-theme="dark"] .maildesk-label-form { background: #1b2438; }
+[data-theme="dark"] .maildesk-overview {
+  background: linear-gradient(150deg, #211f3d, #1b2338 55%, #152a40);
+  border-color: #2f2c55; box-shadow: 0 18px 34px -30px rgba(0, 0, 0, .8);
+}
+[data-theme="dark"] .maildesk-overview-ring { background: conic-gradient(var(--md-accent) calc(var(--p, 0) * 1%), #2a3552 0); }
+[data-theme="dark"] .maildesk-overview-ring::before { background: #171e2e; }
+[data-theme="dark"] .maildesk-overview-title { color: #b6c2d9; }
+[data-theme="dark"] .maildesk-chip { background: rgba(255, 255, 255, .06); color: #c2cde3; }
+[data-theme="dark"] .maildesk-chip:hover { background: rgba(255, 255, 255, .1); }
+[data-theme="dark"] .maildesk-chip[aria-pressed="true"] { background: linear-gradient(135deg, #4f46e5, #7c3aed); color: #fff; }
+[data-theme="dark"] .maildesk-row:hover { background: rgba(255, 255, 255, .05); }
+[data-theme="dark"] .maildesk-row[data-unread="true"] { background: linear-gradient(90deg, rgba(129, 140, 248, .12), transparent 72%); }
+[data-theme="dark"] .maildesk-row[data-unread="true"]:hover { background: linear-gradient(90deg, rgba(129, 140, 248, .17), rgba(129, 140, 248, .03) 72%); }
+[data-theme="dark"] .maildesk-row[data-selected="true"] {
+  background: linear-gradient(135deg, #1f2740, #232042);
+  border-color: #3a3566; box-shadow: 0 10px 22px -18px rgba(0, 0, 0, .8);
+}
+[data-theme="dark"] .maildesk-row > .maildesk-star { color: #3b4a68; opacity: .4; }
+[data-theme="dark"] .maildesk-tag { background: rgba(255, 255, 255, .07); color: #b6c2d9; }
+[data-theme="dark"] .maildesk-tag.clay { background: #252c4a; color: #c7d2fe; }
+[data-theme="dark"] .maildesk-tag.olive { background: #143329; color: #6ee7b7; }
+[data-theme="dark"] .maildesk-tag.slate { background: #152a40; color: #7dd3fc; }
+[data-theme="dark"] .maildesk-tag.plum { background: #2a1c3d; color: #d8b4fe; }
+[data-theme="dark"] .maildesk-star { color: #4a5876; }
+[data-theme="dark"] .maildesk-row[data-starred="true"] .maildesk-star,
+[data-theme="dark"] .maildesk-star[aria-pressed="true"] { color: var(--md-star); }
+[data-theme="dark"] .maildesk-address,
+[data-theme="dark"] .maildesk-count,
+[data-theme="dark"] .maildesk-overview-num,
+[data-theme="dark"] .maildesk-overview-note,
+[data-theme="dark"] .maildesk-snippet,
+[data-theme="dark"] .maildesk-row-head time,
+[data-theme="dark"] .maildesk-group-label { color: #8b98b8; }
+[data-theme="dark"] .maildesk-environment { border-color: rgba(255, 255, 255, .14); color: #8b98b8; }
+[data-theme="dark"] .maildesk-reader-tools { background: rgba(23, 30, 46, .94); }
+[data-theme="dark"] .maildesk-tag-chooser,
+[data-theme="dark"] .maildesk-quick-reply,
+[data-theme="dark"] .maildesk-suggestions,
+[data-theme="dark"] .maildesk-compose footer { background: #1b2438; }
+[data-theme="dark"] .maildesk-quick-reply:focus-within { background: #141b2b; border-color: rgba(129, 140, 248, .4); box-shadow: 0 0 0 4px rgba(99, 102, 241, .14); }
+[data-theme="dark"] .maildesk-recipients span { background: #252c4a; color: #c7d2fe; }
+[data-theme="dark"] .maildesk-bulk,
+[data-theme="dark"] .maildesk-notice { background: #0b1120; }
+[data-theme="dark"] .maildesk-swatch { box-shadow: 0 0 0 1px rgba(255, 255, 255, .12) inset; }
+[data-theme="dark"] .maildesk-swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--md-surface), 0 0 0 3px var(--sw); }
+[data-theme="dark"] .maildesk-compose header h2 { color: var(--md-ink); }
+[data-theme="dark"] .maildesk-compose-field:focus-within {
+  background: #1e2740; border-color: rgba(129, 140, 248, .35);
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, .12);
+}
+[data-theme="dark"] .maildesk-editor-toolbar { background: #1b2438; }
+[data-theme="dark"] .maildesk-editor-toolbar select { background: #141b2b; color: var(--md-ink-2); }
+[data-theme="dark"] .maildesk-editor-body:empty::before { color: #6b7a99; }
+[data-theme="dark"] .maildesk-label-picker { background: #1b2438; }
+[data-theme="dark"] .maildesk-attachments > span { background: #1b2438; }
+[data-theme="dark"] .maildesk-reader-empty {
+  background:
+    radial-gradient(520px 320px at 50% 14%, rgba(99, 102, 241, .2), transparent 62%),
+    radial-gradient(420px 280px at 84% 92%, rgba(14, 165, 233, .14), transparent 60%);
+}
+[data-theme="dark"] .maildesk-reader-empty::before { border-color: rgba(129, 140, 248, .2); }
+[data-theme="dark"] .maildesk-reader-empty::after { border-color: rgba(14, 165, 233, .16); }
+[data-theme="dark"] .maildesk-reader-empty b { color: var(--md-ink); }
+[data-theme="dark"] .maildesk-empty-art i { background: var(--md-panel); border-color: var(--md-line); box-shadow: 0 14px 26px -22px rgba(0, 0, 0, .7); }
+[data-theme="dark"] .maildesk-empty-glyph { box-shadow: 0 18px 32px -16px rgba(0, 0, 0, .8); }
+[data-theme="dark"] .maildesk-empty-stats div {
+  background: rgba(23, 30, 46, .72); border-color: #2a3552;
+  box-shadow: 0 10px 20px -20px rgba(0, 0, 0, .7);
+}
+[data-theme="dark"] .maildesk-subject-star { color: #4a5876; }

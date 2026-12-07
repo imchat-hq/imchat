@@ -429,13 +429,16 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
+            // 并行测试下 SystemTime 分辨率可能不足，追加自增序号避免目录碰撞
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "eim-common-modules-{}-{:?}",
+                "eim-common-modules-{}-{:?}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
             std::fs::create_dir_all(&path).unwrap();
             Self { path }
@@ -485,7 +488,7 @@ mod tests {
         assert_eq!(all.len(), default_modules().len());
         // 已开发模块默认启用，占位模块默认停用
         assert!(all.iter().any(|m| m.id == "chat" && m.enabled));
-        assert!(all.iter().any(|m| m.id == "meetings" && !m.enabled));
+        assert!(all.iter().any(|m| m.id == "toolbox" && !m.enabled));
         let enabled = r.enabled();
         assert!(enabled.iter().all(|m| m.enabled));
         assert!(enabled.len() < all.len());

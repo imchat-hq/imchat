@@ -125,6 +125,23 @@
   .kbd-doc .si{color:var(--muted)}
   .note{background:rgba(79,140,255,.08);border:1px solid rgba(79,140,255,.3);border-radius:10px;padding:10px 14px;font-size:12px;color:var(--muted);margin-top:14px}
   .note b{color:var(--accent)}
+  /* ===== 部署模式与总线（可配置架构） ===== */
+  .mode-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}
+  @media(max-width:960px){.mode-grid{grid-template-columns:repeat(2,1fr)}}
+  .mode-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .mode-card.sel{border-color:var(--accent);box-shadow:0 0 0 1px rgba(79,140,255,.25)}
+  .mode-card h4{font-size:15px;margin-bottom:6px;display:flex;align-items:center;gap:8px}
+  .mode-card p{color:var(--muted);font-size:12px}
+  .mode-card .req{color:var(--accent);font-size:11px;margin-top:10px;padding-top:8px;border-top:1px dashed var(--line)}
+  .mode-card .pill{margin-left:auto}
+  .mini{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}
+  @media(max-width:960px){.mini{grid-template-columns:1fr}}
+  .mini .mcard{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+  .mini .mcard b{display:block;font-size:13px;margin-bottom:4px}
+  .mini .mcard span{color:var(--muted);font-size:12px}
+  .legend{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:11px;margin-top:10px}
+  .legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:5px;vertical-align:middle}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   footer{margin-top:60px;text-align:center;color:var(--muted);font-size:12px;border-top:1px solid var(--line);padding-top:20px}
 </style>
 </head>
@@ -178,17 +195,17 @@
 
 <header class="hero">
   <h1>企业通讯助手 · 架构设计 &amp; 页面原型</h1>
-  <p>Rust 技术栈 · 目标规模 500–1000 人 · 集群部署 · 动码令可配置认证 · AI 知识库助手</p>
+  <p>Rust 技术栈 · 目标规模 500–1000 人 · 可配置部署（4 模式）· 多节点消息总线 · 动码令可配置认证 · AI 知识库助手</p>
   <div class="tags">
-    <span class="tag">Axum + Tokio</span><span class="tag">PostgreSQL 主从</span><span class="tag">Redis 哨兵</span>
-    <span class="tag">MinIO 分布式</span><span class="tag">Qdrant / pgvector</span><span class="tag">TOTP + RADIUS 动码令</span>
-    <span class="tag">K8s / Docker 集群</span>
+    <span class="tag">Axum + Tokio</span><span class="tag">PostgreSQL 唯一真相</span><span class="tag">Redis Pub/Sub（可选）</span>
+    <span class="tag">内存总线默认</span><span class="tag">MinIO 分布式</span><span class="tag">Qdrant / pgvector</span>
+    <span class="tag">TOTP + RADIUS 动码令</span><span class="tag">K8s / Docker 集群</span>
   </div>
 </header>
 
 <!-- ================= 1. 整体架构图 ================= -->
-<h2 class="sec"><span class="no">1</span>整体架构图（集群部署 · 500–1000 人）</h2>
-<p class="sub">按 1000 人在线、峰值 2 万条/分钟消息设计。所有无状态服务多副本部署，数据层主从 + 哨兵，支持水平扩展。</p>
+<h2 class="sec"><span class="no">1</span>整体架构图（生产参考 · 500–1000 人）</h2>
+<p class="sub">生产参考形态为单机房多节点（cluster）：无状态服务多副本，PostgreSQL 为唯一真相；Redis Pub/Sub 仅在管理后台启用后承担跨节点广播，默认关闭。</p>
 
 <div class="card">
 <svg viewBox="0 0 1200 860" width="1200" height="860">
@@ -238,10 +255,10 @@
   <text x="40" y="276" fill="#8b98b8" font-size="13">业务服务层（无状态，每个服务 × 2+ 副本，K8s Deployment）</text>
   <g font-size="12" fill="#e8edf7">
     <rect x="45" y="292" width="262" height="88" rx="9" fill="#1e2740" stroke="#4f8cff"/>
-    <text x="176" y="316" text-anchor="middle" font-weight="600">消息服务 · 核心</text>
-    <text x="176" y="336" text-anchor="middle" fill="#8b98b8" font-size="10">WebSocket 网关 · 单聊/群聊</text>
-    <text x="176" y="352" text-anchor="middle" fill="#8b98b8" font-size="10">消息可靠投递 · 已读回执</text>
-    <text x="176" y="368" text-anchor="middle" fill="#8b98b8" font-size="10">离线消息 · 多端同步</text>
+    <text x="176" y="316" text-anchor="middle" font-weight="600">消息服务 · 核心（多节点）</text>
+    <text x="176" y="336" text-anchor="middle" fill="#8b98b8" font-size="10">WebSocket · 单聊/群聊 · 统一写扩散广播</text>
+    <text x="176" y="352" text-anchor="middle" fill="#8b98b8" font-size="10">conv_seq 有序 · client_msg_id 幂等</text>
+    <text x="176" y="368" text-anchor="middle" fill="#8b98b8" font-size="10">离线补发 · 缺口补拉 · 多端同步</text>
 
     <rect x="327" y="292" width="262" height="88" rx="9" fill="#1e2740" stroke="#2a3552"/>
     <text x="458" y="316" text-anchor="middle" font-weight="600">文件传输服务</text>
@@ -290,7 +307,7 @@
 
   <!-- 数据层 -->
   <rect x="20" y="528" width="1160" height="130" rx="12" fill="#141b2d" stroke="#2a3552"/>
-  <text x="40" y="554" fill="#8b98b8" font-size="13">数据层（主从复制 + 哨兵 / 分布式，支持备份与故障切换）</text>
+  <text x="40" y="554" fill="#8b98b8" font-size="13">数据层（PostgreSQL 为唯一真相；Redis 可选，仅用于跨节点广播）</text>
   <g font-size="12" fill="#e8edf7">
     <rect x="45" y="570" width="262" height="72" rx="9" fill="#1e2740" stroke="#38d39f"/>
     <text x="176" y="596" text-anchor="middle" font-weight="600">PostgreSQL 主从</text>
@@ -298,9 +315,9 @@
     <text x="176" y="632" text-anchor="middle" fill="#8b98b8" font-size="10">流式复制 · 读写分离 · 每日备份</text>
 
     <rect x="327" y="570" width="262" height="72" rx="9" fill="#1e2740" stroke="#38d39f"/>
-    <text x="458" y="596" text-anchor="middle" font-weight="600">Redis 哨兵集群</text>
-    <text x="458" y="616" text-anchor="middle" fill="#8b98b8" font-size="10">在线状态 · 未读数 · 会话缓存</text>
-    <text x="458" y="632" text-anchor="middle" fill="#8b98b8" font-size="10">消息队列 (Stream) · 分布式锁</text>
+    <text x="458" y="596" text-anchor="middle" font-weight="600">Redis Pub/Sub（可选）</text>
+    <text x="458" y="616" text-anchor="middle" fill="#8b98b8" font-size="10">跨节点广播 · 默认关闭（内存总线）</text>
+    <text x="458" y="632" text-anchor="middle" fill="#8b98b8" font-size="10">至多一次投递 · conv_seq 补拉兜底</text>
 
     <rect x="609" y="570" width="262" height="72" rx="9" fill="#1e2740" stroke="#38d39f"/>
     <text x="740" y="596" text-anchor="middle" font-weight="600">MinIO 分布式对象存储</text>
@@ -341,9 +358,156 @@
 </div>
 
 <div class="note">
-  <b>集群要点：</b>① 消息网关多副本时需要 Redis 做连接路由表（用户在哪台网关上），消息经 Redis Stream 转发；
-  ② 会话与 JWT 全部无状态化，任何网关实例都可服务任何用户；③ PostgreSQL 主从 + PgBouncer 连接池；
-  ④ 灰度发布：K8s 滚动更新，WebSocket 连接用"优雅 draining"（停止接收新连接、旧连接自然迁移）。
+  <b>可配置要点：</b>① 默认 <b>standalone + 内存总线</b>，不依赖 Redis，单机交付即可运行；
+  ② 多节点（cluster）时由管理后台启用 <b>Redis Pub/Sub</b>，广播至多一次，丢事件由 conv_seq 缺口补拉兜底；
+  ③ 部署模式与总线参数由 admin-service 单写、经内部令牌端点分发给各 im-service 节点，拓扑变更重启生效、总线参数秒级热更新；
+  ④ 同城容灾按<b>主备</b>设计（备机房应用节点 + PG 备库 + VIP/DNS），不做异地多活；⑤ WebSocket 灰度用"优雅 draining"。
+</div>
+
+<!-- ================= 1.1 可配置部署模式 ================= -->
+<h2 class="sec"><span class="no">1.1</span>可配置部署模式（封闭集合 · 模式驱动能力）</h2>
+<p class="sub">业务代码只判断 Topology 能力（multi_node / cross_site / edge_relay / media_regional），不散落 <span class="mono">if mode == ...</span>。拓扑变更需重启 im-service，参数变更热更新。</p>
+
+<div class="mode-grid">
+  <div class="mode-card sel">
+    <h4>单机 standalone <span class="pill g">默认</span></h4>
+    <p>1 个 im 节点 + 单 PG，进程内广播。开发、单机交付，零新增中间件。</p>
+    <div class="req">组件：im ×1 · PostgreSQL</div>
+  </div>
+  <div class="mode-card">
+    <h4>多节点 cluster</h4>
+    <p>≥2 个 im 节点共享 PG，Redis Pub/Sub 跨节点广播，慢客户端断开 + 重连补拉。</p>
+    <div class="req">组件：im ×2+ · 共享 PG · Redis</div>
+  </div>
+  <div class="mode-card">
+    <h4>同城主备 ha-pair</h4>
+    <p>主机房 + 备机房应用节点、PG 备库与 VIP/DNS 切换，主备不双写。</p>
+    <div class="req">组件：cluster + 备机房 + site_id</div>
+  </div>
+  <div class="mode-card">
+    <h4>边缘接入 edge-core</h4>
+    <p>核心集群 + 远程边缘 WS 中继，适配多办公点与高 WAN 延迟场景（本期预留）。</p>
+    <div class="req">组件：cluster + 边缘节点</div>
+  </div>
+</div>
+
+<div class="card" style="padding:0;overflow:hidden">
+  <table class="tb">
+    <thead>
+      <tr><th>模式</th><th>组件要求</th><th>广播方式</th><th>生效方式</th><th>适用场景</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><b>standalone</b></td><td>im ×1、单 PG</td><td>MemoryBus（进程内）</td><td>—</td><td>开发 / 单机交付</td></tr>
+      <tr><td><b>cluster</b></td><td>im ×2+、共享 PG、Redis</td><td>Redis Pub/Sub；不可用时按 allow_degraded 回落本地</td><td>模式重启、总线热更</td><td>默认生产形态</td></tr>
+      <tr><td><b>ha-pair</b></td><td>cluster + 备机房应用节点 + PG 备库 + VIP/DNS</td><td>每机房独立 Redis Pub/Sub（不做跨城双写）</td><td>主备切换</td><td>机房级容灾</td></tr>
+      <tr><td><b>edge-core</b></td><td>cluster + 远程边缘 WS 中继</td><td>核心 Redis Pub/Sub，边缘就近接入</td><td>预留</td><td>多办公点 / 高 WAN 延迟</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ================= 1.2 多节点广播与配置分发 ================= -->
+<h2 class="sec"><span class="no">1.2</span>多节点广播与配置分发（本期实现）</h2>
+<p class="sub">管理后台是能力配置的唯一写入方；各 im-service 节点轮询内部端点，按 version 判断是否变更。消息广播与配置分发互相独立，故障互不阻断。</p>
+
+<div class="card">
+<svg viewBox="0 0 1200 470" width="1200" height="470">
+  <defs>
+    <marker id="arrow2" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto">
+      <path d="M0,0 L7,3 L0,6 z" fill="#5a6a92"/>
+    </marker>
+  </defs>
+
+  <!-- 配置面 -->
+  <rect x="20" y="20" width="310" height="104" rx="10" fill="#1e2740" stroke="#4f8cff"/>
+  <text x="175" y="46" text-anchor="middle" font-size="13" font-weight="600">管理后台 admin-service</text>
+  <text x="175" y="68" text-anchor="middle" fill="#8b98b8" font-size="10">能力配置 Store：data/capabilities/{deployment,bus}.json</text>
+  <text x="175" y="86" text-anchor="middle" fill="#8b98b8" font-size="10">单写 · version 自增 · updated_by / updated_at</text>
+  <text x="175" y="104" text-anchor="middle" fill="#8b98b8" font-size="10">保存校验：模式组合 / Redis 地址 / 掩码密码</text>
+
+  <line x1="330" y1="72" x2="398" y2="72" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <text x="364" y="62" text-anchor="middle" fill="#8b98b8" font-size="9">内部令牌</text>
+
+  <rect x="400" y="34" width="300" height="76" rx="10" fill="#1e2740" stroke="#2a3552"/>
+  <text x="550" y="58" text-anchor="middle" font-size="12" font-weight="600">配置分发端点（内部）</text>
+  <text x="550" y="78" text-anchor="middle" fill="#8b98b8" font-size="10">GET /api/v1/internal/capabilities/{name}</text>
+  <text x="550" y="96" text-anchor="middle" fill="#8b98b8" font-size="10">X-Internal-Token · ETag / version</text>
+
+  <line x1="700" y1="60" x2="756" y2="52" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <line x1="700" y1="96" x2="756" y2="112" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <text x="728" y="84" text-anchor="middle" fill="#8b98b8" font-size="9">5s 轮询</text>
+
+  <!-- im 节点 -->
+  <rect x="760" y="20" width="190" height="104" rx="10" fill="#233252" stroke="#3560b0"/>
+  <text x="855" y="46" text-anchor="middle" font-size="13" font-weight="600">im-service 节点 A</text>
+  <text x="855" y="68" text-anchor="middle" fill="#8b98b8" font-size="10">BusSupervisor + Registry</text>
+  <text x="855" y="86" text-anchor="middle" fill="#8b98b8" font-size="10">当前总线 / 拓扑版本上报</text>
+  <text x="855" y="104" text-anchor="middle" fill="#8b98b8" font-size="10">WS 连接 · 本地在线成员</text>
+
+  <rect x="980" y="20" width="190" height="104" rx="10" fill="#233252" stroke="#3560b0"/>
+  <text x="1075" y="46" text-anchor="middle" font-size="13" font-weight="600">im-service 节点 B</text>
+  <text x="1075" y="68" text-anchor="middle" fill="#8b98b8" font-size="10">BusSupervisor + Registry</text>
+  <text x="1075" y="86" text-anchor="middle" fill="#8b98b8" font-size="10">同一 bus 配置版本</text>
+  <text x="1075" y="104" text-anchor="middle" fill="#8b98b8" font-size="10">WS 连接 · 本地在线成员</text>
+
+  <!-- 客户端 -->
+  <rect x="760" y="176" width="190" height="54" rx="9" fill="#1e2740" stroke="#2a3552"/>
+  <text x="855" y="198" text-anchor="middle" font-size="12">客户端 A（Alice）</text>
+  <text x="855" y="216" text-anchor="middle" fill="#8b98b8" font-size="10">WebSocket /ws</text>
+
+  <rect x="980" y="176" width="190" height="54" rx="9" fill="#1e2740" stroke="#2a3552"/>
+  <text x="1075" y="198" text-anchor="middle" font-size="12">客户端 B（Bob）</text>
+  <text x="1075" y="216" text-anchor="middle" fill="#8b98b8" font-size="10">WebSocket /ws</text>
+
+  <line x1="855" y1="176" x2="855" y2="128" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <line x1="1075" y1="176" x2="1075" y2="128" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+
+  <!-- 数据与总线 -->
+  <rect x="120" y="322" width="300" height="104" rx="10" fill="#1e2740" stroke="#38d39f"/>
+  <text x="270" y="348" text-anchor="middle" font-size="13" font-weight="600">PostgreSQL（唯一真相）</text>
+  <text x="270" y="370" text-anchor="middle" fill="#8b98b8" font-size="10">消息 / 会话 / 已读位点</text>
+  <text x="270" y="388" text-anchor="middle" fill="#8b98b8" font-size="10">conv_seq 事务内单调分配</text>
+  <text x="270" y="406" text-anchor="middle" fill="#8b98b8" font-size="10">(conv_id, client_msg_id) 幂等唯一键</text>
+
+  <rect x="470" y="322" width="330" height="104" rx="10" fill="#1e2740" stroke="#38d39f"/>
+  <text x="635" y="348" text-anchor="middle" font-size="13" font-weight="600">Redis Pub/Sub（可选）</text>
+  <text x="635" y="370" text-anchor="middle" fill="#8b98b8" font-size="10">channel = im:events · 至多一次投递</text>
+  <text x="635" y="388" text-anchor="middle" fill="#8b98b8" font-size="10">事件 = 完整消息帧 + members（≤1000）</text>
+  <text x="635" y="406" text-anchor="middle" fill="#8b98b8" font-size="10">默认关闭；故障按 allow_degraded 回落</text>
+
+  <rect x="850" y="322" width="320" height="104" rx="10" fill="#1e2740" stroke="#a78bfa"/>
+  <text x="1010" y="348" text-anchor="middle" font-size="13" font-weight="600">故障兜底与补拉</text>
+  <text x="1010" y="370" text-anchor="middle" fill="#8b98b8" font-size="10">发布失败 → 本地内存广播（消息已落库）</text>
+  <text x="1010" y="388" text-anchor="middle" fill="#8b98b8" font-size="10">客户端发现 seq 缺口 → after_seq 补拉</text>
+  <text x="1010" y="406" text-anchor="middle" fill="#8b98b8" font-size="10">慢客户端队列满 → 断开，重连 catch_up</text>
+
+  <!-- 连接线 -->
+  <line x1="855" y1="254" x2="720" y2="320" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <text x="768" y="292" fill="#8b98b8" font-size="9">PUBLISH / 落库</text>
+  <line x1="1075" y1="254" x2="810" y2="320" stroke="#5a6a92" marker-end="url(#arrow2)"/>
+  <line x1="620" y1="320" x2="560" y2="262" stroke="#5a6a92" marker-end="url(#arrow2)" stroke-dasharray="5 4"/>
+  <text x="498" y="300" fill="#8b98b8" font-size="9">SUBSCRIBE → 仅投递本节点在线成员</text>
+  <line x1="760" y1="150" x2="380" y2="320" stroke="#5a6a92" marker-end="url(#arrow2)" stroke-dasharray="5 4"/>
+  <text x="430" y="270" fill="#8b98b8" font-size="9">写入 / catch_up</text>
+
+  <text x="600" y="456" text-anchor="middle" fill="#5a6a92" font-size="11">消息路径：客户端 → 节点（存储 + PUBLISH）→ Redis → 各节点 SUBSCRIBE → 本节点在线连接；丢失由 conv_seq 补拉恢复</text>
+</svg>
+</div>
+<div class="legend">
+  <span><i style="background:#4f8cff"></i>配置面（admin 单写）</span>
+  <span><i style="background:#3560b0"></i>im-service 多节点</span>
+  <span><i style="background:#38d39f"></i>数据 / 总线</span>
+  <span><i style="background:#a78bfa"></i>可靠性兜底</span>
+</div>
+
+<div class="mini">
+  <div class="mcard"><b>可靠性</b><span>conv_seq 单调序号是排序与补拉的唯一依据；client_msg_id 幂等；重连 catch_up 分页限流；在线缺口 after_seq 补拉一次。</span></div>
+  <div class="mcard"><b>投递模型</b><span>统一写扩散：群成员上限 1000，事件携带完整消息帧与 members；各节点只投递本进程内在线成员，发送方节点同样走总线。</span></div>
+  <div class="mcard"><b>安全与运维</b><span>内部端点使用独立令牌；Redis 密码支持 ${ENV} 插值且接口返回掩码；管理后台展示各节点 bus / deploy_mode / config_version 收敛状态。</span></div>
+</div>
+
+<div class="note">
+  <b>决策记录：</b>跨节点总线选 Redis Pub/Sub（运维简单，丢事件由 seq 补拉兜底）；Redis Stream 仅预留不实现，避免 PEL/裁剪运维；
+  多机房只做同城主备，不做异地多活；部署模式变更重启生效，总线参数热更新；配置由 admin 单写 + 内部端点分发。
 </div>
 
 <!-- ================= 2. 页面原型 ================= -->
@@ -776,18 +940,18 @@
         <div class="grid3" style="margin-top:12px">
           <div class="pcard"><div class="h">在线用户</div><div class="v">847 <span style="font-size:11px;color:var(--muted)">/ 986 总用户</span></div></div>
           <div class="pcard"><div class="h">今日消息量</div><div class="v">42,318</div></div>
-          <div class="pcard"><div class="h">集群状态</div><div class="v" style="color:var(--accent2)">3/3 节点健康</div><div class="m">网关 ×3 · PG 主从 · Redis 哨兵</div></div>
+          <div class="pcard"><div class="h">集群状态</div><div class="v" style="color:var(--accent2)">3/3 节点健康</div><div class="m">网关 ×3 · PG 主从 · Redis（可选）</div></div>
         </div>
       </div>
     </div>
-    <div class="cap"><b>管理后台</b>认证方式开关式可配置（LDAP / TOTP / RADIUS 硬件动码令可独立启停与叠加），安全策略、集群监控、知识库与插件管理。</div>
+    <div class="cap"><b>管理后台</b>认证方式开关式可配置（LDAP / TOTP / RADIUS 硬件动码令可独立启停与叠加）；新增“部署与总线”页：部署模式、Redis 节点登记、总线热切换与各节点配置版本收敛。</div>
   </div>
 
 </div>
 
 <footer>
-  企业通讯助手 · 架构与原型设计 v1.1 · 2026-12<br>
-  Rust (Axum + Tokio) · PostgreSQL 主从 · Redis 哨兵 · MinIO · Qdrant · LiveKit · K8s 集群 · 500–1000 人规模
+  企业通讯助手 · 架构与原型设计 v1.2 · 2026-12<br>
+  Rust (Axum + Tokio) · PostgreSQL 唯一真相 · Redis Pub/Sub（可选）· 内存总线默认 · MinIO · Qdrant · LiveKit · K8s 集群 · 500–1000 人规模
 </footer>
 
 </div>

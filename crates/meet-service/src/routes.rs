@@ -1,0 +1,1214 @@
+//! 会议 REST 路由 + JWT 中间件 + LiveKit Webhook
+//!
+//! - 公共路径：/healthz、/api/v1/system/stats、/api/v1/meetings/livekit/webhook
+//! - 其余 /api/* 要求 Bearer JWT，Claims 注入请求扩展
+//!
+//! 权限：会议仅组织者/参会人可见；修改/取消仅组织者；入会需成员且会议未取消/结束。
+
+use crate::model::{
+    generate_meeting_no, LocationType, Meeting, MeetingPatch, MeetingPerson, MeetingStatus,
+    ParticipantStatus,
+};
+use crate::token;
+use crate::AppState;
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use protocol::api::HealthResponse;
+use protocol::claims::SessionClaims;
+use protocol::error::{ApiErrorBody, ErrorCode};
+use serde::{Deserialize, Serialize};
+use tower_http::cors::CorsLayer;
+use uuid::Uuid;
+
+const PUBLIC_PATHS: &[&str] = &[
+    "/healthz",
+    "/api/v1/system/stats",
+    "/api/v1/meetings/livekit/webhook",
+];
+
+const TITLE_MAX: usize = 200;
+const AGENDA_MAX: usize = 2000;
+const MAX_PARTICIPANTS: usize = 100;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/api/v1/system/stats", get(system_stats))
+        .route("/api/v1/meetings", get(list_meetings).post(create_meeting))
+        .route("/api/v1/meetings/{id}", get(get_meeting).patch(patch_meeting))
+        .route("/api/v1/meetings/{id}/cancel", post(cancel_meeting))
+        .route(
+            "/api/v1/meetings/{id}/participants",
+            post(add_participants),
+        )
+        .route("/api/v1/meetings/{id}/rsvp", post(rsvp_meeting))
+        .route("/api/v1/meetings/{id}/join", post(join_meeting))
+        // Webhook 免 JWT，但强制校验 LiveKit 签名与 body 哈希
+        .route(
+            "/api/v1/meetings/livekit/webhook",
+            post(livekit_webhook),
+        )
+        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_auth,
+        ))
+        .with_state(state)
+}
+
+// ==================== 中间件 ====================
+
+async fn require_auth(
+    State(state): State<AppState>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    if PUBLIC_PATHS.iter().any(|p| path.starts_with(p)) {
+        return next.run(req).await;
+    }
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string());
+
+    let Some(token) = token else {
+        return err_response(ErrorCode::Unauthorized);
+    };
+    match common::jwt::decode(&state.settings.jwt, &token) {
+        Ok(claims) => {
+            req.extensions_mut().insert(claims);
+            next.run(req).await
+        }
+        Err(_) => err_response(ErrorCode::TokenExpired),
+    }
+}
+
+fn err_response(code: ErrorCode) -> Response {
+    (
+        StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::BAD_REQUEST),
+        Json(ApiErrorBody::with_code(code)),
+    )
+        .into_response()
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(ApiErrorBody::new(ErrorCode::BadRequest, msg)),
+    )
+        .into_response()
+}
+
+fn conflict(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(ApiErrorBody::new(ErrorCode::BadRequest, msg)),
+    )
+        .into_response()
+}
+
+fn gone(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::GONE,
+        Json(ApiErrorBody::new(ErrorCode::BadRequest, msg)),
+    )
+        .into_response()
+}
+
+fn me_of(claims: &SessionClaims) -> Result<Uuid, Response> {
+    claims
+        .user_id()
+        .map_err(|_| err_response(ErrorCode::Unauthorized))
+}
+
+fn store_err(e: crate::store::StoreError) -> Response {
+    match e {
+        crate::store::StoreError::NotFound => err_response(ErrorCode::NotFound),
+        crate::store::StoreError::Db(m) => {
+            tracing::error!(error = %m, "会议存储错误");
+            err_response(ErrorCode::Internal)
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+// ==================== DTO ====================
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// 起始时间过滤（unix 毫秒，含）
+    #[serde(default)]
+    pub from: Option<i64>,
+    /// 结束时间过滤（unix 毫秒，含）
+    #[serde(default)]
+    pub to: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeetingListView {
+    pub meetings: Vec<Meeting>,
+    pub total: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateMeetingRequest {
+    pub title: String,
+    #[serde(default)]
+    pub agenda: String,
+    pub start_at: i64,
+    pub end_at: i64,
+    /// online（默认）/ offline
+    #[serde(default)]
+    pub location_type: Option<String>,
+    /// 线下 = 会议室；线上忽略（会议号由服务端生成）
+    #[serde(default)]
+    pub location: Option<String>,
+    /// 组织者快照（缺省取令牌身份）
+    #[serde(default)]
+    pub organizer: Option<MeetingPerson>,
+    /// 参会人（不含组织者；保存时自动补全并去重）
+    #[serde(default)]
+    pub participants: Vec<MeetingPerson>,
+    /// 即时会议允许与已预约会议时间重叠
+    #[serde(default)]
+    pub skip_conflict: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchMeetingRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub agenda: Option<String>,
+    #[serde(default)]
+    pub start_at: Option<i64>,
+    #[serde(default)]
+    pub end_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddParticipantsRequest {
+    #[serde(default)]
+    pub participants: Vec<MeetingPerson>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RsvpRequest {
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct JoinResponse {
+    /// 客户端连接的 LiveKit 信令地址（ws/wss）
+    pub url: String,
+    pub token: String,
+    pub room_name: String,
+    pub identity: String,
+    pub name: String,
+    /// unix 秒
+    pub expires_at: i64,
+}
+
+// ==================== 校验 ====================
+
+fn validate_title(title: &str) -> Result<String, Response> {
+    let t = title.trim();
+    if t.is_empty() {
+        return Err(bad_request("会议主题不能为空"));
+    }
+    if t.chars().count() > TITLE_MAX {
+        return Err(bad_request(format!("会议主题不能超过 {TITLE_MAX} 字")));
+    }
+    Ok(t.to_string())
+}
+
+fn validate_agenda(agenda: &str) -> Result<String, Response> {
+    if agenda.chars().count() > AGENDA_MAX {
+        return Err(bad_request(format!("会议议程不能超过 {AGENDA_MAX} 字")));
+    }
+    Ok(agenda.trim().to_string())
+}
+
+fn validate_times(start_at: i64, end_at: i64) -> Result<(), Response> {
+    if start_at <= 0 {
+        return Err(bad_request("开始时间无效"));
+    }
+    if end_at <= start_at {
+        return Err(bad_request("结束时间必须晚于开始时间"));
+    }
+    Ok(())
+}
+
+fn normalize_person(mut p: MeetingPerson) -> Option<MeetingPerson> {
+    p.user_id = p.user_id.trim().to_string();
+    p.name = p.name.trim().to_string();
+    if p.user_id.is_empty() {
+        return None;
+    }
+    p.avatar = p.avatar.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    p.color = p.color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    Some(p)
+}
+
+/// 时间段是否与已预约会议冲突（仅看 scheduled；用户已参与或组织的会议）
+fn find_conflict<'a>(
+    meetings: &'a [Meeting],
+    start_at: i64,
+    end_at: i64,
+    exclude: Option<Uuid>,
+) -> Option<&'a Meeting> {
+    meetings.iter().find(|m| {
+        Some(m.id) != exclude
+            && m.status == MeetingStatus::Scheduled
+            && m.start_at < end_at
+            && m.end_at > start_at
+    })
+}
+
+// ==================== 处理器 ====================
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        service: "meet-service".into(),
+        status: "ok".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+    })
+}
+
+/// 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
+async fn system_stats(State(state): State<AppState>) -> Json<common::metrics::SystemStatsResponse> {
+    let mut details = std::collections::BTreeMap::new();
+    details.insert(
+        "storage".into(),
+        if state.settings.database.url.is_empty() {
+            "memory".into()
+        } else {
+            "postgres".into()
+        },
+    );
+    details.insert(
+        "livekit".into(),
+        if state.settings.livekit.is_configured() {
+            state.settings.livekit.url.clone()
+        } else {
+            "not-configured".into()
+        },
+    );
+    Json(common::metrics::snapshot(
+        "meet-service",
+        &env!("CARGO_PKG_VERSION").to_string(),
+        &state.settings.server.addr,
+        details,
+    ))
+}
+
+/// GET /api/v1/meetings — 我参与/我组织的会议
+async fn list_meetings(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<MeetingListView>, Response> {
+    let me = me_of(&claims)?;
+    let meetings = state
+        .store
+        .list(&me.to_string(), q.from, q.to)
+        .await
+        .map_err(store_err)?;
+    let total = meetings.len();
+    Ok(Json(MeetingListView { meetings, total }))
+}
+
+/// POST /api/v1/meetings — 创建会议
+async fn create_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<CreateMeetingRequest>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let title = validate_title(&body.title)?;
+    let agenda = validate_agenda(&body.agenda)?;
+    validate_times(body.start_at, body.end_at)?;
+
+    let location_type = match body.location_type.as_deref() {
+        None => LocationType::Online,
+        Some(s) => {
+            LocationType::parse(s).ok_or_else(|| bad_request("location_type 无效（online/offline）"))?
+        }
+    };
+
+    let organizer = match body.organizer {
+        Some(p) => {
+            let p = normalize_person(p).ok_or_else(|| bad_request("组织者信息无效"))?;
+            if p.user_id != me {
+                return Err(err_response(ErrorCode::Forbidden));
+            }
+            MeetingPerson {
+                status: ParticipantStatus::Accepted,
+                name: if p.name.is_empty() {
+                    claims.username.clone()
+                } else {
+                    p.name
+                },
+                ..p
+            }
+        }
+        None => MeetingPerson {
+            user_id: me.clone(),
+            name: claims.username.clone(),
+            avatar: None,
+            color: None,
+            status: ParticipantStatus::Accepted,
+        },
+    };
+
+    let mut participants = vec![organizer.clone()];
+    for p in body.participants {
+        let Some(mut p) = normalize_person(p) else {
+            continue;
+        };
+        p.status = ParticipantStatus::Pending;
+        if participants.iter().all(|x| x.user_id != p.user_id) {
+            participants.push(p);
+        }
+    }
+    if participants.len() > MAX_PARTICIPANTS {
+        return Err(bad_request(format!(
+            "参会人不能超过 {MAX_PARTICIPANTS} 人"
+        )));
+    }
+
+    if !body.skip_conflict {
+        let existing = state
+            .store
+            .list(&me, None, None)
+            .await
+            .map_err(store_err)?;
+        if let Some(c) = find_conflict(&existing, body.start_at, body.end_at, None) {
+            return Err(conflict(format!(
+                "该时间段与「{}」冲突，请调整时间",
+                c.title
+            )));
+        }
+    }
+
+    let id = Uuid::new_v4();
+    let meeting_no = generate_meeting_no();
+    let (location, room_name) = match location_type {
+        LocationType::Online => (meeting_no.clone(), Some(format!("mtg_{}", id.simple()))),
+        LocationType::Offline => {
+            let loc = body.location.as_deref().map(str::trim).unwrap_or_default();
+            if loc.is_empty() {
+                return Err(bad_request("请填写会议室"));
+            }
+            (loc.to_string(), None)
+        }
+    };
+
+    let now = now_ms();
+    let meeting = Meeting {
+        id,
+        meeting_no,
+        title,
+        agenda,
+        start_at: body.start_at,
+        end_at: body.end_at,
+        location_type,
+        location,
+        organizer,
+        participants,
+        status: MeetingStatus::Scheduled,
+        room_name,
+        started_at: None,
+        ended_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let created = state.store.create(meeting).await.map_err(store_err)?;
+    Ok(Json(created))
+}
+
+/// GET /api/v1/meetings/{id} — 会议详情（成员可见）
+async fn get_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !meeting.is_member(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    Ok(Json(meeting))
+}
+
+/// PATCH /api/v1/meetings/{id} — 修改标题/议程/时间（仅组织者）
+async fn patch_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PatchMeetingRequest>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let existing = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !existing.is_organizer(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    if existing.status != MeetingStatus::Scheduled {
+        return Err(conflict("会议已取消或已结束，无法修改"));
+    }
+
+    let title = body.title.as_deref().map(validate_title).transpose()?;
+    let agenda = body.agenda.as_deref().map(validate_agenda).transpose()?;
+
+    let start_at = body.start_at.unwrap_or(existing.start_at);
+    let end_at = body.end_at.unwrap_or(existing.end_at);
+    validate_times(start_at, end_at)?;
+
+    let times_changed = start_at != existing.start_at || end_at != existing.end_at;
+    if times_changed {
+        let others = state
+            .store
+            .list(&me, None, None)
+            .await
+            .map_err(store_err)?;
+        if let Some(c) = find_conflict(&others, start_at, end_at, Some(existing.id)) {
+            return Err(conflict(format!(
+                "该时间段与「{}」冲突，请调整时间",
+                c.title
+            )));
+        }
+    }
+
+    let patch = MeetingPatch {
+        title,
+        agenda,
+        start_at: times_changed.then_some(start_at),
+        end_at: times_changed.then_some(end_at),
+    };
+    let updated = state.store.update(id, &patch).await.map_err(store_err)?;
+    Ok(Json(updated))
+}
+
+/// POST /api/v1/meetings/{id}/cancel — 取消会议（仅组织者）
+async fn cancel_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !meeting.is_organizer(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    if meeting.status == MeetingStatus::Ended {
+        return Err(conflict("会议已结束，无法取消"));
+    }
+    if meeting.status == MeetingStatus::Cancelled {
+        return Ok(Json(meeting)); // 幂等
+    }
+
+    let cancelled = state.store.cancel(id).await.map_err(store_err)?;
+
+    // 踢出在线成员：best-effort，不阻塞取消响应
+    if let Some(room) = cancelled.room_name.clone() {
+        let cfg = state.settings.livekit.clone();
+        tokio::spawn(async move {
+            if let Err(e) = token::delete_room(&cfg, &room).await {
+                tracing::warn!(room = %room, error = %e, "LiveKit DeleteRoom 失败（忽略）");
+            }
+        });
+    }
+    Ok(Json(cancelled))
+}
+
+/// POST /api/v1/meetings/{id}/participants — 邀请参会人（仅组织者）
+async fn add_participants(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<AddParticipantsRequest>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !meeting.is_organizer(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    if meeting.status != MeetingStatus::Scheduled {
+        return Err(conflict("会议已取消或已结束，无法邀请参会人"));
+    }
+
+    let mut additions: Vec<MeetingPerson> = Vec::new();
+    for person in body.participants {
+        let Some(mut person) = normalize_person(person) else {
+            continue;
+        };
+        person.status = ParticipantStatus::Pending;
+        if person.user_id == meeting.organizer.user_id {
+            continue;
+        }
+        if additions.iter().all(|p| p.user_id != person.user_id) {
+            additions.push(person);
+        }
+    }
+    if additions.is_empty() {
+        return Err(bad_request("请选择要邀请的成员"));
+    }
+
+    let new_count = additions
+        .iter()
+        .filter(|p| meeting.participants.iter().all(|x| x.user_id != p.user_id))
+        .count();
+    if meeting.participants.len() + new_count > MAX_PARTICIPANTS {
+        return Err(bad_request(format!(
+            "参会人不能超过 {MAX_PARTICIPANTS} 人"
+        )));
+    }
+
+    let updated = state
+        .store
+        .add_participants(id, additions)
+        .await
+        .map_err(store_err)?;
+    Ok(Json(updated))
+}
+
+/// POST /api/v1/meetings/{id}/rsvp — 接受/拒绝会议邀请（参会人本人）
+async fn rsvp_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RsvpRequest>,
+) -> Result<Json<Meeting>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if meeting.person(&me).is_none() {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    if meeting.is_organizer(&me) {
+        return Ok(Json(meeting));
+    }
+    if meeting.status != MeetingStatus::Scheduled {
+        return Err(conflict("会议已取消或已结束，无法回执"));
+    }
+
+    let status = match body.status.as_str() {
+        "accepted" => ParticipantStatus::Accepted,
+        "declined" => ParticipantStatus::Declined,
+        _ => return Err(bad_request("status 仅支持 accepted / declined")),
+    };
+    let updated = state
+        .store
+        .set_participant_status(id, &me, status)
+        .await
+        .map_err(store_err)?;
+    Ok(Json(updated))
+}
+
+/// POST /api/v1/meetings/{id}/join — 签发 LiveKit 入会令牌
+async fn join_meeting(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<JoinResponse>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !meeting.is_member(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    match meeting.status {
+        MeetingStatus::Cancelled => return Err(conflict("会议已取消")),
+        MeetingStatus::Ended => return Err(gone("会议已结束")),
+        MeetingStatus::Scheduled => {}
+    }
+    match meeting.person(&me).map(|p| p.status) {
+        Some(ParticipantStatus::Accepted) => {}
+        Some(ParticipantStatus::Declined) => {
+            return Err(conflict("你已拒绝该会议邀请，无法入会"))
+        }
+        _ => return Err(conflict("请先接受会议邀请后再入会")),
+    }
+    if meeting.location_type != LocationType::Online {
+        return Err(bad_request("线下会议不支持入会"));
+    }
+    let Some(room_name) = meeting.room_name.clone() else {
+        return Err(bad_request("会议未分配线上房间"));
+    };
+    if !state.settings.livekit.is_configured() {
+        return Err(err_response(ErrorCode::ServiceUnavailable));
+    }
+
+    let name = meeting
+        .person(&me)
+        .map(|p| p.name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| claims.username.clone());
+    let metadata = serde_json::json!({
+        "dept": claims.dept,
+        "roles": claims.roles,
+    })
+    .to_string();
+    let now = chrono::Utc::now().timestamp();
+    let (token, expires_at) = token::sign_access_token(
+        &state.settings.livekit,
+        &room_name,
+        &me,
+        &name,
+        Some(metadata),
+        state.settings.livekit.allow_screen_share,
+        now,
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "签发 LiveKit 令牌失败");
+        err_response(ErrorCode::Internal)
+    })?;
+
+    Ok(Json(JoinResponse {
+        url: state.settings.livekit.url.clone(),
+        token,
+        room_name,
+        identity: me,
+        name,
+        expires_at,
+    }))
+}
+
+/// POST /api/v1/meetings/livekit/webhook — LiveKit 事件回调（免 JWT，签名校验）
+async fn livekit_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    if let Err(e) = token::verify_webhook(&state.settings.livekit, authorization, &body) {
+        tracing::warn!(error = %e, "LiveKit Webhook 验签失败");
+        return err_response(ErrorCode::Unauthorized);
+    }
+
+    #[derive(Deserialize)]
+    struct WebhookRoom {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct WebhookEvent {
+        event: String,
+        #[serde(default)]
+        room: Option<WebhookRoom>,
+    }
+
+    let event: WebhookEvent = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "LiveKit Webhook body 解析失败");
+            return bad_request("Webhook body 格式错误");
+        }
+    };
+    let Some(room) = event.room else {
+        tracing::debug!(event = %event.event, "LiveKit Webhook 无 room 字段，忽略");
+        return StatusCode::OK.into_response();
+    };
+
+    let at = now_ms();
+    let result = match event.event.as_str() {
+        "room_started" => state.store.mark_started(&room.name, at).await,
+        "room_finished" => state.store.mark_ended(&room.name, at).await,
+        other => {
+            tracing::debug!(event = other, room = %room.name, "LiveKit Webhook 事件已忽略");
+            return StatusCode::OK.into_response();
+        }
+    };
+    match result {
+        Ok(Some(m)) => {
+            tracing::info!(event = %event.event, room = %room.name, meeting = %m.id, "会议状态已回写");
+            StatusCode::OK.into_response()
+        }
+        Ok(None) => {
+            tracing::warn!(room = %room.name, "Webhook 对应的会议不存在");
+            StatusCode::OK.into_response()
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "Webhook 回写失败");
+            err_response(ErrorCode::Internal)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryStore;
+    use axum::body::Body;
+    use axum::http::Request;
+    use common::config::MeetSettings;
+    use jsonwebtoken::{decode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn build() -> (Router, MeetSettings) {
+        let settings = MeetSettings::default();
+        let state = AppState {
+            store: Arc::new(MemoryStore::new()),
+            settings: Arc::new(settings.clone()),
+        };
+        (router(state), settings)
+    }
+
+    fn token_for(settings: &MeetSettings, uid: Uuid) -> String {
+        common::jwt::issue(&settings.jwt, "张明", "产品部", &["employee".into()], uid)
+            .unwrap()
+            .0
+    }
+
+    fn req_json(method: &str, uri: &str, token: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn req_empty(method: &str, uri: &str, token: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, json)
+    }
+
+    fn webhook(
+        settings: &MeetSettings,
+        body: &str,
+        secret: &str,
+    ) -> Request<Body> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use sha2::{Digest, Sha256};
+        let claims = serde_json::json!({
+            "exp": chrono::Utc::now().timestamp() + 60,
+            "iss": settings.livekit.api_key,
+            "sha256": URL_SAFE_NO_PAD.encode(Sha256::digest(body.as_bytes())),
+        });
+        let token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/meetings/livekit/webhook")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn meeting_lifecycle_and_permissions() {
+        let (app, settings) = build();
+        let organizer_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let outsider_id = Uuid::new_v4();
+        let organizer = token_for(&settings, organizer_id);
+        let member = token_for(&settings, member_id);
+        let outsider = token_for(&settings, outsider_id);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let start = now + 3_600_000;
+        let end = start + 1_800_000;
+        let create_body = serde_json::json!({
+            "title": "产品评审",
+            "agenda": "确认 V2.3 范围",
+            "start_at": start,
+            "end_at": end,
+            "location_type": "online",
+            "organizer": {
+                "user_id": organizer_id.to_string(),
+                "name": "张明"
+            },
+            "participants": [
+                {"user_id": member_id.to_string(), "name": "林晓"}
+            ]
+        });
+        let (status, meeting) =
+            send(&app, req_json("POST", "/api/v1/meetings", &organizer, create_body)).await;
+        assert_eq!(status, StatusCode::OK, "{meeting}");
+        let id = meeting["id"].as_str().unwrap().to_string();
+        let room = meeting["room_name"].as_str().unwrap().to_string();
+        assert_eq!(meeting["status"], "scheduled");
+        assert!(room.starts_with("mtg_"));
+        assert_eq!(meeting["participants"].as_array().unwrap().len(), 2);
+
+        // 列表：成员可见，外部人不可见
+        let (status, list) = send(
+            &app,
+            req_empty("GET", "/api/v1/meetings", &member),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["total"], 1);
+        let (_, outsider_list) = send(
+            &app,
+            req_empty("GET", "/api/v1/meetings", &outsider),
+        )
+        .await;
+        assert_eq!(outsider_list["total"], 0);
+
+        // 非成员不能查看/入会
+        let (status, _) = send(
+            &app,
+            req_empty("GET", &format!("/api/v1/meetings/{id}"), &outsider),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &outsider),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 未回执的参会人需要先接受邀请
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &member),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = send(
+            &app,
+            req_json(
+                "POST",
+                &format!("/api/v1/meetings/{id}/rsvp"),
+                &member,
+                serde_json::json!({"status": "accepted"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 参会人入会：拿到 roomJoin 令牌
+        let (status, join) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &member),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{join}");
+        assert_eq!(join["room_name"], room);
+        assert_eq!(join["identity"], member_id.to_string());
+        assert_eq!(join["name"], "林晓");
+        assert_eq!(join["url"], settings.livekit.url);
+        let join_token = join["token"].as_str().unwrap();
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = false;
+        let claims = decode::<crate::token::AccessTokenClaims>(
+            join_token,
+            &DecodingKey::from_secret(settings.livekit.api_secret.as_bytes()),
+            &validation,
+        )
+        .unwrap()
+        .claims;
+        assert!(claims.video.room_join);
+        assert_eq!(claims.video.room.as_deref(), Some(room.as_str()));
+        assert!(claims
+            .video
+            .can_publish_sources
+            .contains(&"screen_share".to_string()));
+
+        // 非组织者不能修改/取消
+        let (status, _) = send(
+            &app,
+            req_json(
+                "PATCH",
+                &format!("/api/v1/meetings/{id}"),
+                &member,
+                serde_json::json!({"title": "改名"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/cancel"), &member),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 时间冲突：默认 409，skip_conflict 允许
+        let conflict_body = serde_json::json!({
+            "title": "冲突会议",
+            "start_at": start + 60_000,
+            "end_at": end + 60_000,
+            "location_type": "online",
+            "organizer": {"user_id": organizer_id.to_string(), "name": "张明"},
+            "participants": []
+        });
+        let (status, _) = send(
+            &app,
+            req_json("POST", "/api/v1/meetings", &organizer, conflict_body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let mut skip = conflict_body;
+        skip["skip_conflict"] = serde_json::json!(true);
+        let (status, _) = send(
+            &app,
+            req_json("POST", "/api/v1/meetings", &organizer, skip),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Webhook：错误签名 401；正确签名回写 started_at / ended_at
+        let started = format!(
+            r#"{{"event":"room_started","room":{{"name":"{room}"}}}}"#
+        );
+        let (status, _) = send(&app, webhook(&settings, &started, "wrong-secret")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = send(&app, webhook(&settings, &started, "devsecret")).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, detail) = send(
+            &app,
+            req_empty("GET", &format!("/api/v1/meetings/{id}"), &organizer),
+        )
+        .await;
+        assert!(detail["started_at"].as_i64().is_some());
+
+        let finished = format!(
+            r#"{{"event":"room_finished","room":{{"name":"{room}"}}}}"#
+        );
+        let (status, _) = send(&app, webhook(&settings, &finished, "devsecret")).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, detail) = send(
+            &app,
+            req_empty("GET", &format!("/api/v1/meetings/{id}"), &organizer),
+        )
+        .await;
+        assert_eq!(detail["status"], "ended");
+        assert!(detail["ended_at"].as_i64().is_some());
+
+        // 已结束入会 410
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &member),
+        )
+        .await;
+        assert_eq!(status, StatusCode::GONE);
+    }
+
+    #[tokio::test]
+    async fn cancelled_meeting_rejects_join_and_patch() {
+        let (app, settings) = build();
+        let organizer_id = Uuid::new_v4();
+        let organizer = token_for(&settings, organizer_id);
+        let now = chrono::Utc::now().timestamp_millis();
+        let body = serde_json::json!({
+            "title": "取消测试",
+            "start_at": now + 3_600_000,
+            "end_at": now + 5_400_000,
+            "location_type": "online",
+            "organizer": {"user_id": organizer_id.to_string(), "name": "张明"},
+            "participants": []
+        });
+        let (status, meeting) =
+            send(&app, req_json("POST", "/api/v1/meetings", &organizer, body)).await;
+        assert_eq!(status, StatusCode::OK, "{meeting}");
+        let id = meeting["id"].as_str().unwrap();
+
+        let (status, cancelled) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/cancel"), &organizer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelled["status"], "cancelled");
+
+        // 幂等取消
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/cancel"), &organizer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = send(
+            &app,
+            req_json(
+                "PATCH",
+                &format!("/api/v1/meetings/{id}"),
+                &organizer,
+                serde_json::json!({"title": "改名"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // 已取消入会 409
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &organizer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn offline_meeting_rejects_join() {
+        let (app, settings) = build();
+        let uid = Uuid::new_v4();
+        let token = token_for(&settings, uid);
+        let now = chrono::Utc::now().timestamp_millis();
+        let body = serde_json::json!({
+            "title": "线下会",
+            "start_at": now + 3_600_000,
+            "end_at": now + 5_400_000,
+            "location_type": "offline",
+            "location": "3F 会议室 A",
+            "organizer": {"user_id": uid.to_string(), "name": "张明"},
+            "participants": []
+        });
+        let (status, meeting) =
+            send(&app, req_json("POST", "/api/v1/meetings", &token, body)).await;
+        assert_eq!(status, StatusCode::OK, "{meeting}");
+        assert!(meeting["room_name"].is_null());
+        let id = meeting["id"].as_str().unwrap();
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn organizer_can_invite_participants() {
+        let (app, settings) = build();
+        let organizer_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let outsider_id = Uuid::new_v4();
+        let organizer = token_for(&settings, organizer_id);
+        let member = token_for(&settings, member_id);
+        let outsider = token_for(&settings, outsider_id);
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let body = serde_json::json!({
+            "title": "邀请测试",
+            "start_at": now + 3_600_000,
+            "end_at": now + 5_400_000,
+            "location_type": "online",
+            "organizer": {"user_id": organizer_id.to_string(), "name": "张明"},
+            "participants": [{"user_id": member_id.to_string(), "name": "林晓"}]
+        });
+        let (status, meeting) =
+            send(&app, req_json("POST", "/api/v1/meetings", &organizer, body)).await;
+        assert_eq!(status, StatusCode::OK, "{meeting}");
+        let id = meeting["id"].as_str().unwrap();
+        let invite_uri = format!("/api/v1/meetings/{id}/participants");
+        let invite_body = serde_json::json!({
+            "participants": [{"user_id": outsider_id.to_string(), "name": "王芳"}]
+        });
+
+        // 非组织者不能邀请
+        let (status, _) = send(
+            &app,
+            req_json("POST", &invite_uri, &member, invite_body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // 组织者邀请后，新成员可见并入会
+        let (status, updated) =
+            send(&app, req_json("POST", &invite_uri, &organizer, invite_body)).await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["participants"].as_array().unwrap().len(), 3);
+        let (status, _) = send(
+            &app,
+            req_empty("GET", &format!("/api/v1/meetings/{id}"), &outsider),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // 新成员初始为待确认，需先接受邀请
+        let (status, _) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &outsider),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = send(
+            &app,
+            req_json(
+                "POST",
+                &format!("/api/v1/meetings/{id}/rsvp"),
+                &outsider,
+                serde_json::json!({"status": "accepted"}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, join) = send(
+            &app,
+            req_empty("POST", &format!("/api/v1/meetings/{id}/join"), &outsider),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{join}");
+        assert_eq!(join["name"], "王芳");
+    }
+}

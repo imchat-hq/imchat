@@ -44,13 +44,28 @@ pnpm tauri icon shell/../src-tauri/icons/icon.png   # 生成全平台图标集�
 pnpm build              # 产出 .app / .dmg（src-tauri/target/release/bundle/）
 ```
 
+## 多开（同一台机器测试多个账号）
+
+```bash
+# 构建后（产物在仓库根 target/）
+./scripts/open-multi.sh                 # 默认拉起 alice / bob
+./scripts/open-multi.sh alice carol     # 指定 profile
+EIM_SERVER_URL=http://127.0.0.1:8180 ./scripts/open-multi.sh
+```
+
+- 每个 profile 使用独立设置：`~/Library/Application Support/com.enterpriseim.desktop/profiles/<name>/settings.json`；
+- 每个 profile 使用独立 WebView 数据（macOS 14+ / Windows WebView2 101+），登录态与本地缓存互不影响；
+- 窗口标题与托盘提示带 profile 名，便于区分；
+- 仅 `default` profile 管理开机自启，避免多开互相覆盖；
+- `EIM_SERVER_URL` 仅在该 profile 首次启动时预置网关。
+
 ## 安全说明
 
 - 自定义 IPC 命令（`get_server_state` / `set_server_urls` / `set_session` / `clear_session`）
   不受 Tauri ACL 限制、对壳内所有页面可调——壳内只会加载本机配置的网关与自带设置页，
   内网部署下风险可控；若网关暴露公网，建议配合 CSP 与域名白名单收紧。
 - 通知权限首次弹系统授权框（macOS），拒绝后仅影响通知、不影响收消息。
-- 设置文件：`~/Library/Application Support/com.enterpriseim.desktop/settings.json`（macOS）。
+- 设置文件：`~/Library/Application Support/com.enterpriseim.desktop/settings.json`（`default` profile）；多开时为 `.../profiles/<name>/settings.json`。
 
 ## 已知边界 / 后续
 

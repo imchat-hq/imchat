@@ -35,3 +35,44 @@ export function clearDesktopSession(): void {
     ?.invoke('clear_session')
     .catch(() => {});
 }
+
+/**
+ * 桌面壳内原生截图（macOS）：系统级框选后返回 data:image/png;base64。
+ *
+ * `hideWindow` 为 true 时原生层先隐藏主窗口再框选（截图里不会出现聊天窗口）。
+ * 纯浏览器环境返回 null（调用方回退到 getDisplayMedia）；
+ * 用户取消时原生层抛出「截图已取消」，由调用方静默处理。
+ */
+export async function captureScreenNative(hideWindow = false): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  return (await core.invoke('capture_screen', { hideWindow })) as string;
+}
+
+/**
+ * 在独立窗口打开会议页面，主窗口保持可用。
+ *
+ * 桌面壳返回 true；浏览器环境返回 false，调用方自行导航或开新标签。
+ */
+export async function openMeetingWindow(url: string, title?: string): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('open_meeting_window', { url, title: title ?? null });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 关闭独立会议窗口；浏览器环境返回 false */
+export async function closeMeetingWindow(): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('close_meeting_window');
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -1,0 +1,23 @@
+# meet-service 配置示例（复制为 config/meet.toml 后修改）
+[server]
+addr = "0.0.0.0:8087"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 存储：url 留空 = 内存存储（重启丢数据，仅限开发）；
+# 生产示例：url = "postgres://eim:eim@127.0.0.1:5432/eim"
+[database]
+url = ""
+max_connections = 10
+
+# LiveKit 接入：开发环境由 scripts/dev-livekit.sh 启动
+# api_secret 生产环境请从 Vault/环境变量注入
+[livekit]
+url = "ws://127.0.0.1:7880"
+api_key = "devkey"
+api_secret = "devsecret"
+token_ttl_secs = 3600
+allow_screen_share = true

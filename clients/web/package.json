@@ -10,6 +10,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "livekit-client": "^2.26.2",
     "pinyin-pro": "^3.29.5",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",

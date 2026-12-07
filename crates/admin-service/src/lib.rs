@@ -18,6 +18,7 @@ pub mod routes;
 pub mod statics;
 pub mod system;
 
+use common::capability::{BusParams, CapabilityStore, DeploymentParams};
 use common::config::AdminSettings;
 use common::modules::ModuleRegistry;
 use common::roles::RoleStore;
@@ -44,6 +45,12 @@ pub struct AdminState {
     pub ldap: Arc<LdapConfigStore>,
     /// 服务实例注册表（扩容节点；网关轮询 + 监控聚合数据源）
     pub registry: Arc<ServiceRegistryStore>,
+    /// 部署模式能力配置（data/capabilities/deployment.json；重启生效）
+    pub deployment: Arc<CapabilityStore<DeploymentParams>>,
+    /// 消息总线能力配置（data/capabilities/bus.json；热更新）
+    pub bus: Arc<CapabilityStore<BusParams>>,
+    /// 内部端点令牌（未配置时内部能力端点拒绝所有请求）
+    pub internal_token: Option<String>,
     /// 上游调用客户端（登录代理 / 用户管理代理 / 监控聚合）
     pub http: reqwest::Client,
     pub version: String,

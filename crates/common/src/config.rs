@@ -196,6 +196,9 @@ pub struct UpstreamConfig {
     /// 邮件桥接服务
     #[serde(default = "default_mail_url")]
     pub mail_url: String,
+    /// 会议服务（会议 CRUD + LiveKit 入会令牌）
+    #[serde(default = "default_meet_url")]
+    pub meet_url: String,
 }
 
 fn default_admin_url() -> String {
@@ -210,6 +213,10 @@ fn default_mail_url() -> String {
     "http://127.0.0.1:8086".into()
 }
 
+fn default_meet_url() -> String {
+    "http://127.0.0.1:8087".into()
+}
+
 impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
@@ -220,6 +227,7 @@ impl Default for UpstreamConfig {
             admin_url: default_admin_url(),
             task_url: default_task_url(),
             mail_url: default_mail_url(),
+            meet_url: default_meet_url(),
         }
     }
 }
@@ -300,6 +308,9 @@ pub struct AdminUpstreamConfig {
     pub ai_url: String,
     /// 网关（监控总览包含网关自身指标）
     pub gateway_url: String,
+    /// 会议服务（监控采集 + 默认服务注册）
+    #[serde(default = "default_meet_url")]
+    pub meet_url: String,
 }
 
 impl Default for AdminUpstreamConfig {
@@ -310,6 +321,7 @@ impl Default for AdminUpstreamConfig {
             file_url: "http://127.0.0.1:8083".into(),
             ai_url: "http://127.0.0.1:8084".into(),
             gateway_url: "http://127.0.0.1:8080".into(),
+            meet_url: default_meet_url(),
         }
     }
 }
@@ -329,6 +341,10 @@ pub struct AdminSettings {
     pub modules_config: String,
     /// 上游服务地址
     pub upstream: AdminUpstreamConfig,
+    /// 内部端点令牌（能力配置分发用；通过部署配置/环境变量注入，不落库）
+    ///
+    /// 未配置时内部能力端点拒绝所有请求（默认安全）。
+    pub internal_token: Option<String>,
 }
 
 impl Default for AdminSettings {
@@ -342,6 +358,7 @@ impl Default for AdminSettings {
             admin_dist: "clients/admin/dist".into(),
             modules_config: "config/modules.toml".into(),
             upstream: AdminUpstreamConfig::default(),
+            internal_token: None,
         }
     }
 }
@@ -394,6 +411,13 @@ impl AdminSettings {
     pub fn roles_path(&self) -> PathBuf {
         PathBuf::from(&self.data_dir).join("roles.json")
     }
+
+    /// 能力配置持久化文件（data/capabilities/<name>.json；admin 单写）
+    pub fn capability_path(&self, name: &str) -> PathBuf {
+        PathBuf::from(&self.data_dir)
+            .join("capabilities")
+            .join(format!("{name}.json"))
+    }
 }
 
 // ==================== IM 服务 ====================
@@ -433,6 +457,12 @@ pub struct ImSettings {
     pub server: ServerConfig,
     pub jwt: JwtConfig,
     pub database: DatabaseConfig,
+    /// 管理面地址（轮询能力配置：部署模式 / 消息总线；空 = 不轮询，使用默认单机配置）
+    #[serde(default)]
+    pub admin_url: String,
+    /// 内部端点令牌（与 admin-service 的 EIM_INTERNAL_TOKEN 一致）
+    #[serde(default)]
+    pub internal_token: Option<String>,
 }
 
 impl Default for ImSettings {
@@ -443,6 +473,8 @@ impl Default for ImSettings {
             },
             jwt: JwtConfig::default(),
             database: DatabaseConfig::default(),
+            admin_url: String::new(),
+            internal_token: None,
         }
     }
 }
@@ -621,6 +653,89 @@ impl Default for MailSettings {
 }
 
 impl MailSettings {
+    pub fn load_or_default(path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let path = path.as_ref();
+        if !path.exists() {
+            tracing::warn!(path = %path.display(), "配置文件不存在，使用默认配置（仅限开发）");
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&text)?)
+    }
+}
+
+// ==================== 会议服务（meet-service · LiveKit） ====================
+
+/// LiveKit 接入配置。
+///
+/// `url` 是客户端连接地址（ws/wss）；服务端管理接口（DeleteRoom 等）
+/// 由 `http_url()` 自动把 ws→http / wss→https。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveKitConfig {
+    /// 客户端信令地址，如 ws://127.0.0.1:7880 或 wss://livekit.example.com
+    pub url: String,
+    /// API Key（与 LiveKit 服务端 keys 配置一致）
+    pub api_key: String,
+    /// API Secret（生产从 Vault/环境变量注入，禁止明文提交）
+    pub api_secret: String,
+    /// 入会令牌有效期（秒）
+    pub token_ttl_secs: i64,
+    /// 默认是否允许发布屏幕共享源（host 模式下由令牌层再次收敛）
+    pub allow_screen_share: bool,
+}
+
+impl Default for LiveKitConfig {
+    fn default() -> Self {
+        Self {
+            // 仅用于本地开发；与 deploy/livekit/livekit.yaml 保持一致
+            url: "ws://127.0.0.1:7880".into(),
+            api_key: "devkey".into(),
+            api_secret: "devsecret".into(),
+            token_ttl_secs: 3600,
+            allow_screen_share: true,
+        }
+    }
+}
+
+impl LiveKitConfig {
+    /// 是否具备签发令牌的必要配置
+    pub fn is_configured(&self) -> bool {
+        !self.api_key.trim().is_empty() && !self.api_secret.trim().is_empty()
+    }
+
+    /// 服务端管理接口基地址（ws:// → http://，wss:// → https://）
+    pub fn http_url(&self) -> String {
+        self.url
+            .replacen("ws://", "http://", 1)
+            .replacen("wss://", "https://", 1)
+    }
+}
+
+/// meet-service 配置（config/meet.toml；缺失时用默认值，仅限开发）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeetSettings {
+    pub server: ServerConfig,
+    pub jwt: JwtConfig,
+    pub database: DatabaseConfig,
+    pub livekit: LiveKitConfig,
+}
+
+impl Default for MeetSettings {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig {
+                addr: "0.0.0.0:8087".into(),
+            },
+            jwt: JwtConfig::default(),
+            database: DatabaseConfig::default(),
+            livekit: LiveKitConfig::default(),
+        }
+    }
+}
+
+impl MeetSettings {
     pub fn load_or_default(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         if !path.exists() {
@@ -834,9 +949,9 @@ pub fn default_modules() -> Vec<ModuleDef> {
             label: "会议".into(),
             icon: "video".into(),
             route: "/meetings".into(),
-            enabled: false,
-            ready: false,
-            description: "LiveKit 音视频会议（M3）".into(),
+            enabled: true,
+            ready: true,
+            description: "会议列表与预约（LiveKit 音视频待接入）".into(),
             roles: vec![],
         },
         ModuleDef {

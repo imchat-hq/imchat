@@ -1,6 +1,6 @@
 /** IM 服务 REST API（经网关代理到 im-service；消息收发走 WebSocket） */
 import { api } from './client';
-import type { ChatMessage, Conversation } from '../types';
+import type { ChatMessage, Conversation, MsgPayload } from '../types';
 
 export function listConversations(): Promise<Conversation[]> {
   return api<Conversation[]>('/api/v1/conversations');
@@ -27,19 +27,31 @@ export interface HistoryPage {
 
 export function getHistory(
   convId: string,
-  opts?: { beforeSeq?: number; limit?: number },
+  opts?: { beforeSeq?: number; afterSeq?: number; limit?: number },
 ): Promise<HistoryPage> {
   const params = new URLSearchParams();
   if (opts && opts.beforeSeq !== undefined) params.set('before_seq', String(opts.beforeSeq));
+  // 缺口补拉：取 seq > after_seq 的最早 limit 条（与 before_seq 互斥）
+  if (opts && opts.afterSeq !== undefined) params.set('after_seq', String(opts.afterSeq));
   params.set('limit', String(opts?.limit ?? 50));
   return api<HistoryPage>(
     `/api/v1/conversations/${convId}/messages?${params.toString()}`,
   );
 }
 
+/** REST 发送消息（payload 由服务端透传并广播） */
+export function sendMessage(convId: string, payload: MsgPayload): Promise<ChatMessage> {
+  return api<ChatMessage>(`/api/v1/conversations/${convId}/messages`, {
+    method: 'POST',
+    body: JSON.stringify({ client_msg_id: crypto.randomUUID(), payload }),
+  });
+}
+
 export function markRead(convId: string, seq: number): Promise<void> {
   return api<void>(`/api/v1/conversations/${convId}/read`, {
     method: 'POST',
     body: JSON.stringify({ seq }),
+    // 刷新/关闭页面时请求不被浏览器中断（避免控制台 ERR_ABORTED）
+    keepalive: true,
   });
 }

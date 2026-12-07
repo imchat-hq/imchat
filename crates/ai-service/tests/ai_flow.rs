@@ -175,10 +175,10 @@ async fn ingest_list_and_chat_with_citations() {
     let dir = TempDir::new("main");
     let router = app(&dir).await;
 
-    // 摄取
+    // 摄取（仅管理员可维护知识库）
     let resp = router
         .clone()
-        .oneshot(ingest_req(&zhangming_token(), "考勤制度.md", KB_DOC.as_bytes(), None))
+        .oneshot(ingest_req(&admin_token(), "考勤制度.md", KB_DOC.as_bytes(), None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -290,11 +290,65 @@ async fn dept_isolation_and_admin_override() {
 }
 
 #[tokio::test]
+async fn non_admin_cannot_manage_kb() {
+    let dir = TempDir::new("rbac");
+    let router = app(&dir).await;
+
+    // 普通用户上传 → 403 / 1007
+    let resp = router
+        .clone()
+        .oneshot(ingest_req(
+            &zhangming_token(),
+            "越权文档.md",
+            KB_DOC.as_bytes(),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    assert_eq!(v["code"], 1007);
+
+    // 管理员上传后再验证普通用户不能删除
+    let resp = router
+        .clone()
+        .oneshot(ingest_req(&admin_token(), "制度.md", KB_DOC.as_bytes(), None))
+        .await
+        .unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let doc_id = v["document"]["doc_id"].as_str().unwrap().to_string();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/v1/ai/kb/documents/{doc_id}"))
+                .header("authorization", format!("Bearer {}", zhangming_token()))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 普通用户仍可查询（问答接口不受影响）
+    let resp = router
+        .clone()
+        .oneshot(chat_req(&zhangming_token(), "年假怎么申请？"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn unsupported_type_rejected() {
     let dir = TempDir::new("type");
     let router = app(&dir).await;
     let resp = router
-        .oneshot(ingest_req(&admin_token(), "报表.xlsx", b"PK\x03\x04fake", None))
+        .oneshot(ingest_req(&admin_token(), "报表.doc", b"\xd0\xcf\x11\xe0fake", None))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

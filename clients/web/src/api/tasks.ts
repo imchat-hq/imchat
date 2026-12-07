@@ -1,9 +1,21 @@
 /** 待办任务 API（经网关代理到 task-service） */
 import { api } from './client';
 
-export type TaskStatus = 'open' | 'done';
+export type TaskStatus = 'todo' | 'doing' | 'done';
 export type TaskPriority = 'low' | 'normal' | 'high';
 export type TaskScope = 'assigned' | 'created' | 'all';
+
+export interface Subtask {
+  title: string;
+  done: boolean;
+}
+
+export interface TaskComment {
+  id: string;
+  author: string;
+  text: string;
+  ts: number;
+}
 
 export interface Task {
   id: string;
@@ -20,6 +32,11 @@ export interface Task {
   done_at: number | null;
   source_conv_id: string | null;
   source_msg_id: string | null;
+  project: string | null;
+  tags: string[];
+  starred: boolean;
+  subtasks: Subtask[];
+  comments: TaskComment[];
 }
 
 export interface TaskList {
@@ -57,6 +74,7 @@ export interface CreateTaskInput {
   due_at?: number | null;
   priority?: TaskPriority;
   assignee_id?: string;
+  project?: string;
 }
 
 export function createTask(input: CreateTaskInput): Promise<Task> {
@@ -73,25 +91,26 @@ export interface PatchTaskInput {
   assignee_id?: string;
   /** undefined = 不修改；null = 清除截止时间；数字 = 设置 */
   due_at?: number | null;
-  /** open / done（完成 / 重开） */
   status?: TaskStatus;
+  project?: string | null;
+  tags?: string[];
+  starred?: boolean;
+  subtasks?: Subtask[];
 }
 
 export function patchTask(id: string, patch: PatchTaskInput): Promise<Task> {
-  // 显式构造 body：due_at 为 null 时必须序列化进 JSON（清除语义）
-  const body: Record<string, unknown> = {};
-  if (patch.title !== undefined) body.title = patch.title;
-  if (patch.description !== undefined) body.description = patch.description;
-  if (patch.priority !== undefined) body.priority = patch.priority;
-  if (patch.assignee_id !== undefined) body.assignee_id = patch.assignee_id;
-  if ('due_at' in patch) body.due_at = patch.due_at;
-  if (patch.status !== undefined) body.status = patch.status;
   return api<Task>(`/api/v1/tasks/${id}`, {
     method: 'PATCH',
-    body: JSON.stringify(body),
+    body: JSON.stringify(patch),
   });
 }
 
 export async function deleteTask(id: string): Promise<void> {
   await api<void>(`/api/v1/tasks/${id}`, { method: 'DELETE' });
+}
+export function addTaskComment(id: string, text: string): Promise<Task> {
+  return api<Task>(`/api/v1/tasks/${id}/comments`, {
+    method: 'POST',
+    body: JSON.stringify({ text }),
+  });
 }

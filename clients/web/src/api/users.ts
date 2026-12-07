@@ -11,6 +11,11 @@ export function getProfile(userId: string): Promise<ProfileView> {
   return api<ProfileView>(`/api/v1/users/${encodeURIComponent(userId)}/profile`);
 }
 
+/** 读取同事联系卡片：手机号/生日已由服务端掩码，座机/邮箱可见 */
+export function getUserCard(userId: string): Promise<ProfileView> {
+  return api<ProfileView>(`/api/v1/users/${encodeURIComponent(userId)}/card`);
+}
+
 /** 修改个人资料：本人或 admin；字段缺省 = 不修改；返回更新后的完整资料 */
 export function updateProfile(userId: string, patch: ProfilePatch): Promise<ProfileView> {
   return api<ProfileView>(`/api/v1/users/${encodeURIComponent(userId)}/profile`, {
