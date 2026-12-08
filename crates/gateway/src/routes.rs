@@ -12,24 +12,20 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use crate::PRESENCE_TTL;
 use common::config::GatewaySettings;
 use protocol::api::{HealthResponse, MeResponse};
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use std::sync::Arc;
-use std::time::Duration;
-
-/// 在线状态有效期：前端每 15s 心跳，90s 未活动视为离线
-/// （容忍浏览器后台标签页定时器节流，避免频繁误判离线）
-const PRESENCE_TTL: Duration = Duration::from_secs(90);
 
 pub fn router(state: GatewayState) -> Router {
     let protected = Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/me", get(me))
-        // 在线用户列表（调用本身即刷新当前用户心跳）
-        .route("/api/v1/presence", get(presence))
+        // 在线状态：GET 拉取全量（调用本身即刷新当前用户心跳）；POST 设置自己的状态
+        .route("/api/v1/presence", get(presence).post(set_presence))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -50,6 +46,10 @@ pub fn router(state: GatewayState) -> Router {
         .route("/api/v1/modules", axum::routing::any(crate::proxy::proxy_admin))
         // 品牌配置（员工端登录页渲染；admin-service 公开端点，登录前可读）
         .route("/api/v1/brand", axum::routing::any(crate::proxy::proxy_admin))
+        .route(
+            "/api/v1/ws-ticket",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
         .route("/api/v1/conversations", axum::routing::any(crate::proxy::proxy_im))
         .route(
             "/api/v1/conversations/{*rest}",
@@ -133,18 +133,68 @@ async fn system_stats(
     )))
 }
 
-/// 在线用户 id 列表（员工端头像在线点；遍历鉴权请求自动续期）
+/// 在线用户列表（员工端头像状态点；遍历鉴权请求自动续期）
 #[derive(serde::Serialize)]
 struct PresenceResponse {
     user_ids: Vec<String>,
+    /// user_id → 状态（online / busy / away / meeting）
+    users: Vec<PresenceEntryView>,
     ttl_secs: u64,
+    /// Redis 不可用时的降级标记：此时仅反映本副本视图
+    degraded: bool,
+}
+
+#[derive(serde::Serialize)]
+struct PresenceEntryView {
+    user_id: String,
+    status: crate::PresenceStatus,
+}
+
+#[derive(serde::Deserialize)]
+struct SetPresenceRequest {
+    status: String,
 }
 
 async fn presence(State(state): State<GatewayState>) -> Json<PresenceResponse> {
+    let list = state.presence.snapshot(PRESENCE_TTL).await;
     Json(PresenceResponse {
-        user_ids: state.presence.online(PRESENCE_TTL),
+        user_ids: list.iter().map(|(id, _)| id.clone()).collect(),
+        users: list
+            .into_iter()
+            .map(|(user_id, status)| PresenceEntryView { user_id, status })
+            .collect(),
         ttl_secs: PRESENCE_TTL.as_secs(),
+        degraded: state.presence.is_degraded(),
     })
+}
+
+/// 设置自己的在线状态（在线/忙碌/离开/会议中）
+async fn set_presence(
+    State(state): State<GatewayState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<SetPresenceRequest>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let user_id = claims.user_id().map_err(|_| unauthorized())?;
+    let Some(status) = crate::PresenceStatus::parse(&body.status) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::new(ErrorCode::BadRequest, "无效的状态值")),
+        )
+            .into_response());
+    };
+    state
+        .presence
+        .set_status(&user_id.to_string(), status)
+        .await;
+    Ok(Json(serde_json::json!({ "status": status })))
+}
+
+fn unauthorized() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(ApiErrorBody::with_code(ErrorCode::Unauthorized)),
+    )
+        .into_response()
 }
 
 async fn health(State(_state): State<GatewayState>) -> Json<HealthResponse> {
@@ -181,9 +231,15 @@ async fn not_implemented() -> Response {
 
 // ==================== Web 端 SPA 托管 ====================
 
+/// 员工端 SPA 的 CSP（审计 S-04）：无 unsafe-eval；样式允许 inline（React 内联样式）。
+/// connect-src 需放行 LiveKit 信令：生产走 wss://，本地开发 LiveKit 为 ws://127.0.0.1:7880，
+/// 因此同时允许 ws:；生产部署可再收紧为具体的 wss 域名。
+const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss: ws:; \
+object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
 /// Web 端未构建时的引导页
-const LANDING_PAGE: &str = r#"<!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>企业内部通讯助手 · 网关</title>
+const LANDING_PAGE: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>企业内部通讯助手 · 网关</title>
 <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
 .card{background:#1e293b;padding:2rem 2.5rem;border-radius:12px;max-width:560px;line-height:1.8}
 code{background:#0f172a;padding:2px 8px;border-radius:4px;color:#7dd3fc}
@@ -211,7 +267,11 @@ async fn serve_spa(dist: &str, path: &str) -> Response {
     let index = dist_dir.join("index.html");
     if !index.is_file() {
         return (
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CONTENT_SECURITY_POLICY, SPA_CSP),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
             LANDING_PAGE,
         )
             .into_response();
@@ -241,6 +301,8 @@ async fn serve_spa(dist: &str, path: &str) -> Response {
             [
                 (header::CONTENT_TYPE, mime_of(&target)),
                 (header::CACHE_CONTROL, cache_control),
+                (header::CONTENT_SECURITY_POLICY, SPA_CSP),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             body,
         )
@@ -276,6 +338,6 @@ pub fn build_state(settings: GatewaySettings) -> GatewayState {
     GatewayState {
         settings: Arc::new(settings),
         registry: Arc::new(crate::registry::RegistryCache::new()),
-        presence: crate::PresenceTracker::default(),
+        presence: crate::PresenceTracker::from_env(),
     }
 }

@@ -17,6 +17,7 @@ use crate::config::{ModuleDef, ModulesSettings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// 模块视图（API 下发格式）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +86,8 @@ pub enum ModuleStoreError {
     BadOrder,
     #[error("菜单持久化失败：{0}")]
     Io(String),
+    #[error("菜单清单已被其他副本修改，请刷新后重试：{0}")]
+    Conflict(String),
 }
 
 /// 旧版运行时覆盖项（仅用于首启迁移；迁移后 modules.json 为唯一事实源）
@@ -97,10 +100,14 @@ pub struct ModuleOverride {
 }
 
 /// 菜单注册表：data/modules.json 持久化清单（数组顺序 = 导航顺序）
+///
+/// 多副本部署（审计 A-05）：读取前按 mtime 热加载其他副本的写入；
+/// 写入使用原子写 + mtime 乐观锁，冲突时返回 `Conflict`，避免静默覆盖。
 #[derive(Debug)]
 pub struct ModuleRegistry {
     base: Mutex<Vec<ModuleDef>>,
     data_path: PathBuf,
+    mtime: Mutex<Option<SystemTime>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -200,12 +207,15 @@ impl ModuleRegistry {
         let r = Self {
             base: Mutex::new(base),
             data_path,
+            mtime: Mutex::new(None),
         };
         if need_persist {
             if let Err(e) = r.persist() {
                 tracing::warn!(err = %e, "菜单清单初始持久化失败（不影响启动）");
             }
         }
+        // 记录 mtime 基线（后续热加载/乐观锁比对用）
+        *lock(&r.mtime) = r.file_mtime();
         r
     }
 
@@ -216,6 +226,7 @@ impl ModuleRegistry {
 
     /// 全部菜单（含停用；管理端展示用，保持存储顺序）
     pub fn all(&self) -> Vec<ModuleView> {
+        self.reload_if_changed();
         lock(&self.base).iter().map(ModuleView::from).collect()
     }
 
@@ -231,10 +242,7 @@ impl ModuleRegistry {
             .into_iter()
             .filter(|m| m.enabled)
             .filter(|m| {
-                m.roles.is_empty()
-                    || m.roles
-                        .iter()
-                        .any(|r| user_roles.iter().any(|ur| ur == r))
+                m.roles.is_empty() || m.roles.iter().any(|r| user_roles.iter().any(|ur| ur == r))
             })
             .collect()
     }
@@ -253,6 +261,8 @@ impl ModuleRegistry {
         enabled: Option<bool>,
         roles: Option<Vec<String>>,
     ) -> Result<bool, ModuleStoreError> {
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut base = lock(&self.base);
         let Some(m) = base.iter_mut().find(|m| m.id == id) else {
             return Ok(false);
@@ -264,7 +274,7 @@ impl ModuleRegistry {
             m.roles = clean_roles(rs);
         }
         drop(base);
-        self.persist()?;
+        self.persist_checked(expected)?;
         Ok(true)
     }
 
@@ -280,6 +290,8 @@ impl ModuleRegistry {
             return Err(ModuleStoreError::InvalidRoute(def.route));
         }
         def.roles = clean_roles(std::mem::take(&mut def.roles));
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         {
             let base = lock(&self.base);
             if base.iter().any(|m| m.id == def.id) {
@@ -290,11 +302,13 @@ impl ModuleRegistry {
             }
         }
         lock(&self.base).push(def);
-        self.persist()
+        self.persist_checked(expected)
     }
 
     /// 编辑菜单（部分更新；id 不可改）
     pub fn update(&self, id: &str, patch: ModulePatch) -> Result<(), ModuleStoreError> {
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut base = lock(&self.base);
         let Some(idx) = base.iter().position(|m| m.id == id) else {
             return Err(ModuleStoreError::NotFound(id.to_string()));
@@ -310,7 +324,11 @@ impl ModuleRegistry {
                 if !valid_route(&r) {
                     return Err(ModuleStoreError::InvalidRoute(r));
                 }
-                if base.iter().enumerate().any(|(i, x)| x.route == r && i != idx) {
+                if base
+                    .iter()
+                    .enumerate()
+                    .any(|(i, x)| x.route == r && i != idx)
+                {
                     return Err(ModuleStoreError::DuplicateRoute(r));
                 }
                 Some(r)
@@ -340,22 +358,26 @@ impl ModuleRegistry {
             m.roles = clean_roles(rs);
         }
         drop(base);
-        self.persist()
+        self.persist_checked(expected)
     }
 
     /// 删除菜单（角色 menu_ids 中的残留引用由调用方清理）
     pub fn remove(&self, id: &str) -> Result<(), ModuleStoreError> {
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut base = lock(&self.base);
         let Some(pos) = base.iter().position(|m| m.id == id) else {
             return Err(ModuleStoreError::NotFound(id.to_string()));
         };
         base.remove(pos);
         drop(base);
-        self.persist()
+        self.persist_checked(expected)
     }
 
     /// 调整导航顺序：ids 须为现有菜单 id 的全量排列
     pub fn reorder(&self, ids: Vec<String>) -> Result<(), ModuleStoreError> {
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut base = lock(&self.base);
         if ids.len() != base.len() {
             return Err(ModuleStoreError::BadOrder);
@@ -368,21 +390,86 @@ impl ModuleRegistry {
         }
         let mut by_id: std::collections::HashMap<String, ModuleDef> =
             base.iter().cloned().map(|m| (m.id.clone(), m)).collect();
-        *base = ids.into_iter().map(|id| by_id.remove(&id).unwrap()).collect();
+        *base = ids
+            .into_iter()
+            .map(|id| by_id.remove(&id).unwrap())
+            .collect();
         drop(base);
-        self.persist()
+        self.persist_checked(expected)
     }
 
+    fn file_mtime(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.data_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+    }
+
+    /// 文件被其他副本更新时重新加载内存副本（同一进程内的写入会先同步 mtime 基线）
+    fn reload_if_changed(&self) {
+        let Some(mtime) = self.file_mtime() else {
+            return;
+        };
+        if *lock(&self.mtime) == Some(mtime) {
+            return;
+        }
+        self.reload_from_disk(Some(mtime));
+    }
+
+    fn reload_from_disk(&self, mtime: Option<SystemTime>) {
+        let Ok(text) = std::fs::read_to_string(&self.data_path) else {
+            return;
+        };
+        match serde_json::from_str::<Vec<ModuleDef>>(&text) {
+            Ok(list) if !list.is_empty() => {
+                *lock(&self.base) = list;
+                *lock(&self.mtime) = mtime.or_else(|| self.file_mtime());
+                tracing::debug!(path = %self.data_path.display(), "菜单清单已热加载");
+            }
+            _ => tracing::warn!(
+                path = %self.data_path.display(),
+                "菜单清单热加载失败（文件损坏/为空），保留内存副本"
+            ),
+        }
+    }
+
+    /// 乐观锁写入：文件 mtime 与读取基线不一致时判定为其他副本已修改，
+    /// 丢弃本次内存变更并重载磁盘版本，返回 `Conflict` 让调用方重试。
+    fn persist_checked(&self, expected: Option<SystemTime>) -> Result<(), ModuleStoreError> {
+        if let Some(parent) = self.data_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| ModuleStoreError::Io(e.to_string()))?;
+        }
+        let text = {
+            let base = lock(&self.base);
+            serde_json::to_string_pretty(&*base).map_err(|e| ModuleStoreError::Io(e.to_string()))?
+        };
+        match crate::fsutil::write_if_unchanged(&self.data_path, text.as_bytes(), expected) {
+            Ok(true) => {
+                *lock(&self.mtime) = self.file_mtime();
+                tracing::debug!(path = %self.data_path.display(), "菜单清单已持久化");
+                Ok(())
+            }
+            Ok(false) => {
+                self.reload_from_disk(self.file_mtime());
+                Err(ModuleStoreError::Conflict(
+                    "菜单清单已被其他副本修改，请刷新后重试".into(),
+                ))
+            }
+            Err(e) => Err(ModuleStoreError::Io(e.to_string())),
+        }
+    }
+
+    /// 初始化落盘（无并发基线，不做冲突检测）
     fn persist(&self) -> Result<(), ModuleStoreError> {
         if let Some(parent) = self.data_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ModuleStoreError::Io(e.to_string()))?;
+            std::fs::create_dir_all(parent).map_err(|e| ModuleStoreError::Io(e.to_string()))?;
         }
         let base = lock(&self.base);
         let text = serde_json::to_string_pretty(&*base)
             .map_err(|e| ModuleStoreError::Io(e.to_string()))?;
-        std::fs::write(&self.data_path, text)
+        crate::fsutil::write_private(&self.data_path, text.as_bytes())
             .map_err(|e| ModuleStoreError::Io(e.to_string()))?;
+        drop(base);
+        *lock(&self.mtime) = self.file_mtime();
         tracing::debug!(path = %self.data_path.display(), "菜单清单已持久化");
         Ok(())
     }
@@ -391,6 +478,7 @@ impl ModuleRegistry {
 /// 加载旧版 overrides 文件（仅首启迁移用）；兼容两种格式：
 /// - v1（旧）：`{"meetings": true}`（纯布尔）
 /// - v2：`{"meetings": {"enabled": true, "roles": ["admin"]}}`
+///
 /// 损坏/无法识别的条目静默跳过（不阻断启动）
 fn load_overrides(path: &Path) -> std::collections::HashMap<String, ModuleOverride> {
     let mut out = std::collections::HashMap::new();
@@ -404,7 +492,13 @@ fn load_overrides(path: &Path) -> std::collections::HashMap<String, ModuleOverri
     for (id, value) in raw {
         // v1：布尔
         if let Some(b) = value.as_bool() {
-            out.insert(id, ModuleOverride { enabled: b, roles: None });
+            out.insert(
+                id,
+                ModuleOverride {
+                    enabled: b,
+                    roles: None,
+                },
+            );
             continue;
         }
         // v2：对象
@@ -528,6 +622,44 @@ mod tests {
         ));
     }
 
+    /// 多副本：A 写入后 B 读取应热加载到同一清单（审计 A-05）
+    #[test]
+    fn replica_reads_other_replica_writes() {
+        let dir = TempDir::new();
+        let a = registry(&dir);
+        let b = registry(&dir);
+        a.set_enabled("meetings", true).unwrap();
+        assert!(
+            b.all().iter().any(|m| m.id == "meetings" && m.enabled),
+            "B 副本应热加载 A 的开关变更"
+        );
+        b.set_enabled("meetings", false).unwrap();
+        assert!(
+            !a.all().iter().any(|m| m.id == "meetings" && m.enabled),
+            "A 副本应热加载 B 的开关变更"
+        );
+    }
+
+    /// 多副本：两个副本依次保存不同配置，后写者不得覆盖先写者的变更
+    #[test]
+    fn sequential_replica_writes_keep_both_changes() {
+        let dir = TempDir::new();
+        let a = registry(&dir);
+        let b = registry(&dir);
+        a.set_module("ai", None, Some(vec!["admin".into()]))
+            .unwrap();
+        // B 内存副本早于 A 的写入；保存前应重载，避免用陈旧状态覆盖
+        b.set_enabled("meetings", true).unwrap();
+
+        let latest = registry(&dir);
+        let ai = latest.all().into_iter().find(|m| m.id == "ai").unwrap();
+        assert_eq!(ai.roles, vec!["admin".to_string()], "A 的角色变更不应丢失");
+        assert!(
+            latest.all().iter().any(|m| m.id == "meetings" && m.enabled),
+            "B 的开关变更应保留"
+        );
+    }
+
     #[test]
     fn corrupt_data_file_falls_back_to_seed() {
         let dir = TempDir::new();
@@ -564,7 +696,10 @@ mod tests {
             .set_module("meetings", Some(true), Some(vec!["admin".into()]))
             .unwrap());
         let admin_view = r.visible_to(&["admin".into()]);
-        assert!(admin_view.iter().any(|m| m.id == "meetings"), "admin 应可见");
+        assert!(
+            admin_view.iter().any(|m| m.id == "meetings"),
+            "admin 应可见"
+        );
         let user_view = r.visible_to(&[]);
         assert!(
             !user_view.iter().any(|m| m.id == "meetings"),
@@ -582,7 +717,11 @@ mod tests {
 
         // 角色名清洗：空白/空串被过滤、去重排序
         assert!(r
-            .set_module("meetings", None, Some(vec![" admin ".into(), "".into(), "admin".into()]))
+            .set_module(
+                "meetings",
+                None,
+                Some(vec![" admin ".into(), "".into(), "admin".into()])
+            )
             .unwrap());
         let m = r.all().into_iter().find(|m| m.id == "meetings").unwrap();
         assert_eq!(m.roles, vec!["admin".to_string()]);
@@ -654,7 +793,13 @@ mod tests {
 
         // 路由改成别人占用的 → 拒绝
         assert!(matches!(
-            r.update("crm", ModulePatch { route: Some("/chat".into()), ..Default::default() }),
+            r.update(
+                "crm",
+                ModulePatch {
+                    route: Some("/chat".into()),
+                    ..Default::default()
+                }
+            ),
             Err(ModuleStoreError::DuplicateRoute(_))
         ));
 
@@ -689,7 +834,10 @@ mod tests {
         assert!(matches!(r.reorder(short), Err(ModuleStoreError::BadOrder)));
         let mut unknown = ids.clone();
         unknown[0] = "ghost".into();
-        assert!(matches!(r.reorder(unknown), Err(ModuleStoreError::BadOrder)));
+        assert!(matches!(
+            r.reorder(unknown),
+            Err(ModuleStoreError::BadOrder)
+        ));
         let mut dup = ids.clone();
         dup[1] = dup[0].clone();
         assert!(matches!(r.reorder(dup), Err(ModuleStoreError::BadOrder)));

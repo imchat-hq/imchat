@@ -10,3 +10,10 @@ idle_ttl_secs = 1800
 [storage]
 dir = "data/files"
 max_size_mb = 2048
+
+# 分片上传策略（M7）：后续可改由配置服务下发，此处为默认实现
+chunk_size_mb = 5          # 分片大小，1-16
+chunk_threshold_mb = 8     # 超过该大小走分片，1-2048
+max_concurrency = 3        # 前端并发分片数，1-8
+upload_ttl_hours = 24      # 分片会话有效期，1-168
+download_ticket_ttl_secs = 300  # 下载票据有效期，30-3600

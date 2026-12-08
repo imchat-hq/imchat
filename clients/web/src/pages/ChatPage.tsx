@@ -29,7 +29,7 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
-import { getToken, wsUrl } from '../api/client';
+import { getToken, wsTicketUrl } from '../api/client';
 import { createDm, createGroup, getHistory, listConversations } from '../api/im';
 import { fmtSize, uploadFile } from '../api/files';
 import { listUsers } from '../api/users';
@@ -59,7 +59,9 @@ import ImageViewerModal from '../components/ImageViewerModal';
 import ScreenshotCropModal from '../components/ScreenshotCropModal';
 import ToastStack, { type ToastItem } from '../components/Toasts';
 import UserProfileModal from '../components/UserProfileModal';
-import { avColor, useMsgBadge, useOnline } from '../components/Shell';
+import { avColor, useMsgBadge } from '../components/Shell';
+import { usePresence } from '../components/PresenceProvider';
+import { presenceLabel } from '../api/presence';
 import { useMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
 import EmojiPicker from '../components/EmojiPicker';
@@ -110,7 +112,9 @@ export default function ChatPage() {
   const meId = me?.user_id ?? '';
   const myProfile = useMyProfile(); // 自己消息的头像/昵称（个人中心保存后即时同步）
   const reportBadge = useMsgBadge();
-  const online = useOnline();
+  // 在线状态（含忙碌/离开/会议中）：用于头像状态点与列表排序
+  const { statuses } = usePresence();
+  const online = useMemo(() => new Set(Object.keys(statuses)), [statuses]);
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
@@ -416,6 +420,18 @@ export default function ChatPage() {
         const seq = frame.conv_seq ?? 0;
         if (seq > 0) reportRead(convId, seq);
       }
+      // 同步会话最新序号与最后消息时间：列表排序、缺口检测以服务端数据为准
+      setConvs((prev) =>
+        prev.map((c) =>
+          c.id === convId
+            ? {
+                ...c,
+                last_seq: Math.max(c.last_seq ?? 0, frame.conv_seq ?? 0),
+                last_msg_ts: Math.max(c.last_msg_ts ?? 0, frame.ts ?? 0),
+              }
+            : c,
+        ),
+      );
     },
     [meId, notifyOn, pushToast, reportRead],
   );
@@ -431,10 +447,23 @@ export default function ChatPage() {
       const [cs, us] = await Promise.all([listConversations(), listUsers()]);
       setConvs(cs);
       setContacts(us);
+      // 未读数以服务端为准（刷新/换设备后一致）；当前打开的会话视为已读
+      setUnread((prev) => {
+        const next: Record<string, number> = {};
+        for (const c of cs) next[c.id] = c.id === activeRef.current ? 0 : (c.unread ?? 0);
+        for (const [id, n] of Object.entries(prev)) {
+          if (!(id in next)) next[id] = n;
+        }
+        return next;
+      });
       setActiveId((prev) => {
         if (prev && cs.some((c) => c.id === prev)) return prev;
         if (cs.length === 0) return null;
-        return [...cs].sort((a, b) => b.created_at - a.created_at)[0].id;
+        return [...cs].sort(
+          (a, b) =>
+            (b.last_msg_ts ?? 0) - (a.last_msg_ts ?? 0) ||
+            b.created_at - a.created_at,
+        )[0].id;
       });
     } catch (e) {
       setNotice(errMessage(e));
@@ -465,12 +494,19 @@ export default function ChatPage() {
     let retry = 0;
     let retryTimer: number | null = null;
 
-    const connect = () => {
+    const scheduleReconnect = () => {
       if (disposed) return;
-      const token = getToken();
-      if (!token) return;
-      setWsStatus(retry === 0 ? 'connecting' : 'reconnecting');
-      const ws = new WebSocket(wsUrl(token));
+      wsRef.current = null;
+      setWsStatus('reconnecting');
+      // 指数退避 + ±20% 抖动：避免多客户端同时重连形成尖峰
+      const base = Math.min(1000 * 2 ** retry, 15000);
+      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+      retry += 1;
+      retryTimer = window.setTimeout(connect, delay);
+    };
+
+    const openSocket = (url: string) => {
+      const ws = new WebSocket(url);
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -500,12 +536,20 @@ export default function ChatPage() {
       };
       ws.onclose = () => {
         if (disposed) return;
-        wsRef.current = null;
-        setWsStatus('reconnecting');
-        const delay = Math.min(1000 * 2 ** retry, 15000);
-        retry += 1;
-        retryTimer = window.setTimeout(connect, delay);
+        scheduleReconnect();
       };
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      if (!getToken()) return;
+      setWsStatus(retry === 0 ? 'connecting' : 'reconnecting');
+      // 票据走 HTTP（Bearer 鉴权），失败按同一退避策略重试
+      void wsTicketUrl()
+        .then((url) => {
+          if (!disposed) openSocket(url);
+        })
+        .catch(scheduleReconnect);
     };
 
     connect();
@@ -915,8 +959,11 @@ export default function ChatPage() {
       const id = crypto.randomUUID();
       setUploads((prev) => [...prev, { id, name: file.name, pct: 0 }]);
       try {
-        const meta = await uploadFile(file, (pct) =>
-          setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, pct } : u))),
+        const meta = await uploadFile(
+          file,
+          (pct) =>
+            setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, pct } : u))),
+          activeId,
         );
         setUploads((prev) => prev.filter((u) => u.id !== id));
         sendPayload({
@@ -963,16 +1010,27 @@ export default function ChatPage() {
     const d = new Date();
     const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
 
-    // 桌面壳（macOS）：WKWebView 不支持 getDisplayMedia，调用系统 screencapture
-    if (isDesktopShell() && /Mac/i.test(navigator.platform)) {
+    // 桌面壳：macOS 直接框选；Windows 先截整屏，再在前端框选
+    if (isDesktopShell()) {
+      const isMac = /Mac/i.test(navigator.platform);
       try {
         const dataUrl = await captureScreenNative(hideWindow);
-        if (dataUrl) setShot({ url: dataUrl, name: `截图-${stamp}.png` });
+        if (dataUrl) {
+          if (isMac) {
+            setShot({ url: dataUrl, name: `截图-${stamp}.png` });
+          } else {
+            setShotPick({ url: dataUrl, name: `截图-${stamp}.png` });
+          }
+        }
+        return;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
+        if (isMac) {
+          if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
+          return;
+        }
+        // Windows 原生截图不可用时，继续回退到 getDisplayMedia
       }
-      return;
     }
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -1112,11 +1170,14 @@ export default function ChatPage() {
   const sortedConvs = useMemo(
     () =>
       [...convs].sort((a, b) => {
-        // 置顶优先，其次按创建时间倒序
+        // 置顶优先，其次按最后消息时间倒序（无消息时回退到创建时间）
         const ap = pinnedIds.includes(a.id) ? 0 : 1;
         const bp = pinnedIds.includes(b.id) ? 0 : 1;
         if (ap !== bp) return ap - bp;
-        return b.created_at - a.created_at;
+        return (
+          (b.last_msg_ts ?? 0) - (a.last_msg_ts ?? 0) ||
+          b.created_at - a.created_at
+        );
       }),
     [convs, pinnedIds],
   );
@@ -1402,7 +1463,7 @@ export default function ChatPage() {
                     name={name}
                     avatar={peer?.avatar || ''}
                     color={peer?.avatar_color || avColor(peer?.username ?? conv.title ?? conv.id)}
-                    online={peer ? online.has(peer.id) : undefined}
+                    status={peer ? (statuses[peer.id] ?? 'offline') : undefined}
                     onClick={
                       peer
                         ? (e) => {
@@ -1590,7 +1651,7 @@ export default function ChatPage() {
                             avatar={u.avatar || ''}
                             color={u.avatar_color || avColor(u.username)}
                             size={32}
-                            online={isOnline}
+                            status={statuses[u.id] ?? 'offline'}
                           />
                           <div className="ci-m-main">
                             <div className="ci-m-name">
@@ -1600,6 +1661,7 @@ export default function ChatPage() {
                             <div className="ci-m-sub">
                               {u.department}
                               {u.title ? ` · ${u.title}` : ''}
+                              {isOnline && ` · ${presenceLabel(statuses[u.id])}`}
                             </div>
                           </div>
                           {!isMe && (
@@ -1715,13 +1777,12 @@ export default function ChatPage() {
                 <button
                   type="button"
                   className="tbtn"
-                  title="截图（选择隐藏窗口或直接截图，框选后可标注发送）"
-                  onClick={() => {
-                    if (isDesktopShell() && /Mac/i.test(navigator.platform)) {
-                      setShotMenu(true);
-                    } else {
-                      void takeScreenshot();
-                    }
+                  title="截图（默认隐藏窗口；右键选择截图方式）"
+                  onClick={() => void takeScreenshot(true)}
+                  onContextMenu={(e) => {
+                    if (!isDesktopShell()) return;
+                    e.preventDefault();
+                    setShotMenu(true);
                   }}
                 >
                   <Icon name="scissors" size="sm" />
@@ -1833,7 +1894,7 @@ export default function ChatPage() {
                     avatar={c.avatar || ''}
                     color={c.avatar_color || avColor(c.username)}
                     className="sm"
-                    online={online.has(c.id)}
+                    status={statuses[c.id] ?? 'offline'}
                   />
                   <div className="mi-main">
                     <div className="mi-name">{c.display_name}</div>
@@ -1924,7 +1985,7 @@ export default function ChatPage() {
       {profileUser && (
         <UserProfileModal
           user={profileUser}
-          online={online.has(profileUser.id)}
+          status={statuses[profileUser.id]}
           onClose={() => setProfileUser(null)}
           onMessage={(u) => {
             setProfileUser(null);

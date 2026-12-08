@@ -41,11 +41,7 @@ pub trait MeetingStore: Send + Sync {
     async fn cancel(&self, id: Uuid) -> StoreResult<Meeting>;
 
     /// 追加参会人（按 user_id 去重）；会议不存在返回 Err(NotFound)
-    async fn add_participants(
-        &self,
-        id: Uuid,
-        people: Vec<MeetingPerson>,
-    ) -> StoreResult<Meeting>;
+    async fn add_participants(&self, id: Uuid, people: Vec<MeetingPerson>) -> StoreResult<Meeting>;
 
     /// 更新参会人回执状态；会议或参会人不存在返回 Err(NotFound)
     async fn set_participant_status(

@@ -15,7 +15,9 @@ import { getProfile, getUserCard, listUsers } from '../api/users';
 import { createDm } from '../api/im';
 import { useAuth } from '../auth/AuthContext';
 import Icon from '../components/Icons';
-import { avColor, useOnline } from '../components/Shell';
+import { avColor } from '../components/Shell';
+import { usePresence } from '../components/PresenceProvider';
+import { presenceLabel } from '../api/presence';
 import Avatar from '../components/Avatar';
 import type { ProfileView, UserSummary } from '../types';
 
@@ -45,7 +47,7 @@ type DetailState = 'idle' | 'loading' | 'ok' | 'card' | 'forbidden';
 export default function ContactsPage() {
   const { me } = useAuth();
   const navigate = useNavigate();
-  const online = useOnline();
+  const { statuses, isOnline } = usePresence();
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [query, setQuery] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -216,7 +218,7 @@ export default function ContactsPage() {
                     color={u.avatar_color || avColor(u.username)}
                     size={38}
                     className="ct-av"
-                    online={online.has(u.id)}
+                    status={statuses[u.id] ?? 'offline'}
                   />
                   <span className="ct-row-name">{u.display_name}</span>
                 </div>
@@ -256,14 +258,14 @@ export default function ContactsPage() {
                 color={selected.avatar_color || avColor(selected.username)}
                 size={72}
                 className="ct-card-av"
-                online={online.has(selected.id)}
+                status={statuses[selected.id] ?? 'offline'}
               />
               <div className="ct-card-id">
                 <div className="ct-card-name">{selected.display_name}</div>
                 <div className="ct-card-line">账号：{selected.username}</div>
-                <div className={`ct-status${online.has(selected.id) ? ' on' : ''}`}>
+                <div className={`ct-status${isOnline(selected.id) ? ' on' : ''}`}>
                   <i />
-                  {online.has(selected.id) ? '在线' : '离线'}
+                  {presenceLabel(statuses[selected.id])}
                 </div>
                 {(detailState === 'ok' || detailState === 'card') && profile && (
                   <div className="ct-card-line">性别：{genderLabel(profile.gender)}</div>

@@ -1,9 +1,9 @@
 /** 聊天中的会议邀请卡片：展示会议信息并支持接受/拒绝 */
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
 import { getMeeting, rsvpMeeting } from '../api/meetings';
+import { enterMeeting as enterMeetingWindow } from '../api/tauriBridge';
 import type { MeetingInvitePayload } from '../types';
 import Icon from './Icons';
 
@@ -36,7 +36,6 @@ export default function MeetingInviteCard({
   isOrganizer: boolean;
 }) {
   const { me } = useAuth();
-  const navigate = useNavigate();
   const meId = me?.user_id ?? '';
   const [status, setStatus] = useState<ViewStatus>('pending');
   const [busy, setBusy] = useState(false);
@@ -94,6 +93,12 @@ export default function MeetingInviteCard({
 
   const online = invite.location_type === 'online';
   const closed = status === 'cancelled' || status === 'ended' || status === 'missing';
+
+  /** 桌面端开原生独立窗口；浏览器开独立弹窗；都被拦截时才路由跳转 */
+  const enterMeeting = () => {
+    const url = `${window.location.origin}/meetings/room/${encodeURIComponent(invite.meeting_id)}`;
+    void enterMeetingWindow(url, invite.title);
+  };
 
   return (
     <div className={`mi-card${isOrganizer ? ' mine' : ''}`}>
@@ -153,7 +158,7 @@ export default function MeetingInviteCard({
             <button
               type="button"
               className="mi-btn primary"
-              onClick={() => navigate(`/meetings/room/${invite.meeting_id}`)}
+              onClick={() => void enterMeeting()}
             >
               进入会议
             </button>

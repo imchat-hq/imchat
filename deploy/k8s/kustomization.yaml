@@ -8,12 +8,15 @@ resources:
   - 01-pvc.yaml
   - 02-configmap-placeholder.yaml
   - 03-secrets.example.yaml
+  - 04-data.yaml
+  - 05-capabilities.yaml
   - 10-deployments.yaml
   - 20-services.yaml
   - 30-hpa.yaml
   - 40-ingress.yaml
   - 50-pdb.yaml
   - 60-livekit.yaml
+  - 70-backup-cronjob.yaml
 
 # 发布时替换镜像：
 #   kubectl kustomize deploy/k8s | sed 's#eim/\(.*\):0.1.0#registry.example.com/eim/\1:2026.12.07#' | kubectl apply -f -

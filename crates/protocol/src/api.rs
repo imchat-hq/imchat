@@ -15,12 +15,31 @@ pub struct LoginRequest {
     pub totp_code: Option<String>,
 }
 
+/// POST /api/v1/auth/refresh
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshRequest {
+    pub refresh_token: String,
+}
+
+/// POST /api/v1/auth/logout（access 走 Authorization；refresh 可选）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogoutRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+}
+
 /// POST /api/v1/auth/login → 200
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
     pub token: String,
     /// 过期时间（unix 秒）
     pub expires_at: i64,
+    /// 刷新令牌（审计 S-01）：access 过期后换取新令牌；一次性轮换
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// 刷新令牌过期时间（unix 秒）
+    #[serde(default)]
+    pub refresh_expires_at: i64,
     pub user: UserInfo,
     /// 管理员已要求动码令、但该用户尚未绑定：本次登录放行，客户端应在登录后提示绑定，
     /// 绑定完成后后续登录必须携带验证码。

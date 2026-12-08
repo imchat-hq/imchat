@@ -64,12 +64,18 @@ fn app(dir: &TempDir, max_size_mb: u64) -> axum::Router {
             dir: dir.path.to_string_lossy().into(),
             max_size_mb,
             blocked_exts: vec!["exe".into(), "ps1".into()],
+            ..Default::default()
         },
     };
+    let policy = Arc::new(
+        file_service::policy::ConfigFilePolicyProvider::from_settings(&settings),
+    );
     let state = AppState {
         store: Arc::new(DiskStore::new(&settings.storage.dir, max_size_mb, settings.storage.blocked_exts.clone()).unwrap()),
         scanner: Arc::new(NoopScanner),
         settings: Arc::new(settings),
+        tickets: Arc::new(file_service::ticket::DownloadTickets::in_memory()),
+        policy,
     };
     routes::router(state)
 }
@@ -215,7 +221,7 @@ async fn too_large_rejected() {
     let token = issue_token(Uuid::new_v4(), "alice");
     let big = vec![0u8; 2 * 1024 * 1024]; // 2MB
     let (status, json, _) = send(router, upload_req(Some(&token), "big.bin", &big)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(json["code"], 3001);
 }
 
@@ -282,4 +288,228 @@ async fn healthz_public() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["service"], "file-service");
+}
+/// M1：会话创建 → 分片上传 → 续传查询 → 越权 → 取消
+#[tokio::test]
+async fn chunk_upload_session_flow() {
+    use sha2::Digest;
+    let dir = TempDir::new("chunks");
+    let router = app(&dir, 1);
+    let owner = Uuid::new_v4();
+    let token = issue_token(owner, "chunkuser");
+
+    // 创建会话：10 字节单分片
+    let (status, json, _) = send(
+        router.clone(),
+        Request::post("/api/v1/files/uploads")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(r#"{"name":"a.bin","size":10}"#))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let upload_id = json["upload_id"].as_str().unwrap().to_string();
+    assert_eq!(json["chunk_count"], 1);
+
+    // 分片 0
+    let data = b"0123456789";
+    let sha = hex::encode(sha2::Sha256::digest(data));
+    let (status, _, _) = send(
+        router.clone(),
+        Request::put(format!("/api/v1/files/uploads/{upload_id}/chunks/0"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-chunk-sha256", sha)
+            .body(Body::from(&data[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // 查询：received = [0]，状态 uploading
+    let (status, json, _) = send(
+        router.clone(),
+        Request::get(format!("/api/v1/files/uploads/{upload_id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["received"], serde_json::json!([0]));
+    assert_eq!(json["status"], "uploading");
+
+    // 越权：其他用户查询返回 404（不泄露会话存在）
+    let other = issue_token(Uuid::new_v4(), "other");
+    let (status, _, _) = send(
+        router.clone(),
+        Request::get(format!("/api/v1/files/uploads/{upload_id}"))
+            .header("authorization", format!("Bearer {other}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // 取消后会话不可查
+    let (status, _, _) = send(
+        router.clone(),
+        Request::delete(format!("/api/v1/files/uploads/{upload_id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _, _) = send(
+        router,
+        Request::get(format!("/api/v1/files/uploads/{upload_id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE);
+}
+
+/// M2：complete 异步组装 → 轮询状态 → 下载回环
+#[tokio::test]
+async fn complete_upload_assembles_and_downloads() {
+    use sha2::Digest;
+    let dir = TempDir::new("complete");
+    let router = app(&dir, 1);
+    let token = issue_token(Uuid::new_v4(), "assembler");
+
+    let content = b"hello chunked world";
+    let (status, json, _) = send(
+        router.clone(),
+        Request::post("/api/v1/files/uploads")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(format!(
+                r#"{{"name":"a.txt","size":{}}}"#,
+                content.len()
+            )))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let upload_id = json["upload_id"].as_str().unwrap().to_string();
+
+    let sha = hex::encode(sha2::Sha256::digest(content));
+    let (status, _, _) = send(
+        router.clone(),
+        Request::put(format!("/api/v1/files/uploads/{upload_id}/chunks/0"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-chunk-sha256", sha)
+            .body(Body::from(&content[..]))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, json, _) = send(
+        router.clone(),
+        Request::post(format!("/api/v1/files/uploads/{upload_id}/complete"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json["status"], "assembling");
+
+    // 轮询直到 done
+    let mut file_id = None;
+    for _ in 0..100 {
+        let (_, json, _) = send(
+            router.clone(),
+            Request::get(format!("/api/v1/files/uploads/{upload_id}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        match json["status"].as_str() {
+            Some("done") => {
+                file_id = json["file_id"].as_str().map(str::to_owned);
+                break;
+            }
+            Some("failed") => panic!("组装失败: {json}"),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    let file_id = file_id.expect("轮询超时，未完成组装");
+
+    let (status, _, bytes) = send(
+        router,
+        Request::get(format!("/api/v1/files/{file_id}"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, content);
+}
+
+/// M3：Bearer 换票 → 无 Authorization 直链下载（含 Range）→ 票据文件绑定
+#[tokio::test]
+async fn download_ticket_grants_headerless_access() {
+    let dir = TempDir::new("ticket");
+    let router = app(&dir, 1);
+    let token = issue_token(Uuid::new_v4(), "ticketed");
+    let content = png_bytes();
+    let (status, json, _) = send(router.clone(), upload_req(Some(&token), "a.png", &content)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let file_id = json["file_id"].as_str().unwrap().to_string();
+
+    // 换票
+    let (status, json, _) = send(
+        router.clone(),
+        Request::get(format!("/api/v1/files/{file_id}/download-ticket"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["expires_in"], 300);
+    let url = json["url"].as_str().unwrap().to_string();
+    let ticket = url.split("ticket=").nth(1).unwrap().to_string();
+
+    // 直链下载：无 Authorization
+    let (status, _, bytes) = send(
+        router.clone(),
+        Request::get(&url).body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, content);
+
+    // 同一票据支持 Range（Range 需要多次请求）
+    let (status, _, bytes) = send(
+        router.clone(),
+        Request::get(&url)
+            .header("range", "bytes=0-7")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes, content[..8]);
+
+    // 票据绑定文件：A 的票不能下 B
+    let mut other = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    other.extend(std::iter::repeat_n(3u8, 40));
+    let (_, json, _) = send(router.clone(), upload_req(Some(&token), "b.png", &other)).await;
+    let other_id = json["file_id"].as_str().unwrap();
+    let (status, _, _) = send(
+        router,
+        Request::get(format!("/api/v1/files/{other_id}?ticket={ticket}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

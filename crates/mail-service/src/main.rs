@@ -16,8 +16,16 @@ use std::sync::Arc;
 async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
 
-    let config_path = std::env::var("EIM_MAIL_CONFIG").unwrap_or_else(|_| "config/mail.toml".into());
-    let settings = MailSettings::load_or_default(&config_path)?;
+    let config_path =
+        std::env::var("EIM_MAIL_CONFIG").unwrap_or_else(|_| "config/mail.toml".into());
+    let mut settings = MailSettings::load_or_default(&config_path)?;
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = v;
+    }
+    common::security::secure_startup(
+        "mail-service",
+        &[("jwt.secret", settings.jwt.secret.as_str())],
+    )?;
 
     let provider: Arc<dyn MailProvider> = if settings.mail.is_configured() {
         // TODO(M2-W11-12 后续): ImapSmtpProvider（IMAP 收 / SMTP 发）接入真实企业邮箱。

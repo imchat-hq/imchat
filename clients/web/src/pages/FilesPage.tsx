@@ -11,6 +11,7 @@ import {
   fetchFileUrl,
   fmtSize,
   listFiles,
+  PREVIEW_MAX_BYTES,
   uploadFile,
   type FileMeta,
 } from '../api/files';
@@ -51,7 +52,7 @@ function Thumb({ meta }: { meta: FileMeta }) {
   useEffect(() => {
     let alive = true;
     if (isImage(meta.mime)) {
-      fetchFileUrl(meta.file_id)
+      fetchFileUrl(meta.file_id, { maxBytes: PREVIEW_MAX_BYTES })
         .then((u) => alive && setUrl(u))
         .catch(() => undefined);
     }
@@ -74,15 +75,19 @@ function Thumb({ meta }: { meta: FileMeta }) {
 /** 预览大图（objectURL 按需加载，fetchFileUrl 内部缓存） */
 function PreviewImage({ meta }: { meta: FileMeta }) {
   const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    fetchFileUrl(meta.file_id)
+    fetchFileUrl(meta.file_id, { maxBytes: PREVIEW_MAX_BYTES })
       .then((u) => alive && setUrl(u))
-      .catch(() => undefined);
+      .catch((e: unknown) => {
+        if (alive) setError(e instanceof Error ? e.message : '预览加载失败');
+      });
     return () => {
       alive = false;
     };
   }, [meta.file_id]);
+  if (error) return <div className="td-empty">{error}</div>;
   if (!url) return <div className="td-empty">预览加载中…</div>;
   return <img className="fl-preview-img" src={url} alt={meta.name} />;
 }

@@ -18,7 +18,8 @@ thiserror.workspace = true
 anyhow.workspace = true
 sysinfo.workspace = true
 axum.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "sync", "time", "io-util"] }
 tower-http.workspace = true
 
 [dev-dependencies]
+tower = { workspace = true }

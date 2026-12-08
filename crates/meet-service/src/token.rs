@@ -9,9 +9,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use common::config::LiveKitConfig;
-use jsonwebtoken::{
-    decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation,
-};
+use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -123,20 +121,12 @@ pub fn sign_access_token(
             room_admin: false,
         },
     };
-    let token = encode(
-        &Header::new(Algorithm::HS256),
-        &claims,
-        &encoding_key(cfg),
-    )?;
+    let token = encode(&Header::new(Algorithm::HS256), &claims, &encoding_key(cfg))?;
     Ok((token, exp))
 }
 
 /// 服务端管理令牌（DeleteRoom 等 Twirp 接口）
-pub fn sign_room_admin_token(
-    cfg: &LiveKitConfig,
-    room: &str,
-    now: i64,
-) -> anyhow::Result<String> {
+pub fn sign_room_admin_token(cfg: &LiveKitConfig, room: &str, now: i64) -> anyhow::Result<String> {
     anyhow::ensure!(cfg.is_configured(), "LiveKit API Key/Secret 未配置");
     let claims = AccessTokenClaims {
         exp: now + 60,
@@ -230,13 +220,9 @@ mod tests {
     fn decode_token(token: &str) -> AccessTokenClaims {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = false;
-        decode::<AccessTokenClaims>(
-            token,
-            &DecodingKey::from_secret(b"devsecret"),
-            &validation,
-        )
-        .unwrap()
-        .claims
+        decode::<AccessTokenClaims>(token, &DecodingKey::from_secret(b"devsecret"), &validation)
+            .unwrap()
+            .claims
     }
 
     #[test]
@@ -266,7 +252,10 @@ mod tests {
         assert!(claims.video.can_publish_data);
         assert!(claims.video.can_update_own_metadata);
         assert!(!claims.video.room_admin);
-        assert!(claims.video.can_publish_sources.contains(&"screen_share".to_string()));
+        assert!(claims
+            .video
+            .can_publish_sources
+            .contains(&"screen_share".to_string()));
         assert!(claims
             .video
             .can_publish_sources
@@ -291,8 +280,14 @@ mod tests {
             .can_publish_sources
             .iter()
             .any(|s| s.starts_with("screen_share")));
-        assert!(claims.video.can_publish_sources.contains(&"camera".to_string()));
-        assert!(claims.video.can_publish_sources.contains(&"microphone".to_string()));
+        assert!(claims
+            .video
+            .can_publish_sources
+            .contains(&"camera".to_string()));
+        assert!(claims
+            .video
+            .can_publish_sources
+            .contains(&"microphone".to_string()));
     }
 
     #[test]
@@ -351,9 +346,7 @@ mod tests {
         let body = b"{}";
         let exp = chrono::Utc::now().timestamp() + 60;
         let wrong_secret = webhook_token("other", body, exp, "devkey");
-        assert!(
-            verify_webhook(&cfg(), Some(&format!("Bearer {wrong_secret}")), body).is_err()
-        );
+        assert!(verify_webhook(&cfg(), Some(&format!("Bearer {wrong_secret}")), body).is_err());
         let wrong_iss = webhook_token("devsecret", body, exp, "other-key");
         assert!(verify_webhook(&cfg(), Some(&format!("Bearer {wrong_iss}")), body).is_err());
     }
@@ -414,10 +407,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let app = axum::Router::new().route(
-            "/twirp/livekit.RoomService/DeleteRoom",
-            post(handler),
-        );
+        let app = axum::Router::new().route("/twirp/livekit.RoomService/DeleteRoom", post(handler));
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });

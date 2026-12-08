@@ -6,7 +6,9 @@
  * 传 size 时内联固定宽高（列表/消息等固定尺寸场景）。
  */
 import type { MouseEvent } from 'react';
+import { presenceLabel, type PresenceStatus } from '../api/presence';
 import { avColor } from './avatarColor';
+import Icon from './Icons';
 
 interface Props {
   /** 字母头像种子 / 替代文本（通常传显示名或用户名） */
@@ -18,17 +20,31 @@ interface Props {
   /** 边长像素；缺省交给 CSS */
   size?: number;
   className?: string;
-  /** 在线状态；传入时渲染右下角状态点，离线头像置灰 */
+  /** 状态点（在线/忙碌/离开/会议中/离线）；传 null/undefined 不渲染状态点 */
+  status?: PresenceStatus | 'offline' | null;
+  /** 兼容旧用法：boolean 等价于 online / offline */
   online?: boolean;
   /** 点击回调（如打开个人资料卡） */
   onClick?: (e: MouseEvent<HTMLElement>) => void;
 }
 
-export default function Avatar({ name, avatar, color, size, className, online, onClick }: Props) {
+export default function Avatar({
+  name,
+  avatar,
+  color,
+  size,
+  className,
+  status,
+  online,
+  onClick,
+}: Props) {
   const cls = `av${className ? ` ${className}` : ''}`;
   const clickStyle = onClick ? { cursor: 'pointer' as const } : undefined;
-  // 有在线状态点时由外层容器承接点击，避免事件冒泡重复触发
-  const innerClick = online === undefined ? onClick : undefined;
+  // 兼容 online 布尔：true → online，false → offline；未传时看 status
+  const resolved: PresenceStatus | 'offline' | undefined =
+    status ?? (online === undefined ? undefined : online ? 'online' : 'offline');
+  // 有状态点时由外层容器承接点击，避免事件冒泡重复触发
+  const innerClick = resolved === undefined ? onClick : undefined;
   const inner = avatar ? (
     <img
       className={`${cls} av-img`}
@@ -54,16 +70,23 @@ export default function Avatar({ name, avatar, color, size, className, online, o
     </div>
   );
 
-  if (online === undefined) return inner;
+  if (resolved === undefined) return inner;
+  const offline = resolved === 'offline';
   return (
     <span
-      className={`av-slot${online ? ' online' : ' offline'}`}
+      className={`av-slot${offline ? ' offline' : ' online'}`}
       style={size ? { width: size, height: size } : undefined}
-      title={online ? '在线' : '离线'}
+      title={resolved === 'offline' ? '离线' : presenceLabel(resolved)}
       onClick={onClick}
     >
       {inner}
-      <i className={`presence-dot${online ? ' on' : ''}`} aria-hidden="true" />
+      {resolved === 'meeting' ? (
+        <i className="presence-ico" aria-hidden="true">
+          <Icon name="video" />
+        </i>
+      ) : (
+        <i className={`presence-dot ${resolved}`} aria-hidden="true" />
+      )}
     </span>
   );
 }

@@ -24,15 +24,12 @@ import { useBrand } from '../config/brand';
 import { useMyProfile, loadMyProfile, clearMyProfile } from '../config/myProfile';
 import { avColor } from './avatarColor';
 import { fetchModules, MODULES_CHANGED_EVENT } from '../api/modules';
-import { fetchOnlineUserIds } from '../api/presence';
+import { PRESENCE_LABELS } from '../api/presence';
+import { usePresence, type ManualPresence } from './PresenceProvider';
 
 /** 消息未读角标：ChatPage 上报总数，导航栏"消息"图标显示 */
 export const MsgBadgeContext = createContext<(n: number) => void>(() => undefined);
 export const useMsgBadge = () => useContext(MsgBadgeContext);
-
-/** 在线用户 id 集合（Shell 全局心跳轮询，头像在线点数据源） */
-export const OnlineContext = createContext<Set<string>>(new Set());
-export const useOnline = () => useContext(OnlineContext);
 
 /** 头像稳定配色（哈希取色逻辑迁至 avatarColor.ts，此处 re-export 兼容旧引用） */
 export { avColor };
@@ -49,31 +46,10 @@ export default function Shell() {
   // 个人中心弹窗（微信式左菜单右配置）；null = 关闭
   const [settingsTab, setSettingsTab] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  /** 在线用户集合：登录期间每 15s 心跳一次（任意请求也会续期） */
-  const [online, setOnline] = useState<Set<string>>(new Set());
-
-  useEffect(() => {
-    if (!me?.user_id) {
-      setOnline(new Set());
-      return;
-    }
-    let alive = true;
-    let timer: number | null = null;
-    const poll = async () => {
-      try {
-        const ids = await fetchOnlineUserIds();
-        if (alive) setOnline(new Set(ids));
-      } catch {
-        /* 网关短暂不可用：保留上次结果，下轮重试 */
-      }
-      if (alive) timer = window.setTimeout(poll, 15000);
-    };
-    void poll();
-    return () => {
-      alive = false;
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [me?.user_id]);
+  /** 全局在线状态（PresenceProvider 轮询，会中页面同样保持心跳） */
+  const { statuses, manualStatus, setManualStatus } = usePresence();
+  /** 自己的有效状态：会中为 meeting，其余取手动状态 */
+  const myStatus = statuses[me?.user_id ?? ''] ?? manualStatus;
 
   // 我的资料（头像/昵称/职务）：会话就绪后加载一次；登出清空
   useEffect(() => {
@@ -136,7 +112,6 @@ export default function Shell() {
   const avBg = myProfile?.avatar_color || avColor(me?.username ?? '?');
 
   return (
-    <OnlineContext.Provider value={online}>
     <MsgBadgeContext.Provider value={setBadge}>
      <SettingsOpenContext.Provider value={settingsCtx}>
       <div className="app">
@@ -184,12 +159,12 @@ export default function Shell() {
               onClick={() => setMenuOpen((v) => !v)}
               title={me?.username}
             >
-              <Avatar name={avName} avatar={avAvatar} color={avBg} />
+              <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
             </button>
             {menuOpen && (
               <div className="user-menu">
                 <div className="um-head">
-                  <Avatar name={avName} avatar={avAvatar} color={avBg} />
+                  <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
                   <div>
                     <div className="um-name">{avName}</div>
                     <div className="um-sub">
@@ -197,6 +172,20 @@ export default function Shell() {
                       {myProfile?.title ? ` · ${myProfile.title}` : ''}
                     </div>
                   </div>
+                </div>
+                <div className="um-status" role="group" aria-label="我的状态">
+                  {(Object.keys(PRESENCE_LABELS) as Array<keyof typeof PRESENCE_LABELS>)
+                    .filter((s): s is ManualPresence => s !== 'meeting' && s !== 'offline')
+                    .map((s) => (
+                      <button
+                        key={s}
+                        className={`um-status-item${manualStatus === s ? ' on' : ''}`}
+                        onClick={() => void setManualStatus(s)}
+                      >
+                        <i className={`presence-dot ${s}`} aria-hidden="true" />
+                        {PRESENCE_LABELS[s]}
+                      </button>
+                    ))}
                 </div>
                 <button className="um-item" onClick={() => { setMenuOpen(false); setNavSettingsOpen(true); }}>
                   <Icon name="dots" size="sm" /> 导航设置
@@ -227,6 +216,5 @@ export default function Shell() {
       )}
      </SettingsOpenContext.Provider>
     </MsgBadgeContext.Provider>
-    </OnlineContext.Provider>
   );
 }

@@ -8,7 +8,37 @@ use protocol::claims::SessionClaims;
 use uuid::Uuid;
 
 /// 为已通过认证的用户签发会话令牌
-pub fn issue(cfg: &JwtConfig, username: &str, dept: &str, roles: &[String], user_id: Uuid) -> Result<(String, SessionClaims)> {
+pub fn issue(
+    cfg: &JwtConfig,
+    username: &str,
+    dept: &str,
+    roles: &[String],
+    user_id: Uuid,
+) -> Result<(String, SessionClaims)> {
+    issue_typed(cfg, username, dept, roles, user_id, cfg.ttl_secs, "access")
+}
+
+/// 签发 refresh token（独立有效期，仅用于换取新的 access token）
+pub fn issue_refresh(
+    cfg: &JwtConfig,
+    username: &str,
+    dept: &str,
+    roles: &[String],
+    user_id: Uuid,
+    ttl_secs: i64,
+) -> Result<(String, SessionClaims)> {
+    issue_typed(cfg, username, dept, roles, user_id, ttl_secs, "refresh")
+}
+
+fn issue_typed(
+    cfg: &JwtConfig,
+    username: &str,
+    dept: &str,
+    roles: &[String],
+    user_id: Uuid,
+    ttl_secs: i64,
+    token_type: &str,
+) -> Result<(String, SessionClaims)> {
     let now = Utc::now().timestamp();
     let mut claims = SessionClaims {
         sub: user_id.to_string(),
@@ -16,8 +46,9 @@ pub fn issue(cfg: &JwtConfig, username: &str, dept: &str, roles: &[String], user
         dept: dept.to_string(),
         roles: roles.to_vec(),
         iat: now,
-        exp: now + cfg.ttl_secs,
+        exp: now + ttl_secs,
         jti: Uuid::new_v4(),
+        token_type: token_type.to_string(),
         iss: None,
         aud: None,
     };
@@ -107,6 +138,18 @@ mod tests {
         let mut bad = token.clone();
         bad.push('x');
         assert!(decode(&cfg(), &bad).is_err());
+    }
+
+    #[test]
+    fn refresh_token_is_typed() {
+        let uid = Uuid::new_v4();
+        let (access, a) = issue(&cfg(), "u", "IT", &[], uid).unwrap();
+        let (refresh, r) = issue_refresh(&cfg(), "u", "IT", &[], uid, 600).unwrap();
+        assert!(!a.is_refresh());
+        assert!(r.is_refresh());
+        assert_eq!(decode(&cfg(), &access).unwrap().token_type, "access");
+        assert_eq!(decode(&cfg(), &refresh).unwrap().token_type, "refresh");
+        assert_eq!(r.exp - r.iat, 600);
     }
 
     #[test]

@@ -7,7 +7,6 @@ use crate::auth::crypto::SeedCipher;
 use crate::auth::store::{StoredUser, UserStore, UserStoreError};
 use async_trait::async_trait;
 use protocol::api::AdminUserPatch;
-#[cfg(test)]
 use protocol::api::{UserSource, UserStatus};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -116,6 +115,22 @@ pub struct PgUserStore {
     cipher: SeedCipher,
 }
 
+/// TEXT 列写入裸值（不能用 serde_json::Value，否则会带引号存成 `"ldap"`）
+fn source_str(s: UserSource) -> &'static str {
+    match s {
+        UserSource::Ldap => "ldap",
+        UserSource::Local => "local",
+    }
+}
+
+fn status_str(s: UserStatus) -> &'static str {
+    match s {
+        UserStatus::Active => "active",
+        UserStatus::Disabled => "disabled",
+        UserStatus::Pending => "pending",
+    }
+}
+
 fn backend_err<E: std::fmt::Display>(e: E) -> UserStoreError {
     UserStoreError::Backend(e.to_string())
 }
@@ -132,7 +147,7 @@ impl PgUserStore {
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(url)
             .await?;
-        sqlx::query(SCHEMA).execute(&pool).await?;
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL users 表已就绪");
         Ok(Self { pool, cipher })
     }
@@ -185,10 +200,8 @@ impl UserStore for PgUserStore {
     async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError> {
         let roles = serde_json::to_value(&user.roles)
             .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
-        let source = serde_json::to_value(user.source)
-            .map_err(|e| backend_err(format!("source 序列化失败: {e}")))?;
-        let status = serde_json::to_value(user.status)
-            .map_err(|e| backend_err(format!("status 序列化失败: {e}")))?;
+        let source = source_str(user.source);
+        let status = status_str(user.status);
         let now = chrono::Utc::now().timestamp_millis();
         // 登录同步路径：冲突时只刷新目录字段，不覆盖 roles/source/status/password_hash
         sqlx::query(
@@ -204,8 +217,8 @@ impl UserStore for PgUserStore {
         .bind(&user.display_name)
         .bind(&user.department)
         .bind(&roles)
-        .bind(&source)
-        .bind(&status)
+        .bind(source)
+        .bind(status)
         .bind(&user.password_hash)
         .bind(user.created_at)
         .bind(now)
@@ -218,10 +231,8 @@ impl UserStore for PgUserStore {
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError> {
         let roles = serde_json::to_value(&user.roles)
             .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
-        let source = serde_json::to_value(user.source)
-            .map_err(|e| backend_err(format!("source 序列化失败: {e}")))?;
-        let status = serde_json::to_value(user.status)
-            .map_err(|e| backend_err(format!("status 序列化失败: {e}")))?;
+        let source = source_str(user.source);
+        let status = status_str(user.status);
         let now = chrono::Utc::now().timestamp_millis();
         // username 唯一约束冲突 → DO NOTHING → 0 行 → UsernameTaken
         let affected = sqlx::query(
@@ -234,8 +245,8 @@ impl UserStore for PgUserStore {
         .bind(&user.display_name)
         .bind(&user.department)
         .bind(&roles)
-        .bind(&source)
-        .bind(&status)
+        .bind(source)
+        .bind(status)
         .bind(&user.password_hash)
         .bind(user.created_at)
         .bind(now)

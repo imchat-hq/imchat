@@ -8,6 +8,7 @@
 import { ErrCode } from '../types';
 
 const TOKEN_KEY = 'eim_token';
+const REFRESH_KEY = 'eim_refresh_token';
 
 export function getToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -17,8 +18,18 @@ export function setToken(token: string): void {
   localStorage.setItem(TOKEN_KEY, token);
 }
 
+export function getRefreshToken(): string | null {
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+export function setRefreshToken(token: string | null | undefined): void {
+  if (token) localStorage.setItem(REFRESH_KEY, token);
+  else localStorage.removeItem(REFRESH_KEY);
+}
+
 export function clearToken(): void {
   localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(REFRESH_KEY);
 }
 
 export class ApiError extends Error {
@@ -33,7 +44,56 @@ export class ApiError extends Error {
 
 export const UNAUTHORIZED_EVENT = 'eim:unauthorized';
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+let refreshing: Promise<string | null> | null = null;
+
+/** 等待其它标签页完成刷新（refresh token 一次性，不能两个标签页同时用） */
+async function waitForNewToken(
+  previous: string | null,
+  timeoutMs: number,
+): Promise<string | null> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const now = getToken();
+    if (now && now !== previous) return now;
+    await new Promise((r) => setTimeout(r, 100 + Math.random() * 100));
+  }
+  return null;
+}
+
+/** 用 refresh token 换取新的 access token（并发请求共享同一次刷新） */
+async function refreshAccessToken(expectedAccess: string | null): Promise<string | null> {
+  if (refreshing) return refreshing;
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) return null;
+  // 其它标签页已完成轮换：直接复用新的 access token，避免用已失效的 refresh token
+  const current = getToken();
+  if (current && current !== expectedAccess) return current;
+  refreshing = (async () => {
+    try {
+      const resp = await fetch('/api/v1/auth/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      if (!resp.ok) return null;
+      const body = (await resp.json()) as {
+        token?: string;
+        refresh_token?: string;
+      };
+      if (!body.token) return null;
+      setToken(body.token);
+      if (body.refresh_token) setRefreshToken(body.refresh_token);
+      return body.token;
+    } catch {
+      return null;
+    } finally {
+      refreshing = null;
+    }
+  })();
+  return refreshing;
+}
+
+export async function api<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const token = getToken();
   const headers: Record<string, string> = {
     'content-type': 'application/json',
@@ -58,7 +118,18 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       /* 非 JSON 错误体，忽略 */
     }
+    // access 过期：自动用 refresh token 轮换后重试一次（审计 S-01）
+    const isAuthPath = path.startsWith('/api/v1/auth/');
+    if (resp.status === 401 && !retried && !isAuthPath && code !== ErrCode.MfaRequired) {
+      // 先给其它标签页一点时间完成轮换，再决定是否自己刷新
+      const shared = await waitForNewToken(token, 300);
+      const next = shared ?? (await refreshAccessToken(token));
+      if (next) return api<T>(path, init, true);
+    }
     if (resp.status === 401 && code !== ErrCode.MfaRequired) {
+      // 刷新失败后再确认一次：另一标签页可能刚写入新 token，不能误登出
+      const shared = await waitForNewToken(token, 500);
+      if (shared) return api<T>(path, init, true);
       clearToken();
       window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     }
@@ -69,10 +140,14 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return (await resp.json()) as T;
 }
 
-/** WebSocket 地址：同源 `/ws`，由网关代理到 im-service（多副本时网关按注册表选择上游）。
- *  开发模式可继续用 VITE_WS_URL 覆盖为直连地址。 */
-export function wsUrl(token: string): string {
+/** WebSocket 地址：先用 Bearer 换 60s 一次性票据，避免 JWT 进入 URL/代理日志。
+ *  同源 `/ws` 由网关代理到 im-service（多副本时网关按注册表选择上游）。
+ *  开发模式可用 VITE_WS_URL 覆盖地址。 */
+export async function wsTicketUrl(): Promise<string> {
+  const { ticket } = await api<{ ticket: string }>('/api/v1/ws-ticket', {
+    method: 'POST',
+  });
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const base = import.meta.env.VITE_WS_URL || `${protocol}//${window.location.host}`;
-  return `${base.replace(/\/$/, '')}/ws?token=${encodeURIComponent(token)}`;
+  return `${base.replace(/\/$/, '')}/ws?ticket=${encodeURIComponent(ticket)}`;
 }

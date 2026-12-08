@@ -7,6 +7,7 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { getProfile, getUserCard } from '../api/users';
+import { presenceLabel, type PresenceStatus } from '../api/presence';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from './Avatar';
 import Icon from './Icons';
@@ -15,7 +16,8 @@ import type { ProfileView, UserSummary } from '../types';
 
 interface Props {
   user: UserSummary;
-  online?: boolean;
+  /** 在线状态（缺省视为离线） */
+  status?: PresenceStatus;
   onClose: () => void;
   /** 非本人时显示「发消息」按钮 */
   onMessage?: (user: UserSummary) => void;
@@ -27,7 +29,7 @@ function genderLabel(g: string): string {
   return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
 }
 
-export default function UserProfileModal({ user, online, onClose, onMessage }: Props) {
+export default function UserProfileModal({ user, status, onClose, onMessage }: Props) {
   const { me } = useAuth();
   const isSelf = user.id === me?.user_id;
   const [profile, setProfile] = useState<ProfileView | null>(null);
@@ -98,11 +100,11 @@ export default function UserProfileModal({ user, online, onClose, onMessage }: P
               avatar={user.avatar || ''}
               color={user.avatar_color || avColor(user.username)}
               size={64}
-              online={online}
+              status={status ?? 'offline'}
             />
             <div className="ucm-name">{user.display_name}</div>
             <div className="ucm-sub">
-              {user.username} · {user.department || '未设置部门'}
+              {user.username} · {user.department || '未设置部门'} · {presenceLabel(status)}
             </div>
             {user.title && <div className="ucm-sub">{user.title}</div>}
           </div>

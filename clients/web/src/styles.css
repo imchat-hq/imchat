@@ -100,10 +100,17 @@ input, textarea { font-family: inherit; }
 /* 导航栏底部：用户头像 + 弹出菜单 */
 .rail-user { position: relative; flex: none; }
 .rail-user .avatar-btn {
-  width: 36px; height: 36px; border-radius: 10px;
+  width: 36px; height: 36px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center;
   color: #fff; font-weight: 600; font-size: 13px;
   cursor: pointer; border: none;
+  /* 允许状态点/会议图标溢出显示（头像圆角由 .av 自身裁切） */
+  overflow: visible;
+}
+.rail-user .avatar-btn .av-slot { width: 100%; height: 100%; }
+/* 导航栏底部头像：圆形，与方形的会话头像区分 */
+.rail-user .avatar-btn .av {
+  width: 36px; height: 36px; border-radius: 50%; font-size: 14px;
 }
 .rail-user .avatar-btn:hover { outline: 2px solid rgba(79, 140, 255, .5); }
 .user-menu {
@@ -124,6 +131,22 @@ input, textarea { font-family: inherit; }
 }
 .user-menu .um-item:hover { background: var(--panel2); }
 .user-menu .um-item.danger { color: var(--red); }
+
+/* 我的状态：在线 / 忙碌 / 离开 */
+.user-menu .um-status {
+  display: flex; gap: 4px; padding: 6px 4px 8px;
+  border-bottom: 1px solid var(--line); margin-bottom: 6px;
+}
+.user-menu .um-status-item {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 6px 4px; border-radius: 8px; border: 1px solid transparent;
+  background: none; color: var(--muted); font-size: 12px; cursor: pointer;
+}
+.user-menu .um-status-item:hover { background: var(--panel2); }
+.user-menu .um-status-item.on {
+  color: var(--text); border-color: var(--line); background: var(--panel2);
+}
+.user-menu .um-status-item .presence-dot { position: static; flex: none; }
 
 /* ===== 通用：模块页主区 ===== */
 .page-main {
@@ -194,6 +217,22 @@ input, textarea { font-family: inherit; }
   background: var(--accent2);
   box-shadow: 0 0 0 2px rgba(56, 211, 159, .18);
 }
+/* 多状态：在线 / 忙碌 / 离开 / 会议中 / 离线 */
+.presence-dot.online { background: var(--accent2); box-shadow: 0 0 0 2px rgba(56, 211, 159, .18); }
+.presence-dot.busy { background: #ff6b6b; box-shadow: 0 0 0 2px rgba(255, 107, 107, .18); }
+.presence-dot.away { background: #f5a623; box-shadow: 0 0 0 2px rgba(245, 166, 35, .18); }
+.presence-dot.meeting { background: #4f8cff; box-shadow: 0 0 0 2px rgba(79, 140, 255, .18); }
+.presence-dot.offline { background: #94a3b8; }
+/* 会议中：用摄像头小图标替代圆点 */
+.presence-ico {
+  position: absolute; right: -3px; bottom: -3px;
+  width: 11px; height: 11px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: #4f8cff; color: #fff;
+  border: 2px solid var(--panel); box-sizing: content-box;
+  pointer-events: none;
+}
+.presence-ico .si { width: 7px; height: 7px; stroke-width: 3; }
 
 /* ===== 登录页 ===== */
 .login {
@@ -1504,7 +1543,7 @@ input, textarea { font-family: inherit; }
 [data-theme="light"] .rail .ic:hover { background: #f5f7fb; }
 [data-theme="light"] .rail .ic.on { background: #eef0ff; color: #4338ca; }
 [data-theme="light"] .rail .ic .badge { box-shadow: 0 0 0 2px #fff; }
-[data-theme="light"] .rail-user .avatar-btn { border-radius: 11px; }
+[data-theme="light"] .rail-user .avatar-btn { border-radius: 50%; }
 [data-theme="light"] .rail-user .avatar-btn:hover { outline-color: rgba(79, 70, 229, .4); }
 [data-theme="light"] .user-menu {
   border-color: #e7eaf2; border-radius: 14px;
@@ -1607,6 +1646,7 @@ input, textarea { font-family: inherit; }
 [data-theme="light"] .toast.shake { border-color: rgba(79, 70, 229, .45); }
 [data-theme="light"] .modal-mask { background: rgba(15, 23, 42, .35); backdrop-filter: blur(4px); }
 [data-theme="light"] .presence-dot { border-color: #fff; }
+[data-theme="light"] .presence-ico { border-color: #fff; }
 [data-theme="light"] .ci-mask { background: rgba(15, 23, 42, .16); }
 [data-theme="light"] .conv-info {
   background: #fff; border-left-color: #e7eaf2;

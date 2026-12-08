@@ -1,6 +1,6 @@
 /** 文件消息卡片：图片 → 缩略图（点击弹窗查看/标注）；其他 → 图标 + 名称 + 大小 + 下载 */
 import { useEffect, useState } from 'react';
-import { downloadFile, fetchFileUrl, fmtSize } from '../api/files';
+import { downloadFile, fetchFileUrl, fmtSize, PREVIEW_MAX_BYTES } from '../api/files';
 import type { FileRef } from '../types';
 import Icon from './Icons';
 import ImageViewerModal from './ImageViewerModal';
@@ -25,18 +25,20 @@ export function FileCard({
 }) {
   const isImage = file.mime.startsWith('image/');
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
-  const [thumbFailed, setThumbFailed] = useState(false);
+  const [thumbFailed, setThumbFailed] = useState<string | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
 
   useEffect(() => {
     if (!isImage) return;
     let disposed = false;
-    fetchFileUrl(file.file_id)
+    fetchFileUrl(file.file_id, { maxBytes: PREVIEW_MAX_BYTES })
       .then((url) => {
         if (!disposed) setThumbUrl(url);
       })
-      .catch(() => {
-        if (!disposed) setThumbFailed(true);
+      .catch((e: unknown) => {
+        if (!disposed) {
+          setThumbFailed(e instanceof Error ? e.message : '预览加载失败');
+        }
       });
     return () => {
       disposed = true;
@@ -57,7 +59,7 @@ export function FileCard({
             />
           ) : (
             <div className="file-thumb placeholder">
-              {thumbFailed ? '预览加载失败' : '加载中…'}
+              {thumbFailed ?? '加载中…'}
             </div>
           )}
           <div className="file-meta">

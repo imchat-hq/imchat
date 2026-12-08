@@ -16,18 +16,34 @@ use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/ws", "/api/v1/system/stats"];
+const PUBLIC_PATHS: &[&str] = &[
+    "/healthz",
+    "/metrics",
+    "/ws",
+    "/api/v1/system/stats",
+    "/api/v1/internal/",
+];
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
+        // 内部端点（file-service 文件 ACL 校验）：需 x-internal-token
+        .route(
+            "/api/v1/internal/conversations/{id}/members",
+            get(internal_members),
+        )
         .route("/ws", get(crate::ws::ws_handler))
+        // WS 一次性票据：客户端先用 Bearer 换票，避免 JWT 出现在 WS URL
+        .route("/api/v1/ws-ticket", post(ws_ticket))
         .route("/api/v1/conversations/dm", post(create_dm))
         .route("/api/v1/conversations/group", post(create_group))
         .route("/api/v1/conversations", get(list_conversations))
-        .route("/api/v1/conversations/{id}/messages", get(history).post(send_message))
+        .route(
+            "/api/v1/conversations/{id}/messages",
+            get(history).post(send_message),
+        )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
@@ -36,6 +52,15 @@ pub fn router(state: AppState) -> Router {
             require_auth,
         ))
         .with_state(state)
+}
+
+/// 签发 WS 一次性票据（60s 内有效，消费即失效）
+async fn ws_ticket(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Json<serde_json::Value> {
+    let ticket = state.tickets.issue(&claims).await;
+    Json(serde_json::json!({ "ticket": ticket, "expires_in": 60 }))
 }
 
 // ==================== 中间件 ====================
@@ -160,12 +185,43 @@ async fn system_stats(
     if bus_status.degraded {
         details.insert("bus_degraded".into(), "true".into());
     }
-    Ok(    Json(common::metrics::snapshot(
+    // WS 连接与慢消费者指标（审计 P-02：慢客户端被断开且可观测）
+    let ws = state.registry.stats();
+    details.insert("ws_users".into(), ws.users.to_string());
+    details.insert("ws_connections".into(), ws.connections.to_string());
+    details.insert("ws_dropped_slow".into(), ws.dropped_slow.to_string());
+    Ok(Json(common::metrics::snapshot(
         "im-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
     )))
+}
+
+/// 内部端点：会话成员列表（file-service 校验文件下载 ACL）
+async fn internal_members(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, axum::response::Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+    let conv = Uuid::parse_str(&id).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::with_code(ErrorCode::BadRequest)),
+        )
+            .into_response()
+    })?;
+    match state.store.members(conv).await {
+        Ok(members) => Ok(Json(serde_json::json!({ "members": members }))),
+        Err(_) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody::with_code(ErrorCode::NotFound)),
+        )
+            .into_response()),
+    }
 }
 
 /// 打开/创建与他人的单聊会话（幂等）
@@ -174,8 +230,14 @@ async fn create_dm(
     Extension(claims): Extension<SessionClaims>,
     Json(req): Json<CreateDmRequest>,
 ) -> Result<Json<Conversation>, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
-    let conv = state.store.open_dm(me, req.peer_id).await;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let conv = state
+        .store
+        .open_dm(me, req.peer_id)
+        .await
+        .map_err(ApiError::from_store)?;
     // 新会话推送：在线成员实时看到会话出现（SystemNotice，经总线跨节点）
     notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
@@ -187,7 +249,9 @@ async fn create_group(
     Extension(claims): Extension<SessionClaims>,
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<Json<Conversation>, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     let title = req.title.trim().to_string();
     if title.is_empty() || title.chars().count() > 64 {
         return Err(ApiError(ErrorCode::BadRequest));
@@ -202,7 +266,11 @@ async fn create_group(
     if others.is_empty() {
         return Err(ApiError(ErrorCode::BadRequest));
     }
-    let conv = state.store.create_group(title, me, others).await;
+    let conv = state
+        .store
+        .create_group(title, me, others)
+        .await
+        .map_err(ApiError::from_store)?;
     notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
 }
@@ -223,8 +291,15 @@ async fn list_conversations(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
 ) -> Result<Json<Vec<Conversation>>, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
-    Ok(Json(state.store.list_for_user(me).await))
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let convs = state
+        .store
+        .list_for_user(me)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(Json(convs))
 }
 
 async fn history(
@@ -233,7 +308,9 @@ async fn history(
     Path(conv_id): Path<Uuid>,
     Query(q): Query<HistoryQuery>,
 ) -> Result<Json<HistoryResponse>, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     let limit = q.limit.min(200);
     match state
         .store
@@ -252,7 +329,9 @@ async fn send_message(
     Path(conv_id): Path<Uuid>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<StoredMessage>, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     match state
         .store
         .append(conv_id, me, req.client_msg_id, req.payload)
@@ -261,7 +340,14 @@ async fn send_message(
         Ok(msg) => {
             // 实时广播给在线成员（经总线，支持跨节点）
             let frame = crate::ws::chat_frame_from_stored(&msg);
-            let members = state.store.members(conv_id).await.unwrap_or_default();
+            // 消息已落库；成员读取失败只影响实时广播，记录后继续返回成功
+            let members = match state.store.members(conv_id).await {
+                Ok(members) => members,
+                Err(e) => {
+                    tracing::error!(conv_id = %conv_id, "成员读取失败，跳过实时广播: {e}");
+                    Vec::new()
+                }
+            };
             state
                 .bus
                 .publish(crate::bus::BusEvent::chat(conv_id, msg.seq, members, frame))
@@ -278,7 +364,9 @@ async fn mark_read(
     Path(conv_id): Path<Uuid>,
     Json(req): Json<MarkReadRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let me = claims.user_id().map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     state
         .store
         .mark_read(conv_id, me, req.seq)
@@ -294,7 +382,9 @@ pub struct ApiError(ErrorCode);
 impl ApiError {
     fn from_store(e: crate::store::StoreError) -> Self {
         match e {
-            crate::store::StoreError::ConversationNotFound => ApiError(ErrorCode::ConversationNotFound),
+            crate::store::StoreError::ConversationNotFound => {
+                ApiError(ErrorCode::ConversationNotFound)
+            }
             crate::store::StoreError::NotMember => ApiError(ErrorCode::Forbidden),
             crate::store::StoreError::Backend(inner) => {
                 tracing::error!("存储后端错误: {inner}");
@@ -306,8 +396,8 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(ApiErrorBody::with_code(self.0))).into_response()
     }
 }

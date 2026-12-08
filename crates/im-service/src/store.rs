@@ -44,6 +44,23 @@ pub struct Conversation {
     pub title: Option<String>,
     pub members: Vec<Uuid>,
     pub created_at: i64,
+    /// 会话最新序号（客户端据此检测消息缺口）
+    #[serde(default)]
+    pub last_seq: u64,
+    /// 最后一条消息的服务端时间（尚未有消息时为 0；会话列表排序依据）
+    #[serde(default)]
+    pub last_msg_ts: i64,
+    /// 当前用户在此会话的未读数（仅会话列表接口填充，其他场景为 0）
+    #[serde(default)]
+    pub unread: u64,
+}
+
+/// 离线补发的分页游标：按 (ts, conv_id, seq) 升序推进
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUpCursor {
+    pub ts: i64,
+    pub conv_id: Uuid,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,15 +103,21 @@ impl PartialEq for StoreError {
 #[async_trait]
 pub trait ImStore: Send + Sync {
     /// 打开（或复用）单聊会话 —— 幂等，重复调用返回同一会话
-    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation;
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError>;
 
     /// 创建群会话。creator 自动入组；member_ids 去重且剔除 creator。
     /// 每次调用都新建会话（群聊无幂等去重需求）。
-    async fn create_group(&self, title: String, creator: Uuid, member_ids: Vec<Uuid>) -> Conversation;
+    async fn create_group(
+        &self,
+        title: String,
+        creator: Uuid,
+        member_ids: Vec<Uuid>,
+    ) -> Result<Conversation, StoreError>;
 
     async fn get_conversation(&self, id: Uuid) -> Option<Conversation>;
 
-    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation>;
+    /// 会话列表。读取失败必须返回错误，不能退化为空列表。
+    async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError>;
 
     async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError>;
 
@@ -125,6 +148,16 @@ pub trait ImStore: Send + Sync {
 
     /// 离线补发：返回该用户在此会话中 seq > last_read_seq 的全部消息
     async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError>;
+
+    /// 离线补发（全部会话合并查询）：一次取出该用户所有会话中
+    /// seq > 已读位点的消息，按 (ts, conv_id, seq) 升序。
+    /// `after` 为上一页最后一条的游标，用于超过 limit 时继续翻页。
+    async fn catch_up_batch(
+        &self,
+        user: Uuid,
+        after: Option<CatchUpCursor>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError>;
 
     /// 更新已读位点（只前进不后退）
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError>;

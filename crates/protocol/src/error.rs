@@ -64,6 +64,8 @@ pub enum ErrorCode {
     Internal = 5000,
     BadRequest = 5001,
     ServiceUnavailable = 5003,
+    /// 并发配置保存冲突（其他副本已修改，需刷新后重试）
+    ConfigConflict = 5004,
 }
 
 impl ErrorCode {
@@ -74,16 +76,24 @@ impl ErrorCode {
     /// 错误码对应的默认 HTTP 状态码
     pub fn http_status(self) -> u16 {
         match self {
-            Self::InvalidCredentials | Self::Unauthorized | Self::TokenExpired
+            Self::InvalidCredentials
+            | Self::Unauthorized
+            | Self::TokenExpired
             | Self::InvalidMfaCode => 401,
-            Self::Forbidden | Self::KbPermissionDenied | Self::FileQuarantined
-            | Self::AccountDisabled | Self::AccountPending => 403,
-            Self::NotFound | Self::ConversationNotFound | Self::UploadExpired => 404,
+            Self::Forbidden
+            | Self::KbPermissionDenied
+            | Self::FileQuarantined
+            | Self::AccountDisabled
+            | Self::AccountPending => 403,
+            Self::NotFound | Self::ConversationNotFound => 404,
+            // 上传会话已过期/已取消：资源曾经存在且不会恢复，用 410 让客户端重建会话
+            Self::UploadExpired => 410,
             Self::AccountLocked => 423,
             Self::MfaRequired => 428,
             Self::RateLimited => 429,
-            Self::UsernameTaken => 409,
-            Self::BadRequest | Self::SeqGap | Self::FileTooLarge | Self::FileTypeRejected => 400,
+            Self::UsernameTaken | Self::ConfigConflict => 409,
+            Self::FileTooLarge => 413,
+            Self::BadRequest | Self::SeqGap | Self::FileTypeRejected => 400,
             Self::ServiceUnavailable | Self::LlmUnavailable => 503,
             Self::Internal => 500,
         }
@@ -114,6 +124,7 @@ impl ErrorCode {
             Self::Internal => "内部错误",
             Self::BadRequest => "请求参数错误",
             Self::ServiceUnavailable => "服务暂时不可用",
+            Self::ConfigConflict => "配置已被其他副本修改，请刷新后重试",
         }
     }
 }

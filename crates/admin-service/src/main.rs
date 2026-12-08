@@ -7,9 +7,7 @@
 //! jwt.secret 必须与 auth-service / gateway 一致（共享签发密钥）。
 
 use admin_service::routes;
-use common::capability::{
-    BusParams, CapabilityApply, CapabilityStore, DeploymentParams,
-};
+use common::capability::{BusParams, CapabilityApply, CapabilityStore, DeploymentParams};
 use common::config::{AdminSettings, AuthSettings, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
@@ -24,7 +22,10 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path =
         std::env::var("EIM_ADMIN_CONFIG").unwrap_or_else(|_| "config/admin.toml".into());
-    let settings = AdminSettings::load_or_default(&config_path)?;
+    let mut settings = AdminSettings::load_or_default(&config_path)?;
+    if let Some(secret) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = secret;
+    }
     common::security::secure_startup(
         "admin-service",
         &[("jwt.secret", settings.jwt.secret.as_str())],

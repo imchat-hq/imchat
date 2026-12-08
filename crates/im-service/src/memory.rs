@@ -1,6 +1,8 @@
 //! 内存存储实现（开发/测试用，单副本，重启丢数据）
 
-use crate::store::{Conversation, ConversationKind, ImStore, StoredMessage, StoreError};
+use crate::store::{
+    CatchUpCursor, Conversation, ConversationKind, ImStore, StoreError, StoredMessage,
+};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tokio::sync::RwLock;
@@ -105,6 +107,40 @@ impl MemoryStore {
         }
     }
 
+    /// 元数据快照（会话 + 序号 + 已读位点；不含消息正文）。
+    /// 文件存储用它做元数据落盘，避免把历史消息一起重写。
+    pub async fn meta_snapshot(&self) -> ImSnapshot {
+        let convs: Vec<Conversation> = self.convs.read().await.values().cloned().collect();
+        let seqs: Vec<SnapshotSeq> = self
+            .seqs
+            .read()
+            .await
+            .iter()
+            .map(|(conv_id, seq)| SnapshotSeq {
+                conv_id: *conv_id,
+                seq: *seq,
+            })
+            .collect();
+        // 已读位点体积小且不随消息增长；写进元数据避免清空 JSONL 后丢失
+        let last_read: Vec<SnapshotRead> = self
+            .last_read
+            .read()
+            .await
+            .iter()
+            .map(|((conv_id, user_id), seq)| SnapshotRead {
+                conv_id: *conv_id,
+                user_id: *user_id,
+                seq: *seq,
+            })
+            .collect();
+        ImSnapshot {
+            convs,
+            messages: Vec::new(),
+            seqs,
+            last_read,
+        }
+    }
+
     /// 从快照恢复（重建单聊索引与幂等表）
     pub fn from_snapshot(snapshot: ImSnapshot) -> Self {
         let mut convs = HashMap::new();
@@ -152,11 +188,11 @@ impl MemoryStore {
 
 #[async_trait]
 impl ImStore for MemoryStore {
-    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation {
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError> {
         let key = if a < b { (a, b) } else { (b, a) };
         if let Some(id) = self.dm_index.read().await.get(&key).copied() {
             if let Some(c) = self.convs.read().await.get(&id) {
-                return c.clone();
+                return Ok(c.clone());
             }
         }
         let conv = Conversation {
@@ -165,13 +201,21 @@ impl ImStore for MemoryStore {
             title: None,
             members: vec![a, b],
             created_at: now_ms(),
+            last_seq: 0,
+            last_msg_ts: 0,
+            unread: 0,
         };
         self.dm_index.write().await.insert(key, conv.id);
         self.convs.write().await.insert(conv.id, conv.clone());
-        conv
+        Ok(conv)
     }
 
-    async fn create_group(&self, title: String, creator: Uuid, member_ids: Vec<Uuid>) -> Conversation {
+    async fn create_group(
+        &self,
+        title: String,
+        creator: Uuid,
+        member_ids: Vec<Uuid>,
+    ) -> Result<Conversation, StoreError> {
         let mut members = vec![creator];
         for m in member_ids {
             if m != creator && !members.contains(&m) {
@@ -184,23 +228,52 @@ impl ImStore for MemoryStore {
             title: Some(title),
             members,
             created_at: now_ms(),
+            last_seq: 0,
+            last_msg_ts: 0,
+            unread: 0,
         };
         self.convs.write().await.insert(conv.id, conv.clone());
-        conv
+        Ok(conv)
     }
 
     async fn get_conversation(&self, id: Uuid) -> Option<Conversation> {
         self.convs.read().await.get(&id).cloned()
     }
 
-    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation> {
-        self.convs
-            .read()
-            .await
+    async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError> {
+        let convs = self.convs.read().await;
+        let messages = self.messages.read().await;
+        let reads = self.last_read.read().await;
+        let mut out: Vec<Conversation> = convs
             .values()
             .filter(|c| c.members.contains(&user))
-            .cloned()
-            .collect()
+            .map(|c| {
+                let last_seq = messages
+                    .get(&c.id)
+                    .and_then(|v| v.last())
+                    .map(|m| m.seq)
+                    .unwrap_or(0);
+                let last_msg_ts = messages
+                    .get(&c.id)
+                    .and_then(|v| v.last())
+                    .map(|m| m.ts)
+                    .unwrap_or(0);
+                let read = reads.get(&(c.id, user)).copied().unwrap_or(0);
+                Conversation {
+                    last_seq,
+                    last_msg_ts,
+                    unread: last_seq.saturating_sub(read),
+                    ..c.clone()
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.last_msg_ts
+                .cmp(&a.last_msg_ts)
+                .then(b.created_at.cmp(&a.created_at))
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(out)
     }
 
     async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
@@ -265,6 +338,11 @@ impl ImStore for MemoryStore {
             .write()
             .await
             .insert((conv_id, client_msg_id), msg.msg_id);
+        // 同步会话最新序号与最后消息时间（列表接口直接读取）
+        if let Some(c) = self.convs.write().await.get_mut(&conv_id) {
+            c.last_seq = msg.seq;
+            c.last_msg_ts = msg.ts;
+        }
         Ok(msg)
     }
 
@@ -312,6 +390,45 @@ impl ImStore for MemoryStore {
             .unwrap_or_default())
     }
 
+    async fn catch_up_batch(
+        &self,
+        user: Uuid,
+        after: Option<CatchUpCursor>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let convs = self.convs.read().await;
+        let allowed: Vec<Uuid> = convs
+            .values()
+            .filter(|c| c.members.contains(&user))
+            .map(|c| c.id)
+            .collect();
+        drop(convs);
+
+        let reads = self.last_read.read().await;
+        let messages = self.messages.read().await;
+        let mut out: Vec<StoredMessage> = Vec::new();
+        for conv_id in allowed {
+            let read = reads.get(&(conv_id, user)).copied().unwrap_or(0);
+            let Some(msgs) = messages.get(&conv_id) else {
+                continue;
+            };
+            for m in msgs {
+                if m.seq <= read {
+                    continue;
+                }
+                if let Some(a) = after {
+                    if (m.ts, m.conv_id, m.seq) <= (a.ts, a.conv_id, a.seq) {
+                        continue;
+                    }
+                }
+                out.push(m.clone());
+            }
+        }
+        out.sort_by(|a, b| (a.ts, a.conv_id, a.seq).cmp(&(b.ts, b.conv_id, b.seq)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {
         self.assert_member(conv_id, user).await?;
         let mut lr = self.last_read.write().await;
@@ -347,8 +464,8 @@ mod tests {
     async fn open_dm_is_idempotent() {
         let s = MemoryStore::new();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let c1 = s.open_dm(a, b).await;
-        let c2 = s.open_dm(b, a).await; // 参数顺序无关
+        let c1 = s.open_dm(a, b).await.unwrap();
+        let c2 = s.open_dm(b, a).await.unwrap(); // 参数顺序无关
         assert_eq!(c1.id, c2.id);
         assert_eq!(c1.members.len(), 2);
     }
@@ -357,11 +474,17 @@ mod tests {
     async fn seq_monotonic_per_conversation() {
         let s = MemoryStore::new();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         let cmid = Uuid::new_v4();
         let m1 = s.append(conv.id, a, cmid, payload("1")).await.unwrap();
-        let m2 = s.append(conv.id, b, Uuid::new_v4(), payload("2")).await.unwrap();
-        let m3 = s.append(conv.id, a, Uuid::new_v4(), payload("3")).await.unwrap();
+        let m2 = s
+            .append(conv.id, b, Uuid::new_v4(), payload("2"))
+            .await
+            .unwrap();
+        let m3 = s
+            .append(conv.id, a, Uuid::new_v4(), payload("3"))
+            .await
+            .unwrap();
         assert_eq!((m1.seq, m2.seq, m3.seq), (1, 2, 3));
     }
 
@@ -369,11 +492,14 @@ mod tests {
     async fn append_is_idempotent_by_client_msg_id() {
         let s = MemoryStore::new();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         let cmid = Uuid::new_v4();
         let m1 = s.append(conv.id, a, cmid, payload("hello")).await.unwrap();
         // 网络重试：相同 client_msg_id 再发一次（即使 payload 不同）
-        let m2 = s.append(conv.id, a, cmid, payload("hello-retry")).await.unwrap();
+        let m2 = s
+            .append(conv.id, a, cmid, payload("hello-retry"))
+            .await
+            .unwrap();
         assert_eq!(m1.msg_id, m2.msg_id, "应返回原消息");
         assert_eq!(m1.seq, m2.seq);
         let history = s.history(conv.id, a, None, None, 10).await.unwrap();
@@ -384,9 +510,10 @@ mod tests {
     async fn non_member_cannot_append_or_read() {
         let s = MemoryStore::new();
         let (a, b, outsider) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         assert_eq!(
-            s.append(conv.id, outsider, Uuid::new_v4(), payload("x")).await,
+            s.append(conv.id, outsider, Uuid::new_v4(), payload("x"))
+                .await,
             Err(StoreError::NotMember)
         );
         assert_eq!(
@@ -394,7 +521,8 @@ mod tests {
             Err(StoreError::NotMember)
         );
         assert_eq!(
-            s.append(Uuid::new_v4(), a, Uuid::new_v4(), payload("x")).await,
+            s.append(Uuid::new_v4(), a, Uuid::new_v4(), payload("x"))
+                .await,
             Err(StoreError::ConversationNotFound)
         );
     }
@@ -403,7 +531,7 @@ mod tests {
     async fn history_pagination() {
         let s = MemoryStore::new();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         for i in 0..5 {
             s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
                 .await
@@ -430,20 +558,34 @@ mod tests {
         let s = MemoryStore::new();
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         // member_ids 含 creator（应剔除）与重复项（应去重）
-        let conv = s.create_group("项目组".into(), a, vec![b, a, b, c]).await;
+        let conv = s
+            .create_group("项目组".into(), a, vec![b, a, b, c])
+            .await
+            .unwrap();
         assert_eq!(conv.kind, ConversationKind::Group);
         assert_eq!(conv.title.as_deref(), Some("项目组"));
         assert_eq!(conv.members.len(), 3, "creator + 2 名去重后的成员");
-        assert!(conv.members.contains(&a) && conv.members.contains(&b) && conv.members.contains(&c));
+        assert!(
+            conv.members.contains(&a) && conv.members.contains(&b) && conv.members.contains(&c)
+        );
 
         // 每个成员都能在列表中看到该群，且能读历史/发消息
         for u in [a, b, c] {
-            assert!(s.list_for_user(u).await.iter().any(|x| x.id == conv.id));
+            assert!(s
+                .list_for_user(u)
+                .await
+                .unwrap()
+                .iter()
+                .any(|x| x.id == conv.id));
         }
-        let m = s.append(conv.id, b, Uuid::new_v4(), payload("hi")).await.unwrap();
+        let m = s
+            .append(conv.id, b, Uuid::new_v4(), payload("hi"))
+            .await
+            .unwrap();
         assert_eq!(m.sender_id, b);
         assert_eq!(
-            s.append(conv.id, Uuid::new_v4(), Uuid::new_v4(), payload("x")).await,
+            s.append(conv.id, Uuid::new_v4(), Uuid::new_v4(), payload("x"))
+                .await,
             Err(StoreError::NotMember),
             "非成员不能发言"
         );
@@ -453,7 +595,7 @@ mod tests {
     async fn catch_up_and_mark_read() {
         let s = MemoryStore::new();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         for i in 0..3 {
             s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
                 .await

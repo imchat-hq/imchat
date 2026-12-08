@@ -16,12 +16,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// 登录入口 IP 级限流（审计 S6）：固定窗口，默认 30 次/分钟/IP。
+/// 登录入口 IP 级限流（审计 S6 / S-02）：固定窗口，默认 30 次/分钟/IP。
 /// 账号级锁定仍由 LockoutRegistry 负责；两层互补防撞库。
+/// 配置 `EIM_REDIS_URL` 时跨副本共享；否则进程内降级。
 struct IpRateLimiter {
     inner: std::sync::Mutex<std::collections::HashMap<IpAddr, (std::time::Instant, u32)>>,
+    redis: Option<std::sync::Arc<common::redis::RedisClient>>,
     limit: u32,
-    window: std::time::Duration,
+    window_secs: u64,
 }
 
 impl IpRateLimiter {
@@ -33,26 +35,56 @@ impl IpRateLimiter {
             .max(1);
         Self {
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+            redis: common::redis::RedisClient::from_env(),
             limit,
-            window: std::time::Duration::from_secs(60),
+            window_secs: 60,
         }
     }
 
     /// Ok = 放行；Err(秒) = 需等待
-    fn check(&self, ip: IpAddr) -> Result<(), u64> {
+    async fn check(&self, ip: IpAddr) -> Result<(), u64> {
+        if let Some(redis) = &self.redis {
+            let key = format!("eim:login-ip:{ip}");
+            match redis.incr(&key).await {
+                Ok(count) => {
+                    if count == 1 {
+                        let _ = redis.expire(&key, self.window_secs).await;
+                    }
+                    if count > self.limit as i64 {
+                        let retry = redis
+                            .ttl(&key)
+                            .await
+                            .ok()
+                            .filter(|t| *t > 0)
+                            .map(|t| t as u64)
+                            .unwrap_or(self.window_secs);
+                        return Err(retry);
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!(err = %e, "Redis IP 限流失败：降级为进程内计数");
+                }
+            }
+        }
+        self.check_memory(ip)
+    }
+
+    fn check_memory(&self, ip: IpAddr) -> Result<(), u64> {
         use std::time::Instant;
         let now = Instant::now();
+        let limit = self.limit;
+        let window = std::time::Duration::from_secs(self.window_secs);
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 4096 {
-            map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            map.retain(|_, (start, _)| now.duration_since(*start) < window);
         }
         let entry = map.entry(ip).or_insert((now, 0));
-        if now.duration_since(entry.0) >= self.window {
+        if now.duration_since(entry.0) >= window {
             *entry = (now, 0);
         }
-        if entry.1 >= self.limit {
-            return Err(self
-                .window
+        if entry.1 >= limit {
+            return Err(window
                 .as_secs()
                 .saturating_sub(now.duration_since(entry.0).as_secs()));
         }
@@ -60,7 +92,10 @@ impl IpRateLimiter {
         Ok(())
     }
 
-    fn clear(&self, ip: IpAddr) {
+    async fn clear(&self, ip: IpAddr) {
+        if let Some(redis) = &self.redis {
+            let _ = redis.del(&format!("eim:login-ip:{ip}")).await;
+        }
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -220,7 +255,7 @@ impl AuthService {
         ip: Option<IpAddr>,
     ) -> Result<LoginResponse, AuthError> {
         if let Some(ip) = ip {
-            if let Err(retry_after_secs) = self.ip_limiter.check(ip) {
+            if let Err(retry_after_secs) = self.ip_limiter.check(ip).await {
                 tracing::warn!(%ip, "登录被拒：IP 请求频率超限");
                 return Err(AuthError::RateLimited { retry_after_secs });
             }
@@ -228,7 +263,7 @@ impl AuthService {
         let key = format!("user:{}", req.username);
 
         // 1. 锁定检查（FR-AUTH-05）
-        if let Err(retry_after) = self.lockouts.check(&key) {
+        if let Err(retry_after) = self.lockouts.check(&key).await {
             tracing::warn!(user = %req.username, retry_after, "登录被拒：账号锁定中");
             return Err(AuthError::AccountLocked { retry_after_secs: retry_after });
         }
@@ -237,7 +272,7 @@ impl AuthService {
         let (profile, from_provider) = match self.verify_hybrid(&req.username, &req.password).await? {
             Some(pair) => pair,
             None => {
-                self.lockouts.record_failure(&key);
+                self.lockouts.record_failure(&key).await;
                 tracing::info!(user = %req.username, "主认证失败");
                 return Err(AuthError::InvalidCredentials);
             }
@@ -320,7 +355,7 @@ impl AuthService {
                 match &req.totp_code {
                     Some(code) if self.totp.verify(&profile.id, code).await? => {}
                     _ => {
-                        self.lockouts.record_failure(&key);
+                        self.lockouts.record_failure(&key).await;
                         return Err(AuthError::InvalidMfaCode);
                     }
                 }
@@ -328,9 +363,9 @@ impl AuthService {
         }
 
         // 5. 成功：清除失败计数（登录 IP 计数同步清零）；LDAP 账号同步目录（本地账号已在库中），签发 JWT
-        self.lockouts.clear(&key);
+        self.lockouts.clear(&key).await;
         if let Some(ip) = ip {
-            self.ip_limiter.clear(ip);
+            self.ip_limiter.clear(ip).await;
         }
         if from_provider {
             if let Err(e) = self.users.upsert_profile(&StoredUser::from_profile(&profile)).await {
@@ -338,22 +373,23 @@ impl AuthService {
             }
         }
         let roles = profile.roles.clone();
-        // 会话时长按管理端安全策略签发（配置值仅作为初始默认）
-        let mut jwt = self.jwt.clone();
-        jwt.ttl_secs = i64::from(policy.session_ttl_hours) * 3600;
-        let (token, claims) = common::jwt::issue(
-            &jwt,
-            &profile.username,
-            &profile.department,
-            &roles,
-            profile.id,
-        )
-        .map_err(|e| AuthError::Internal(e.to_string()))?;
+        // 会话时长按管理端安全策略签发（access 短 TTL + refresh 轮换，审计 S-01）
+        let (token, expires_at, refresh_token, refresh_expires_at) = self
+            .issue_tokens(
+                profile.id,
+                &profile.username,
+                &profile.department,
+                &roles,
+                i64::from(policy.session_ttl_hours) * 3600,
+            )
+            .await?;
 
         tracing::info!(user = %profile.username, mfa = mfa_needed, bind_required = mfa_bind_required, "登录成功");
         Ok(LoginResponse {
             token,
-            expires_at: claims.exp,
+            expires_at,
+            refresh_token: Some(refresh_token),
+            refresh_expires_at,
             user: UserInfo {
                 id: profile.id,
                 username: profile.username,
@@ -364,6 +400,121 @@ impl AuthService {
             mfa_bind_required,
             mfa_bind_prompts_remaining,
         })
+    }
+
+    /// access token TTL：默认 30 分钟，可由 `EIM_ACCESS_TTL_SECS` 覆盖；
+    /// 管理端会话策略作为上限，避免配置成超长不可撤销令牌。
+    fn access_ttl_secs(&self, policy_ttl_secs: i64) -> i64 {
+        let configured = std::env::var("EIM_ACCESS_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(1800);
+        configured.min(policy_ttl_secs.max(60))
+    }
+
+    fn refresh_ttl_secs() -> i64 {
+        std::env::var("EIM_REFRESH_TTL_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(30 * 24 * 3600)
+    }
+
+    /// 签发 access + refresh，并登记 jti（登出/禁用时可吊销）
+    async fn issue_tokens(
+        &self,
+        user_id: Uuid,
+        username: &str,
+        dept: &str,
+        roles: &[String],
+        policy_ttl_secs: i64,
+    ) -> Result<(String, i64, String, i64), AuthError> {
+        let mut jwt = self.jwt.clone();
+        jwt.ttl_secs = self.access_ttl_secs(policy_ttl_secs);
+        let (token, claims) = common::jwt::issue(&jwt, username, dept, roles, user_id)
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        let refresh_ttl = Self::refresh_ttl_secs();
+        let (refresh_token, refresh_claims) =
+            common::jwt::issue_refresh(&jwt, username, dept, roles, user_id, refresh_ttl)
+                .map_err(|e| AuthError::Internal(e.to_string()))?;
+        common::session::register_login(
+            user_id,
+            claims.jti,
+            claims.exp,
+            Some(refresh_claims.jti),
+            refresh_ttl as u64,
+        )
+        .await;
+        Ok((token, claims.exp, refresh_token, refresh_claims.exp))
+    }
+
+    /// 刷新令牌：一次性消费旧 refresh，校验用户仍启用后轮换签发新的一对令牌
+    pub async fn refresh(&self, refresh_token: &str) -> Result<LoginResponse, AuthError> {
+        let claims = common::jwt::decode(&self.jwt, refresh_token)
+            .map_err(|_| AuthError::InvalidCredentials)?;
+        if !claims.is_refresh() {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let uid = claims.user_id().map_err(|_| AuthError::InvalidCredentials)?;
+        // 先消费：旧 refresh 立即失效（重放/并发只能成功一次）
+        if common::session::take_refresh(claims.jti).await != Some(uid) {
+            tracing::warn!(user = %claims.username, "refresh token 已失效或已被轮换");
+            return Err(AuthError::InvalidCredentials);
+        }
+        let user = self
+            .users
+            .get_by_id(uid)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?
+            .ok_or(AuthError::UserNotFound)?;
+        match user.status {
+            UserStatus::Disabled => return Err(AuthError::AccountDisabled),
+            UserStatus::Pending => return Err(AuthError::AccountPending),
+            UserStatus::Active => {}
+        }
+        let policy = self.policy.current();
+        let (token, expires_at, new_refresh, refresh_expires_at) = self
+            .issue_tokens(
+                uid,
+                &user.username,
+                &user.department,
+                &user.roles,
+                i64::from(policy.session_ttl_hours) * 3600,
+            )
+            .await?;
+        Ok(LoginResponse {
+            token,
+            expires_at,
+            refresh_token: Some(new_refresh),
+            refresh_expires_at,
+            user: UserInfo {
+                id: user.id,
+                username: user.username,
+                display_name: user.display_name,
+                department: user.department,
+                roles: user.roles,
+            },
+            mfa_bind_required: false,
+            mfa_bind_prompts_remaining: 0,
+        })
+    }
+
+    /// 登出：吊销当前 access（按 Authorization）与 refresh token
+    pub async fn logout(&self, access_token: Option<&str>, refresh_token: Option<&str>) {
+        if let Some(token) = access_token {
+            if let Ok(claims) = common::jwt::decode(&self.jwt, token) {
+                let uid = claims.user_id().ok();
+                common::session::revoke_access_jti(uid, &claims.jti, claims.exp).await;
+            }
+        }
+        if let Some(token) = refresh_token {
+            if let Ok(claims) = common::jwt::decode(&self.jwt, token) {
+                if claims.is_refresh() {
+                    common::session::revoke_refresh(claims.jti).await;
+                }
+            }
+        }
     }
 
     /// 当前登录用户的动码令状态（会话恢复时客户端据此提示绑定）
@@ -447,14 +598,14 @@ impl AuthService {
     /// 且重置流程接入 HR 审批链（FR-AUTH-06）。
     pub async fn totp_setup(&self, req: &TotpSetupRequest) -> Result<TotpSetupResponse, AuthError> {
         let key = format!("user:{}", req.username);
-        if let Err(retry_after) = self.lockouts.check(&key) {
+        if let Err(retry_after) = self.lockouts.check(&key).await {
             return Err(AuthError::AccountLocked { retry_after_secs: retry_after });
         }
         let (profile, from_provider) =
             match self.verify_hybrid(&req.username, &req.password).await? {
                 Some(pair) => pair,
                 None => {
-                    self.lockouts.record_failure(&key);
+                    self.lockouts.record_failure(&key).await;
                     return Err(AuthError::InvalidCredentials);
                 }
             };
@@ -494,7 +645,11 @@ impl AuthService {
 pub fn build_provider(name: &str) -> anyhow::Result<Arc<dyn AuthProvider>> {
     match name {
         "mock_ldap" => Ok(Arc::new(MockLdapProvider::demo())),
-        other => anyhow::bail!("不支持的认证 provider: {other}（M1 支持 mock_ldap；ldap/oidc/radius 后续迭代）"),
+        // 生产过渡：仅本地注册账号，不使用演示目录
+        "local" => Ok(Arc::new(crate::auth::providers::local::LocalProvider)),
+        other => anyhow::bail!(
+            "不支持的认证 provider: {other}（当前支持 mock_ldap / local；ldap/oidc/radius 后续迭代）"
+        ),
     }
 }
 

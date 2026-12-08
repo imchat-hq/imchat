@@ -22,14 +22,31 @@ use std::sync::Arc;
 async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
 
-    let config_path = std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
-    let settings = AuthSettings::load_or_default(&config_path)?;
+    let config_path =
+        std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
+    let mut settings = AuthSettings::load_or_default(&config_path)?;
+    // Secret 注入优先于 TOML（部署时由环境变量提供，避免明文落盘）
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.auth.jwt.secret = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_TOTP_SEED_KEY") {
+        settings.auth.mfa.totp.seed_key = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_AUTH_PRIMARY") {
+        settings.auth.primary = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.auth.database.url = v;
+    }
     // 审计 S1：严格模式拒绝默认弱密钥 / 演示目录
     common::security::secure_startup(
         "auth-service",
         &[
             ("jwt.secret", settings.auth.jwt.secret.as_str()),
-            ("auth.mfa.totp.seed_key", settings.auth.mfa.totp.seed_key.as_str()),
+            (
+                "auth.mfa.totp.seed_key",
+                settings.auth.mfa.totp.seed_key.as_str(),
+            ),
         ],
     )?;
     if common::security::strict_security() && settings.auth.primary == "mock_ldap" {
@@ -42,13 +59,25 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(provider = %settings.auth.primary, mfa = settings.auth.mfa.enabled, "认证中心启动");
     tracing::warn!("CORS 当前为全开（开发联调 Web 端用），生产部署应配置来源白名单");
 
-    // 种子加密密钥：生产由 Vault 注入 seed_key；留空 = 随机密钥（种子不跨重启）
+    // 种子加密密钥：生产强制固定 seed_key（多副本解密一致/重启后已绑定用户可用）；
+    // 留空仅在开发模式允许随机密钥（种子不跨重启）
     let seed_key = settings.auth.mfa.totp.seed_key.trim();
+    let old_seed_key = common::security::env_nonempty("EIM_TOTP_SEED_KEY_OLD");
+    if common::security::strict_security() && !seed_key.is_empty() {
+        // 拒绝全零/重复字节/占位值等低熵密钥
+        auth_service::auth::crypto::validate_seed_key(seed_key)?;
+    }
     let cipher = if seed_key.is_empty() {
         tracing::warn!("未配置 totp.seed_key：使用随机密钥，动码令种子不跨重启存活（仅限开发）");
         SeedCipher::random()
     } else {
-        SeedCipher::from_base64(seed_key)?
+        let c = SeedCipher::from_base64_with_old(seed_key, old_seed_key.as_deref())?;
+        if c.has_old_key() {
+            tracing::warn!(
+                "已启用旧 seed_key 双解密窗口：完成种子轮换并确认无旧密文后，移除 EIM_TOTP_SEED_KEY_OLD"
+            );
+        }
+        c
     };
 
     let user_store: Arc<dyn UserStore> = if settings.auth.database.url.is_empty() {

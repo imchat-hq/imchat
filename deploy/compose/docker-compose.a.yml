@@ -11,6 +11,21 @@
 # 注意：镜像构建较慢（Rust release），首次约 10–20 分钟；本地开发仍建议 cargo run。
 name: eim-a
 
+# 公共环境变量：默认值为本地验证用的开发配置。
+# 生产部署必须显式设置 EIM_ENV=production，并通过环境/Secret 注入
+# 强随机 EIM_JWT_SECRET、EIM_TOTP_SEED_KEY、EIM_LIVEKIT_API_SECRET，
+# 同时把 auth.toml 的 primary 改为 local/ldap（mock_ldap 在生产会被拒绝启动）。
+x-common-env: &common-env
+  EIM_ENV: ${EIM_ENV:-development}
+  EIM_JWT_SECRET: ${EIM_JWT_SECRET:-dev-only-secret-change-me}
+  EIM_TOTP_SEED_KEY: ${EIM_TOTP_SEED_KEY:-}
+  EIM_DATABASE_URL: ${EIM_DATABASE_URL:-postgres://eim:eim@postgres:5432/eim}
+  EIM_REDIS_URL: ${EIM_REDIS_URL:-redis://redis:6379/0}
+  # 仅信任来自 LB/Ingress 的 X-Forwarded-For；直连拓扑留空即可
+  EIM_TRUSTED_PROXIES: ${EIM_TRUSTED_PROXIES:-}
+  EIM_LIVEKIT_API_KEY: ${EIM_LIVEKIT_API_KEY:-devkey}
+  EIM_LIVEKIT_API_SECRET: ${EIM_LIVEKIT_API_SECRET:-devsecret}
+
 x-service: &service
   restart: unless-stopped
   networks: [eim]
@@ -29,7 +44,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: eim
-      POSTGRES_PASSWORD: eim
+      POSTGRES_PASSWORD: ${EIM_POSTGRES_PASSWORD:-eim}
       POSTGRES_DB: eim
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -41,7 +56,7 @@ services:
     networks: [eim]
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.8.5-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "no"]
     healthcheck:
@@ -82,6 +97,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: auth-service }
     environment:
+      <<: *common-env
       EIM_AUTH_CONFIG: /app/config/auth.toml
 
   im-service:
@@ -91,9 +107,10 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: im-service }
     environment:
+      <<: *common-env
       EIM_IM_CONFIG: /app/config/im.toml
       EIM_ADMIN_URL: http://admin-service:8090
-      EIM_INTERNAL_TOKEN: dev-internal-token
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,7 +126,12 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: file-service }
     environment:
+      <<: *common-env
       EIM_FILE_CONFIG: /app/config/file.toml
+      # 文件下载 ACL 校验（会话/会议成员）内部地址与令牌
+      EIM_IM_URL: http://im-service:8082
+      EIM_MEET_URL: http://meet-service:8087
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
 
   ai-service:
     <<: *service
@@ -118,6 +140,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: ai-service }
     environment:
+      <<: *common-env
       EIM_AI_CONFIG: /app/config/ai.toml
 
   task-service:
@@ -127,6 +150,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: task-service }
     environment:
+      <<: *common-env
       EIM_TASK_CONFIG: /app/config/task.toml
 
   mail-service:
@@ -136,6 +160,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: mail-service }
     environment:
+      <<: *common-env
       EIM_MAIL_CONFIG: /app/config/mail.toml
 
   meet-service:
@@ -145,6 +170,7 @@ services:
       dockerfile: deploy/docker/Dockerfile.backend
       args: { SERVICE: meet-service }
     environment:
+      <<: *common-env
       EIM_MEET_CONFIG: /app/config/meet.toml
     depends_on:
       postgres:
@@ -160,8 +186,9 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.admin
     environment:
+      <<: *common-env
       EIM_ADMIN_CONFIG: /app/config/admin.toml
-      EIM_INTERNAL_TOKEN: dev-internal-token
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
     depends_on:
       postgres:
         condition: service_healthy
@@ -178,7 +205,10 @@ services:
       context: ../..
       dockerfile: deploy/docker/Dockerfile.gateway
     environment:
+      <<: *common-env
       EIM_GATEWAY_CONFIG: /app/config/gateway.toml
+      # 注册表轮询令牌：须与 admin-service 的 EIM_INTERNAL_TOKEN 一致
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
     depends_on:
       auth-service:
         condition: service_started

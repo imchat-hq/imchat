@@ -14,6 +14,7 @@ pub mod postgres;
 pub mod registry;
 pub mod routes;
 pub mod store;
+pub mod ticket;
 pub mod ws;
 
 use bus::{BusSupervisor, EventHandler};
@@ -28,6 +29,8 @@ pub struct AppState {
     /// 跨节点消息总线（默认内存；管理端配置 Redis 后热切换）
     pub bus: Arc<BusSupervisor>,
     pub settings: Arc<ImSettings>,
+    /// WS 一次性票据（避免 JWT 进入 URL 与代理日志）
+    pub tickets: Arc<ticket::WsTickets>,
 }
 
 impl AppState {
@@ -42,6 +45,7 @@ impl AppState {
             registry,
             bus,
             settings: Arc::new(settings),
+            tickets: Arc::new(ticket::WsTickets::new()),
         }
     }
 }

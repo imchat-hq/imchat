@@ -19,11 +19,28 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path =
         std::env::var("EIM_MEET_CONFIG").unwrap_or_else(|_| "config/meet.toml".into());
-    let settings = MeetSettings::load_or_default(&config_path)?;
+    let mut settings = MeetSettings::load_or_default(&config_path)?;
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.database.url = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_LIVEKIT_API_KEY") {
+        settings.livekit.api_key = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_LIVEKIT_API_SECRET") {
+        settings.livekit.api_secret = v;
+    }
     common::security::secure_startup(
         "meet-service",
-        &[("livekit.api_secret", settings.livekit.api_secret.as_str())],
+        &[
+            ("jwt.secret", settings.jwt.secret.as_str()),
+            ("livekit.api_secret", settings.livekit.api_secret.as_str()),
+        ],
     )?;
+    // 审计 A-03：多副本 + 本地 JSON 快照会互相覆盖
+    common::security::guard_file_store("meet-service", settings.database.url.is_empty())?;
 
     if !settings.livekit.is_configured() {
         tracing::warn!(
@@ -44,9 +61,7 @@ async fn main() -> anyhow::Result<()> {
             "连接 PostgreSQL: {}",
             common::config::redact_url(&settings.database.url)
         );
-        Arc::new(
-            PgStore::connect(&settings.database.url, settings.database.max_connections).await?,
-        )
+        Arc::new(PgStore::connect(&settings.database.url, settings.database.max_connections).await?)
     };
 
     // LiveKit 接入配置：默认值取自 config/meet.toml；管理后台保存的
@@ -66,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
         store,
         settings: Arc::new(settings.clone()),
         livekit,
+        webhook_dedup: Arc::new(meet_service::WebhookDedup::default()),
     };
 
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));

@@ -17,11 +17,19 @@ async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
 
     let config_path = std::env::var("EIM_IM_CONFIG").unwrap_or_else(|_| "config/im.toml".into());
-    let settings = ImSettings::load_or_default(&config_path)?;
+    let mut settings = ImSettings::load_or_default(&config_path)?;
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.database.url = v;
+    }
     common::security::secure_startup(
         "im-service",
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
+    // 审计 A-03：多副本 + 本地 JSON 快照会互相覆盖
+    common::security::guard_file_store("im-service", settings.database.url.is_empty())?;
 
     let store: Arc<dyn ImStore> = if settings.database.url.is_empty() {
         let data_dir = std::env::var("EIM_DATA_DIR").unwrap_or_else(|_| "data".into());

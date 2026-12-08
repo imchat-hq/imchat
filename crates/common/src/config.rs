@@ -78,21 +78,12 @@ impl Default for TotpConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct MfaConfig {
     /// 全局 MFA 开关（关闭后登录不要求动码令）
     pub enabled: bool,
     pub totp: TotpConfig,
-}
-
-impl Default for MfaConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            totp: TotpConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,7 +110,7 @@ impl Default for LockoutConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthSection {
-    /// 主认证 provider："mock_ldap"（开发用）| "ldap" | "oidc"
+    /// 主认证 provider："mock_ldap"（开发用）| "local"（仅本地注册账号）| "ldap" | "oidc"
     pub primary: String,
     pub mfa: MfaConfig,
     pub lockout: LockoutConfig,
@@ -508,6 +499,16 @@ pub struct FileStorageConfig {
     pub max_size_mb: u64,
     /// 禁止上传的扩展名（可执行/脚本类；不区分大小写）
     pub blocked_exts: Vec<String>,
+    /// 分片大小（MB），1-16，默认 5
+    pub chunk_size_mb: u64,
+    /// 超过该大小（MB）的文件走分片上传，默认 8
+    pub chunk_threshold_mb: u64,
+    /// 分片上传并发数，1-8，默认 3
+    pub max_concurrency: u32,
+    /// 分片会话有效期（小时），1-168，默认 24
+    pub upload_ttl_hours: u64,
+    /// 下载票据有效期（秒），30-3600，默认 300
+    pub download_ticket_ttl_secs: u64,
 }
 
 impl Default for FileStorageConfig {
@@ -522,6 +523,11 @@ impl Default for FileStorageConfig {
                 "wsf".into(), "wsh".into(), "jse".into(), "ps1".into(),
                 "psm1".into(), "lnk".into(), "jar".into(), "apk".into(),
             ],
+            chunk_size_mb: 5,
+            chunk_threshold_mb: 8,
+            max_concurrency: 3,
+            upload_ttl_hours: 24,
+            download_ticket_ttl_secs: 300,
         }
     }
 }

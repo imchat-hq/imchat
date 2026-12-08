@@ -7,8 +7,7 @@
  * - 数据来自 meet-service REST（后端不可用时回退本地演示）；入会走 LiveKit
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { openMeetingWindow } from '../api/tauriBridge';
+import { enterMeeting as enterMeetingWindow } from '../api/tauriBridge';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
@@ -97,7 +96,6 @@ function phaseClass(phase: MeetingPhase): string {
 
 export default function MeetingsPage() {
   const { me } = useAuth();
-  const navigate = useNavigate();
   const meId = me?.user_id ?? '';
   const meName = me?.username ?? '我';
 
@@ -248,11 +246,10 @@ export default function MeetingsPage() {
     }
   };
 
-  /** 桌面端在独立窗口开会，浏览器端在当前页进入 */
+  /** 桌面端开原生独立窗口；浏览器开独立弹窗；都被拦截时才当前页跳转 */
   const enterRoom = async (meeting: Meeting) => {
     const url = `${window.location.origin}/meetings/room/${encodeURIComponent(meeting.id)}`;
-    if (await openMeetingWindow(url, meeting.title)) return;
-    navigate(`/meetings/room/${meeting.id}`);
+    await enterMeetingWindow(url, meeting.title);
   };
 
   /** 立即开始一场即时会议并进入会中页面 */

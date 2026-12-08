@@ -1112,7 +1112,6 @@ mod tests {
                 imap_port: Some(993),
                 from_name: Some("企业助手".into()),
                 use_tls: Some(true),
-                ..Default::default()
             })
             .unwrap();
         assert!(v.enabled && v.smtp_pass_set);
@@ -1281,7 +1280,6 @@ mod tests {
                 app_name: Some("  星辰 IM  ".into()),
                 company_name: Some("星辰科技".into()),
                 logo: Some("data:image/png;base64,aGVsbG8=".into()),
-                ..Default::default()
             })
             .unwrap();
         assert_eq!(v.app_name, "星辰 IM");
@@ -1360,7 +1358,6 @@ mod tests {
                 bind_pass: Some("s3cret".into()),
                 user_filter: Some("(sAMAccountName={username})".into()),
                 timeout_secs: Some(8),
-                ..Default::default()
             })
             .unwrap();
         assert_eq!(v.provider, LdapProviderKind::Ldap);

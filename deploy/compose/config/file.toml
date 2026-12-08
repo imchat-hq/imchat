@@ -10,3 +10,10 @@ idle_ttl_secs = 1800
 [storage]
 dir = "data/files"
 max_size_mb = 2048
+
+# 分片上传策略（M7）
+chunk_size_mb = 5
+chunk_threshold_mb = 8
+max_concurrency = 3
+upload_ttl_hours = 24
+download_ticket_ttl_secs = 300

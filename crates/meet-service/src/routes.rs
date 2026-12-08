@@ -28,6 +28,7 @@ const PUBLIC_PATHS: &[&str] = &[
     "/metrics",
     "/api/v1/system/stats",
     "/api/v1/meetings/livekit/webhook",
+    "/api/v1/internal/",
 ];
 
 const TITLE_MAX: usize = 200;
@@ -42,20 +43,22 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
-        .route("/api/v1/meetings", get(list_meetings).post(create_meeting))
-        .route("/api/v1/meetings/{id}", get(get_meeting).patch(patch_meeting))
-        .route("/api/v1/meetings/{id}/cancel", post(cancel_meeting))
+        // 内部端点（file-service 校验会议文件 ACL）：需 x-internal-token
         .route(
-            "/api/v1/meetings/{id}/participants",
-            post(add_participants),
+            "/api/v1/internal/meetings/{id}/members/{user_id}",
+            get(internal_member),
         )
+        .route("/api/v1/meetings", get(list_meetings).post(create_meeting))
+        .route(
+            "/api/v1/meetings/{id}",
+            get(get_meeting).patch(patch_meeting),
+        )
+        .route("/api/v1/meetings/{id}/cancel", post(cancel_meeting))
+        .route("/api/v1/meetings/{id}/participants", post(add_participants))
         .route("/api/v1/meetings/{id}/rsvp", post(rsvp_meeting))
         .route("/api/v1/meetings/{id}/join", post(join_meeting))
         // Webhook 免 JWT，但强制校验 LiveKit 签名与 body 哈希
-        .route(
-            "/api/v1/meetings/livekit/webhook",
-            post(livekit_webhook),
-        )
+        .route("/api/v1/meetings/livekit/webhook", post(livekit_webhook))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -266,8 +269,14 @@ fn normalize_person(mut p: MeetingPerson) -> Option<MeetingPerson> {
     if p.user_id.is_empty() {
         return None;
     }
-    p.avatar = p.avatar.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    p.color = p.color.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    p.avatar = p
+        .avatar
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    p.color = p
+        .color
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Some(p)
 }
 
@@ -323,12 +332,39 @@ async fn system_stats(
             "not-configured".into()
         },
     );
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "meet-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
         details,
     )))
+}
+
+/// 内部端点：用户是否为会议成员（file-service 文件 ACL）
+async fn internal_member(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((id, user_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, Response> {
+    if let Err(resp) = common::security::require_internal(&headers) {
+        return Err(resp);
+    }
+    let meeting_id = Uuid::parse_str(&id).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody::with_code(ErrorCode::BadRequest)),
+        )
+            .into_response()
+    })?;
+    let meeting = state
+        .store
+        .get(meeting_id)
+        .await
+        .map_err(|_| err_response(ErrorCode::Internal))?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    Ok(Json(
+        serde_json::json!({ "is_member": meeting.is_member(&user_id) }),
+    ))
 }
 
 /// GET /api/v1/meetings — 我参与/我组织的会议
@@ -368,9 +404,8 @@ async fn create_meeting(
 
     let location_type = match body.location_type.as_deref() {
         None => LocationType::Online,
-        Some(s) => {
-            LocationType::parse(s).ok_or_else(|| bad_request("location_type 无效（online/offline）"))?
-        }
+        Some(s) => LocationType::parse(s)
+            .ok_or_else(|| bad_request("location_type 无效（online/offline）"))?,
     };
 
     let organizer = match body.organizer {
@@ -409,9 +444,7 @@ async fn create_meeting(
         }
     }
     if participants.len() > MAX_PARTICIPANTS {
-        return Err(bad_request(format!(
-            "参会人不能超过 {MAX_PARTICIPANTS} 人"
-        )));
+        return Err(bad_request(format!("参会人不能超过 {MAX_PARTICIPANTS} 人")));
     }
 
     if !body.skip_conflict {
@@ -519,11 +552,7 @@ async fn patch_meeting(
     if times_changed {
         let others = state
             .store
-            .list(
-                &me,
-                Some(start_at - CONFLICT_LOOKBACK_MS),
-                Some(end_at),
-            )
+            .list(&me, Some(start_at - CONFLICT_LOOKBACK_MS), Some(end_at))
             .await
             .map_err(store_err)?;
         if let Some(c) = find_conflict(&others, start_at, end_at, Some(existing.id)) {
@@ -624,9 +653,7 @@ async fn add_participants(
         .filter(|p| meeting.participants.iter().all(|x| x.user_id != p.user_id))
         .count();
     if meeting.participants.len() + new_count > MAX_PARTICIPANTS {
-        return Err(bad_request(format!(
-            "参会人不能超过 {MAX_PARTICIPANTS} 人"
-        )));
+        return Err(bad_request(format!("参会人不能超过 {MAX_PARTICIPANTS} 人")));
     }
 
     let updated = state
@@ -697,9 +724,7 @@ async fn join_meeting(
     }
     match meeting.person(&me).map(|p| p.status) {
         Some(ParticipantStatus::Accepted) => {}
-        Some(ParticipantStatus::Declined) => {
-            return Err(conflict("你已拒绝该会议邀请，无法入会"))
-        }
+        Some(ParticipantStatus::Declined) => return Err(conflict("你已拒绝该会议邀请，无法入会")),
         _ => return Err(conflict("请先接受会议邀请后再入会")),
     }
     if meeting.location_type != LocationType::Online {
@@ -769,6 +794,9 @@ async fn livekit_webhook(
     }
     #[derive(Deserialize)]
     struct WebhookEvent {
+        /// LiveKit 事件 ID（幂等键；不同版本可能缺失）
+        #[serde(default)]
+        id: Option<String>,
         event: String,
         #[serde(default)]
         room: Option<WebhookRoom>,
@@ -787,16 +815,49 @@ async fn livekit_webhook(
     };
 
     let at = now_ms();
-    let result = match event.event.as_str() {
-        "room_started" => state.store.mark_started(&room.name, at).await,
-        "room_finished" => state.store.mark_ended(&room.name, at).await,
-        other => {
-            tracing::debug!(event = other, room = %room.name, "LiveKit Webhook 事件已忽略");
+    // 幂等：同一事件重复投递直接返回成功（存储更新本身也已幂等）
+    let dedup_key = event
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|id| format!("{id}:{}", room.name));
+    if let Some(key) = dedup_key.as_deref() {
+        if state.webhook_dedup.contains(key) {
+            tracing::info!(event = %event.event, room = %room.name, "Webhook 重复投递，已忽略");
             return StatusCode::OK.into_response();
         }
-    };
+    }
+
+    // 回写失败重试 3 次（50/100/200ms）；仍失败返回 500，由 LiveKit 继续重投
+    let mut result = Ok(None);
+    for attempt in 1..=3u64 {
+        result = match event.event.as_str() {
+            "room_started" => state.store.mark_started(&room.name, at).await,
+            "room_finished" => state.store.mark_ended(&room.name, at).await,
+            other => {
+                tracing::debug!(event = other, room = %room.name, "LiveKit Webhook 事件已忽略");
+                return StatusCode::OK.into_response();
+            }
+        };
+        if result.is_ok() {
+            break;
+        }
+        tracing::warn!(
+            event = %event.event,
+            room = %room.name,
+            attempt,
+            error = ?result.as_ref().err(),
+            "Webhook 回写失败，准备重试"
+        );
+        if attempt < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+        }
+    }
     match result {
         Ok(Some(m)) => {
+            if let Some(key) = dedup_key {
+                state.webhook_dedup.remember(key);
+            }
             tracing::info!(event = %event.event, room = %room.name, meeting = %m.id, "会议状态已回写");
             StatusCode::OK.into_response()
         }
@@ -838,6 +899,7 @@ mod tests {
                 )),
                 common::runtime_config::MeetServiceConfig::from(&settings.livekit),
             )),
+            webhook_dedup: Arc::new(crate::WebhookDedup::default()),
         };
         (router(state), settings)
     }
@@ -881,11 +943,7 @@ mod tests {
         (status, json)
     }
 
-    fn webhook(
-        settings: &MeetSettings,
-        body: &str,
-        secret: &str,
-    ) -> Request<Body> {
+    fn webhook(settings: &MeetSettings, body: &str, secret: &str) -> Request<Body> {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
         use sha2::{Digest, Sha256};
         let claims = serde_json::json!({
@@ -935,8 +993,11 @@ mod tests {
                 {"user_id": member_id.to_string(), "name": "林晓"}
             ]
         });
-        let (status, meeting) =
-            send(&app, req_json("POST", "/api/v1/meetings", &organizer, create_body)).await;
+        let (status, meeting) = send(
+            &app,
+            req_json("POST", "/api/v1/meetings", &organizer, create_body),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK, "{meeting}");
         let id = meeting["id"].as_str().unwrap().to_string();
         let room = meeting["room_name"].as_str().unwrap().to_string();
@@ -945,18 +1006,10 @@ mod tests {
         assert_eq!(meeting["participants"].as_array().unwrap().len(), 2);
 
         // 列表：成员可见，外部人不可见
-        let (status, list) = send(
-            &app,
-            req_empty("GET", "/api/v1/meetings", &member),
-        )
-        .await;
+        let (status, list) = send(&app, req_empty("GET", "/api/v1/meetings", &member)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["total"], 1);
-        let (_, outsider_list) = send(
-            &app,
-            req_empty("GET", "/api/v1/meetings", &outsider),
-        )
-        .await;
+        let (_, outsider_list) = send(&app, req_empty("GET", "/api/v1/meetings", &outsider)).await;
         assert_eq!(outsider_list["total"], 0);
 
         // 非成员不能查看/入会
@@ -1050,23 +1103,22 @@ mod tests {
         });
         let (status, _) = send(
             &app,
-            req_json("POST", "/api/v1/meetings", &organizer, conflict_body.clone()),
+            req_json(
+                "POST",
+                "/api/v1/meetings",
+                &organizer,
+                conflict_body.clone(),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         let mut skip = conflict_body;
         skip["skip_conflict"] = serde_json::json!(true);
-        let (status, _) = send(
-            &app,
-            req_json("POST", "/api/v1/meetings", &organizer, skip),
-        )
-        .await;
+        let (status, _) = send(&app, req_json("POST", "/api/v1/meetings", &organizer, skip)).await;
         assert_eq!(status, StatusCode::OK);
 
         // Webhook：错误签名 401；正确签名回写 started_at / ended_at
-        let started = format!(
-            r#"{{"event":"room_started","room":{{"name":"{room}"}}}}"#
-        );
+        let started = format!(r#"{{"event":"room_started","room":{{"name":"{room}"}}}}"#);
         let (status, _) = send(&app, webhook(&settings, &started, "wrong-secret")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let (status, _) = send(&app, webhook(&settings, &started, "devsecret")).await;
@@ -1079,9 +1131,7 @@ mod tests {
         .await;
         assert!(detail["started_at"].as_i64().is_some());
 
-        let finished = format!(
-            r#"{{"event":"room_finished","room":{{"name":"{room}"}}}}"#
-        );
+        let finished = format!(r#"{{"event":"room_finished","room":{{"name":"{room}"}}}}"#);
         let (status, _) = send(&app, webhook(&settings, &finished, "devsecret")).await;
         assert_eq!(status, StatusCode::OK);
         let (_, detail) = send(
@@ -1090,7 +1140,27 @@ mod tests {
         )
         .await;
         assert_eq!(detail["status"], "ended");
-        assert!(detail["ended_at"].as_i64().is_some());
+        let ended_at = detail["ended_at"].as_i64().expect("ended_at");
+        assert!(ended_at > 0);
+
+        // 重复投递同一事件（LiveKit 重试）：幂等，不再次变更状态/时间
+        let dup =
+            format!(r#"{{"id":"evt-dup-1","event":"room_finished","room":{{"name":"{room}"}}}}"#);
+        for _ in 0..2 {
+            let (status, _) = send(&app, webhook(&settings, &dup, "devsecret")).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (_, detail) = send(
+            &app,
+            req_empty("GET", &format!("/api/v1/meetings/{id}"), &organizer),
+        )
+        .await;
+        assert_eq!(detail["status"], "ended");
+        assert_eq!(
+            detail["ended_at"].as_i64(),
+            Some(ended_at),
+            "重复 Webhook 不应改变 ended_at"
+        );
 
         // 已结束入会 410
         let (status, _) = send(
