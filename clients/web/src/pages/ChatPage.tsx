@@ -1825,17 +1825,14 @@ export default function ChatPage() {
                 onDoubleClick={resetComposerHeight}
               />
               <div className="tools">
-                <button
-                  type="button"
-                  className={`tbtn${emojiOpen ? ' on' : ''}`}
-                  title="表情（静态 / 动态）"
-                  onClick={() => {
-                    setEmojiOpen((v) => !v);
-                    setMention(null);
+                <EmojiPicker
+                  open={emojiOpen}
+                  onOpenChange={(open) => {
+                    setEmojiOpen(open);
+                    if (open) setMention(null);
                   }}
-                >
-                  <Icon name="smile" size="sm" />
-                </button>
+                  onPick={insertEmoji}
+                />
                 <button type="button" className="tbtn" title="发送文件" onClick={() => fileInputRef.current?.click()}>
                   <Icon name="clip" size="sm" />
                 </button>
@@ -1885,9 +1882,6 @@ export default function ChatPage() {
                 </button>
                 <span className="hint">@AI 助手可直接提问（M2）</span>
               </div>
-              {emojiOpen && (
-                <EmojiPicker onPick={insertEmoji} onClose={() => setEmojiOpen(false)} />
-              )}
               {mention && mentionCandidates.length > 0 && (
                 <MentionPicker
                   items={mentionCandidates}

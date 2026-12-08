@@ -3403,3 +3403,11 @@ input, textarea { font-family: inherit; }
   bottom: auto;
   width: 278px;
 }
+
+/* 表情面板：Base UI Positioner 负责定位 */
+.emoji-popup {
+  position: static;
+  left: auto;
+  bottom: auto;
+  width: 318px;
+}
