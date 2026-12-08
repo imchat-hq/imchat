@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { Button, Card, Select, Space, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
   adminTotpBind,
   adminTotpReset,
@@ -18,11 +20,6 @@ const STATUS_LABEL: Record<AdminUser['status'], string> = {
   active: '正常',
   disabled: '已停用',
   pending: '待审核',
-};
-const STATUS_TAG: Record<AdminUser['status'], string> = {
-  active: 'tag-ok',
-  disabled: 'tag-off',
-  pending: 'tag-warn',
 };
 
 type ModalState =
@@ -255,6 +252,123 @@ export default function UsersPage() {
   if (error && !users) return <div className="page-error">{error}</div>;
   if (!users) return <div className="page-center">加载中…</div>;
 
+  const columns: ColumnsType<AdminUser> = [
+    {
+      title: '账号',
+      width: 170,
+      render: (_, u) => (
+        <>
+          <div className="cell-title">{u.display_name}</div>
+          <div className="cell-sub mono">{u.username}</div>
+        </>
+      ),
+    },
+    { title: '部门', width: 100, dataIndex: 'department', render: (v: string) => v || '—' },
+    {
+      title: '来源',
+      width: 80,
+      render: (_, u) => (
+        <Tag color={u.source === 'local' ? 'green' : 'blue'}>
+          {u.source === 'local' ? '本地' : 'LDAP'}
+        </Tag>
+      ),
+    },
+    {
+      title: '状态',
+      width: 90,
+      render: (_, u) => (
+        <Tag color={u.status === 'active' ? 'green' : u.status === 'pending' ? 'orange' : 'default'}>
+          {STATUS_LABEL[u.status]}
+        </Tag>
+      ),
+    },
+    {
+      title: '动码令',
+      width: 120,
+      render: (_, u) => (
+        <Select
+          size="small"
+          value={
+            u.mfa_required === null || u.mfa_required === undefined
+              ? 'follow'
+              : u.mfa_required
+                ? 'on'
+                : 'off'
+          }
+          style={{ width: 104 }}
+          title="动码令（MFA）接入策略；个人设置优先于「动码令配置」页的全局开关"
+          onChange={(v: string) => {
+            const label = v === 'follow' ? '跟随全局' : v === 'on' ? '强制接入' : '豁免';
+            patch(
+              u,
+              { mfa_required: v === 'follow' ? 'follow' : v === 'on' ? 'required' : 'exempt' },
+              `账号「${u.username}」动码令策略：${label}`,
+            );
+          }}
+          options={[
+            { value: 'follow', label: '跟随全局' },
+            { value: 'on', label: '强制接入' },
+            { value: 'off', label: '豁免' },
+          ]}
+        />
+      ),
+    },
+    {
+      title: '角色',
+      width: 190,
+      render: (_, u) => {
+        if (u.roles.length === 0) return <span className="cell-sub">未分配</span>;
+        const shown = u.roles.slice(0, 2);
+        return (
+          <Space size={2} wrap>
+            {shown.map((r) => (
+              <Tag key={r}>{roles.find((x) => x.id === r)?.name ?? r}</Tag>
+            ))}
+            {u.roles.length > shown.length && <Tag>+{u.roles.length - shown.length}</Tag>}
+          </Space>
+        );
+      },
+    },
+    { title: '注册时间', width: 110, render: (_, u) => <span className="cell-sub">{fmtTime(u.created_at)}</span> },
+    {
+      title: '操作',
+      width: 230,
+      render: (_, u) => (
+        <Space size={0} wrap>
+          <Button type="link" size="small" onClick={() => openEdit(u)}>
+            编辑
+          </Button>
+          <Button type="link" size="small" onClick={() => openTotp(u)}>
+            动码令
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            disabled={u.source !== 'local'}
+            title={u.source === 'local' ? '' : 'LDAP 账号请在企业目录中重置密码'}
+            onClick={() => openReset(u)}
+          >
+            重置密码
+          </Button>
+          {u.status === 'pending' && (
+            <Button type="link" size="small" onClick={() => setStatus(u, 'active')}>
+              审核通过
+            </Button>
+          )}
+          {u.status === 'active' ? (
+            <Button type="link" size="small" danger onClick={() => setStatus(u, 'disabled')}>
+              停用
+            </Button>
+          ) : u.status === 'disabled' ? (
+            <Button type="link" size="small" onClick={() => setStatus(u, 'active')}>
+              启用
+            </Button>
+          ) : null}
+        </Space>
+      ),
+    },
+  ];
+
   return (
     <div>
       <h2 className="page-title">用户管理</h2>
@@ -268,141 +382,21 @@ export default function UsersPage() {
 
       <div className="page-toolbar">
         <div />
-        <button className="btn btn-primary" onClick={openCreate}>
+        <Button type="primary" onClick={openCreate}>
           ＋ 新增用户
-        </button>
+        </Button>
       </div>
 
-      <div className="card">
-        <table className="table">
-          <thead>
-            <tr>
-              <th style={{ width: 170 }}>账号</th>
-              <th style={{ width: 100 }}>部门</th>
-              <th style={{ width: 80 }}>来源</th>
-              <th style={{ width: 90 }}>状态</th>
-              <th style={{ width: 116 }}>动码令</th>
-              <th style={{ width: 190 }}>角色</th>
-              <th style={{ width: 110 }}>注册时间</th>
-              <th style={{ width: 210 }}>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {users.map((u) => {
-              const shown = u.roles.slice(0, 2);
-              const rest = u.roles.length - shown.length;
-              return (
-                <tr key={u.id}>
-                  <td>
-                    <div className="cell-title">{u.display_name}</div>
-                    <div className="cell-sub mono">{u.username}</div>
-                  </td>
-                  <td>{u.department || '—'}</td>
-                  <td>
-                    <span className={`tag ${u.source === 'local' ? 'tag-ok' : ''}`}>
-                      {u.source === 'local' ? '本地' : 'LDAP'}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={`tag ${STATUS_TAG[u.status]}`}>{STATUS_LABEL[u.status]}</span>
-                  </td>
-                  <td>
-                    <select
-                      className="input input-sm mfa-select"
-                      value={
-                        u.mfa_required === null || u.mfa_required === undefined
-                          ? 'follow'
-                          : u.mfa_required
-                            ? 'on'
-                            : 'off'
-                      }
-                      title="动码令（MFA）接入策略；个人设置优先于「动码令配置」页的全局开关"
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        const label =
-                          v === 'follow' ? '跟随全局' : v === 'on' ? '强制接入' : '豁免';
-                        patch(
-                          u,
-                          {
-                            mfa_required:
-                              v === 'follow' ? 'follow' : v === 'on' ? 'required' : 'exempt',
-                          },
-                          `账号「${u.username}」动码令策略：${label}`,
-                        );
-                      }}
-                    >
-                      <option value="follow">跟随全局</option>
-                      <option value="on">强制接入</option>
-                      <option value="off">豁免</option>
-                    </select>
-                  </td>
-                  <td>
-                    {u.roles.length === 0 ? (
-                      <span className="cell-sub">未分配</span>
-                    ) : (
-                      <span className="role-summary" title={u.roles.join('、')}>
-                        {shown.map((r) => (
-                          <span key={r} className="tag">
-                            {roles.find((x) => x.id === r)?.name ?? r}
-                          </span>
-                        ))}
-                        {rest > 0 && <span className="role-more">+{rest}</span>}
-                      </span>
-                    )}
-                  </td>
-                  <td className="cell-sub">{fmtTime(u.created_at)}</td>
-                  <td>
-                    <div className="row-actions">
-                      <button className="btn btn-ghost btn-sm" onClick={() => openEdit(u)}>
-                        编辑
-                      </button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => openTotp(u)}>
-                        动码令
-                      </button>
-                      {u.source === 'local' ? (
-                        <button className="btn btn-ghost btn-sm" onClick={() => openReset(u)}>
-                          重置密码
-                        </button>
-                      ) : (
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          disabled
-                          title="LDAP 账号请在企业目录中重置密码"
-                        >
-                          重置密码
-                        </button>
-                      )}
-                      {u.status === 'pending' && (
-                        <button
-                          className="btn btn-primary btn-sm"
-                          onClick={() => setStatus(u, 'active')}
-                        >
-                          审核通过
-                        </button>
-                      )}
-                      {u.status === 'active' ? (
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setStatus(u, 'disabled')}
-                        >
-                          停用
-                        </button>
-                      ) : u.status === 'disabled' ? (
-                        <button
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => setStatus(u, 'active')}
-                        >
-                          启用
-                        </button>
-                      ) : null}
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+      <Card>
+        <Table<AdminUser>
+          rowKey="id"
+          dataSource={users}
+          columns={columns}
+          pagination={false}
+          size="middle"
+          scroll={{ x: 1080 }}
+        />
+      </Card>
 
       {/* ==================== 新增用户 ==================== */}
       {modal?.kind === 'create' && (
