@@ -10,6 +10,7 @@ import { ConnectionQuality, type Track } from 'livekit-client';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
+import { usePresence } from '../components/PresenceProvider';
 import {
   inviteParticipants,
   isRemoteMeeting,
@@ -20,6 +21,7 @@ import {
 } from '../api/meetings';
 import { listRecords, type MeetingRecord } from '../api/meetingRecords';
 import { sendMeetingInvites } from '../api/meetingInvites';
+import { setMyPresence } from '../api/presence';
 import { closeMeetingWindow } from '../api/tauriBridge';
 import { listUsers } from '../api/users';
 import type { UserSummary } from '../types';
@@ -96,6 +98,8 @@ export default function MeetingRoomPage() {
   const { me } = useAuth();
   const meId = me?.user_id ?? '';
   const meName = me?.username ?? '我';
+  /** 会中把在线状态标为“会议中”，离开后恢复手动状态（避免被误认为掉线） */
+  const { setMeetingMode, manualStatus } = usePresence();
 
   const [meeting, setMeeting] = useState<Meeting | null>(null);
   const [loading, setLoading] = useState(true);
@@ -162,6 +166,21 @@ export default function MeetingRoomPage() {
     return () => window.clearInterval(timer);
   }, []);
 
+  // 会中状态：有效会议加载后标记“会议中”，离开恢复在线/忙碌/离开
+  useEffect(() => {
+    if (!meeting?.id) return;
+    setMeetingMode(true);
+    // 关闭窗口（含独立会议窗口的关闭按钮）时兜底恢复状态，keepalive 尽量送达
+    const restore = () => {
+      void setMyPresence(manualStatus, true).catch(() => undefined);
+    };
+    window.addEventListener('pagehide', restore);
+    return () => {
+      window.removeEventListener('pagehide', restore);
+      setMeetingMode(false);
+    };
+  }, [meeting?.id, setMeetingMode, manualStatus]);
+
   // 打开聊天面板时滚到底部并聚焦输入框
   useEffect(() => {
     if (panel !== 'chat') return;
@@ -192,14 +211,6 @@ export default function MeetingRoomPage() {
     hostId: meeting?.organizer.user_id,
     onNotice: flash,
   });
-
-  const people = useMemo(() => {
-    if (!meeting) return [];
-    const self = meeting.participants.find((p) => p.user_id === meId);
-    return self
-      ? meeting.participants
-      : [...meeting.participants, { user_id: meId, name: meName }];
-  }, [meeting, meId, meName]);
 
   const isLive = live.mode === 'live';
 
@@ -234,20 +245,18 @@ export default function MeetingRoomPage() {
         };
       });
     }
-    return people.map((person) => {
-      const isSelf = person.user_id === meId;
-      return {
-        key: person.user_id,
-        name: isSelf ? meName : person.name,
-        isSelf,
-        micOn: isSelf ? micOn : true,
-        camOn: isSelf ? camOn : true,
+    // 未连上实时音视频时不伪造在场成员：只显示自己，避免把邀请名单当成已入会
+    return [
+      {
+        key: meId,
+        name: meName,
+        isSelf: true,
+        micOn,
+        camOn,
         speaking: false,
-        avatar: isSelf ? undefined : person.avatar,
-        color: isSelf ? undefined : person.color,
-      };
-    });
-  }, [isLive, live.participants, meeting?.participants, people, meId, meName, micOn, camOn]);
+      },
+    ];
+  }, [isLive, live.participants, meeting?.participants, meId, meName, micOn, camOn]);
 
   const micActive = isLive ? live.micOn : micOn;
   const camActive = isLive ? live.camOn : camOn;
@@ -391,8 +400,15 @@ export default function MeetingRoomPage() {
       /* 忽略录制停止异常 */
     }
     await live.leave();
+    // 关闭窗口前先恢复在线状态（独立窗口关闭后 React 卸载可能来不及上报）
+    setMeetingMode(false);
     // 独立会议窗口：关闭成功即结束；否则（主窗口内开会）导航回会议列表
     if (await closeMeetingWindow()) return;
+    // 浏览器独立弹窗：直接关闭本窗口，回到原来的聊天页
+    if (window.opener && !window.opener.closed) {
+      window.close();
+      return;
+    }
     navigate('/meetings', { replace: true });
   };
 
@@ -477,6 +493,13 @@ export default function MeetingRoomPage() {
           </button>
         </div>
       </header>
+
+      {/* 未接入实时音视频时常驻提示：避免只显示自己却不知道原因 */}
+      {!isLive && live.mode === 'fallback' && (
+        <div className="room-offline" role="status">
+          实时会议未连接：{live.error || '未知原因'}（当前仅显示自己，其他人看不到你）
+        </div>
+      )}
 
       {notice && (
         <div className="room-notice" role="status">

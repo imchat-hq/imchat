@@ -84,10 +84,18 @@ impl BusEvent {
 pub type EventHandler = Arc<dyn Fn(BusEvent) + Send + Sync>;
 
 /// 把事件投递给本进程内在线连接（各节点只处理本地在线用户）
+///
+/// 背压（审计 P-02）：整批只序列化一次，帧文本用 `Arc<str>` 共享给所有连接；
+/// 慢消费者由注册表按有界队列判定并断开。
 pub fn dispatch_local(registry: &Registry, event: BusEvent) {
-    for user in event.targets() {
-        registry.send(&user, &event.frame);
-    }
+    let text: std::sync::Arc<str> = match serde_json::to_string(&event.frame) {
+        Ok(t) => std::sync::Arc::from(t),
+        Err(e) => {
+            tracing::warn!("广播帧序列化失败: {e}");
+            return;
+        }
+    };
+    registry.broadcast_text(&event.targets(), &text);
 }
 
 /// 总线抽象
@@ -153,9 +161,9 @@ impl RedisTarget {
     /// 解析 redis://[user:pass@]host[:port][/db]
     fn parse(url: &str) -> anyhow::Result<Self> {
         let u = url.trim();
-        let rest = u
-            .strip_prefix("redis://")
-            .ok_or_else(|| anyhow::anyhow!("仅支持 redis:// 连接串（rediss 需 TLS，本期未启用）"))?;
+        let rest = u.strip_prefix("redis://").ok_or_else(|| {
+            anyhow::anyhow!("仅支持 redis:// 连接串（rediss 需 TLS，本期未启用）")
+        })?;
         let (authority, db) = match rest.split_once('/') {
             Some((a, d)) => (a, d.trim().parse::<u32>().unwrap_or(0)),
             None => (rest, 0),
@@ -170,7 +178,11 @@ impl RedisTarget {
         let (username, password) = match userinfo {
             Some(ui) => match ui.split_once(':') {
                 Some((u, p)) => (
-                    if u.is_empty() { None } else { Some(u.to_string()) },
+                    if u.is_empty() {
+                        None
+                    } else {
+                        Some(u.to_string())
+                    },
                     Some(p.to_string()),
                 ),
                 None => (Some(ui.to_string()), None),
@@ -315,7 +327,11 @@ impl RedisPubSubBus {
         Ok(bus)
     }
 
-    async fn publish_once(conn: &mut BufReader<TcpStream>, channel: &str, payload: &[u8]) -> anyhow::Result<()> {
+    async fn publish_once(
+        conn: &mut BufReader<TcpStream>,
+        channel: &str,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
         write_command(conn, &[b"PUBLISH", channel.as_bytes(), payload]).await?;
         match read_resp(conn).await? {
             Resp::Int(n) => {
@@ -521,9 +537,10 @@ impl BusSupervisor {
     }
 
     pub fn topology(&self) -> Topology {
-        self.topology.read().map(|t| t.clone()).unwrap_or_else(|_| {
-            Topology::from_mode(DeploymentMode::Standalone)
-        })
+        self.topology
+            .read()
+            .map(|t| t.clone())
+            .unwrap_or_else(|_| Topology::from_mode(DeploymentMode::Standalone))
     }
 
     fn apply_deployment(&self, cfg: CapabilityConfig<DeploymentParams>) {
@@ -555,7 +572,10 @@ impl BusSupervisor {
                 }
             }
             BusMode::Stream => {
-                tracing::warn!(version = cfg.version, "Redis Stream 总线未实现，保持本地广播");
+                tracing::warn!(
+                    version = cfg.version,
+                    "Redis Stream 总线未实现，保持本地广播"
+                );
                 self.switch_to_memory();
                 if let Ok(mut st) = self.status.lock() {
                     st.bus_version = cfg.version;

@@ -24,5 +24,24 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: false,
+    // 首屏体积优化（审计 P-03）：框架与会议 SDK 独立 vendor chunk；
+    // livekit-client 仅由会议页懒加载 chunk 引用，不会进入首屏。
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('livekit-client')) return 'vendor-livekit';
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/react-router') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'vendor-react';
+          }
+          return undefined;
+        },
+      },
+    },
   },
 });

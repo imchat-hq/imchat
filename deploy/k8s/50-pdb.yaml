@@ -16,3 +16,66 @@ metadata:
 spec:
   minAvailable: 1
   selector: { matchLabels: { app: im-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: auth-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: auth-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: file-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: file-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ai-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: ai-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: task-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: task-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mail-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: mail-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: meet-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: meet-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: admin-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: admin-service } }

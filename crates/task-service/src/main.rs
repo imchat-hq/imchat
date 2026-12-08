@@ -16,8 +16,19 @@ use task_service::AppState;
 async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
 
-    let config_path = std::env::var("EIM_TASK_CONFIG").unwrap_or_else(|_| "config/task.toml".into());
-    let settings = TaskSettings::load_or_default(&config_path)?;
+    let config_path =
+        std::env::var("EIM_TASK_CONFIG").unwrap_or_else(|_| "config/task.toml".into());
+    let mut settings = TaskSettings::load_or_default(&config_path)?;
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = v;
+    }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.database.url = v;
+    }
+    common::security::secure_startup(
+        "task-service",
+        &[("jwt.secret", settings.jwt.secret.as_str())],
+    )?;
 
     let store: Arc<dyn TaskStore> = if settings.database.url.is_empty() {
         tracing::warn!("未配置 [database].url，使用内存存储（重启丢数据，仅限开发）");
@@ -27,9 +38,7 @@ async fn main() -> anyhow::Result<()> {
             "连接 PostgreSQL: {}",
             common::config::redact_url(&settings.database.url)
         );
-        Arc::new(
-            PgStore::connect(&settings.database.url, settings.database.max_connections).await?,
-        )
+        Arc::new(PgStore::connect(&settings.database.url, settings.database.max_connections).await?)
     };
 
     let state = AppState {

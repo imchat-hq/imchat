@@ -20,10 +20,23 @@ export function isDesktopShell(): boolean {
   return tauriCore() !== null;
 }
 
+const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';
+
+/** 后台登录态属于高权限能力：首次使用需用户二次确认（审计 S-04） */
+function confirmSessionOnce(): boolean {
+  if (sessionStorage.getItem(SESSION_CONFIRM_KEY) === '1') return true;
+  const ok = window.confirm(
+    '允许桌面客户端在后台保持登录并接收系统通知吗？\n（可随时在设置中退出登录）',
+  );
+  if (ok) sessionStorage.setItem(SESSION_CONFIRM_KEY, '1');
+  return ok;
+}
+
 /** 登录成功 / 会话恢复：推送 token 启动原生后台消息监听 */
 export function pushSession(token: string, userId?: string): void {
+  if (!tauriCore() || !confirmSessionOnce()) return;
   tauriCore()
-    ?.invoke('set_session', { token, userId: userId ?? null })
+    ?.invoke('set_session', { token, userId: userId ?? null, confirmed: true })
     .catch(() => {
       /* 原生层未就绪等场景忽略 */
     });
@@ -46,7 +59,11 @@ export function clearDesktopSession(): void {
 export async function captureScreenNative(hideWindow = false): Promise<string | null> {
   const core = tauriCore();
   if (!core) return null;
-  return (await core.invoke('capture_screen', { hideWindow })) as string;
+  if (!window.confirm('确认截取当前屏幕？')) return null;
+  return (await core.invoke('capture_screen', {
+    hideWindow,
+    confirmed: true,
+  })) as string;
 }
 
 /**
@@ -63,6 +80,17 @@ export async function openMeetingWindow(url: string, title?: string): Promise<bo
   } catch {
     return false;
   }
+}
+
+/**
+ * 进入会议：桌面壳打开原生独立窗口；纯浏览器打开独立弹窗（共享登录态），
+ * 只有弹窗被拦截时才回退为当前页跳转，避免覆盖聊天页。
+ */
+export async function enterMeeting(url: string, title?: string): Promise<void> {
+  if (await openMeetingWindow(url, title)) return;
+  // 固定窗口名：重复点击复用同一个会议弹窗，而不是不断新开
+  const win = window.open(url, 'eim-meeting-room', 'popup=yes,width=1200,height=800');
+  if (!win) window.location.assign(url);
 }
 
 /**

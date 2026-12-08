@@ -4,83 +4,273 @@
 //! 数据落盘到 `data/im.json`（`EIM_DATA_DIR` 可覆盖目录）。
 //! 多副本部署必须用 PostgreSQL（文件无法跨节点共享）。
 //!
-//! 写入策略：每次变更后全量序列化并原子替换（tmp + rename）。
-//! 单机/演示数据量小（万级消息内），实现简单且不会出现半写文件；
-//! 生产（多副本 / 大消息量）请配置 PostgreSQL。
+//! 写入策略（审计 P-01：避免每条消息全量重写）：
+//! - `im.json` 只保存会话与序号等元数据（原子替换）
+//! - `im.messages.jsonl` 追加写消息（每条一行，fsync），发送延迟不随历史增长
+//! - `im.reads.jsonl` 追加写已读位点，与消息日志解耦
+//! - 每 `COMPACT_EVERY` 次追加执行一次压缩：元数据 + 全部消息/已读合并写回
+//!   `im.json`，并清空两个 JSONL（崩溃只会导致重复行，加载时按 msg_id 去重）
+//!
+//! 兼容旧版：旧 `im.json`（含 messages/last_read 全量快照）仍可直接加载。
 
-use crate::memory::{ImSnapshot, MemoryStore};
-use crate::store::{Conversation, ImStore, StoredMessage, StoreError};
+use crate::memory::{ImSnapshot, MemoryStore, SnapshotMessages, SnapshotRead};
+use crate::store::{Conversation, ImStore, StoreError, StoredMessage};
 use async_trait::async_trait;
-use std::path::PathBuf;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use uuid::Uuid;
+
+/// 追加多少次后压缩一次（过大则启动加载变慢，过小则写放大回升）
+const COMPACT_EVERY: u64 = 5_000;
 
 pub struct FileStore {
     inner: MemoryStore,
+    /// 元数据 / 压缩后的全量快照
     path: PathBuf,
+    /// 消息追加日志
+    msgs_path: PathBuf,
+    /// 已读位点追加日志
+    reads_path: PathBuf,
     /// 串行化落盘，避免并发请求写出交叉内容
     write_lock: tokio::sync::Mutex<()>,
+    /// 自上次压缩以来的追加计数
+    appended: AtomicU64,
+    read_marks: AtomicU64,
+}
+
+fn jsonl_path(path: &Path, tag: &str) -> PathBuf {
+    let mut p = path.to_path_buf();
+    let name = format!(
+        "{}.{tag}.jsonl",
+        path.file_stem().and_then(|s| s.to_str()).unwrap_or("im")
+    );
+    p.set_file_name(name);
+    p
+}
+
+/// 读取 JSONL：损坏行跳过（崩溃可能留下半行）
+fn read_jsonl<T: DeserializeOwned>(path: &Path) -> (Vec<T>, u64) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (Vec::new(), 0);
+    };
+    let mut out = Vec::new();
+    let mut bad = 0u64;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<T>(line) {
+            Ok(v) => out.push(v),
+            Err(_) => bad += 1,
+        }
+    }
+    if bad > 0 {
+        tracing::warn!(path = %path.display(), bad, "IM JSONL 存在损坏行，已跳过");
+    }
+    (out, bad)
+}
+
+fn append_line<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let line = serde_json::to_string(value)
+        .map_err(|e| std::io::Error::other(format!("序列化失败: {e}")))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_data()
+}
+
+fn truncate_file(path: &Path) -> std::io::Result<()> {
+    if path.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)?;
+    }
+    Ok(())
 }
 
 impl FileStore {
     /// 加载（文件不存在 → 空存储；文件损坏 → 告警并空存储，不阻断启动）
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let inner = match std::fs::read_to_string(&path) {
+        let msgs_path = jsonl_path(&path, "messages");
+        let reads_path = jsonl_path(&path, "reads");
+
+        let mut snapshot = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<ImSnapshot>(&text) {
-                Ok(snapshot) => {
-                    tracing::info!(
-                        path = %path.display(),
-                        conversations = snapshot.convs.len(),
-                        "IM 文件存储已加载"
-                    );
-                    MemoryStore::from_snapshot(snapshot)
-                }
+                Ok(snapshot) => snapshot,
                 Err(e) => {
                     tracing::warn!(
                         path = %path.display(),
                         error = %e,
                         "IM 数据文件损坏，使用空存储（原文件保留，不做覆盖）"
                     );
-                    MemoryStore::new()
+                    ImSnapshot::default()
                 }
             },
             Err(_) => {
                 tracing::info!(path = %path.display(), "IM 数据文件不存在，初始化空存储");
-                MemoryStore::new()
+                ImSnapshot::default()
             }
         };
+
+        // 回放追加日志（旧 im.json 已含全量数据时，按 msg_id 去重）
+        let reads_before = snapshot.last_read.len();
+        let (msgs, _bad_msgs) = read_jsonl::<StoredMessage>(&msgs_path);
+        let replayed_messages = merge_messages(&mut snapshot, msgs);
+        let (reads, _bad_reads) = read_jsonl::<SnapshotRead>(&reads_path);
+        merge_reads(&mut snapshot, reads);
+
+        tracing::info!(
+            path = %path.display(),
+            conversations = snapshot.convs.len(),
+            replayed_messages,
+            replayed_reads = snapshot.last_read.len().saturating_sub(reads_before),
+            "IM 文件存储已加载"
+        );
+
         Self {
-            inner,
+            inner: MemoryStore::from_snapshot(snapshot),
             path,
+            msgs_path,
+            reads_path,
             write_lock: tokio::sync::Mutex::new(()),
+            appended: AtomicU64::new(0),
+            read_marks: AtomicU64::new(0),
         }
     }
 
-    /// 原子落盘（先写临时文件再 rename；Unix 下 0600）
-    async fn persist(&self) -> Result<(), StoreError> {
-        let _guard = self.write_lock.lock().await;
-        let snapshot = self.inner.snapshot().await;
-        let text = serde_json::to_string_pretty(&snapshot)
-            .map_err(|e| StoreError::Backend(Box::new(e)))?;
+    async fn write_json(&self, snapshot: &ImSnapshot) -> Result<(), StoreError> {
+        let text =
+            serde_json::to_string_pretty(snapshot).map_err(|e| StoreError::Backend(Box::new(e)))?;
         common::fsutil::write_private(&self.path, text.as_bytes())
-            .map_err(|e| StoreError::Backend(Box::new(e)))?;
+            .map_err(|e| StoreError::Backend(Box::new(e)))
+    }
+
+    /// 元数据落盘（会话/序号；不包含消息与已读位点）
+    async fn persist_meta(&self) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let snapshot = self.inner.meta_snapshot().await;
+        self.write_json(&snapshot).await
+    }
+
+    /// 压缩：全量快照写回 im.json，清空 JSONL（崩溃安全：先写快照再截断）
+    #[cfg(test)]
+    async fn compact(&self) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        self.compact_locked().await
+    }
+
+    async fn compact_locked(&self) -> Result<(), StoreError> {
+        let snapshot = self.inner.snapshot().await;
+        self.write_json(&snapshot).await?;
+        truncate_file(&self.msgs_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        truncate_file(&self.reads_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        self.appended.store(0, Ordering::Relaxed);
+        self.read_marks.store(0, Ordering::Relaxed);
+        tracing::info!(
+            path = %self.path.display(),
+            conversations = snapshot.convs.len(),
+            "IM 文件存储已压缩（JSONL 归档进快照）"
+        );
         Ok(())
     }
 
-    /// 变更后落盘；失败只告警（读请求仍可继续，避免把磁盘故障放大成业务失败）
+    /// 已读位点单独压缩（避免消息历史被反复重写）
+    async fn compact_reads(&self) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let full = self.inner.snapshot().await;
+        // 先写含 last_read 的元数据快照，再清空位点日志（崩溃不会丢位点）
+        let meta = ImSnapshot {
+            convs: full.convs,
+            messages: Vec::new(),
+            seqs: full.seqs,
+            last_read: full.last_read,
+        };
+        self.write_json(&meta).await?;
+        truncate_file(&self.reads_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        self.read_marks.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// 变更后元数据落盘；失败只告警（读请求仍可继续，避免把磁盘故障放大成业务失败）
     async fn persist_request(&self, action: &str) {
-        if let Err(e) = self.persist().await {
+        if let Err(e) = self.persist_meta().await {
             tracing::warn!(path = %self.path.display(), action, error = %e, "IM 数据落盘失败");
         }
     }
 }
 
+/// 合并消息日志：按 msg_id 去重、按 seq 排序
+fn merge_messages(snapshot: &mut ImSnapshot, mut incoming: Vec<StoredMessage>) -> usize {
+    if incoming.is_empty() {
+        return 0;
+    }
+    let mut seen: HashSet<Uuid> = snapshot
+        .messages
+        .iter()
+        .flat_map(|e| e.messages.iter().map(|m| m.msg_id))
+        .collect();
+    let mut map: std::collections::HashMap<Uuid, Vec<StoredMessage>> = snapshot
+        .messages
+        .drain(..)
+        .map(|e| (e.conv_id, e.messages))
+        .collect();
+    let mut added = 0;
+    for m in incoming.drain(..) {
+        if seen.insert(m.msg_id) {
+            map.entry(m.conv_id).or_default().push(m);
+            added += 1;
+        }
+    }
+    snapshot.messages = map
+        .into_iter()
+        .map(|(conv_id, mut messages)| {
+            messages.sort_by_key(|m| m.seq);
+            SnapshotMessages { conv_id, messages }
+        })
+        .collect();
+    added
+}
+
+fn merge_reads(snapshot: &mut ImSnapshot, incoming: Vec<SnapshotRead>) {
+    let mut map: std::collections::HashMap<(Uuid, Uuid), u64> = snapshot
+        .last_read
+        .drain(..)
+        .map(|r| ((r.conv_id, r.user_id), r.seq))
+        .collect();
+    for r in incoming {
+        let entry = map.entry((r.conv_id, r.user_id)).or_insert(0);
+        if r.seq > *entry {
+            *entry = r.seq;
+        }
+    }
+    snapshot.last_read = map
+        .into_iter()
+        .map(|((conv_id, user_id), seq)| SnapshotRead {
+            conv_id,
+            user_id,
+            seq,
+        })
+        .collect();
+}
+
 #[async_trait]
 impl ImStore for FileStore {
-    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation {
-        let conv = self.inner.open_dm(a, b).await;
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError> {
+        let conv = self.inner.open_dm(a, b).await?;
         self.persist_request("open_dm").await;
-        conv
+        Ok(conv)
     }
 
     async fn create_group(
@@ -88,17 +278,20 @@ impl ImStore for FileStore {
         title: String,
         creator: Uuid,
         member_ids: Vec<Uuid>,
-    ) -> Conversation {
-        let conv = self.inner.create_group(title, creator, member_ids).await;
+    ) -> Result<Conversation, StoreError> {
+        let conv = self
+            .inner
+            .create_group(title, creator, member_ids)
+            .await?;
         self.persist_request("create_group").await;
-        conv
+        Ok(conv)
     }
 
     async fn get_conversation(&self, id: Uuid) -> Option<Conversation> {
         self.inner.get_conversation(id).await
     }
 
-    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation> {
+    async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError> {
         self.inner.list_for_user(user).await
     }
 
@@ -113,8 +306,17 @@ impl ImStore for FileStore {
         client_msg_id: Uuid,
         payload: serde_json::Value,
     ) -> Result<StoredMessage, StoreError> {
-        let msg = self.inner.append(conv_id, sender, client_msg_id, payload).await?;
-        self.persist().await?;
+        let msg = self
+            .inner
+            .append(conv_id, sender, client_msg_id, payload)
+            .await?;
+        // 只追加一行（不再全量重写历史）
+        let _guard = self.write_lock.lock().await;
+        append_line(&self.msgs_path, &msg).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        let n = self.appended.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(COMPACT_EVERY) {
+            self.compact_locked().await?;
+        }
         Ok(msg)
     }
 
@@ -135,9 +337,31 @@ impl ImStore for FileStore {
         self.inner.catch_up(conv_id, user).await
     }
 
+    async fn catch_up_batch(
+        &self,
+        user: Uuid,
+        after: Option<crate::store::CatchUpCursor>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.inner.catch_up_batch(user, after, limit).await
+    }
+
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {
         self.inner.mark_read(conv_id, user, seq).await?;
-        self.persist().await?;
+        // 已读位点独立日志：不触发消息历史全量重写
+        let read = SnapshotRead {
+            conv_id,
+            user_id: user,
+            seq,
+        };
+        let compact = {
+            let _guard = self.write_lock.lock().await;
+            append_line(&self.reads_path, &read).map_err(|e| StoreError::Backend(Box::new(e)))?;
+            (self.read_marks.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(COMPACT_EVERY)
+        };
+        if compact {
+            self.compact_reads().await?;
+        }
         Ok(())
     }
 }
@@ -157,6 +381,18 @@ mod tests {
         dir.join("im.json")
     }
 
+    async fn seed(store: &FileStore, n: usize) -> (Uuid, Uuid) {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let conv = store.open_dm(a, b).await.unwrap();
+        for i in 0..n {
+            store
+                .append(conv.id, a, Uuid::new_v4(), json!({"text": format!("m{i}")}))
+                .await
+                .unwrap();
+        }
+        (conv.id, a)
+    }
+
     #[tokio::test]
     async fn persists_across_reload() {
         let path = temp_path("reload");
@@ -164,7 +400,7 @@ mod tests {
         let conv_id;
         {
             let store = FileStore::load(&path);
-            let conv = store.open_dm(a, b).await;
+            let conv = store.open_dm(a, b).await.unwrap();
             conv_id = conv.id;
             store
                 .append(conv_id, a, Uuid::new_v4(), json!({"text": "持久化验证"}))
@@ -174,20 +410,96 @@ mod tests {
         }
 
         let reloaded = FileStore::load(&path);
-        let conv = reloaded.get_conversation(conv_id).await.expect("会话应存在");
+        let conv = reloaded
+            .get_conversation(conv_id)
+            .await
+            .expect("会话应存在");
         assert_eq!(conv.members.len(), 2);
         // 单聊幂等索引也应恢复
-        let again = reloaded.open_dm(b, a).await;
+        let again = reloaded.open_dm(b, a).await.unwrap();
         assert_eq!(again.id, conv_id);
 
-        let history = reloaded
-            .history(conv_id, a, None, None, 10)
-            .await
-            .unwrap();
+        let history = reloaded.history(conv_id, a, None, None, 10).await.unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].payload["text"], "持久化验证");
         // 已读位点持久化：追平为空
         assert!(reloaded.catch_up(conv_id, a).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 追加消息不重写元数据文件（发送延迟 / 磁盘写量不随历史增长）
+    #[tokio::test]
+    async fn append_does_not_rewrite_snapshot() {
+        let path = temp_path("append");
+        let store = FileStore::load(&path);
+        let (conv_id, a) = seed(&store, 1).await;
+        let meta_before = std::fs::read(&path).unwrap();
+        for i in 0..20 {
+            store
+                .append(
+                    conv_id,
+                    a,
+                    Uuid::new_v4(),
+                    json!({"text": format!("more{i}")}),
+                )
+                .await
+                .unwrap();
+        }
+        let meta_after = std::fs::read(&path).unwrap();
+        assert_eq!(meta_before, meta_after, "追加消息不应改动 im.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 重启后消息与已读位点均从 JSONL 回放
+    #[tokio::test]
+    async fn jsonl_replay_restores_messages_and_reads() {
+        let path = temp_path("replay");
+        let conv_id;
+        let a;
+        {
+            let store = FileStore::load(&path);
+            let (c, u) = seed(&store, 3).await;
+            conv_id = c;
+            a = u;
+            store.mark_read(conv_id, a, 2).await.unwrap();
+        }
+        let reloaded = FileStore::load(&path);
+        let history = reloaded.history(conv_id, a, None, None, 10).await.unwrap();
+        assert_eq!(history.len(), 3);
+        let pending = reloaded.catch_up(conv_id, a).await.unwrap();
+        assert_eq!(pending.len(), 1, "仅 seq=3 应未读");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// 压缩后数据仍完整，JSONL 清空，之后继续追加可正常加载
+    #[tokio::test]
+    async fn compaction_keeps_data_and_clears_jsonl() {
+        let path = temp_path("compact");
+        let (conv_id, a) = {
+            let store = FileStore::load(&path);
+            let (c, u) = seed(&store, 5).await;
+            store.mark_read(c, u, 4).await.unwrap();
+            store.compact().await.unwrap();
+            let msgs_len = std::fs::metadata(jsonl_path(&path, "messages"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let reads_len = std::fs::metadata(jsonl_path(&path, "reads"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert_eq!((msgs_len, reads_len), (0, 0), "压缩后 JSONL 应为空");
+            (c, u)
+        };
+        // 压缩后继续追加，重载应同时看到旧快照与新行
+        {
+            let store = FileStore::load(&path);
+            store
+                .append(conv_id, a, Uuid::new_v4(), json!({"text": "after"}))
+                .await
+                .unwrap();
+        }
+        let reloaded = FileStore::load(&path);
+        let h = reloaded.history(conv_id, a, None, None, 20).await.unwrap();
+        assert_eq!(h.len(), 6);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

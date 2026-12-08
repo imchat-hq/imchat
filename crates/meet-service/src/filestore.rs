@@ -61,8 +61,7 @@ impl FileStore {
         let text = serde_json::to_string_pretty(&snapshot)
             .map_err(|e| StoreError::Db(format!("序列化会议数据失败: {e}")))?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)
-            .map_err(|e| StoreError::Db(format!("写入会议数据失败: {e}")))?;
+        std::fs::write(&tmp, text).map_err(|e| StoreError::Db(format!("写入会议数据失败: {e}")))?;
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| StoreError::Db(format!("提交会议数据失败: {e}")))?;
         Ok(())
@@ -118,7 +117,10 @@ impl MeetingStore for FileStore {
         user_id: &str,
         status: ParticipantStatus,
     ) -> StoreResult<Meeting> {
-        let updated = self.inner.set_participant_status(id, user_id, status).await?;
+        let updated = self
+            .inner
+            .set_participant_status(id, user_id, status)
+            .await?;
         self.persist()?;
         Ok(updated)
     }

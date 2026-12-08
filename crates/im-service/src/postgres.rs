@@ -8,7 +8,9 @@
 //! 集成测试门控：设置环境变量 `EIM_TEST_DATABASE_URL=postgres://...` 后运行
 //! `cargo test -p im-service`，未设置时 PG 用例自动跳过。
 
-use crate::store::{Conversation, ConversationKind, ImStore, StoredMessage, StoreError};
+use crate::store::{
+    CatchUpCursor, Conversation, ConversationKind, ImStore, StoredMessage, StoreError,
+};
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use uuid::Uuid;
@@ -20,6 +22,7 @@ CREATE TABLE IF NOT EXISTS conversations (
     kind        TEXT NOT NULL,
     title       TEXT,
     last_seq    BIGINT NOT NULL DEFAULT 0,
+    last_msg_ts BIGINT NOT NULL DEFAULT 0,
     created_at  BIGINT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS conversation_members (
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS read_positions (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages (conv_id, seq);
 CREATE INDEX IF NOT EXISTS idx_members_user ON conversation_members (user_id);
+-- 兼容已存在的库：CREATE TABLE IF NOT EXISTS 不会补列
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_msg_ts BIGINT NOT NULL DEFAULT 0;
 "#;
 
 #[derive(sqlx::FromRow)]
@@ -60,6 +65,21 @@ struct ConvRow {
     kind: String,
     title: Option<String>,
     created_at: i64,
+    last_seq: i64,
+    last_msg_ts: i64,
+}
+
+/// 会话列表行：一次性聚合成员、最新序号与未读数（避免逐会话再查成员）
+#[derive(sqlx::FromRow)]
+struct ConvListRow {
+    id: Uuid,
+    kind: String,
+    title: Option<String>,
+    created_at: i64,
+    last_seq: i64,
+    last_msg_ts: i64,
+    unread: i64,
+    members: Vec<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -100,7 +120,7 @@ impl PgStore {
             .acquire_timeout(std::time::Duration::from_secs(5))
             .connect(url)
             .await?;
-        sqlx::query(SCHEMA).execute(&pool).await?;
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL 表结构已就绪");
         Ok(Self { pool })
     }
@@ -109,25 +129,32 @@ impl PgStore {
         StoreError::Backend(Box::new(e.into()))
     }
 
-    async fn load_conversation(&self, id: Uuid) -> Option<Conversation> {
+    async fn load_conversation(&self, id: Uuid) -> Result<Option<Conversation>, StoreError> {
         let row = sqlx::query_as::<_, ConvRow>(
-            "SELECT id, kind, title, created_at FROM conversations WHERE id = $1",
+            "SELECT id, kind, title, created_at, last_seq, last_msg_ts \
+             FROM conversations WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .ok()??;
-        let members = self
-            .members_raw(id)
-            .await
-            .unwrap_or_default();
-        Some(Conversation {
+        .map_err(PgStore::err)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let members = self.members_raw(id).await.map_err(PgStore::err)?;
+        let kind = ConversationKind::parse(&row.kind)
+            .ok_or_else(|| StoreError::Backend(format!("未知会话类型: {}", row.kind).into()))?;
+        Ok(Some(Conversation {
             id: row.id,
-            kind: ConversationKind::parse(&row.kind).unwrap_or(ConversationKind::Dm),
+            kind,
             title: row.title,
             members,
             created_at: row.created_at,
-        })
+            last_seq: u64::try_from(row.last_seq)
+                .map_err(|e| StoreError::Backend(Box::new(e)))?,
+            last_msg_ts: row.last_msg_ts,
+            unread: 0,
+        }))
     }
 
     async fn members_raw(&self, conv_id: Uuid) -> Result<Vec<Uuid>, sqlx::Error> {
@@ -182,14 +209,14 @@ impl PgStore {
 
 #[async_trait]
 impl ImStore for PgStore {
-    async fn open_dm(&self, a: Uuid, b: Uuid) -> Conversation {
+    async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError> {
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         let candidate = Uuid::new_v4();
         let now = chrono::Utc::now().timestamp_millis();
 
-        let mut tx = self.pool.begin().await.expect("begin");
-        // dm_index 是锚点：插入成功 → candidate 生效；冲突 → 用既有 conv_id
-        let canonical: Option<Uuid> = sqlx::query_scalar(
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        // dm_index 是锚点：插入成功 → candidate 生效；冲突 → 回读既有 conv_id 复用
+        let inserted: Option<Uuid> = sqlx::query_scalar(
             "INSERT INTO dm_index (user_lo, user_hi, conv_id) VALUES ($1, $2, $3) \
              ON CONFLICT DO NOTHING RETURNING conv_id",
         )
@@ -198,44 +225,53 @@ impl ImStore for PgStore {
         .bind(candidate)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(PgStore::err)
-        .ok()
-        .flatten();
-        let conv_id = canonical.unwrap_or(candidate);
+        .map_err(PgStore::err)?;
+        let conv_id = match inserted {
+            Some(id) => id,
+            None => sqlx::query_scalar(
+                "SELECT conv_id FROM dm_index WHERE user_lo = $1 AND user_hi = $2",
+            )
+            .bind(lo)
+            .bind(hi)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PgStore::err)?,
+        };
 
-        // 败者方这两个插入均为 no-op（既有会话已存在）
-        let _ = sqlx::query(
+        // 败者方这两个插入均为 no-op（既有会话已存在）；任何写失败都必须整体回滚
+        sqlx::query(
             "INSERT INTO conversations (id, kind, title, last_seq, created_at) \
              VALUES ($1, 'dm', NULL, 0, $2) ON CONFLICT (id) DO NOTHING",
         )
         .bind(conv_id)
         .bind(now)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(PgStore::err)?;
         for m in [a, b] {
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(conv_id)
             .bind(m)
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(PgStore::err)?;
         }
-        tx.commit().await.expect("commit");
+        tx.commit().await.map_err(PgStore::err)?;
 
         self.load_conversation(conv_id)
-            .await
-            .unwrap_or(Conversation {
-                id: conv_id,
-                kind: ConversationKind::Dm,
-                title: None,
-                members: vec![a, b],
-                created_at: now,
-            })
+            .await?
+            .ok_or_else(|| StoreError::Backend("单聊会话创建后不可见".into()))
     }
 
-    async fn create_group(&self, title: String, creator: Uuid, member_ids: Vec<Uuid>) -> Conversation {
+    async fn create_group(
+        &self,
+        title: String,
+        creator: Uuid,
+        member_ids: Vec<Uuid>,
+    ) -> Result<Conversation, StoreError> {
         let mut members = vec![creator];
         for m in member_ids {
             if m != creator && !members.contains(&m) {
@@ -245,8 +281,8 @@ impl ImStore for PgStore {
         let conv_id = Uuid::new_v4();
         let now = chrono::Utc::now().timestamp_millis();
 
-        let mut tx = self.pool.begin().await.expect("begin");
-        let _ = sqlx::query(
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        sqlx::query(
             "INSERT INTO conversations (id, kind, title, last_seq, created_at) \
              VALUES ($1, 'group', $2, 0, $3)",
         )
@@ -254,58 +290,76 @@ impl ImStore for PgStore {
         .bind(&title)
         .bind(now)
         .execute(&mut *tx)
-        .await;
+        .await
+        .map_err(PgStore::err)?;
+        // 成员写入失败必须回滚，避免出现"创建成功但无人可进"的空群
         for m in &members {
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(conv_id)
             .bind(m)
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(PgStore::err)?;
         }
-        tx.commit().await.expect("commit");
+        tx.commit().await.map_err(PgStore::err)?;
 
         self.load_conversation(conv_id)
-            .await
-            .unwrap_or(Conversation {
-                id: conv_id,
-                kind: ConversationKind::Group,
-                title: Some(title),
-                members,
-                created_at: now,
-            })
+            .await?
+            .ok_or_else(|| StoreError::Backend("群会话创建后不可见".into()))
     }
 
     async fn get_conversation(&self, id: Uuid) -> Option<Conversation> {
-        self.load_conversation(id).await
+        match self.load_conversation(id).await {
+            Ok(conv) => conv,
+            Err(e) => {
+                tracing::warn!(conv_id = %id, "读取会话失败: {e}");
+                None
+            }
+        }
     }
 
-    async fn list_for_user(&self, user: Uuid) -> Vec<Conversation> {
-        let rows = sqlx::query_as::<_, ConvRow>(
-            "SELECT c.id, c.kind, c.title, c.created_at \
+    async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError> {
+        // 单条查询：成员聚合 + 未读数（最新序号 - 已读位点）+ 按最后消息时间排序
+        let rows = sqlx::query_as::<_, ConvListRow>(
+            "SELECT c.id, c.kind, c.title, c.created_at, c.last_seq, c.last_msg_ts, \
+                    GREATEST(c.last_seq - COALESCE(rp.last_read_seq, 0), 0) AS unread, \
+                    COALESCE(array_agg(cm2.user_id ORDER BY cm2.user_id) \
+                             FILTER (WHERE cm2.user_id IS NOT NULL), '{}'::uuid[]) AS members \
              FROM conversations c \
-             JOIN conversation_members m ON m.conv_id = c.id \
-             WHERE m.user_id = $1 ORDER BY c.created_at DESC, c.id",
+             JOIN conversation_members m ON m.conv_id = c.id AND m.user_id = $1 \
+             LEFT JOIN read_positions rp ON rp.conv_id = c.id AND rp.user_id = $1 \
+             LEFT JOIN conversation_members cm2 ON cm2.conv_id = c.id \
+             GROUP BY c.id, c.kind, c.title, c.created_at, c.last_seq, c.last_msg_ts, \
+                      rp.last_read_seq \
+             ORDER BY c.last_msg_ts DESC, c.created_at DESC, c.id",
         )
         .bind(user)
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(PgStore::err)?;
 
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let members = self.members_raw(r.id).await.unwrap_or_default();
-            out.push(Conversation {
-                id: r.id,
-                kind: ConversationKind::parse(&r.kind).unwrap_or(ConversationKind::Dm),
-                title: r.title,
-                members,
-                created_at: r.created_at,
-            });
-        }
-        out
+        rows.into_iter()
+            .map(|r| {
+                let kind = ConversationKind::parse(&r.kind).ok_or_else(|| {
+                    StoreError::Backend(format!("未知会话类型: {}", r.kind).into())
+                })?;
+                Ok(Conversation {
+                    id: r.id,
+                    kind,
+                    title: r.title,
+                    members: r.members,
+                    created_at: r.created_at,
+                    last_seq: u64::try_from(r.last_seq)
+                        .map_err(|e| StoreError::Backend(Box::new(e)))?,
+                    last_msg_ts: r.last_msg_ts,
+                    unread: u64::try_from(r.unread)
+                        .map_err(|e| StoreError::Backend(Box::new(e)))?,
+                })
+            })
+            .collect()
     }
 
     async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
@@ -338,56 +392,62 @@ impl ImStore for PgStore {
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.assert_member_tx(&mut tx, conv_id, sender).await?;
 
-        // 幂等：命中已有消息直接返回
-        if let Some(existing) = sqlx::query_as::<_, MsgRow>(
-            "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
-             FROM messages WHERE conv_id = $1 AND client_msg_id = $2",
+        // 锁定会话行，保证同一会话内取号串行（行锁持有到事务结束）
+        let last_seq: i64 =
+            sqlx::query_scalar("SELECT last_seq FROM conversations WHERE id = $1 FOR UPDATE")
+                .bind(conv_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(PgStore::err)?;
+        let next_seq = last_seq + 1;
+
+        let msg_id = Uuid::new_v4();
+        let ts = chrono::Utc::now().timestamp_millis();
+        let inserted = sqlx::query_as::<_, MsgRow>(
+            "INSERT INTO messages (conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             ON CONFLICT (conv_id, client_msg_id) DO NOTHING \
+             RETURNING conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts",
         )
         .bind(conv_id)
+        .bind(next_seq)
+        .bind(msg_id)
+        .bind(sender)
         .bind(client_msg_id)
+        .bind(&payload)
+        .bind(ts)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(PgStore::err)?
-        {
-            tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
-            return StoredMessage::try_from(existing);
-        }
-
-        // 事务内原子分配序号
-        let seq: i64 = sqlx::query_scalar(
-            "UPDATE conversations SET last_seq = last_seq + 1 WHERE id = $1 RETURNING last_seq",
-        )
-        .bind(conv_id)
-        .fetch_one(&mut *tx)
-        .await
         .map_err(PgStore::err)?;
 
-        let msg = StoredMessage {
-            msg_id: Uuid::new_v4(),
-            conv_id,
-            seq: seq as u64,
-            sender_id: sender,
-            client_msg_id,
-            payload,
-            ts: chrono::Utc::now().timestamp_millis(),
+        let row = match inserted {
+            Some(row) => {
+                // 只有真正插入才推进 last_seq/last_msg_ts，重复提交不会造成序号空洞
+                sqlx::query(
+                    "UPDATE conversations SET last_seq = $2, last_msg_ts = $3 WHERE id = $1",
+                )
+                .bind(conv_id)
+                .bind(next_seq)
+                .bind(ts)
+                .execute(&mut *tx)
+                .await
+                .map_err(PgStore::err)?;
+                row
+            }
+            // 冲突说明并发请求或重试已写入：回读原消息，保证幂等返回同一结果
+            None => sqlx::query_as::<_, MsgRow>(
+                "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+                 FROM messages WHERE conv_id = $1 AND client_msg_id = $2",
+            )
+            .bind(conv_id)
+            .bind(client_msg_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PgStore::err)?,
         };
-        sqlx::query(
-            "INSERT INTO messages (conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(msg.conv_id)
-        .bind(i64::try_from(msg.seq).map_err(|e| StoreError::Backend(Box::new(e)))?)
-        .bind(msg.msg_id)
-        .bind(msg.sender_id)
-        .bind(msg.client_msg_id)
-        .bind(&msg.payload)
-        .bind(msg.ts)
-        .execute(&mut *tx)
-        .await
-        .map_err(PgStore::err)?;
 
-        tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
-        Ok(msg)
+        tx.commit().await.map_err(PgStore::err)?;
+        StoredMessage::try_from(row)
     }
 
     async fn history(
@@ -487,6 +547,44 @@ impl ImStore for PgStore {
         rows.into_iter().map(StoredMessage::try_from).collect()
     }
 
+    async fn catch_up_batch(
+        &self,
+        user: Uuid,
+        after: Option<CatchUpCursor>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let limit_i = i64::try_from(limit).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        let (after_ts, after_conv, after_seq) = match after {
+            Some(c) => (
+                Some(c.ts),
+                Some(c.conv_id),
+                Some(i64::try_from(c.seq).map_err(|e| StoreError::Backend(Box::new(e)))?),
+            ),
+            None => (None, None, None),
+        };
+        // 一条查询覆盖全部会话；游标 (ts, conv_id, seq) 保证翻页稳定
+        let rows = sqlx::query_as::<_, MsgRow>(
+            "SELECT m.conv_id, m.seq, m.msg_id, m.sender_id, m.client_msg_id, m.payload, m.ts \
+             FROM messages m \
+             JOIN conversation_members cm ON cm.conv_id = m.conv_id AND cm.user_id = $1 \
+             LEFT JOIN read_positions rp ON rp.conv_id = m.conv_id AND rp.user_id = $1 \
+             WHERE m.seq > COALESCE(rp.last_read_seq, 0) \
+               AND ($2::BIGINT IS NULL OR (m.ts, m.conv_id, m.seq) > ($2, $3, $4)) \
+             ORDER BY m.ts ASC, m.conv_id ASC, m.seq ASC \
+             LIMIT $5",
+        )
+        .bind(user)
+        .bind(after_ts)
+        .bind(after_conv)
+        .bind(after_seq)
+        .bind(limit_i)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(PgStore::err)?;
+
+        rows.into_iter().map(StoredMessage::try_from).collect()
+    }
+
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {
         let mut tx = self
             .pool
@@ -551,18 +649,45 @@ mod tests {
     async fn pg_open_dm_idempotent() {
         let Some(s) = pg_for_test().await else { return };
         let (a, b, _c) = ids();
-        let c1 = s.open_dm(a, b).await;
-        let c2 = s.open_dm(b, a).await;
+        let c1 = s.open_dm(a, b).await.unwrap();
+        let c2 = s.open_dm(b, a).await.unwrap();
         assert_eq!(c1.id, c2.id);
         assert_eq!(c1.members.len(), 2);
         assert_eq!(c1.kind, ConversationKind::Dm);
     }
 
     #[tokio::test]
+    async fn pg_concurrent_duplicate_returns_same_message() {
+        let Some(s) = pg_for_test().await else { return };
+        let s = std::sync::Arc::new(s);
+        let (a, b, _c) = ids();
+        let conv = s.open_dm(a, b).await.unwrap();
+        let cmid = Uuid::new_v4();
+
+        // 同一幂等键并发提交：两个请求都必须成功，且返回同一条消息
+        let (s1, s2) = (s.clone(), s.clone());
+        let (r1, r2) = tokio::join!(
+            async move { s1.append(conv.id, a, cmid, payload("x")).await },
+            async move { s2.append(conv.id, b, cmid, payload("x")).await },
+        );
+        let m1 = r1.expect("并发重复提交不应返回错误");
+        let m2 = r2.expect("并发重复提交不应返回错误");
+        assert_eq!(m1.msg_id, m2.msg_id);
+        assert_eq!(m1.seq, m2.seq);
+
+        // 重复提交不消耗序号：下一条消息序号恰好接续，无空洞
+        let m3 = s
+            .append(conv.id, a, Uuid::new_v4(), payload("next"))
+            .await
+            .unwrap();
+        assert_eq!(m3.seq, m1.seq + 1);
+    }
+
+    #[tokio::test]
     async fn pg_seq_monotonic_and_idempotent() {
         let Some(s) = pg_for_test().await else { return };
         let (a, b, _c) = ids();
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         let cmid = Uuid::new_v4();
         let m1 = s.append(conv.id, a, cmid, payload("1")).await.unwrap();
         let m2 = s.append(conv.id, b, Uuid::new_v4(), payload("2")).await.unwrap();
@@ -577,7 +702,7 @@ mod tests {
     async fn pg_membership_enforced() {
         let Some(s) = pg_for_test().await else { return };
         let (a, b, outsider) = ids();
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         assert_eq!(
             s.append(conv.id, outsider, Uuid::new_v4(), payload("x"))
                 .await,
@@ -598,7 +723,7 @@ mod tests {
     async fn pg_catch_up_and_read_position() {
         let Some(s) = pg_for_test().await else { return };
         let (a, b, _c) = ids();
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         for i in 0..3 {
             s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
                 .await
@@ -618,7 +743,7 @@ mod tests {
     async fn pg_history_pagination() {
         let Some(s) = pg_for_test().await else { return };
         let (a, b, _c) = ids();
-        let conv = s.open_dm(a, b).await;
+        let conv = s.open_dm(a, b).await.unwrap();
         for i in 0..5 {
             s.append(conv.id, a, Uuid::new_v4(), payload(&i.to_string()))
                 .await
@@ -642,7 +767,7 @@ mod tests {
         {
             let s1 = PgStore::connect(&url, 2).await.unwrap();
             s1.reset().await.unwrap();
-            let conv = s1.open_dm(a, b).await;
+            let conv = s1.open_dm(a, b).await.unwrap();
             conv_id = conv.id;
             s1.append(conv_id, a, Uuid::new_v4(), payload("persist-me"))
                 .await
@@ -654,5 +779,85 @@ mod tests {
             assert_eq!(hist.len(), 1);
             assert_eq!(hist[0].payload["text"], "persist-me");
         }
+    }
+
+    #[tokio::test]
+    async fn pg_list_returns_unread_and_last_msg_ts() {
+        let Some(s) = pg_for_test().await else { return };
+        let (a, b, c) = ids();
+        let conv1 = s.open_dm(a, b).await.unwrap();
+        let conv2 = s.open_dm(a, c).await.unwrap();
+        s.append(conv1.id, b, Uuid::new_v4(), payload("1"))
+            .await
+            .unwrap();
+        let m2 = s
+            .append(conv1.id, b, Uuid::new_v4(), payload("2"))
+            .await
+            .unwrap();
+        // 保证第二个会话的最后消息时间更大，用于验证排序
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        s.append(conv2.id, c, Uuid::new_v4(), payload("3"))
+            .await
+            .unwrap();
+
+        let list = s.list_for_user(a).await.unwrap();
+        let row1 = list.iter().find(|x| x.id == conv1.id).unwrap();
+        let row2 = list.iter().find(|x| x.id == conv2.id).unwrap();
+        assert_eq!((row1.unread, row1.last_seq), (2, 2));
+        assert_eq!(row1.last_msg_ts, m2.ts);
+        assert_eq!(row2.unread, 1);
+        assert_eq!(list[0].id, conv2.id, "按最后消息时间倒序");
+
+        // 已读推进后未读归零
+        s.mark_read(conv1.id, a, 2).await.unwrap();
+        let again = s.list_for_user(a).await.unwrap();
+        let row1b = again.iter().find(|x| x.id == conv1.id).unwrap();
+        assert_eq!(row1b.unread, 0);
+    }
+
+    #[tokio::test]
+    async fn pg_catch_up_batch_covers_all_conversations_with_cursor() {
+        let Some(s) = pg_for_test().await else { return };
+        let (a, b, c) = ids();
+        let conv1 = s.open_dm(a, b).await.unwrap();
+        let conv2 = s.open_dm(a, c).await.unwrap();
+        for i in 0..3 {
+            s.append(conv1.id, b, Uuid::new_v4(), payload(&i.to_string()))
+                .await
+                .unwrap();
+        }
+        for i in 0..2 {
+            s.append(conv2.id, c, Uuid::new_v4(), payload(&i.to_string()))
+                .await
+                .unwrap();
+        }
+
+        // 每页 2 条，靠游标翻完两个会话共 5 条，且不重复
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = s.catch_up_batch(a, cursor, 2).await.unwrap();
+            let n = page.len();
+            if let Some(last) = page.last() {
+                cursor = Some(CatchUpCursor {
+                    ts: last.ts,
+                    conv_id: last.conv_id,
+                    seq: last.seq,
+                });
+            }
+            all.extend(page);
+            if n < 2 {
+                break;
+            }
+        }
+        assert_eq!(all.len(), 5);
+        let mut ids: Vec<Uuid> = all.iter().map(|m| m.msg_id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "翻页不应重复");
+
+        // 已读位点生效：conv1 读到 2 后只剩 3 条（conv1 末条 + conv2 两条）
+        s.mark_read(conv1.id, a, 2).await.unwrap();
+        assert_eq!(s.catch_up_batch(a, None, 10).await.unwrap().len(), 3);
     }
 }

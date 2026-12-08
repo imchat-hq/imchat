@@ -28,6 +28,14 @@ export function fetchMe(): Promise<MeInfo> {
   return api<MeInfo>('/api/v1/me');
 }
 
+/** 登出：吊销 access + refresh（失败也由本地清理兜底） */
+export function logout(refreshToken?: string | null): Promise<void> {
+  return api<void>('/api/v1/auth/logout', {
+    method: 'POST',
+    body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
+  });
+}
+
 /** 当前登录用户的动码令状态（是否要求、是否已绑定、剩余提醒次数） */
 export function totpStatus(): Promise<TotpStatus> {
   return api<TotpStatus>('/api/v1/auth/totp/status');

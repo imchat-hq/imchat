@@ -17,6 +17,9 @@ pub struct SessionClaims {
     pub exp: i64,
     /// 会话唯一 ID（审计/吊销用）
     pub jti: Uuid,
+    /// 令牌类型：`access`（缺省，兼容旧 token）/ `refresh`
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_type: String,
     /// 签发方（多环境隔离；由 EIM_JWT_ISSUER 配置，缺省不校验）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iss: Option<String>,
@@ -28,6 +31,11 @@ pub struct SessionClaims {
 impl SessionClaims {
     pub fn user_id(&self) -> Result<Uuid, uuid::Error> {
         Uuid::parse_str(&self.sub)
+    }
+
+    /// 是否为 refresh token（旧 token 无该字段，视为 access）
+    pub fn is_refresh(&self) -> bool {
+        self.token_type == "refresh"
     }
 }
 
@@ -45,6 +53,7 @@ mod tests {
             iat: 1000,
             exp: 2000,
             jti: Uuid::new_v4(),
+            token_type: "access".into(),
             iss: None,
             aud: None,
         };

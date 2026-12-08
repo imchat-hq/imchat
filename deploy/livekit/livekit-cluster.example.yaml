@@ -17,6 +17,7 @@ rtc:
   # node_ip: 10.0.0.11
 
 # 所有节点必须完全一致（meet-service 用同一对 Key/Secret 签发令牌）
+# 部署时建议用环境变量 LIVEKIT_KEYS="<key>: <secret>" 从 Secret 注入，避免明文落盘
 keys:
   devkey: devsecret
 
@@ -31,6 +32,15 @@ redis:
   # sentinel_addresses: [redis-sentinel-1:26379, redis-sentinel-2:26379]
   # 集群：
   # cluster_addresses: [redis-1:6379, redis-2:6379, redis-3:6379]
+
+# TURN/TLS：UDP 被防火墙阻断时的兜底；需提供证书
+turn:
+  enabled: true
+  domain: turn.example.com
+  tls_port: 5349
+  udp_port: 3478
+  cert_file: /etc/livekit/tls/turn.crt
+  key_file: /etc/livekit/tls/turn.key
 
 room:
   auto_create: true

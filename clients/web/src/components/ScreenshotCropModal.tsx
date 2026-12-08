@@ -147,7 +147,7 @@ export default function ScreenshotCropModal({ src, name, onCancel, onConfirm }: 
         <header className="crop-head">
           <Icon name="scissors" size="sm" />
           <span className="crop-title">选择截图区域</span>
-          <small>拖拽鼠标框选，Enter 确认，Esc 取消</small>
+          <small>拖拽鼠标框选，双击或 Enter 进入标注，Esc 取消</small>
           <button type="button" className="crop-close" onClick={onCancel} aria-label="取消截图">
             <Icon name="close" size="sm" />
           </button>
@@ -162,6 +162,7 @@ export default function ScreenshotCropModal({ src, name, onCancel, onConfirm }: 
             onPointerMove={onPointerMove}
             onPointerUp={onPointerUp}
             onPointerCancel={onPointerUp}
+            onDoubleClick={() => confirm(false)}
           >
             <img ref={imgRef} src={src} alt="" draggable={false} onLoad={() => {
               const img = imgRef.current;

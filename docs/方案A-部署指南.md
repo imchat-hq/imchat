@@ -60,6 +60,30 @@ docker compose -f deploy/compose/docker-compose.a.yml ps
 ```
 
 Compose 已包含：PostgreSQL、Redis、LiveKit（单节点）、9 个服务、能力配置种子（部署模式=cluster、总线=pubsub + Redis）。
+默认 `EIM_ENV=development`（内置演示账号，仅用于联调）。生产形态请显式传参：
+
+```bash
+EIM_ENV=production \
+EIM_JWT_SECRET="$(openssl rand -base64 48)" \
+EIM_TOTP_SEED_KEY="$(openssl rand -base64 32)" \
+EIM_LIVEKIT_API_SECRET="<与 livekit.yaml 一致>" \
+EIM_INTERNAL_TOKEN="$(openssl rand -hex 24)" \
+EIM_POSTGRES_PASSWORD="<强密码>" \
+EIM_DATABASE_URL="postgres://eim:<强密码>@postgres:5432/eim" \
+EIM_REDIS_URL="redis://redis:6379/0" \
+EIM_TRUSTED_PROXIES="10.0.0.0/8" \
+docker compose -f deploy/compose/docker-compose.a.yml up -d --build
+```
+
+> - `EIM_TRUSTED_PROXIES` 仅在网关前有 LB/Ingress 时填写其网段（审计 S-02）；
+>   直连网关时留空，客户端伪造的 `X-Forwarded-For` 会被忽略。
+> - `EIM_REDIS_URL` 用于跨副本共享登录限流/锁定与 JWT 吊销（审计 S-01/S-02）；
+>   未配置时降级为单副本进程内状态。
+> - 桌面端生产构建可通过 `EIM_ALLOWED_SERVER_ORIGINS=https://im.example.com`
+>   限制 `server_url` 的可选来源（审计 S-04）。
+
+> 生产模式下 `mock_ldap` 会被拒绝启动：需把 `deploy/compose/config/auth.toml`
+> 的 `primary` 改为 `local` 或后续接入的 `ldap`。
 
 验证：
 
@@ -81,26 +105,36 @@ docker build -f deploy/docker/Dockerfile.gateway -t registry.local/eim/gateway:0
 docker build -f deploy/docker/Dockerfile.admin   -t registry.local/eim/admin-service:0.1.0 .
 docker push registry.local/eim/<name>:0.1.0
 
-# 2) 配置与密钥
+# 2) 配置与密钥（03-secrets.example.yaml 中的占位值必须全部替换）
 kubectl apply -f deploy/k8s/00-namespace.yaml
 kubectl -n eim create configmap eim-config --from-file=deploy/compose/config
 kubectl -n eim apply -f deploy/k8s/03-secrets.example.yaml   # 生产替换为真实 Secret
 kubectl -n eim apply -f deploy/k8s/01-pvc.yaml
 
-# 3) 全部资源（含 HPA / Ingress / LiveKit）
+# 3) 全部资源（数据层 PG/Redis + 9 个服务 + HPA / Ingress / LiveKit / 备份）
 kubectl apply -k deploy/k8s
 ```
 
-> `02-configmap-placeholder.yaml` 只是占位：真实配置由上面的 `kubectl create configmap` 生成。
-> 已有集群若使用 Kustomize，可把 `--from-file` 换成 `configMapGenerator`。
+> `02-configmap-placeholder.yaml` 中的 `eim-config` 只是占位：真实服务配置由上面的
+> `kubectl create configmap` 生成；同文件的 `eim-env` 提供 `EIM_ENV=production`、
+> `EIM_REPLICAS=2` 与 `EIM_AUTH_PRIMARY=local`。
+> `04-data.yaml` 提供集群内 PostgreSQL/Redis 与备份卷，`70-backup-cronjob.yaml` 每日备份。
 
 生产前检查：
 
 - [ ] `eim-data` PVC 为 `ReadWriteMany`（多个 admin/gateway 副本共享 JSON 配置）；否则先单副本
-- [ ] 数据库/Redis 地址在 `eim-config` 中改成集群内服务名
-- [ ] 所有服务 `jwt.secret` 一致
+- [ ] `eim-secrets` 已替换：`EIM_JWT_SECRET`（32+ 位随机）、`EIM_TOTP_SEED_KEY`
+      （`openssl rand -base64 32`）、`EIM_LIVEKIT_API_SECRET`、`EIM_DATABASE_URL`
+- [ ] `eim-postgres` 的密码与 `EIM_DATABASE_URL` 一致；`eim-internal` 的令牌全局限一致
+- [ ] 所有服务 `jwt.secret` 一致（由 `EIM_JWT_SECRET` 注入，无需改 TOML）
+- [ ] 生产使用 `EIM_AUTH_PRIMARY=local`（已默认）或接入 LDAP/OIDC；`mock_ldap` 会被拒绝启动
+- [ ] 首次部署需在 PG 中准备并激活管理员账号（自助注册默认待审核）
 - [ ] Ingress 已放宽 WS 超时（清单里已配置 3600s）
 - [ ] LiveKit 的 7881/TCP、7882/UDP 在节点安全组放通
+
+> 安全红线：`EIM_ENV=production` 时，默认 JWT 密钥、空 TOTP 种子、空 LiveKit 密钥、
+> `mock_ldap` 任一存在都会导致进程非零退出；IM/会议若未配置 `EIM_DATABASE_URL`
+> 且 `EIM_REPLICAS>1` 也会拒绝启动（避免多副本互相覆盖快照）。
 
 ## 6. 多副本与扩容
 

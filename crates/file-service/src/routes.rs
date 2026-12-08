@@ -9,20 +9,24 @@
 //! 认证：与 im-service 相同的 JWT 中间件（网关已校验一次，此处双重校验）。
 
 use crate::AppState;
+use axum::body::Bytes;
 use axum::extract::multipart::Multipart;
 use axum::extract::{Extension, Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use uuid::Uuid;
 
 const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/api/v1/system/stats"];
+
+/// 分片请求体上限（分片默认 5 MiB，留出策略上限 16 MiB 的余量）
+const MAX_CHUNK_BODY: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -44,8 +48,22 @@ pub fn router(state: AppState) -> Router {
             post(upload_file).layer(axum::extract::DefaultBodyLimit::max(max_body)),
         )
         .route("/api/v1/files", get(list_files))
+        // 前端上传参数下发（M7）：分片大小/阈值/并发
+        .route("/api/v1/files/config", get(file_config))
         .route("/api/v1/files/{id}", get(download_file))
         .route("/api/v1/files/{id}/meta", get(file_meta))
+        .route("/api/v1/files/{id}/download-ticket", get(download_ticket))
+        // ---- 分片上传会话（M1）----
+        .route("/api/v1/files/uploads", post(create_upload))
+        .route(
+            "/api/v1/files/uploads/{id}",
+            get(get_upload).delete(cancel_upload),
+        )
+        .route("/api/v1/files/uploads/{id}/complete", post(complete_upload))
+        .route(
+            "/api/v1/files/uploads/{id}/chunks/{index}",
+            put(upload_chunk).layer(axum::extract::DefaultBodyLimit::max(MAX_CHUNK_BODY)),
+        )
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -73,15 +91,68 @@ async fn require_auth(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|s| s.trim().to_string());
 
-    let Some(token) = token else {
+    if let Some(token) = token {
+        return match common::jwt::decode(&state.settings.jwt, &token) {
+            Ok(claims) => {
+                req.extensions_mut().insert(claims);
+                next.run(req).await
+            }
+            Err(_) => error_response(ErrorCode::TokenExpired),
+        };
+    }
+
+    // 无 Bearer：仅放行「单个文件 + ticket」的 GET/HEAD。
+    // 票据在此校验「文件绑定」，handler 内仍会按用户重新判权。
+    let Some((file_id, ticket)) = ticket_download(&req) else {
         return error_response(ErrorCode::Unauthorized);
     };
-    match common::jwt::decode(&state.settings.jwt, &token) {
-        Ok(claims) => {
-            req.extensions_mut().insert(claims);
-            next.run(req).await
-        }
-        Err(_) => error_response(ErrorCode::TokenExpired),
+    let Some((grant_file, grant_user)) = state.tickets.resolve(&ticket).await else {
+        return error_response(ErrorCode::Unauthorized);
+    };
+    if grant_file != file_id {
+        return error_response(ErrorCode::Unauthorized);
+    }
+    req.extensions_mut().insert(ticket_claims(grant_user));
+    next.run(req).await
+}
+
+/// 识别下载直链：路径必须恰好是 `/api/v1/files/{id}`，且带 `ticket` 参数
+fn ticket_download(req: &axum::extract::Request) -> Option<(Uuid, String)> {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return None;
+    }
+    let rest = req.uri().path().strip_prefix("/api/v1/files/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    let file_id = Uuid::parse_str(rest).ok()?;
+    let ticket = req
+        .uri()
+        .query()?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("ticket="))
+        .filter(|t| !t.is_empty())?
+        .to_string();
+    Some((file_id, ticket))
+}
+
+/// 票据下载使用的轻量身份：无任何角色，仅用于归属校验
+fn ticket_claims(user_id: Uuid) -> SessionClaims {
+    let now = chrono::Utc::now().timestamp();
+    SessionClaims {
+        sub: user_id.to_string(),
+        username: "download-ticket".into(),
+        dept: String::new(),
+        roles: Vec::new(),
+        iat: now,
+        exp: now + crate::ticket::TICKET_TTL_SECS as i64,
+        jti: Uuid::new_v4(),
+        token_type: "access".into(),
+        iss: None,
+        aud: None,
     }
 }
 
@@ -168,6 +239,8 @@ async fn upload_file(
     let mut head: Vec<u8> = Vec::with_capacity(16);
     let mut size: u64 = 0;
     let mut file_name: Option<String> = None;
+    let mut conversation_id: Option<Uuid> = None;
+    let mut meeting_id: Option<Uuid> = None;
 
     loop {
         let mut field = match multipart.next_field().await {
@@ -183,8 +256,23 @@ async fn upload_file(
                 ));
             }
         };
-        if field.name() != Some("file") {
-            continue;
+        let field_name = field.name().map(str::to_string);
+        match field_name.as_deref() {
+            Some("file") => {}
+            // 归属上下文（下载 ACL 依据）：客户端上传聊天文件时携带会话 ID
+            Some("conversation_id") => {
+                if let Ok(text) = field.text().await {
+                    conversation_id = Uuid::parse_str(text.trim()).ok();
+                }
+                continue;
+            }
+            Some("meeting_id") => {
+                if let Ok(text) = field.text().await {
+                    meeting_id = Uuid::parse_str(text.trim()).ok();
+                }
+                continue;
+            }
+            _ => continue,
         }
         file_name = field.file_name().map(str::to_string);
         loop {
@@ -228,10 +316,34 @@ async fn upload_file(
         return Err(ApiError::msg(ErrorCode::BadRequest, "空文件"));
     }
 
+    // 归属校验（审计 L-04）：只能向本人所属的会话/会议上传附件。
+    // 返回 404 而非 403，避免向非成员泄露会话/会议是否存在。
+    if let Some(conv) = conversation_id {
+        if !conversation_member(conv, uploader).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+    if let Some(meeting) = meeting_id {
+        if !meeting_member(meeting, uploader).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+
     let sha = hex::encode(hasher.finalize());
     let meta = state
         .store
-        .finalize_upload(&tmp, &name, uploader, &head, &sha, size)
+        .finalize_upload(
+            &tmp,
+            &name,
+            uploader,
+            &head,
+            &sha,
+            size,
+            conversation_id,
+            meeting_id,
+        )
         .await
         .map_err(ApiError::new)?;
 
@@ -254,11 +366,227 @@ async fn upload_file(
     Ok((StatusCode::CREATED, Json(meta)))
 }
 
-/// 下载：图片 inline（网页预览），其余 attachment；中文文件名走 RFC 5987
+// ==================== 分片上传会话（M1） ====================
+
+#[derive(Deserialize)]
+struct CreateUploadRequest {
+    name: String,
+    size: u64,
+    /// 整文件 sha256（可选；M2 complete 时以服务端自算值为准）
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    conversation_id: Option<Uuid>,
+    #[serde(default)]
+    meeting_id: Option<Uuid>,
+}
+
+/// 创建上传会话：归属、大小、扩展名校验与单次上传同口径
+async fn create_upload(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<CreateUploadRequest>,
+) -> Result<(StatusCode, Json<crate::upload::UploadSession>), ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+
+    // 非成员一律 404，避免泄露会话/会议是否存在
+    if let Some(conv) = req.conversation_id {
+        if !conversation_member(conv, uploader).await {
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+    if let Some(meeting) = req.meeting_id {
+        if !meeting_member(meeting, uploader).await {
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+
+    let policy = state.policy.current();
+    let session = crate::upload::create_session(
+        &state.store,
+        &policy,
+        &req.name,
+        req.size,
+        uploader,
+        req.conversation_id,
+        req.meeting_id,
+        req.sha256.clone(),
+    )
+    .await
+    .map_err(ApiError::new)?;
+
+    tracing::info!(
+        upload_id = %session.upload_id,
+        size = session.size,
+        chunks = session.chunk_count,
+        uploader = %claims.username,
+        "分片上传会话创建"
+    );
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// 上传单个分片：原始字节 + `X-Chunk-Sha256`，校验后原子落盘
+async fn upload_chunk(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((upload_id, index)): Path<(Uuid, u32)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let sha = headers
+        .get("x-chunk-sha256")
+        .and_then(|v| v.to_str().ok());
+
+    crate::upload::write_chunk(&state.store, upload_id, uploader, index, &body, sha)
+        .await
+        .map_err(ApiError::new)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 查询会话：返回已收分片，客户端据此只补缺失分片
+async fn get_upload(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::upload::UploadView>, ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let policy = state.policy.current();
+    let view = crate::upload::view(&state.store, &policy, id, uploader)
+        .await
+        .map_err(ApiError::new)?;
+    Ok(Json(view))
+}
+
+/// 取消上传：仅创建者，删除会话目录
+async fn cancel_upload(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    crate::upload::cancel(&state.store, id, uploader)
+        .await
+        .map_err(ApiError::new)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 完成上传：抢合并锁后立即返回 202，组装在后台执行，客户端轮询会话状态
+async fn complete_upload(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let session = crate::upload::load_session(&state.store, id)
+        .await
+        .map_err(ApiError::new)?;
+    if session.uploader != uploader {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    if session.status == crate::upload::UploadStatus::Done {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "upload_id": id,
+                "status": "done",
+                "file_id": session.file_id,
+            })),
+        ));
+    }
+
+    // 已有别的副本/请求在合并：保持幂等，返回 202 让客户端继续轮询
+    let Some(lock) = crate::upload::acquire_complete_lock(&state.store, id) else {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "upload_id": id, "status": "assembling" })),
+        ));
+    };
+
+    crate::upload::mark_assembling(&state.store, id)
+        .await
+        .map_err(ApiError::new)?;
+
+    let store = state.store.clone();
+    let scanner = state.scanner.clone();
+    tokio::spawn(async move {
+        crate::upload::run_complete(store, scanner, id).await;
+        drop(lock);
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "upload_id": id, "status": "assembling" })),
+    ))
+}
+
+#[derive(Serialize)]
+struct FileConfigResponse {
+    /// 分片大小（字节）
+    chunk_size: u64,
+    /// 超过该大小走分片上传（字节）
+    chunk_threshold: u64,
+    /// 前端并发分片数
+    max_concurrency: u32,
+}
+
+/// 上传策略下发：前端据此决定分片阈值、分片大小与并发，避免硬编码（M7）
+async fn file_config(State(state): State<AppState>) -> Json<FileConfigResponse> {
+    let p = state.policy.current();
+    Json(FileConfigResponse {
+        chunk_size: p.chunk_size,
+        chunk_threshold: p.chunk_threshold,
+        max_concurrency: p.max_concurrency,
+    })
+}
+
+#[derive(Serialize)]
+struct DownloadTicketResponse {
+    /// 相对路径直链（带 ticket），前端可直接用于 `<a href>` 或 Range 请求
+    url: String,
+    expires_in: u64,
+}
+
+/// 签发下载票据：先做完整归属校验，再发放绑定「文件 + 用户」的短时凭证
+async fn download_ticket(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<Json<DownloadTicketResponse>, ApiError> {
+    let file_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let meta = state
+        .store
+        .get_meta(file_id)
+        .await
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    ensure_access(&claims, &meta).await?;
+
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let policy = state.policy.current();
+    let token = state
+        .tickets
+        .issue(file_id, me, policy.download_ticket_ttl_secs)
+        .await;
+    Ok(Json(DownloadTicketResponse {
+        url: format!("/api/v1/files/{file_id}?ticket={token}"),
+        expires_in: policy.download_ticket_ttl_secs,
+    }))
+}
+
+/// 下载：位图 inline（网页预览）；SVG/HTML/其余一律 attachment；中文文件名走 RFC 5987。
+/// ACL（审计 S-03）：上传者本人、会话成员或会议成员可下载，其余返回 404。
 async fn download_file(
     State(state): State<AppState>,
-    Extension(_claims): Extension<SessionClaims>,
+    Extension(claims): Extension<SessionClaims>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let file_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
     let meta = state
@@ -266,15 +594,45 @@ async fn download_file(
         .get_meta(file_id)
         .await
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    ensure_access(&claims, &meta).await?;
     let blob = state
         .store
         .blob_path(&meta)
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
-    let file = tokio::fs::File::open(&blob)
+    let mut file = tokio::fs::File::open(&blob)
         .await
         .map_err(|_| ApiError::new(ErrorCode::NotFound))?;
 
-    let disposition = if crate::scan::is_image(&meta.mime) {
+    // Range：断点续传 / 浏览器并发下载 / 视频拖动（仅单段）
+    let total = meta.size;
+    let mut len = total;
+    let mut status = StatusCode::OK;
+    let mut content_range = None;
+    if let Some(raw) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_range(raw, total) {
+            RangeSpec::Satisfiable(start, end) => {
+                file.seek(SeekFrom::Start(start))
+                    .await
+                    .map_err(|_| ApiError::new(ErrorCode::Internal))?;
+                len = end - start + 1;
+                status = StatusCode::PARTIAL_CONTENT;
+                content_range = Some(format!("bytes {start}-{end}/{total}"));
+            }
+            RangeSpec::Unsatisfiable => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                    .body(axum::body::Body::empty())
+                    .map_err(|_| ApiError::new(ErrorCode::Internal));
+            }
+            // 语法不合法/多段：按 RFC 回退整文件 200
+            RangeSpec::Ignore => {}
+        }
+    }
+
+    // SVG 可执行脚本，绝不允许 inline 渲染
+    let inline = inline_allowed(&meta.mime);
+    let disposition = if inline {
         format!(
             "inline; filename=\"{}\"; filename*=UTF-8''{}",
             ascii_fallback(&meta.name),
@@ -288,14 +646,82 @@ async fn download_file(
         )
     };
 
-    let stream = tokio_util::io::ReaderStream::new(file);
-    Response::builder()
-        .status(StatusCode::OK)
+    let stream = tokio_util::io::ReaderStream::new(file.take(len));
+    let mut builder = Response::builder()
+        .status(status)
         .header(header::CONTENT_TYPE, meta.mime.clone())
-        .header(header::CONTENT_LENGTH, meta.size)
+        .header(header::CONTENT_LENGTH, len)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, format!("\"{}\"", meta.sha256))
         .header(header::CONTENT_DISPOSITION, disposition)
+        .header("x-content-type-options", "nosniff")
+        .header(
+            "content-security-policy",
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+    builder
         .body(axum::body::Body::from_stream(stream))
         .map_err(|_| ApiError::new(ErrorCode::Internal))
+}
+
+/// `Range` 解析结果
+#[derive(Debug, PartialEq)]
+enum RangeSpec {
+    /// 可满足：返回包含端点的区间
+    Satisfiable(u64, u64),
+    /// 起点越界：返回 416
+    Unsatisfiable,
+    /// 不解析（格式错误/多段）：忽略并返回整文件
+    Ignore,
+}
+
+fn parse_range(raw: &str, size: u64) -> RangeSpec {
+    if size == 0 {
+        return RangeSpec::Unsatisfiable;
+    }
+    let Some(spec) = raw.trim().strip_prefix("bytes=") else {
+        return RangeSpec::Ignore;
+    };
+    if spec.contains(',') {
+        return RangeSpec::Ignore;
+    }
+    let Some((a, b)) = spec.split_once('-') else {
+        return RangeSpec::Ignore;
+    };
+    let (a, b) = (a.trim(), b.trim());
+
+    // bytes=-N：最后 N 字节
+    if a.is_empty() {
+        let Ok(n) = b.parse::<u64>() else {
+            return RangeSpec::Ignore;
+        };
+        if n == 0 {
+            return RangeSpec::Unsatisfiable;
+        }
+        return RangeSpec::Satisfiable(size.saturating_sub(n), size - 1);
+    }
+
+    let Ok(start) = a.parse::<u64>() else {
+        return RangeSpec::Ignore;
+    };
+    if start >= size {
+        return RangeSpec::Unsatisfiable;
+    }
+    let end = if b.is_empty() {
+        size - 1
+    } else {
+        match b.parse::<u64>() {
+            Ok(e) => e.min(size - 1),
+            Err(_) => return RangeSpec::Ignore,
+        }
+    };
+    if end < start {
+        return RangeSpec::Unsatisfiable;
+    }
+    RangeSpec::Satisfiable(start, end)
 }
 
 /// 元数据（渲染文件卡片用，不拉内容）
@@ -338,24 +764,134 @@ async fn list_files(
 
 async fn file_meta(
     State(state): State<AppState>,
-    Extension(_claims): Extension<SessionClaims>,
+    Extension(claims): Extension<SessionClaims>,
     Path(id): Path<String>,
 ) -> Result<Json<crate::store::FileMeta>, ApiError> {
     let file_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    state
+    let meta = state
         .store
         .get_meta(file_id)
         .await
-        .map(Json)
-        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    ensure_access(&claims, &meta).await?;
+    Ok(Json(meta))
+}
+
+// ==================== 文件 ACL（审计 S-03） ====================
+
+/// 统一返回 404（不泄露文件是否存在），符合“B 下载 A 文件返回 403/404”。
+async fn ensure_access(
+    claims: &SessionClaims,
+    meta: &crate::store::FileMeta,
+) -> Result<(), ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    if meta.uploader == me {
+        return Ok(());
+    }
+    if let Some(conv) = meta.conversation_id {
+        if conversation_member(conv, me).await {
+            return Ok(());
+        }
+    }
+    if let Some(meeting) = meta.meeting_id {
+        if meeting_member(meeting, me).await {
+            return Ok(());
+        }
+    }
+    Err(ApiError::new(ErrorCode::NotFound))
+}
+
+fn internal_get(url: String) -> reqwest::RequestBuilder {
+    let client = http_client();
+    let mut req = client.get(url);
+    if let Some(token) = common::security::internal_token() {
+        req = req.header("x-internal-token", token);
+    }
+    req
+}
+
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .expect("reqwest client")
+    })
+}
+
+fn service_url(env: &str, default_port: u16) -> String {
+    std::env::var(env)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{default_port}"))
+}
+
+/// 会话成员校验：调用 im-service 内部端点
+async fn conversation_member(conv: Uuid, user: Uuid) -> bool {
+    let url = format!(
+        "{}/api/v1/internal/conversations/{conv}/members",
+        service_url("EIM_IM_URL", 8082)
+    );
+    let Ok(resp) = internal_get(url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return false;
+    };
+    body.get("members")
+        .and_then(|v| v.as_array())
+        .is_some_and(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| s == user.to_string())
+        })
+}
+
+/// 会议成员校验：调用 meet-service 内部端点
+async fn meeting_member(meeting: Uuid, user: Uuid) -> bool {
+    let url = format!(
+        "{}/api/v1/internal/meetings/{meeting}/members/{user}",
+        service_url("EIM_MEET_URL", 8087)
+    );
+    let Ok(resp) = internal_get(url).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|body| body.get("is_member").and_then(|v| v.as_bool()))
+        .unwrap_or(false)
 }
 
 // ==================== 文件名编码 ====================
 
-/// 传统 filename 参数：非 ASCII 替换为 `_`（兼容老客户端）
+/// 仅位图可 inline 预览；SVG/HTML 等主动内容一律 attachment（审计 S-03）
+fn inline_allowed(mime: &str) -> bool {
+    mime.starts_with("image/") && mime != "image/svg+xml"
+}
+
+/// 传统 filename 参数：仅保留安全字符（字母数字与 `-._ `），
+/// 其余（引号、反斜杠、分号、非 ASCII 等）一律替换为 `_`，
+/// 避免 `"` 提前闭合 filename 参数造成响应头注入/文件名伪造。
 fn ascii_fallback(name: &str) -> String {
     name.chars()
-        .map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -381,8 +917,42 @@ mod tests {
     fn filename_encoding() {
         assert_eq!(ascii_fallback("报告 v2.pdf"), "__ v2.pdf");
         assert_eq!(ascii_fallback("ok.txt"), "ok.txt");
+        // 引号/反斜杠/分号不得进入 filename 参数（响应头注入）
+        assert_eq!(ascii_fallback("a\";b\\c.pdf"), "a__b_c.pdf");
         assert_eq!(pct_encode("报告.txt"), "%E6%8A%A5%E5%91%8A.txt");
         assert_eq!(pct_encode("a-b_c.txt"), "a-b_c.txt");
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-99", 1000), RangeSpec::Satisfiable(0, 99));
+        assert_eq!(
+            parse_range("bytes=500-", 1000),
+            RangeSpec::Satisfiable(500, 999)
+        );
+        assert_eq!(
+            parse_range("bytes=-100", 1000),
+            RangeSpec::Satisfiable(900, 999)
+        );
+        // 末尾越界按文件末尾收敛
+        assert_eq!(
+            parse_range("bytes=0-1999", 1000),
+            RangeSpec::Satisfiable(0, 999)
+        );
+        assert_eq!(parse_range("bytes=1000-", 1000), RangeSpec::Unsatisfiable);
+        // 多段/非法单位/非数字：忽略并回退整文件
+        assert_eq!(parse_range("bytes=0-1,3-4", 1000), RangeSpec::Ignore);
+        assert_eq!(parse_range("items=0-1", 1000), RangeSpec::Ignore);
+        assert_eq!(parse_range("bytes=abc-def", 1000), RangeSpec::Ignore);
+        assert_eq!(parse_range("bytes=-0", 1000), RangeSpec::Unsatisfiable);
+    }
+
+    #[test]
+    fn svg_never_inline() {
+        assert!(inline_allowed("image/png"));
+        assert!(inline_allowed("image/jpeg"));
+        assert!(!inline_allowed("image/svg+xml"));
+        assert!(!inline_allowed("text/html"));
     }
 
     #[test]

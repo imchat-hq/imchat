@@ -16,21 +16,42 @@ spec:
   template:
     metadata: { labels: { app: auth-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: auth-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
         - name: data
           persistentVolumeClaim: { claimName: eim-data }
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef: { name: eim-postgres }
+          command: ["sh", "-c", "until pg_isready -h postgres -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do sleep 2; done"]
       containers:
         - name: auth-service
           image: eim/auth-service:0.1.0
-          env: [{ name: EIM_AUTH_CONFIG, value: /app/config/auth.toml }]
+          env:
+            - { name: EIM_AUTH_CONFIG, value: /app/config/auth.toml }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8081 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8081 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8081 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -46,11 +67,25 @@ spec:
   template:
     metadata: { labels: { app: im-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: im-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
         - name: data
           persistentVolumeClaim: { claimName: eim-data }
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef: { name: eim-postgres }
+          command: ["sh", "-c", "until pg_isready -h postgres -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do sleep 2; done"]
       containers:
         - name: im-service
           image: eim/im-service:0.1.0
@@ -59,13 +94,19 @@ spec:
             # 能力配置轮询（部署模式=cluster / 总线=Redis）
             - { name: EIM_ADMIN_URL, value: "http://admin-service:8090" }
             - name: EIM_INTERNAL_TOKEN
-              valueFrom: { secretKeyRef: { name: eim-secrets, key: internal-token } }
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8082 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8082 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8082 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 200m, memory: 256Mi }
             limits: { cpu: "2", memory: 1Gi }
@@ -81,6 +122,14 @@ spec:
   template:
     metadata: { labels: { app: file-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: file-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
@@ -89,13 +138,24 @@ spec:
       containers:
         - name: file-service
           image: eim/file-service:0.1.0
-          env: [{ name: EIM_FILE_CONFIG, value: /app/config/file.toml }]
+          env:
+            - { name: EIM_FILE_CONFIG, value: /app/config/file.toml }
+            - { name: EIM_IM_URL, value: "http://im-service:8082" }
+            - { name: EIM_MEET_URL, value: "http://meet-service:8087" }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8083 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8083 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8083 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -111,6 +171,14 @@ spec:
   template:
     metadata: { labels: { app: ai-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: ai-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
@@ -120,12 +188,18 @@ spec:
         - name: ai-service
           image: eim/ai-service:0.1.0
           env: [{ name: EIM_AI_CONFIG, value: /app/config/ai.toml }]
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8084 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8084 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8084 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 200m, memory: 256Mi }
             limits: { cpu: "2", memory: 1Gi }
@@ -141,21 +215,41 @@ spec:
   template:
     metadata: { labels: { app: task-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: task-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
         - name: data
           persistentVolumeClaim: { claimName: eim-data }
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef: { name: eim-postgres }
+          command: ["sh", "-c", "until pg_isready -h postgres -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do sleep 2; done"]
       containers:
         - name: task-service
           image: eim/task-service:0.1.0
           env: [{ name: EIM_TASK_CONFIG, value: /app/config/task.toml }]
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8085 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8085 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8085 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -171,6 +265,14 @@ spec:
   template:
     metadata: { labels: { app: mail-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: mail-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
@@ -180,12 +282,18 @@ spec:
         - name: mail-service
           image: eim/mail-service:0.1.0
           env: [{ name: EIM_MAIL_CONFIG, value: /app/config/mail.toml }]
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8086 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8086 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8086 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -201,21 +309,41 @@ spec:
   template:
     metadata: { labels: { app: meet-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: meet-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
         - name: data
           persistentVolumeClaim: { claimName: eim-data }
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef: { name: eim-postgres }
+          command: ["sh", "-c", "until pg_isready -h postgres -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do sleep 2; done"]
       containers:
         - name: meet-service
           image: eim/meet-service:0.1.0
           env: [{ name: EIM_MEET_CONFIG, value: /app/config/meet.toml }]
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8087 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8087 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8087 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -231,24 +359,47 @@ spec:
   template:
     metadata: { labels: { app: admin-service } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: admin-service } }
+                topologyKey: kubernetes.io/hostname
       volumes:
         - name: config
           configMap: { name: eim-config }
         - name: data
           persistentVolumeClaim: { claimName: eim-data }
+        - name: capabilities
+          configMap: { name: eim-capabilities }
+      initContainers:
+        - name: seed-capabilities
+          image: busybox:1.36
+          command: ["sh", "-c", "mkdir -p /app/data/capabilities && cp -n /seed/*.json /app/data/capabilities/ || true"]
+          volumeMounts:
+            - { name: capabilities, mountPath: /seed, readOnly: true }
+            - { name: data, mountPath: /app/data }
       containers:
         - name: admin-service
           image: eim/admin-service:0.1.0
           env:
             - { name: EIM_ADMIN_CONFIG, value: /app/config/admin.toml }
             - name: EIM_INTERNAL_TOKEN
-              valueFrom: { secretKeyRef: { name: eim-secrets, key: internal-token } }
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8090 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
             - { name: data, mountPath: /app/data }
           readinessProbe: { httpGet: { path: /healthz, port: 8090 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8090 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 100m, memory: 128Mi }
             limits: { cpu: "1", memory: 512Mi }
@@ -264,15 +415,32 @@ spec:
   template:
     metadata: { labels: { app: gateway } }
     spec:
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: gateway } }
+                topologyKey: kubernetes.io/hostname
       containers:
         - name: gateway
           image: eim/gateway:0.1.0
-          env: [{ name: EIM_GATEWAY_CONFIG, value: /app/config/gateway.toml }]
+          env:
+            - { name: EIM_GATEWAY_CONFIG, value: /app/config/gateway.toml }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
           ports: [{ containerPort: 8080 }]
           volumeMounts:
             - { name: config, mountPath: /app/config, readOnly: true }
           readinessProbe: { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 5, periodSeconds: 10 }
           livenessProbe: { httpGet: { path: /healthz, port: 8080 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
           resources:
             requests: { cpu: 200m, memory: 128Mi }
             limits: { cpu: "2", memory: 512Mi }

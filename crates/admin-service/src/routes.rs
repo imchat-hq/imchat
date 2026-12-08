@@ -69,10 +69,7 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/admin/modules",
             get(admin_list_modules).post(admin_create_module),
         )
-        .route(
-            "/api/v1/admin/modules/reorder",
-            post(admin_reorder_modules),
-        )
+        .route("/api/v1/admin/modules/reorder", post(admin_reorder_modules))
         .route(
             "/api/v1/admin/modules/{id}",
             patch(admin_set_module)
@@ -93,7 +90,10 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/admin/security",
             get(admin_get_security).patch(admin_set_security),
         )
-        .route("/api/v1/admin/mail", get(admin_get_mail).patch(admin_set_mail))
+        .route(
+            "/api/v1/admin/mail",
+            get(admin_get_mail).patch(admin_set_mail),
+        )
         // 客户端品牌配置（软件名称/公司名称/LOGO）
         .route(
             "/api/v1/admin/brand",
@@ -126,17 +126,11 @@ pub fn router(state: AdminState) -> Router {
             get(admin_get_capability).put(admin_put_capability),
         )
         // Redis 总线连通测试（TCP + PING）
-        .route(
-            "/api/v1/admin/capabilities/bus/test",
-            post(admin_test_bus),
-        )
+        .route("/api/v1/admin/capabilities/bus/test", post(admin_test_bus))
         // 监控总览
         .route("/api/v1/admin/system/overview", get(system_overview))
         // 用户管理 → auth-service（调用方 JWT 透传，auth 侧再校验 admin）
-        .route(
-            "/api/v1/admin/users",
-            any(crate::proxy::proxy_to_auth),
-        )
+        .route("/api/v1/admin/users", any(crate::proxy::proxy_to_auth))
         .route(
             "/api/v1/admin/users/{*rest}",
             any(crate::proxy::proxy_to_auth),
@@ -144,6 +138,10 @@ pub fn router(state: AdminState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin,
+        ))
+        // 只读副本守卫（外层先执行；multireplica 过渡期写请求只发主写副本）
+        .layer(axum::middleware::from_fn(
+            middleware::reject_read_only_writes,
         ))
         .with_state(state.clone());
 
@@ -178,10 +176,16 @@ async fn system_stats(
     details.insert("listen".into(), state.settings.server.addr.clone());
     details.insert("data_dir".into(), state.settings.data_dir.clone());
     details.insert("admin_dist".into(), state.settings.admin_dist.clone());
-    details.insert("modules_config".into(), state.settings.modules_config.clone());
+    details.insert(
+        "modules_config".into(),
+        state.settings.modules_config.clone(),
+    );
     details.insert("auth_url".into(), state.settings.upstream.auth_url.clone());
-    details.insert("gateway_url".into(), state.settings.upstream.gateway_url.clone());
-    Ok(    Json(metrics::snapshot(
+    details.insert(
+        "gateway_url".into(),
+        state.settings.upstream.gateway_url.clone(),
+    );
+    Ok(Json(metrics::snapshot(
         "admin-service",
         &state.version,
         &state.settings.server.addr,
@@ -234,8 +238,7 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
         }
     };
 
-    let status =
-        StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let body_bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
@@ -269,10 +272,7 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
                         tracing::error!("auth-service 签发的 token 校验失败: {e}");
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(ApiErrorBody::new(
-                                ErrorCode::Internal,
-                                "登录凭据校验失败",
-                            )),
+                            Json(ApiErrorBody::new(ErrorCode::Internal, "登录凭据校验失败")),
                         )
                             .into_response();
                     }
@@ -331,9 +331,7 @@ pub struct SetModuleRequest {
 }
 
 /// 全部模块清单（含停用；管理后台菜单管理展示用）
-async fn admin_list_modules(
-    State(state): State<AdminState>,
-) -> Json<ModulesResponse> {
+async fn admin_list_modules(State(state): State<AdminState>) -> Json<ModulesResponse> {
     Json(ModulesResponse {
         modules: state.modules.all(),
     })
@@ -366,6 +364,7 @@ fn module_err_to_api(e: ModuleStoreError) -> ApiErr {
             tracing::warn!(err = %m, "菜单持久化失败");
             ApiErr(ErrorCode::Internal, Some("菜单持久化失败".into()))
         }
+        ModuleStoreError::Conflict(m) => ApiErr(ErrorCode::ConfigConflict, Some(m)),
         other => ApiErr::bad_request(other.to_string()),
     }
 }
@@ -400,7 +399,11 @@ async fn admin_create_module(
         .create(common::config::ModuleDef {
             id: req.id.trim().to_string(),
             label: req.label.clone(),
-            icon: if icon.is_empty() { "file".into() } else { icon.to_string() },
+            icon: if icon.is_empty() {
+                "file".into()
+            } else {
+                icon.to_string()
+            },
             route: req.route.trim().to_string(),
             enabled: req.enabled.unwrap_or(false),
             ready: false,
@@ -534,6 +537,7 @@ impl RoleUpsertRequest {
 fn role_err_to_api(e: RoleError) -> ApiErr {
     match e {
         RoleError::NotFound => ApiErr(ErrorCode::NotFound, Some("角色不存在".into())),
+        RoleError::Conflict(m) => ApiErr(ErrorCode::ConfigConflict, Some(m)),
         other => ApiErr::bad_request(other.to_string()),
     }
 }
@@ -558,18 +562,17 @@ async fn admin_create_role(
     Json(req): Json<RoleCreateRequest>,
 ) -> Result<Json<RolesResponse>, ApiErr> {
     if state.roles.get(req.id.trim()).is_some() {
-        return Err(ApiErr::bad_request(format!("角色 {} 已存在", req.id.trim())));
+        return Err(ApiErr::bad_request(format!(
+            "角色 {} 已存在",
+            req.id.trim()
+        )));
     }
     let role = req.body.to_role(req.id.trim().to_string(), false);
-    state
-        .roles
-        .upsert(role)
-        .map_err(role_err_to_api)
-        .map(|_| {
-            Json(RolesResponse {
-                roles: state.roles.list(),
-            })
+    state.roles.upsert(role).map_err(role_err_to_api).map(|_| {
+        Json(RolesResponse {
+            roles: state.roles.list(),
         })
+    })
 }
 
 /// 更新角色（id 不可改；内置角色的 builtin/all_menus 保护字段由 store 强制）
@@ -578,17 +581,16 @@ async fn admin_update_role(
     Path(id): Path<String>,
     Json(req): Json<RoleUpsertRequest>,
 ) -> Result<Json<RolesResponse>, ApiErr> {
-    let existing = state.roles.get(&id).ok_or(ApiErr(ErrorCode::NotFound, Some("角色不存在".into())))?;
-    let role = req.to_role(id, existing.builtin);
-    state
+    let existing = state
         .roles
-        .upsert(role)
-        .map_err(role_err_to_api)
-        .map(|_| {
-            Json(RolesResponse {
-                roles: state.roles.list(),
-            })
+        .get(&id)
+        .ok_or(ApiErr(ErrorCode::NotFound, Some("角色不存在".into())))?;
+    let role = req.to_role(id, existing.builtin);
+    state.roles.upsert(role).map_err(role_err_to_api).map(|_| {
+        Json(RolesResponse {
+            roles: state.roles.list(),
         })
+    })
 }
 
 /// 删除角色（内置角色受保护 → 400）
@@ -615,7 +617,9 @@ async fn admin_set_security(
     // 动码令参数校验（参与验证码计算，非法值会导致全员无法登录）
     let t = &policy.totp;
     if t.issuer.trim().is_empty() || t.issuer.chars().count() > 32 {
-        return Err(ApiErr::bad_request("动码令发行方名称不能为空且不超过 32 字符"));
+        return Err(ApiErr::bad_request(
+            "动码令发行方名称不能为空且不超过 32 字符",
+        ));
     }
     if !(15..=300).contains(&t.step) {
         return Err(ApiErr::bad_request("时间步长须在 15~300 秒之间"));
@@ -821,15 +825,25 @@ async fn internal_registry(
     State(state): State<AdminState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<ServicesResponse>, axum::response::Response> {
-    common::security::require_internal(&headers)?;
-    Ok(Json(ServicesResponse {
-        instances: state
-            .registry
-            .list()
-            .into_iter()
-            .filter(|i| i.enabled)
-            .collect(),
-    }))
+    // 打点：未通过内部令牌（常见于两侧 EIM_INTERNAL_TOKEN 不一致）
+    if let Err(resp) = common::security::require_internal(&headers) {
+        tracing::warn!(
+            path = "/api/v1/internal/registry",
+            "内部注册表请求被拒绝：缺少/错误 x-internal-token（检查 EIM_INTERNAL_TOKEN 一致性）"
+        );
+        return Err(resp);
+    }
+    let instances: Vec<_> = state
+        .registry
+        .list()
+        .into_iter()
+        .filter(|i| i.enabled)
+        .collect();
+    // 空表意味着网关只能回退静态 [upstream]，需运维关注（种子/停用误操作）
+    if instances.is_empty() {
+        tracing::warn!("内部注册表为空：尚无启用实例，网关将回退静态配置上游");
+    }
+    Ok(Json(ServicesResponse { instances }))
 }
 
 #[derive(Serialize)]
@@ -874,7 +888,10 @@ async fn admin_upsert_service(
             service: req.service,
             url: req.url,
             enabled: req.enabled.unwrap_or(true),
-            label: req.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            label: req
+                .label
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             kind: req.kind.unwrap_or_default(),
             region: req.region,
             zone: req.zone,
@@ -959,7 +976,8 @@ async fn admin_test_service(Json(req): Json<ServiceTestRequest>) -> Json<Service
 struct ServiceDeleteRequest {
     service: String,
     url: String,
-}/// 删除服务实例（缩容下线；条目不存在 → 404）
+}
+/// 删除服务实例（缩容下线；条目不存在 → 404）
 async fn admin_delete_service(
     State(state): State<AdminState>,
     Json(req): Json<ServiceDeleteRequest>,
@@ -1097,9 +1115,7 @@ struct BusTestResult {
 }
 
 /// 总线连通测试：TCP 连接 + PING（rediss 仅做 TCP 可达探测）
-async fn admin_test_bus(
-    State(state): State<AdminState>,
-) -> Result<Json<BusTestResult>, ApiErr> {
+async fn admin_test_bus(State(state): State<AdminState>) -> Result<Json<BusTestResult>, ApiErr> {
     let cfg = state.bus.get();
     if !cfg.enabled || cfg.params.mode == common::capability::BusMode::Memory {
         return Ok(Json(BusTestResult {
@@ -1109,8 +1125,9 @@ async fn admin_test_bus(
     }
     let raw = cfg.params.redis_url.trim();
     let resolved = common::capability::interpolate_env(raw);
-    let (host, port, tls) = parse_redis_addr(&resolved)
-        .ok_or_else(|| ApiErr::bad_request("Redis 地址格式不正确（示例 redis://10.0.0.20:6379/0）"))?;
+    let (host, port, tls) = parse_redis_addr(&resolved).ok_or_else(|| {
+        ApiErr::bad_request("Redis 地址格式不正确（示例 redis://10.0.0.20:6379/0）")
+    })?;
     let addr = format!("{host}:{port}");
     let dur = std::time::Duration::from_secs(3);
     match tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr)).await {
@@ -1126,12 +1143,17 @@ async fn admin_test_bus(
             if tls {
                 return Ok(Json(BusTestResult {
                     reachable: true,
-                    detail: format!("TCP 可达 {addr}（rediss 需 TLS 握手，PING 由服务端连接时验证）"),
+                    detail: format!(
+                        "TCP 可达 {addr}（rediss 需 TLS 握手，PING 由服务端连接时验证）"
+                    ),
                 }));
             }
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let ping = b"PING\r\n";
-            if tokio::time::timeout(dur, stream.write_all(ping)).await.is_err() {
+            if tokio::time::timeout(dur, stream.write_all(ping))
+                .await
+                .is_err()
+            {
                 return Ok(Json(BusTestResult {
                     reachable: false,
                     detail: format!("{addr} 已连接但写入超时"),
@@ -1248,8 +1270,8 @@ impl ApiErr {
 
 impl IntoResponse for ApiErr {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = match self.1 {
             Some(m) => ApiErrorBody::new(self.0, m),
             None => ApiErrorBody::with_code(self.0),

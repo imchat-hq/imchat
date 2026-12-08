@@ -23,8 +23,14 @@ pub struct FileMeta {
     pub mime: String,
     /// 内容 sha256（hex，秒传/去重依据）
     pub sha256: String,
-    /// 上传者用户 ID
+    /// 上传者用户 ID（文件归属主体）
     pub uploader: Uuid,
+    /// 所属会话（聊天文件；下载时校验会话成员，审计 S-03）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<Uuid>,
+    /// 所属会议（会议文件；下载时校验参会成员）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_id: Option<Uuid>,
     /// 创建时间（unix 毫秒）
     pub created_at: i64,
 }
@@ -56,6 +62,16 @@ impl DiskStore {
         self.max_size
     }
 
+    /// 存储根目录（分片会话等扩展模块使用）
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 扩展名黑名单（分片上传创建会话时复用同一口径）
+    pub fn blocked_exts(&self) -> &[String] {
+        &self.blocked_exts
+    }
+
     /// 暂存文件路径（调用方流式写入；finalize 时转正或删除）
     pub fn tmp_path(&self) -> PathBuf {
         self.root.join(".tmp").join(Uuid::new_v4().to_string())
@@ -73,8 +89,21 @@ impl DiskStore {
         head: &[u8],
         sha: &str,
         size: u64,
+        conversation_id: Option<Uuid>,
+        meeting_id: Option<Uuid>,
     ) -> Result<FileMeta, ErrorCode> {
-        let result = self.finalize_inner(tmp, raw_name, uploader, head, sha, size).await;
+        let result = self
+            .finalize_inner(
+                tmp,
+                raw_name,
+                uploader,
+                head,
+                sha,
+                size,
+                conversation_id,
+                meeting_id,
+            )
+            .await;
         // 失败路径清掉暂存文件（成功路径已 rename/删除）
         if result.is_err() {
             let _ = tokio::fs::remove_file(tmp).await;
@@ -90,6 +119,8 @@ impl DiskStore {
         head: &[u8],
         sha: &str,
         size: u64,
+        conversation_id: Option<Uuid>,
+        meeting_id: Option<Uuid>,
     ) -> Result<FileMeta, ErrorCode> {
         if size == 0 {
             return Err(ErrorCode::BadRequest);
@@ -124,6 +155,8 @@ impl DiskStore {
             mime: mime_of(&ext).to_string(),
             sha256: sha.to_string(),
             uploader,
+            conversation_id,
+            meeting_id,
             created_at: chrono::Utc::now().timestamp_millis(),
         };
         let meta_path = self.meta_path(meta.file_id);
@@ -254,7 +287,7 @@ mod tests {
         tokio::fs::write(&tmp, b"fake-image-bytes").await.unwrap();
         let sha = "a".repeat(64);
         let m1 = store
-            .finalize_upload(&tmp, "../../报告.png", uploader, &png_head(), &sha, 16)
+            .finalize_upload(&tmp, "../../报告.png", uploader, &png_head(), &sha, 16, None, None)
             .await
             .unwrap();
         assert_eq!(m1.name, "报告.png"); // 路径被清洗
@@ -265,7 +298,7 @@ mod tests {
         let tmp2 = store.tmp_path();
         tokio::fs::write(&tmp2, b"fake-image-bytes").await.unwrap();
         let m2 = store
-            .finalize_upload(&tmp2, "copy.png", uploader, &png_head(), &sha, 16)
+            .finalize_upload(&tmp2, "copy.png", uploader, &png_head(), &sha, 16, None, None)
             .await
             .unwrap();
         assert_ne!(m1.file_id, m2.file_id);
@@ -289,7 +322,7 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"MZ\x90\x00").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "a.exe", uploader, b"MZ\x90\x00\x00", &"b".repeat(64), 4)
+            .finalize_upload(&tmp, "a.exe", uploader, b"MZ\x90\x00\x00", &"b".repeat(64), 4, None, None)
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTypeRejected);
@@ -299,7 +332,7 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"x").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "big.bin", uploader, b"whatever", &"c".repeat(64), 2 * 1024 * 1024)
+            .finalize_upload(&tmp, "big.bin", uploader, b"whatever", &"c".repeat(64), 2 * 1024 * 1024, None, None)
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTooLarge);
@@ -309,7 +342,7 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "empty.txt", uploader, b"", &"d".repeat(64), 0)
+            .finalize_upload(&tmp, "empty.txt", uploader, b"", &"d".repeat(64), 0, None, None)
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::BadRequest);
@@ -318,7 +351,7 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"not an image").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "fake.png", uploader, b"not an image!!!!", &"e".repeat(64), 12)
+            .finalize_upload(&tmp, "fake.png", uploader, b"not an image!!!!", &"e".repeat(64), 12, None, None)
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTypeRejected);

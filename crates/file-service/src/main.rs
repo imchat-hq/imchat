@@ -16,7 +16,14 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path =
         std::env::var("EIM_FILE_CONFIG").unwrap_or_else(|_| "config/file.toml".into());
-    let settings = FileSettings::load_or_default(&config_path)?;
+    let mut settings = FileSettings::load_or_default(&config_path)?;
+    if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
+        settings.jwt.secret = v;
+    }
+    common::security::secure_startup(
+        "file-service",
+        &[("jwt.secret", settings.jwt.secret.as_str())],
+    )?;
 
     let store = Arc::new(DiskStore::new(
         &settings.storage.dir,
@@ -25,10 +32,20 @@ async fn main() -> anyhow::Result<()> {
     )?);
     tracing::info!(dir = %settings.storage.dir, max_size_mb = settings.storage.max_size_mb, "文件存储就绪");
 
+    // M7：文件策略快照（当前读配置文件；后续可换成配置服务实现）
+    let policy: Arc<dyn file_service::policy::FilePolicyProvider> = Arc::new(
+        file_service::policy::ConfigFilePolicyProvider::from_settings(&settings),
+    );
+
+    // M6：过期分片会话清理（启动即跑一次，之后每小时，TTL 取自策略）
+    file_service::upload::spawn_cleanup_task(store.clone(), policy.clone());
+
     let state = AppState {
         store,
         scanner: Arc::new(NoopScanner),
         settings: Arc::new(settings.clone()),
+        tickets: Arc::new(file_service::ticket::DownloadTickets::new()),
+        policy,
     };
 
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));

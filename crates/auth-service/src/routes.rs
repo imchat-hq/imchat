@@ -20,8 +20,9 @@ use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
     AdminUserPatch, AdminUserView, CreateAdminUserRequest, HealthResponse, LoginRequest,
-    LoginResponse, RegisterRequest, RegisterResponse, ResetPasswordRequest, TotpConfirmRequest,
-    TotpSetupResponse, TotpStatusResponse, UserSource,
+    LoginResponse, LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse,
+    ResetPasswordRequest, TotpConfirmRequest, TotpSetupResponse, TotpStatusResponse, UserSource,
+    UserStatus,
 };
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
@@ -52,6 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/auth/login", post(login))
+        .route("/api/v1/auth/refresh", post(refresh))
+        .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/register", post(register))
         // 动码令绑定（需登录态；不再用账号密码换种子）
         .route("/api/v1/auth/totp/bind", post(totp_bind))
@@ -117,6 +120,13 @@ async fn require_auth(
     };
     match common::jwt::decode(state.service.jwt_config(), token) {
         Ok(claims) => {
+            // refresh token 不能访问业务接口（审计 S-01）
+            if claims.is_refresh() {
+                return unauthorized(ErrorCode::Unauthorized);
+            }
+            if common::session::is_revoked(&claims.jti).await {
+                return unauthorized(ErrorCode::TokenExpired);
+            }
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
@@ -174,12 +184,15 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|c| c.0.ip()),
-        ))
+        // 网关已覆盖写入 x-eim-client-ip；仅内网对端可信（见 common::client_ip）
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|c| c.0.ip());
+        Ok(Self(common::client_ip::client_ip_from_header(
+            &parts.headers,
+            peer,
+        )))
     }
 }
 
@@ -196,6 +209,35 @@ async fn login(
         .map_err(ApiError)
 }
 
+/// 刷新令牌（一次性消费，轮换签发新 access + refresh）
+async fn refresh(
+    State(state): State<AppState>,
+    Json(req): Json<RefreshRequest>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    state
+        .service
+        .refresh(req.refresh_token.trim())
+        .await
+        .map(Json)
+        .map_err(ApiError)
+}
+
+/// 登出：吊销 access（Authorization）与 refresh，旧 token 下一次请求即 401
+async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<LogoutRequest>,
+) -> StatusCode {
+    let access = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim);
+    let refresh = body.refresh_token.as_deref().map(str::trim);
+    state.service.logout(access, refresh).await;
+    StatusCode::NO_CONTENT
+}
+
 /// 自助注册（本地账号；默认待管理员审核）
 async fn register(
     State(state): State<AppState>,
@@ -206,15 +248,22 @@ async fn register(
 }
 
 /// 从 Authorization 头解析会话（用于 `/api/v1/auth/*` 公开前缀下的“需登录”端点）
-fn claims_from_headers(state: &AppState, headers: &HeaderMap) -> Result<SessionClaims, ApiError> {
+async fn claims_from_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<SessionClaims, ApiError> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or(ApiError(AuthError::InvalidCredentials))?;
-    common::jwt::decode(state.service.jwt_config(), token)
-        .map_err(|_| ApiError(AuthError::InvalidCredentials))
+    let claims = common::jwt::decode(state.service.jwt_config(), token)
+        .map_err(|_| ApiError(AuthError::InvalidCredentials))?;
+    if claims.is_refresh() || common::session::is_revoked(&claims.jti).await {
+        return Err(ApiError(AuthError::InvalidCredentials));
+    }
+    Ok(claims)
 }
 
 /// 已登录用户生成绑定种子（扫码/录入手机 App），不校验密码
@@ -222,7 +271,7 @@ async fn totp_bind(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<TotpSetupResponse>, ApiError> {
-    let claims = claims_from_headers(&state, &headers)?;
+    let claims = claims_from_headers(&state, &headers).await?;
     let uid = claims
         .user_id()
         .map_err(|_| ApiError(AuthError::UserNotFound))?;
@@ -239,7 +288,7 @@ async fn totp_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<TotpStatusResponse>, ApiError> {
-    let claims = claims_from_headers(&state, &headers)?;
+    let claims = claims_from_headers(&state, &headers).await?;
     let uid = claims
         .user_id()
         .map_err(|_| ApiError(AuthError::UserNotFound))?;
@@ -257,7 +306,7 @@ async fn totp_confirm(
     headers: HeaderMap,
     Json(req): Json<TotpConfirmRequest>,
 ) -> Result<StatusCode, ApiError> {
-    let claims = claims_from_headers(&state, &headers)?;
+    let claims = claims_from_headers(&state, &headers).await?;
     let uid = claims
         .user_id()
         .map_err(|_| ApiError(AuthError::UserNotFound))?;
@@ -767,6 +816,10 @@ async fn admin_patch_user(
         }
     }
 
+    // 禁用或调整角色后立即吊销该用户全部在线会话（审计 S-01）
+    let revoke_sessions =
+        matches!(patch.status, Some(UserStatus::Disabled)) || patch.roles.is_some();
+
     let clean = AdminUserPatch {
         status: patch.status,
         roles: patch.roles.map(|rs| rs.into_iter().map(|r| r.trim().to_string()).collect()),
@@ -784,6 +837,11 @@ async fn admin_patch_user(
         })?
         .ok_or(CodeError(ErrorCode::NotFound, None))?;
     tracing::info!(user = %updated.username, "管理员更新用户");
+    if revoke_sessions {
+        // access 最长 12 小时；吊销标记保留同样时长（refresh 在 /refresh 时校验用户状态）
+        common::session::revoke_user_access(target, 12 * 3600).await;
+        tracing::warn!(user = %updated.username, "用户被禁用或角色变更：已吊销其全部会话");
+    }
     Ok(Json(admin_view(&updated)))
 }
 

@@ -1,0 +1,35 @@
+# 能力配置种子（审计 A-02）：部署模式=cluster、消息总线=Redis。
+#
+# admin-service 启动时由 initContainer 复制到 data/capabilities（仅当文件不存在），
+# im-service 通过 admin_url + internal_token 轮询生效，避免多副本各用内存总线。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eim-capabilities
+  namespace: eim
+data:
+  deployment.json: |
+    {
+      "name": "deployment",
+      "enabled": true,
+      "version": 1,
+      "updated_at": 0,
+      "updated_by": "system",
+      "apply": "restart",
+      "params": { "mode": "cluster" }
+    }
+  bus.json: |
+    {
+      "name": "bus",
+      "enabled": true,
+      "version": 1,
+      "updated_at": 0,
+      "updated_by": "system",
+      "apply": "hot",
+      "params": {
+        "mode": "pubsub",
+        "channel": "im:events",
+        "redis_url": "redis://redis:6379/0",
+        "allow_degraded": true
+      }
+    }

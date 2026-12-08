@@ -9,6 +9,7 @@ import {
   Room,
   RoomEvent,
   Track,
+  VideoPresets,
   type Participant,
   type TrackPublication,
 } from 'livekit-client';
@@ -34,6 +35,18 @@ export function createMeetingRoom(): Room {
   return new Room({
     adaptiveStream: true,
     dynacast: true,
+    // 摄像头优先以 1080p 采集（设备不支持时由浏览器按 ideal 自动回退）
+    videoCaptureDefaults: {
+      resolution: VideoPresets.h1080.resolution,
+    },
+    publishDefaults: {
+      // 摄像头 1080p 对应 3Mbps / 30fps；仍保留 simulcast，弱网可自动降层
+      videoEncoding: { maxBitrate: 3_000_000, maxFramerate: 30 },
+      // 屏幕共享只发一档高码率流：默认会额外发半分辨率 simulcast 层，
+      // 观看端按窗口尺寸自适应时可能选中低层，导致共享文字发虚。
+      screenShareSimulcastLayers: [],
+      screenShareEncoding: { maxBitrate: 4_000_000, maxFramerate: 15 },
+    },
   });
 }
 

@@ -2,6 +2,7 @@
 //!
 //! - `require_auth`：校验 Bearer JWT，注入 SessionClaims
 //! - `require_admin`：校验 JWT 且要求 admin 角色（管理 API 专用）
+//! - `reject_read_only_writes`：多副本过渡期只读副本拒绝写请求（审计 A-05）
 //!
 //! 公共路径（/healthz、登录代理、/api/v1/system/stats）注册在独立
 //! Router 上，不经过本中间件。
@@ -55,14 +56,40 @@ pub async fn require_admin(
         tracing::warn!(user = %claims.username, "非 admin 访问管理 API");
         return (
             StatusCode::FORBIDDEN,
-            Json(ApiErrorBody::new(
-                ErrorCode::Forbidden,
-                "需要 admin 角色",
-            )),
+            Json(ApiErrorBody::new(ErrorCode::Forbidden, "需要 admin 角色")),
         )
             .into_response();
     }
     req.extensions_mut().insert(claims);
+    next.run(req).await
+}
+
+/// 多副本过渡期：`EIM_ADMIN_READ_ONLY=1` 的副本只提供读接口。
+/// 写请求统一落到主写副本（避免多个副本各自持内存副本互相覆盖）。
+pub async fn reject_read_only_writes(req: Request, next: Next) -> Response {
+    let read_only = matches!(
+        std::env::var("EIM_ADMIN_READ_ONLY")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if read_only
+        && !matches!(
+            *req.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        )
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ApiErrorBody::new(
+                ErrorCode::ServiceUnavailable,
+                "当前 admin 副本为只读（EIM_ADMIN_READ_ONLY=1），写请求请发往主写副本",
+            )),
+        )
+            .into_response();
+    }
     next.run(req).await
 }
 

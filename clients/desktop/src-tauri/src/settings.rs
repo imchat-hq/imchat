@@ -35,6 +35,54 @@ pub fn derive_ws_url(server_url: &str) -> String {
     }
 }
 
+/// 生产允许的服务器 Origin 白名单（`EIM_ALLOWED_SERVER_ORIGINS`，逗号分隔）。
+/// 未配置时仅允许 https（本地调试允许 http://127.0.0.1 / localhost）。
+pub fn allowed_origins() -> Vec<String> {
+    std::env::var("EIM_ALLOWED_SERVER_ORIGINS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 校验并规范化服务器地址（审计 S-04）：
+/// - 仅 https；本机调试允许 http；
+/// - 禁止 URL 内嵌账号密码；
+/// - 配置白名单后必须命中。
+pub fn validate_server_url(raw: &str) -> Result<String, String> {
+    let text = raw.trim().trim_end_matches('/').to_string();
+    if text.is_empty() {
+        return Err("服务器地址不能为空".into());
+    }
+    let url = tauri::Url::parse(&text).map_err(|_| "服务器地址格式不正确".to_string())?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "服务器地址缺少主机名".to_string())?;
+    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_local => {}
+        _ => {
+            return Err(
+                "仅允许 https:// 服务器地址（本地调试可用 http://127.0.0.1 或 http://localhost）"
+                    .into(),
+            )
+        }
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("服务器地址不能包含账号密码".into());
+    }
+    let allowed = allowed_origins();
+    if !allowed.is_empty() && !is_local {
+        let origin = url.origin().ascii_serialization();
+        if !allowed.iter().any(|a| a == &origin) {
+            return Err(format!("服务器地址不在白名单内（{origin}）"));
+        }
+    }
+    Ok(text)
+}
+
 /// 设置存储：路径 + 内存镜像（互斥保护）
 pub struct SettingsStore {
     path: PathBuf,
@@ -141,6 +189,16 @@ mod tests {
         assert_eq!(next2.ws_url, "ws://custom:9000/ws");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_url_validation_rejects_unsafe_origins() {
+        assert!(validate_server_url("https://im.corp.com").is_ok());
+        assert!(validate_server_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_server_url("http://localhost:8080").is_ok());
+        assert!(validate_server_url("http://evil.example.com").is_err());
+        assert!(validate_server_url("javascript:alert(1)").is_err());
+        assert!(validate_server_url("https://user:pass@im.corp.com").is_err());
     }
 
     #[test]

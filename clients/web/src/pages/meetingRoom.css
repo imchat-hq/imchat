@@ -209,6 +209,16 @@
   font-size: 12px;
   box-shadow: 0 10px 30px var(--room-shadow);
 }
+.room-offline {
+  margin: 10px 20px 0;
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 138, 76, .45);
+  border-radius: 8px;
+  background: rgba(255, 138, 76, .12);
+  color: var(--room-text-2);
+  font-size: 12px;
+  line-height: 1.6;
+}
 .room-audio-unlock {
   position: fixed;
   left: 50%;
@@ -338,7 +348,7 @@
   background: #000;
   overflow: hidden;
 }
-.room-share-main .room-tile-video { object-fit: contain; }
+.room-share-main .room-tile-video { object-fit: cover; }
 .room-share-bar {
   position: absolute;
   left: 16px;

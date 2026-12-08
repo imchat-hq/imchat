@@ -10,8 +10,20 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { clearToken, getToken, setToken, UNAUTHORIZED_EVENT } from '../api/client';
-import { fetchMe, login as apiLogin, totpStatus } from '../api/auth';
+import {
+  clearToken,
+  getRefreshToken,
+  getToken,
+  setRefreshToken,
+  setToken,
+  UNAUTHORIZED_EVENT,
+} from '../api/client';
+import {
+  fetchMe,
+  login as apiLogin,
+  logout as apiLogout,
+  totpStatus,
+} from '../api/auth';
 import { clearDesktopSession, pushSession } from '../api/tauriBridge';
 import type { MeInfo } from '../types';
 
@@ -107,6 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(async (username: string, password: string, totpCode?: string) => {
     const resp = await apiLogin(username, password, totpCode);
     setToken(resp.token);
+    setRefreshToken(resp.refresh_token);
     // 以网关 /api/v1/me 为准（roles/department 权威来源）
     const info = await fetchMe();
     setMe(info);
@@ -124,6 +137,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    // 先吊销服务端令牌（失败不阻断本地登出）
+    const refresh = getRefreshToken();
+    if (getToken()) void apiLogout(refresh).catch(() => {});
     clearToken();
     setMe(null);
     clearDesktopSession();

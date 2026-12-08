@@ -11,6 +11,7 @@ use crate::modules::{ModuleRegistry, ModuleView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// 角色（RBAC 核心实体）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -45,6 +46,8 @@ pub enum RoleError {
     BuiltinProtected(String),
     /// 目标不存在
     NotFound,
+    /// 其他副本已修改角色库（乐观锁冲突，重载后重试）
+    Conflict(String),
 }
 
 impl std::fmt::Display for RoleError {
@@ -54,6 +57,7 @@ impl std::fmt::Display for RoleError {
             RoleError::InvalidName(m) => write!(f, "角色名称非法：{m}"),
             RoleError::BuiltinProtected(m) => write!(f, "内置角色受保护：{m}"),
             RoleError::NotFound => write!(f, "角色不存在"),
+            RoleError::Conflict(m) => write!(f, "{m}"),
         }
     }
 }
@@ -67,8 +71,13 @@ fn valid_id(id: &str) -> Result<(), RoleError> {
     if id.is_empty() || id.chars().count() > 32 {
         return Err(RoleError::InvalidId("不能为空且不超过 32 字符".into()));
     }
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        return Err(RoleError::InvalidId("仅允许字母、数字、下划线和连字符".into()));
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(RoleError::InvalidId(
+            "仅允许字母、数字、下划线和连字符".into(),
+        ));
     }
     Ok(())
 }
@@ -110,9 +119,12 @@ fn seed_roles(module_ids: &[String]) -> Vec<Role> {
 }
 
 /// 角色库存储（JSON 文件，毒锁容忍）
+///
+/// 多副本部署（审计 A-05）：读取前按 mtime 热加载；写入原子写 + mtime 乐观锁。
 pub struct RoleStore {
     path: PathBuf,
     data: Mutex<Vec<Role>>,
+    mtime: Mutex<Option<SystemTime>>,
 }
 
 impl RoleStore {
@@ -127,26 +139,26 @@ impl RoleStore {
         let store = Self {
             path: path.clone(),
             data: Mutex::new(data),
+            mtime: Mutex::new(None),
         };
         // 播种或文件损坏时落盘一次
         if !path.exists() {
             let _ = store.persist();
         }
+        *lock(&store.mtime) = store.file_mtime();
         store
     }
 
     /// 全部角色（内置优先，其次按 id）
     pub fn list(&self) -> Vec<Role> {
+        self.reload_if_changed();
         let mut v = lock(&self.data).clone();
-        v.sort_by(|a, b| {
-            b.builtin
-                .cmp(&a.builtin)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        v.sort_by(|a, b| b.builtin.cmp(&a.builtin).then_with(|| a.id.cmp(&b.id)));
         v
     }
 
     pub fn get(&self, id: &str) -> Option<Role> {
+        self.reload_if_changed();
         lock(&self.data).iter().find(|r| r.id == id).cloned()
     }
 
@@ -163,6 +175,8 @@ impl RoleStore {
         role.menu_ids = clean_list(&role.menu_ids);
         role.permissions = clean_list(&role.permissions);
 
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut data = lock(&self.data);
         match data.iter_mut().find(|r| r.id == role.id) {
             Some(existing) => {
@@ -180,21 +194,75 @@ impl RoleStore {
             }
         }
         drop(data);
-        self.persist()?;
+        self.persist_checked(expected)?;
         Ok(role)
     }
 
     /// 删除；内置角色拒绝
     pub fn remove(&self, id: &str) -> Result<bool, RoleError> {
+        self.reload_if_changed();
+        let expected = *lock(&self.mtime);
         let mut data = lock(&self.data);
-        let pos = data.iter().position(|r| r.id == id).ok_or(RoleError::NotFound)?;
+        let pos = data
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or(RoleError::NotFound)?;
         if data[pos].builtin {
             return Err(RoleError::BuiltinProtected(id.into()));
         }
         data.remove(pos);
         drop(data);
-        self.persist()?;
+        self.persist_checked(expected)?;
         Ok(true)
+    }
+
+    fn file_mtime(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+    }
+
+    fn reload_if_changed(&self) {
+        let Some(mtime) = self.file_mtime() else {
+            return;
+        };
+        if *lock(&self.mtime) == Some(mtime) {
+            return;
+        }
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return;
+        };
+        if let Ok(list) = serde_json::from_str::<Vec<Role>>(&text) {
+            if !list.is_empty() {
+                *lock(&self.data) = list;
+                *lock(&self.mtime) = Some(mtime);
+                tracing::debug!(path = %self.path.display(), "角色库已热加载");
+            }
+        }
+    }
+
+    fn persist_checked(&self, expected: Option<SystemTime>) -> Result<(), RoleError> {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = {
+            let data = lock(&self.data);
+            serde_json::to_string_pretty(&*data).map_err(|e| RoleError::InvalidId(e.to_string()))?
+        };
+        match crate::fsutil::write_if_unchanged(&self.path, text.as_bytes(), expected) {
+            Ok(true) => {
+                *lock(&self.mtime) = self.file_mtime();
+                Ok(())
+            }
+            Ok(false) => {
+                *lock(&self.mtime) = None;
+                self.reload_if_changed();
+                Err(RoleError::Conflict(
+                    "角色库已被其他副本修改，请刷新后重试".into(),
+                ))
+            }
+            Err(e) => Err(RoleError::InvalidId(e.to_string())),
+        }
     }
 
     fn persist(&self) -> Result<(), RoleError> {
@@ -204,8 +272,11 @@ impl RoleStore {
         let data = lock(&self.data);
         let json = serde_json::to_string_pretty(&*data)
             .map_err(|e| RoleError::InvalidId(e.to_string()))?;
-        std::fs::write(&self.path, json)
-            .map_err(|e| RoleError::InvalidId(e.to_string()))
+        crate::fsutil::write_private(&self.path, json.as_bytes())
+            .map_err(|e| RoleError::InvalidId(e.to_string()))?;
+        drop(data);
+        *lock(&self.mtime) = self.file_mtime();
+        Ok(())
     }
 }
 
@@ -264,7 +335,7 @@ mod tests {
     }
 
     fn ids(v: &[String]) -> Vec<String> {
-        v.iter().cloned().collect()
+        v.to_vec()
     }
 
     #[test]
@@ -284,6 +355,43 @@ mod tests {
         // 重启存活
         let store2 = RoleStore::load(&path, &module_ids());
         assert_eq!(store2.list(), list);
+    }
+
+    /// 多副本：角色保存后其他副本读取一致；后写者不覆盖先写者（审计 A-05）
+    #[test]
+    fn replica_writes_stay_consistent() {
+        let path = TempDir::new().path.join("roles.json");
+        let ids = module_ids();
+        let a = RoleStore::load(&path, &ids);
+        let b = RoleStore::load(&path, &ids);
+
+        a.upsert(Role {
+            id: "hr".into(),
+            name: "人事".into(),
+            description: String::new(),
+            builtin: false,
+            all_menus: false,
+            menu_ids: vec!["chat".into()],
+            permissions: vec![],
+        })
+        .unwrap();
+        assert!(b.get("hr").is_some(), "B 副本应热加载 A 写入的角色");
+
+        // B 的写基于热加载后的最新状态，A 的角色不会丢失
+        b.upsert(Role {
+            id: "fin".into(),
+            name: "财务".into(),
+            description: String::new(),
+            builtin: false,
+            all_menus: false,
+            menu_ids: vec!["mail".into()],
+            permissions: vec![],
+        })
+        .unwrap();
+
+        let latest = RoleStore::load(&path, &ids);
+        assert!(latest.get("hr").is_some(), "A 的角色不应被覆盖");
+        assert!(latest.get("fin").is_some(), "B 的角色应保留");
     }
 
     #[test]
@@ -318,7 +426,7 @@ mod tests {
                 id: "admin".into(),
                 name: "管理员".into(),
                 description: String::new(),
-                builtin: false, // 试图降级
+                builtin: false,   // 试图降级
                 all_menus: false, // 试图关全菜单
                 menu_ids: vec![],
                 permissions: vec![],
@@ -346,9 +454,21 @@ mod tests {
             menu_ids: vec![],
             permissions: vec![],
         };
-        assert!(matches!(store.upsert(mk("", "x")), Err(RoleError::InvalidId(_))));
-        assert!(matches!(store.upsert(mk("a b", "x")), Err(RoleError::InvalidId(_))));
-        assert!(matches!(store.upsert(mk("中文", "x")), Err(RoleError::InvalidId(_))));
-        assert!(matches!(store.upsert(mk("ok_id-1", "  ")), Err(RoleError::InvalidName(_))));
+        assert!(matches!(
+            store.upsert(mk("", "x")),
+            Err(RoleError::InvalidId(_))
+        ));
+        assert!(matches!(
+            store.upsert(mk("a b", "x")),
+            Err(RoleError::InvalidId(_))
+        ));
+        assert!(matches!(
+            store.upsert(mk("中文", "x")),
+            Err(RoleError::InvalidId(_))
+        ));
+        assert!(matches!(
+            store.upsert(mk("ok_id-1", "  ")),
+            Err(RoleError::InvalidName(_))
+        ));
     }
 }

@@ -12,3 +12,24 @@ metadata:
   namespace: eim
 data:
   README: "由 kubectl create configmap eim-config --from-file=deploy/compose/config 生成（见部署指南）"
+---
+# 非敏感公共环境变量：生产模式 + 副本数（审计 A-01 / A-03）
+#
+# 注意：生产模式会拒绝 mock_ldap 与默认弱密钥，auth.toml 的 primary 必须
+# 通过 eim-config 改为 local（或后续实现的 ldap），密钥由 eim-secrets 注入。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eim-env
+  namespace: eim
+data:
+  EIM_ENV: "production"
+  # 与各 Deployment replicas 保持一致；IM/会议使用文件存储时该值 >1 会拒绝启动
+  EIM_REPLICAS: "2"
+  # 生产禁用 mock_ldap 演示账号；local = 仅本地注册账号（LDAP/OIDC 后续迭代）。
+  # 首次部署需在 PG 中准备并激活管理员账号，或在接入目录服务后改为 ldap。
+  EIM_AUTH_PRIMARY: "local"
+  # 跨副本共享登录限流/锁定/JWT 吊销（审计 S-01 / S-02）
+  EIM_REDIS_URL: "redis://redis:6379/0"
+  # 仅当网关前有 LB/Ingress 时填写其网段，例如 "10.0.0.0/8"；直连留空
+  EIM_TRUSTED_PROXIES: ""

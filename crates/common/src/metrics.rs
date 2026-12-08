@@ -100,6 +100,12 @@ pub struct SystemMonitor {
     sys: Mutex<System>,
 }
 
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SystemMonitor {
     pub fn new() -> Self {
         let mut sys = System::new_all();
@@ -230,37 +236,6 @@ pub fn snapshot(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn snapshot_reports_sane_host_and_process_stats() {
-        let s = snapshot("test-service", "0.0.0", "127.0.0.1:0", BTreeMap::new());
-        assert_eq!(s.service, "test-service");
-        assert!(!s.node.is_empty());
-        assert!(s.uptime_secs < 10);
-        assert_eq!(s.process.pid, std::process::id());
-        assert!(s.process.rss_bytes > 0, "进程 RSS 应为正");
-        assert!(s.host.cpu_count >= 1);
-        assert!(s.host.mem_total_bytes > 0);
-        assert!(s.host.mem_used_bytes > 0);
-        assert!(s.host.mem_percent > 0.0 && s.host.mem_percent <= 100.0);
-        assert!(s.host.host_uptime_secs > 0);
-        assert!(!s.host.disks.is_empty(), "至少应有一个有效分区");
-        for d in &s.host.disks {
-            assert!(d.total_bytes > 0);
-            assert!(d.used_percent >= 0.0 && d.used_percent <= 100.0);
-        }
-    }
-
-    #[test]
-    fn monitor_is_process_singleton() {
-        let a = global() as *const SystemMonitor;
-        let b = global() as *const SystemMonitor;
-        assert_eq!(a, b);
-    }
-}
 /// Prometheus 文本格式指标（审计 D1：每个服务暴露 /metrics）
 ///
 /// 仅暴露进程/宿主基础指标，供 Prometheus 抓取与告警；业务指标后续按需补充。
@@ -305,4 +280,36 @@ pub async fn prometheus() -> impl axum::response::IntoResponse {
         )],
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reports_sane_host_and_process_stats() {
+        let s = snapshot("test-service", "0.0.0", "127.0.0.1:0", BTreeMap::new());
+        assert_eq!(s.service, "test-service");
+        assert!(!s.node.is_empty());
+        assert!(s.uptime_secs < 10);
+        assert_eq!(s.process.pid, std::process::id());
+        assert!(s.process.rss_bytes > 0, "进程 RSS 应为正");
+        assert!(s.host.cpu_count >= 1);
+        assert!(s.host.mem_total_bytes > 0);
+        assert!(s.host.mem_used_bytes > 0);
+        assert!(s.host.mem_percent > 0.0 && s.host.mem_percent <= 100.0);
+        assert!(s.host.host_uptime_secs > 0);
+        assert!(!s.host.disks.is_empty(), "至少应有一个有效分区");
+        for d in &s.host.disks {
+            assert!(d.total_bytes > 0);
+            assert!(d.used_percent >= 0.0 && d.used_percent <= 100.0);
+        }
+    }
+
+    #[test]
+    fn monitor_is_process_singleton() {
+        let a = global() as *const SystemMonitor;
+        let b = global() as *const SystemMonitor;
+        assert_eq!(a, b);
+    }
 }

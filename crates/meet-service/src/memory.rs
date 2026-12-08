@@ -76,7 +76,11 @@ impl MeetingStore for MemoryStore {
             .filter(|m| to.is_none_or(|t| m.start_at <= t))
             .cloned()
             .collect();
-        out.sort_by(|a, b| a.start_at.cmp(&b.start_at).then_with(|| a.created_at.cmp(&b.created_at)));
+        out.sort_by(|a, b| {
+            a.start_at
+                .cmp(&b.start_at)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
         Ok(out)
     }
 
@@ -143,7 +147,10 @@ impl MeetingStore for MemoryStore {
 
     async fn mark_started(&self, room_name: &str, at: i64) -> StoreResult<Option<Meeting>> {
         let mut map = self.meetings.write().unwrap_or_else(|e| e.into_inner());
-        let Some(m) = map.values_mut().find(|m| m.room_name.as_deref() == Some(room_name)) else {
+        let Some(m) = map
+            .values_mut()
+            .find(|m| m.room_name.as_deref() == Some(room_name))
+        else {
             return Ok(None);
         };
         if m.started_at.is_none() {
@@ -155,12 +162,17 @@ impl MeetingStore for MemoryStore {
 
     async fn mark_ended(&self, room_name: &str, at: i64) -> StoreResult<Option<Meeting>> {
         let mut map = self.meetings.write().unwrap_or_else(|e| e.into_inner());
-        let Some(m) = map.values_mut().find(|m| m.room_name.as_deref() == Some(room_name)) else {
+        let Some(m) = map
+            .values_mut()
+            .find(|m| m.room_name.as_deref() == Some(room_name))
+        else {
             return Ok(None);
         };
-        m.ended_at = Some(at);
-        m.status = MeetingStatus::Ended;
-        m.updated_at = at;
+        if m.ended_at.is_none() {
+            m.ended_at = Some(at);
+            m.status = MeetingStatus::Ended;
+            m.updated_at = at;
+        }
         Ok(Some(m.clone()))
     }
 }
@@ -207,7 +219,11 @@ mod tests {
         assert!(store.list("u2", None, None).await.unwrap().is_empty());
         assert_eq!(store.list("u1", None, None).await.unwrap().len(), 1);
         // from/to 过滤
-        assert!(store.list("u1", Some(2_001), None).await.unwrap().is_empty());
+        assert!(store
+            .list("u1", Some(2_001), None)
+            .await
+            .unwrap()
+            .is_empty());
 
         let updated = store
             .update(
@@ -235,6 +251,9 @@ mod tests {
         assert_eq!(cancelled.status, MeetingStatus::Cancelled);
 
         assert!(store.mark_started("missing", 1).await.unwrap().is_none());
-        assert!(store.update(Uuid::new_v4(), &MeetingPatch::default()).await.is_err());
+        assert!(store
+            .update(Uuid::new_v4(), &MeetingPatch::default())
+            .await
+            .is_err());
     }
 }

@@ -54,6 +54,9 @@ export interface MeInfo {
 export interface LoginResponse {
   token: string;
   expires_at: number;
+  /** 刷新令牌（access 过期后自动轮换；一次性） */
+  refresh_token?: string;
+  refresh_expires_at?: number;
   user: UserSummary & { roles?: string[] };
   /** 管理员已要求动码令但尚未绑定：登录放行，客户端提示绑定 */
   mfa_bind_required?: boolean;
@@ -106,6 +109,12 @@ export interface Conversation {
   title: string | null;
   members: string[];
   created_at: number;
+  /** 会话最新序号（服务端下发，用于缺口检测） */
+  last_seq?: number;
+  /** 最后一条消息时间（服务端下发，用于会话排序） */
+  last_msg_ts?: number;
+  /** 当前用户未读数（服务端下发，仅会话列表接口） */
+  unread?: number;
 }
 
 /** 会议邀请卡片（IM 消息 payload） */

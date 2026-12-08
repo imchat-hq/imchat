@@ -1,16 +1,27 @@
 //! 通用 HTTP 辅助：CORS 白名单（审计 S3）
 //!
-//! 未配置 `EIM_CORS_ORIGINS` 时保持开发期的全开行为（并告警）；
-//! 配置后仅放行列出的来源（逗号分隔），生产环境应显式配置。
+//! 未配置 `EIM_CORS_ORIGINS` 时不再全开：默认只放行桌面壳来源（tauri://），
+//! 浏览器跨域请求一律拒绝（同源请求不需要 CORS）。生产环境应显式配置白名单。
 
 use std::sync::Once;
 
+use axum::http::HeaderValue;
 use tower_http::cors::{Any, CorsLayer};
 
 static WARN_ONCE: Once = Once::new();
 
+/// 未配置白名单时的默认放行来源：桌面客户端（Tauri）在各平台的来源
+const DEFAULT_ORIGINS: [&str; 3] = [
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+];
+
 pub fn cors_layer() -> CorsLayer {
-    let raw = std::env::var("EIM_CORS_ORIGINS").unwrap_or_default();
+    cors_layer_from(std::env::var("EIM_CORS_ORIGINS").unwrap_or_default().as_str())
+}
+
+fn cors_layer_from(raw: &str) -> CorsLayer {
     let origins: Vec<String> = raw
         .split(',')
         .map(|s| s.trim().to_string())
@@ -20,21 +31,24 @@ pub fn cors_layer() -> CorsLayer {
     if origins.is_empty() {
         WARN_ONCE.call_once(|| {
             tracing::warn!(
-                "CORS 未配置 EIM_CORS_ORIGINS，使用开发期全开策略（生产请配置来源白名单）"
+                "CORS 未配置 EIM_CORS_ORIGINS：仅放行桌面壳来源与同源请求（生产请配置来源白名单）"
             );
         });
-        return CorsLayer::permissive();
+        return CorsLayer::new()
+            .allow_origin(parse_origins(DEFAULT_ORIGINS.iter().copied()))
+            .allow_methods(Any)
+            .allow_headers(Any);
     }
 
-    let parsed: Vec<axum::http::HeaderValue> = origins
-        .iter()
-        .filter_map(|o| o.parse().ok())
-        .collect();
     tracing::info!(origins = ?origins, "CORS 白名单已启用");
     CorsLayer::new()
-        .allow_origin(parsed)
+        .allow_origin(parse_origins(origins.iter().map(String::as_str)))
         .allow_methods(Any)
         .allow_headers(Any)
+}
+
+fn parse_origins<'a>(origins: impl Iterator<Item = &'a str>) -> Vec<HeaderValue> {
+    origins.filter_map(|o| o.parse().ok()).collect()
 }
 
 /// 请求 ID 中间件（审计 D1）：透传客户端 x-request-id，缺失则生成；
@@ -59,3 +73,55 @@ pub async fn request_id(mut req: axum::extract::Request, next: axum::middleware:
 /// 请求 ID（handler 可经 Extension<RequestId> 读取）
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::routing::get;
+    use axum::Router;
+    use tower::ServiceExt;
+
+    async fn call(origin: &str, raw_origins: &str) -> Option<String> {
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(cors_layer_from(raw_origins));
+        let req = axum::http::Request::builder()
+            .uri("/x")
+            .header("origin", origin)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn unconfigured_denies_unknown_origin() {
+        assert_eq!(call("https://evil.example", "").await, None);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_allows_desktop_shell_origin() {
+        assert_eq!(
+            call("tauri://localhost", "").await.as_deref(),
+            Some("tauri://localhost")
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_whitelist_wins() {
+        assert_eq!(
+            call("https://app.example.com", "https://app.example.com")
+                .await
+                .as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            call("tauri://localhost", "https://app.example.com").await,
+            None
+        );
+    }
+}

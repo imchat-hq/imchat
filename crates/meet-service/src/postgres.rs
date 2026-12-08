@@ -111,7 +111,7 @@ impl PgStore {
             .max_connections(max_connections)
             .connect(url)
             .await?;
-        sqlx::query(SCHEMA).execute(&pool).await?;
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -120,10 +120,7 @@ impl PgStore {
     }
 
     /// 为会议列表批量填充参会人（避免 N+1）
-    async fn load_participants(
-        &self,
-        meetings: &mut [Meeting],
-    ) -> StoreResult<()> {
+    async fn load_participants(&self, meetings: &mut [Meeting]) -> StoreResult<()> {
         if meetings.is_empty() {
             return Ok(());
         }
@@ -161,7 +158,8 @@ impl PgStore {
         .map_err(Self::db_err)?;
         let Some(row) = row else { return Ok(None) };
         let mut meeting = map_row(&row).map_err(Self::db_err)?;
-        self.load_participants(std::slice::from_mut(&mut meeting)).await?;
+        self.load_participants(std::slice::from_mut(&mut meeting))
+            .await?;
         Ok(Some(meeting))
     }
 }
@@ -224,7 +222,8 @@ impl MeetingStore for PgStore {
             .map_err(Self::db_err)?;
         let Some(row) = row else { return Ok(None) };
         let mut meeting = map_row(&row).map_err(Self::db_err)?;
-        self.load_participants(std::slice::from_mut(&mut meeting)).await?;
+        self.load_participants(std::slice::from_mut(&mut meeting))
+            .await?;
         Ok(Some(meeting))
     }
 
@@ -301,19 +300,14 @@ impl MeetingStore for PgStore {
         self.get(id).await?.ok_or(StoreError::NotFound)
     }
 
-    async fn add_participants(
-        &self,
-        id: Uuid,
-        people: Vec<MeetingPerson>,
-    ) -> StoreResult<Meeting> {
+    async fn add_participants(&self, id: Uuid, people: Vec<MeetingPerson>) -> StoreResult<Meeting> {
         let mut tx = self.pool.begin().await.map_err(Self::db_err)?;
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM eim_meetings WHERE id = $1)",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(Self::db_err)?;
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM eim_meetings WHERE id = $1)")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(Self::db_err)?;
         if !exists {
             return Err(StoreError::NotFound);
         }
@@ -376,7 +370,8 @@ impl MeetingStore for PgStore {
     async fn mark_started(&self, room_name: &str, at: i64) -> StoreResult<Option<Meeting>> {
         sqlx::query(
             "UPDATE eim_meetings \
-             SET started_at = COALESCE(started_at, $2), updated_at = $2 \
+             SET started_at = COALESCE(started_at, $2), \
+                 updated_at = CASE WHEN started_at IS NULL THEN $2 ELSE updated_at END \
              WHERE room_name = $1",
         )
         .bind(room_name)
@@ -390,7 +385,8 @@ impl MeetingStore for PgStore {
     async fn mark_ended(&self, room_name: &str, at: i64) -> StoreResult<Option<Meeting>> {
         sqlx::query(
             "UPDATE eim_meetings \
-             SET ended_at = $2, status = 'ended', updated_at = $2 \
+             SET ended_at = COALESCE(ended_at, $2), status = 'ended', \
+                 updated_at = CASE WHEN ended_at IS NULL THEN $2 ELSE updated_at END \
              WHERE room_name = $1",
         )
         .bind(room_name)

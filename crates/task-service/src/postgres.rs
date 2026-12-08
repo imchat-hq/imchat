@@ -87,7 +87,7 @@ impl PgStore {
             .max_connections(max_connections)
             .connect(url)
             .await?;
-        sqlx::query(SCHEMA).execute(&pool).await?;
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(Self { pool })
     }
 
@@ -151,8 +151,8 @@ impl TaskStore for PgStore {
     }
 
     async fn list(&self, user_id: Uuid, filter: &TaskFilter) -> StoreResult<(Vec<Task>, u64)> {
-        // 动态 WHERE：scope / status / query（参数一律文本格式绑定：
-        // PG 对 uuid/text 列均接受标准文本输入）
+        // 动态 WHERE：scope / status / query（文本参数绑定；uuid 列显式转型，
+        // 否则 PG 会因 uuid = text 无匹配操作符报错）
         let mut conds: Vec<String> = Vec::new();
         let mut idx = 0;
         let next = |i: &mut i32| {
@@ -160,10 +160,10 @@ impl TaskStore for PgStore {
             format!("${}", *i)
         };
         match filter.scope {
-            TaskScope::Assigned => conds.push(format!("assignee_id = {}", next(&mut idx))),
-            TaskScope::Created => conds.push(format!("creator_id = {}", next(&mut idx))),
+            TaskScope::Assigned => conds.push(format!("assignee_id = {}::uuid", next(&mut idx))),
+            TaskScope::Created => conds.push(format!("creator_id = {}::uuid", next(&mut idx))),
             TaskScope::All => conds.push(format!(
-                "(assignee_id = {} OR creator_id = {})",
+                "(assignee_id = {}::uuid OR creator_id = {}::uuid)",
                 next(&mut idx),
                 next(&mut idx)
             )),

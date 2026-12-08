@@ -4,7 +4,7 @@
   "description": "主窗口/设置窗口默认能力：核心 IPC + 通知；允许远程加载的员工端页面调用自定义命令（截图等）",
   "windows": ["main", "settings", "meeting"],
   "remote": {
-    "urls": ["http://*:*", "https://*", "https://*:*"]
+    "urls": ["http://127.0.0.1:*", "http://localhost:*", "https://*"]
   },
   "permissions": [
     "core:default",

@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eim_desktop_lib::notifier::Notifier;
-use eim_desktop_lib::settings::SettingsStore;
+use eim_desktop_lib::settings::{validate_server_url, SettingsStore};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +14,27 @@ use tauri_plugin_notification::NotificationExt;
 
 /// 托盘图标（编译期嵌入，dev/prod 一致）
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray-32.png");
+
+/// 最小 IPC 桥（审计 S-04）：关闭 withGlobalTauri 后，仅向页面暴露白名单命令。
+const TAURI_BRIDGE: &str = r#"
+(function () {
+  if (window.__TAURI__) return;
+  var internals = window.__TAURI_INTERNALS__;
+  if (!internals) return;
+  var allowed = {
+    get_server_state: 1, set_server_urls: 1, set_session: 1, clear_session: 1,
+    capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1
+  };
+  window.__TAURI__ = {
+    core: {
+      invoke: function (cmd, args) {
+        if (!allowed[cmd]) return Promise.reject(new Error('command not allowed'));
+        return internals.invoke(cmd, args || {});
+      }
+    }
+  };
+})();
+"#;
 
 /// 应用托管状态
 struct DesktopState {
@@ -84,7 +105,12 @@ fn main() {
             if settings.get().server_url.trim().is_empty() {
                 if let Ok(url) = std::env::var("EIM_SERVER_URL") {
                     if !url.trim().is_empty() {
-                        settings.set_server(url, None);
+                        match validate_server_url(&url) {
+                            Ok(valid) => {
+                                settings.set_server(valid, None);
+                            }
+                            Err(e) => tracing::warn!(err = %e, "EIM_SERVER_URL 未通过校验，忽略"),
+                        }
                     }
                 }
             }
@@ -120,6 +146,7 @@ fn main() {
             {
                 builder = builder.data_directory(profile_dir.join("webview"));
             }
+            builder = builder.initialization_script(TAURI_BRIDGE);
             let main_win = builder.build()?;
 
             // 通知权限（best-effort；macOS 首次弹系统授权框）
@@ -325,6 +352,7 @@ fn open_settings_window(app: &AppHandle) -> tauri::Result<()> {
         .title("服务器设置")
         .inner_size(440.0, 380.0)
         .resizable(false)
+        .initialization_script(TAURI_BRIDGE)
         .center()
         .build()?;
     let _ = win;
@@ -381,6 +409,7 @@ async fn open_meeting_window(app: AppHandle, url: String, title: Option<String>)
     {
         builder = builder.data_directory(ctx.dir.join("webview"));
     }
+    builder = builder.initialization_script(TAURI_BRIDGE);
     builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -417,9 +446,7 @@ async fn set_server_urls(
     ws_url: Option<String>,
 ) -> Result<ServerState, String> {
     let url = server_url.trim().to_string();
-    if !(url.starts_with("http://") || url.starts_with("https://")) || url.len() < 12 {
-        return Err("服务器地址需为 http(s):// 开头，例如 http://127.0.0.1:8080".into());
-    }
+    let url = validate_server_url(&url)?;
     let cfg = state.settings.set_server(url, ws_url);
 
     // 已有登录态 → 用新地址重启后台监听
@@ -450,16 +477,21 @@ async fn set_server_urls(
     })
 }
 
-/// Web 端登录态推送：启动后台消息监听（SPA 在登录成功/会话恢复时调用）
+/// Web 端登录态推送：启动后台消息监听（需调用方二次确认）
 #[tauri::command]
 fn set_session(
     app: AppHandle,
     state: tauri::State<'_, DesktopState>,
     token: String,
     user_id: Option<String>,
-) {
+    confirmed: Option<bool>,
+) -> Result<(), String> {
+    if confirmed != Some(true) {
+        return Err("set_session 需要用户二次确认".into());
+    }
     let uid = user_id.and_then(|s| uuid::Uuid::parse_str(&s).ok());
     state.notifier.set_session(app, token, uid);
+    Ok(())
 }
 
 /// Web 端登出：停止后台监听
@@ -477,43 +509,58 @@ extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
-/// 原生截图（macOS）：调用系统 `screencapture -i` 框选区域，返回 data:image/png;base64。
+/// 原生截图。
 ///
-/// WKWebView 不支持 `getDisplayMedia`，桌面壳内改走系统能力；首次使用会触发
-/// 「屏幕录制」权限申请（系统设置 → 隐私与安全性 → 屏幕录制）。
+/// - macOS：调用系统 `screencapture -i` 直接框选区域，返回裁剪后的 PNG。
+/// - Windows：用系统绘制 API 截取整个虚拟桌面，返回整屏 PNG，由前端框选区域。
+///
 /// `hide_window` 为 true 时先隐藏主窗口（避免截到自己），截图结束后自动恢复。
 /// 用户按 Esc 取消时返回 Err("截图已取消")，前端静默处理。
 #[tauri::command]
-async fn capture_screen(app: AppHandle, hide_window: Option<bool>) -> Result<String, String> {
-    #[cfg(target_os = "macos")]
-    {
-        // 先检查「屏幕录制」授权：未授权时 screencapture 只会返回
-        // “could not create image from rect”，用户无法判断原因。
-        if !unsafe { CGPreflightScreenCaptureAccess() } {
-            let _ = unsafe { CGRequestScreenCaptureAccess() };
-            return Err("尚未获得「屏幕录制」权限：请在系统设置 → 隐私与安全性 → 屏幕录制中勾选本应用，然后退出并重启客户端".into());
-        }
-        let win = app.get_webview_window("main");
-        let hide = hide_window.unwrap_or(false);
-        if hide {
-            if let Some(w) = &win {
-                let _ = w.hide();
-            }
-        }
-        let result = capture_screen_macos(hide).await;
-        if hide {
-            if let Some(w) = &win {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
-        }
-        result
+async fn capture_screen(
+    app: AppHandle,
+    hide_window: Option<bool>,
+    confirmed: Option<bool>,
+) -> Result<String, String> {
+    if confirmed != Some(true) {
+        return Err("截图需要用户二次确认".into());
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (app, hide_window);
-        Err("当前平台不支持原生截图".into())
+    let win = app.get_webview_window("main");
+    let hide = hide_window.unwrap_or(false);
+    if hide {
+        if let Some(w) = &win {
+            let _ = w.hide();
+        }
     }
+    let result = capture_screen_platform(hide).await;
+    if hide {
+        if let Some(w) = &win {
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+    result
+}
+
+#[cfg(target_os = "macos")]
+async fn capture_screen_platform(wait_for_hide: bool) -> Result<String, String> {
+    // 先检查「屏幕录制」授权：未授权时 screencapture 只会返回
+    // “could not create image from rect”，用户无法判断原因。
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        let _ = unsafe { CGRequestScreenCaptureAccess() };
+        return Err("尚未获得「屏幕录制」权限：请在系统设置 → 隐私与安全性 → 屏幕录制中勾选本应用，然后退出并重启客户端".into());
+    }
+    capture_screen_macos(wait_for_hide).await
+}
+
+#[cfg(target_os = "windows")]
+async fn capture_screen_platform(wait_for_hide: bool) -> Result<String, String> {
+    capture_screen_windows(wait_for_hide).await
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+async fn capture_screen_platform(_wait_for_hide: bool) -> Result<String, String> {
+    Err("当前平台不支持原生截图".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -560,4 +607,52 @@ async fn capture_screen_macos(wait_for_hide: bool) -> Result<String, String> {
             base64::engine::general_purpose::STANDARD.encode(bytes)
         ))
     }
+}
+
+/// Windows 原生截图：截取整个虚拟桌面，交给前端框选。
+///
+/// 使用系统自带的 PowerShell + System.Drawing，避免引入额外原生依赖；
+/// 多显示器按虚拟桌面范围截取。失败时前端会回退到 getDisplayMedia。
+#[cfg(target_os = "windows")]
+async fn capture_screen_windows(wait_for_hide: bool) -> Result<String, String> {
+    use base64::Engine;
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        if wait_for_hide {
+            std::thread::sleep(std::time::Duration::from_millis(220));
+        }
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+$ms = New-Object System.IO.MemoryStream
+$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+[Console]::Out.Write([Convert]::ToBase64String($ms.ToArray()))
+$g.Dispose()
+$bmp.Dispose()
+$ms.Dispose()
+"#;
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("截图进程启动失败：{e}"))?
+    .map_err(|e| format!("截图失败：{e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            "系统截图失败".into()
+        } else {
+            format!("系统截图失败：{err}")
+        });
+    }
+    let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if b64.is_empty() {
+        return Err("截图失败：未获取到画面".into());
+    }
+    Ok(format!("data:image/png;base64,{b64}"))
 }

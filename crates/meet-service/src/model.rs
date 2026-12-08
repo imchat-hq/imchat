@@ -204,7 +204,10 @@ mod tests {
         assert_eq!(LocationType::parse("offline"), Some(LocationType::Offline));
         assert_eq!(LocationType::parse("x"), None);
         assert_eq!(LocationType::default(), LocationType::Online);
-        assert_eq!(MeetingStatus::parse("cancelled"), Some(MeetingStatus::Cancelled));
+        assert_eq!(
+            MeetingStatus::parse("cancelled"),
+            Some(MeetingStatus::Cancelled)
+        );
         assert_eq!(MeetingStatus::parse("ended"), Some(MeetingStatus::Ended));
         assert_eq!(MeetingStatus::parse("x"), None);
         assert_eq!(MeetingStatus::default(), MeetingStatus::Scheduled);
@@ -229,6 +232,8 @@ mod tests {
         let no = generate_meeting_no();
         let parts: Vec<&str> = no.split(' ').collect();
         assert_eq!(parts.len(), 3);
-        assert!(parts.iter().all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())));
+        assert!(parts
+            .iter()
+            .all(|p| p.len() == 3 && p.chars().all(|c| c.is_ascii_digit())));
     }
 }
