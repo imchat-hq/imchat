@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Button, Card, Space, Switch, Table, Tag } from 'antd';
 import { Link } from 'react-router-dom';
 import {
   api,
@@ -226,77 +227,68 @@ export default function ModulesPage() {
 
       <div className="page-toolbar">
         <div className="cell-sub">共 {modules.length} 个菜单，顺序即员工端导航顺序（按住行拖拽可调整）</div>
-        <button className="btn btn-primary" onClick={openCreate}>
+        <Button type="primary" onClick={openCreate}>
           ＋ 新增菜单
-        </button>
+        </Button>
       </div>
 
-      <div className="card">
-        <table className="table modules-table">
-          <thead>
-            <tr>
-              <th style={{ width: 64 }}>排序</th>
-              <th style={{ width: 240 }}>菜单</th>
-              <th style={{ width: 110 }}>ID</th>
-              <th style={{ width: 130 }}>路由</th>
-              <th style={{ width: 96 }}>状态</th>
-              <th>可见范围（授权角色）</th>
-              <th style={{ width: 120 }}>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {modules.map((m, idx) => {
-              const grants = grantingRoles(m);
-              const dragging = dragId === m.id;
-              const dropTarget = overId === m.id && dragId !== null && dragId !== m.id;
-              return (
-                <tr
-                  key={m.id}
-                  draggable
-                  onDragStart={(e) => onDragStart(e, m.id)}
-                  onDragOver={(e) => onDragOver(e, m.id)}
-                  onDragLeave={() => {
-                    if (overId === m.id) setOverId(null);
-                  }}
-                  onDrop={(e) => onDrop(e, m.id)}
-                  onDragEnd={onDragEnd}
-                  className={`${dragging ? 'drag-src' : ''}${dropTarget ? ' drop-target' : ''}`}
-                >
-                  <td>
-                    <div className="drag-handle" title="按住拖动排序">
-                      <span className="drag-grip">⠿</span>
-                      <span className="cell-sub">{idx + 1}</span>
-                    </div>
-                  </td>
-                  <td>
-                    <div className="cell-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <Icon name={m.icon} />
-                      {m.label}
-                      {!m.ready && <span className="tag tag-warn">开发中</span>}
-                    </div>
-                    {m.description && <div className="cell-sub">{m.description}</div>}
-                  </td>
-                  <td className="mono cell-sub">{m.id}</td>
-                  <td className="mono cell-sub">{m.route}</td>
-                  <td>
-                    <button
-                      className={`switch${m.enabled ? ' on' : ''}`}
-                      onClick={() => toggleEnabled(m)}
-                      title={m.enabled ? '点击停用' : '点击启用'}
-                    >
-                      <span className="switch-knob" />
-                    </button>
-                    <div className="cell-sub" style={{ marginTop: 6 }}>
-                      {m.enabled ? '已启用' : '已停用'}
-                    </div>
-                  </td>
-                  <td>
-                    <div className="role-chips">
+      <Card>
+        <Table<ModuleView>
+          rowKey="id"
+          dataSource={modules}
+          pagination={false}
+          size="middle"
+          columns={[
+            {
+              title: '排序',
+              width: 72,
+              render: (_, __, idx) => (
+                <div className="drag-handle" title="按住拖动排序">
+                  <span className="drag-grip">⠿</span>
+                  <span className="cell-sub">{idx + 1}</span>
+                </div>
+              ),
+            },
+            {
+              title: '菜单',
+              width: 250,
+              render: (_, m) => (
+                <>
+                  <div className="cell-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Icon name={m.icon} />
+                    {m.label}
+                    {!m.ready && <Tag color="orange">开发中</Tag>}
+                  </div>
+                  {m.description && <div className="cell-sub">{m.description}</div>}
+                </>
+              ),
+            },
+            { title: 'ID', width: 110, dataIndex: 'id', render: (v: string) => <span className="mono cell-sub">{v}</span> },
+            { title: '路由', width: 130, dataIndex: 'route', render: (v: string) => <span className="mono cell-sub">{v}</span> },
+            {
+              title: '状态',
+              width: 100,
+              render: (_, m) => (
+                <>
+                  <Switch size="small" checked={m.enabled} onChange={() => toggleEnabled(m)} />
+                  <div className="cell-sub" style={{ marginTop: 6 }}>
+                    {m.enabled ? '已启用' : '已停用'}
+                  </div>
+                </>
+              ),
+            },
+            {
+              title: '可见范围（授权角色）',
+              render: (_, m) => {
+                const grants = grantingRoles(m);
+                return (
+                  <>
+                    <Space size={2} wrap>
                       {grants.length === 0 && <span className="cell-sub">未授权任何角色</span>}
                       {grants.map((r) => (
-                        <span
+                        <Tag
                           key={r.id}
-                          className={`tag${r.all_menus ? ' tag-ok' : ''}`}
+                          color={r.all_menus ? 'green' : undefined}
                           title={
                             r.all_menus
                               ? `${r.name}：全部菜单权限`
@@ -305,31 +297,46 @@ export default function ModulesPage() {
                         >
                           {r.name}
                           {r.all_menus && ' · 全部'}
-                        </span>
+                        </Tag>
                       ))}
-                    </div>
+                    </Space>
                     {m.roles.length > 0 && (
                       <div className="cell-sub" style={{ marginTop: 6 }}>
                         配置级角色限制：{m.roles.join('、')}
                       </div>
                     )}
-                  </td>
-                  <td>
-                    <div className="row-actions">
-                      <button className="btn btn-ghost btn-sm" onClick={() => openEdit(m)}>
-                        编辑
-                      </button>
-                      <button className="btn btn-ghost btn-sm" onClick={() => remove(m)}>
-                        删除
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                  </>
+                );
+              },
+            },
+            {
+              title: '操作',
+              width: 120,
+              render: (_, m) => (
+                <Space size={0}>
+                  <Button type="link" size="small" onClick={() => openEdit(m)}>
+                    编辑
+                  </Button>
+                  <Button type="link" size="small" danger onClick={() => remove(m)}>
+                    删除
+                  </Button>
+                </Space>
+              ),
+            },
+          ]}
+          rowClassName={(m) => `${dragId === m.id ? 'drag-src' : ''}${overId === m.id && dragId && dragId !== m.id ? ' drop-target' : ''}`}
+          onRow={(m) => ({
+            draggable: true,
+            onDragStart: (e) => onDragStart(e, m.id),
+            onDragOver: (e) => onDragOver(e, m.id),
+            onDragLeave: () => {
+              if (overId === m.id) setOverId(null);
+            },
+            onDrop: (e) => onDrop(e, m.id),
+            onDragEnd: onDragEnd,
+          })}
+        />
+      </Card>
 
       {/* ==================== 新增/编辑菜单 ==================== */}
       {modal && draft && (
