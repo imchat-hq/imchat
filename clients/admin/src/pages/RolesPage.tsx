@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import { Button, Card, Popconfirm, Space, Table, Tag, Typography } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
   api,
   createRole,
@@ -250,6 +252,82 @@ export default function RolesPage() {
   }
 
   // ---------- 列表视图 ----------
+  const columns: ColumnsType<Role> = [
+    {
+      title: '角色',
+      width: 220,
+      render: (_, r) => (
+        <>
+          <div className="cell-title">{r.name}</div>
+          <div className="cell-sub mono">{r.id}</div>
+          {r.description && <div className="cell-sub">{r.description}</div>}
+        </>
+      ),
+    },
+    {
+      title: '类型',
+      width: 90,
+      render: (_, r) => (
+        <Tag color={r.builtin ? 'blue' : 'default'}>{r.builtin ? '内置' : '自定义'}</Tag>
+      ),
+    },
+    {
+      title: '菜单权限',
+      render: (_, r) =>
+        r.all_menus ? (
+          <Tag color="green">全部启用菜单</Tag>
+        ) : r.menu_ids.length === 0 ? (
+          <Typography.Text type="secondary">无（该角色用户看不到任何模块）</Typography.Text>
+        ) : (
+          <div className="role-chips">
+            {r.menu_ids.map((id) => (
+              <Tag key={id}>{modLabel(id)}</Tag>
+            ))}
+          </div>
+        ),
+    },
+    {
+      title: '操作权限',
+      width: 200,
+      render: (_, r) =>
+        r.permissions.length === 0 ? (
+          <Typography.Text type="secondary">—</Typography.Text>
+        ) : (
+          <div className="role-chips">
+            {r.permissions.map((p) => (
+              <Tag key={p} color="blue" className="mono">
+                {p}
+              </Tag>
+            ))}
+          </div>
+        ),
+    },
+    {
+      title: '操作',
+      width: 140,
+      render: (_, r) => (
+        <Space size={4}>
+          <Button type="link" size="small" onClick={() => startEdit(r)}>
+            编辑
+          </Button>
+          <Popconfirm
+            title={`确认删除角色「${r.name}」？`}
+            description="已分配该角色的用户将失去对应菜单权限。"
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            disabled={r.builtin}
+            onConfirm={() => void remove(r)}
+          >
+            <Button type="link" size="small" danger disabled={r.builtin}>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
+
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -260,85 +338,22 @@ export default function RolesPage() {
             员工端导航按角色授予的菜单过滤。
           </p>
         </div>
-        <button className="btn" onClick={startCreate}>
+        <Button type="primary" onClick={startCreate}>
           ＋ 新建角色
-        </button>
+        </Button>
       </div>
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 
-      <div className="card">
-        <table className="table">
-          <thead>
-            <tr>
-              <th style={{ width: 200 }}>角色</th>
-              <th style={{ width: 80 }}>类型</th>
-              <th>菜单权限</th>
-              <th style={{ width: 180 }}>操作权限</th>
-              <th style={{ width: 130 }}>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {roles.map((r) => (
-              <tr key={r.id}>
-                <td>
-                  <div className="cell-title">{r.name}</div>
-                  <div className="cell-sub mono">{r.id}</div>
-                  {r.description && <div className="cell-sub">{r.description}</div>}
-                </td>
-                <td>
-                  <span className={`tag ${r.builtin ? 'tag-info' : ''}`}>
-                    {r.builtin ? '内置' : '自定义'}
-                  </span>
-                </td>
-                <td>
-                  {r.all_menus ? (
-                    <span className="tag tag-ok">全部启用菜单</span>
-                  ) : r.menu_ids.length === 0 ? (
-                    <span className="cell-sub">无（该角色用户看不到任何模块）</span>
-                  ) : (
-                    <div className="role-chips">
-                      {r.menu_ids.map((id) => (
-                        <span key={id} className="tag">
-                          {modLabel(id)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </td>
-                <td>
-                  {r.permissions.length === 0 ? (
-                    <span className="cell-sub">—</span>
-                  ) : (
-                    <div className="role-chips">
-                      {r.permissions.map((p) => (
-                        <span key={p} className="tag tag-info mono">
-                          {p}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </td>
-                <td>
-                  <div className="cell-tags">
-                    <button className="btn btn-ghost btn-sm" onClick={() => startEdit(r)}>
-                      编辑
-                    </button>
-                    <button
-                      className="btn btn-ghost btn-sm text-danger"
-                      disabled={r.builtin}
-                      title={r.builtin ? '内置角色不可删除' : '删除角色'}
-                      onClick={() => remove(r)}
-                    >
-                      删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <Card>
+        <Table<Role>
+          rowKey="id"
+          dataSource={roles}
+          columns={columns}
+          pagination={false}
+          size="middle"
+        />
+      </Card>
     </div>
   );
 }
