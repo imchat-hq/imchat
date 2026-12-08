@@ -127,3 +127,10 @@
   padding: 0;
 }
 .setm-dialog .setm-body { flex: 1; min-height: 0; display: flex; }
+
+/* 截图方式选择弹窗 */
+.shot-mode-dialog {
+  width: min(92vw, 420px);
+  padding: 16px;
+}
+.shot-mode-dialog .ui-dialog__body { padding: 0; }

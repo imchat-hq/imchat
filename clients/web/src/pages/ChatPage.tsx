@@ -61,6 +61,7 @@ import { FileCard } from '../components/FileCard';
 import ImageViewerModal from '../components/ImageViewerModal';
 import ScreenshotEditor from '../components/ScreenshotEditor';
 import ScreenshotCropModal from '../components/ScreenshotCropModal';
+import { Button, Dialog } from '../ui';
 import ToastStack, { type ToastItem } from '../components/Toasts';
 import UserProfileModal from '../components/UserProfileModal';
 import { avColor, useMsgBadge } from '../components/Shell';
@@ -2061,40 +2062,42 @@ export default function ChatPage() {
       {/* 截图区域选择 */}
       {/* 截图方式选择（桌面端，仿微信：可隐藏当前窗口） */}
       {shotMenu && (
-        <div className="modal-mask" onClick={() => setShotMenu(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <span>截图方式</span>
-            </div>
-            <div className="modal-list">
-              <button
-                className="modal-item"
-                onClick={() => {
-                  setShotMenu(false);
-                  void takeScreenshot(true);
-                }}
-              >
-                <span>隐藏当前窗口截图</span>
-                <small>截图里不会出现聊天窗口（推荐）</small>
-              </button>
-              <button
-                className="modal-item"
-                onClick={() => {
-                  setShotMenu(false);
-                  void takeScreenshot(false);
-                }}
-              >
-                <span>直接截图</span>
-                <small>保留当前窗口画面</small>
-              </button>
-            </div>
-            <div className="modal-foot" style={{ textAlign: 'right' }}>
-              <button className="btn ghost" onClick={() => setShotMenu(false)}>
-                取消
-              </button>
-            </div>
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setShotMenu(false);
+          }}
+          title="截图方式"
+          className="shot-mode-dialog"
+          footer={
+            <Button variant="secondary" size="sm" onClick={() => setShotMenu(false)}>
+              取消
+            </Button>
+          }
+        >
+          <div className="modal-list">
+            <button
+              className="modal-item"
+              onClick={() => {
+                setShotMenu(false);
+                void takeScreenshot(true);
+              }}
+            >
+              <span>隐藏当前窗口截图</span>
+              <small>截图里不会出现聊天窗口（推荐）</small>
+            </button>
+            <button
+              className="modal-item"
+              onClick={() => {
+                setShotMenu(false);
+                void takeScreenshot(false);
+              }}
+            >
+              <span>直接截图</span>
+              <small>保留当前窗口画面</small>
+            </button>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {shotPick && (
