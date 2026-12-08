@@ -6,6 +6,7 @@ import ShotOverlayPage from './ShotOverlayPage';
 import { AuthProvider } from './auth/AuthContext';
 import { applyTheme, getTheme } from './theme';
 import { loadBrand } from './config/brand';
+import './ui/tokens.css';
 import './styles.css';
 
 // 启动即应用主题偏好（避免首屏闪烁）
