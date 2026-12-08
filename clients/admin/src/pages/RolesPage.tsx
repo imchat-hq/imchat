@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Popconfirm, Space, Table, Tag, Typography } from 'antd';
+import { Button, Card, Checkbox, Col, Form, Input, Popconfirm, Row, Space, Table, Tag, Typography } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   api,
@@ -161,92 +161,81 @@ export default function RolesPage() {
         {notice && <div className="form-notice">{notice}</div>}
         {error && <div className="form-error">{error}</div>}
 
-        <div className="card">
-          <div className="role-form-row">
-            <div className="form-field">
-              <label>角色标识（id）</label>
-              <input
-                className="input"
-                value={draft.id}
-                disabled={!isNew}
-                placeholder="如 hr、finance（字母/数字/_/-）"
-                onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
-              />
-              {!isNew && <div className="cell-sub" style={{ marginTop: 4 }}>创建后不可修改</div>}
-            </div>
-            <div className="form-field">
-              <label>角色名称</label>
-              <input
-                className="input"
-                value={draft.name}
-                placeholder="如 人事专员"
-                onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
-              />
-            </div>
-            <div className="form-field">
-              <label>描述</label>
-              <input
-                className="input"
-                value={draft.description}
-                placeholder="选填"
-                onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
-              />
-            </div>
-          </div>
+        <Card>
+          <Form layout="vertical">
+            <Row gutter={16}>
+              <Col span={8}>
+                <Form.Item label="角色标识（id）" extra={!isNew ? '创建后不可修改' : undefined}>
+                  <Input
+                    value={draft.id}
+                    disabled={!isNew}
+                    placeholder="如 hr、finance（字母/数字/_/-）"
+                    onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item label="角色名称">
+                  <Input
+                    value={draft.name}
+                    placeholder="如 人事专员"
+                    onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={8}>
+                <Form.Item label="描述">
+                  <Input
+                    value={draft.description}
+                    placeholder="选填"
+                    onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
 
-          <div className="form-field">
-            <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 6 }}>菜单权限</div>
-            <label className="menu-check" style={{ display: 'inline-flex', marginRight: 16 }}>
-              <input
-                type="checkbox"
+            <Form.Item label="菜单权限">
+              <Checkbox
                 checked={draft.all_menus}
                 onChange={(e) => setDraft((d) => ({ ...d, all_menus: e.target.checked }))}
-              />
-              <span>可见所有启用菜单（含未来新增模块）</span>
-            </label>
-            {!draft.all_menus && (
-              <div className="menu-grid">
-                {modules.map((m) => {
-                  const on = draft.menu_ids.includes(m.id);
-                  return (
-                    <label
+              >
+                可见所有启用菜单（含未来新增模块）
+              </Checkbox>
+              {!draft.all_menus && (
+                <div className="menu-grid" style={{ marginTop: 10 }}>
+                  {modules.map((m) => (
+                    <Checkbox
                       key={m.id}
-                      className={`menu-check${on ? ' on' : ''}`}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        toggleMenu(m.id);
-                      }}
+                      checked={draft.menu_ids.includes(m.id)}
+                      onChange={() => toggleMenu(m.id)}
                     >
-                      <input type="checkbox" checked={on} readOnly />
-                      <span>{m.label}</span>
-                      <span className="cell-sub mono">{m.id}</span>
-                      {!m.enabled && <span className="tag tag-off">停用</span>}
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+                      {m.label}
+                      <span className="cell-sub mono" style={{ marginLeft: 6 }}>
+                        {m.id}
+                      </span>
+                      {!m.enabled && <Tag style={{ marginLeft: 6 }}>停用</Tag>}
+                    </Checkbox>
+                  ))}
+                </div>
+              )}
+            </Form.Item>
 
-          <div className="form-field" style={{ marginTop: 14 }}>
-            <label>操作权限（预留，逗号分隔；如 user.manage、mail.send）</label>
-            <input
-              className="input"
-              value={draft.permissions}
-              placeholder="选填"
-              onChange={(e) => setDraft((d) => ({ ...d, permissions: e.target.value }))}
-            />
-          </div>
+            <Form.Item label="操作权限（预留，逗号分隔；如 user.manage、mail.send）">
+              <Input
+                value={draft.permissions}
+                placeholder="选填"
+                onChange={(e) => setDraft((d) => ({ ...d, permissions: e.target.value }))}
+              />
+            </Form.Item>
 
-          <div style={{ marginTop: 18, display: 'flex', gap: 8 }}>
-            <button className="btn" onClick={save}>
-              保存
-            </button>
-            <button className="btn btn-ghost" onClick={() => setEditing(null)}>
-              取消
-            </button>
-          </div>
-        </div>
+            <Space>
+              <Button type="primary" onClick={save}>
+                保存
+              </Button>
+              <Button onClick={() => setEditing(null)}>取消</Button>
+            </Space>
+          </Form>
+        </Card>
       </div>
     );
   }
