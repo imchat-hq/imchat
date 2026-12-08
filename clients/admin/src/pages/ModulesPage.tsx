@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Space, Switch, Table, Tag } from 'antd';
+import { Button, Card, Checkbox, Col, Form, Input, Row, Space, Switch, Table, Tag } from 'antd';
 import { Link } from 'react-router-dom';
 import {
   api,
@@ -345,56 +345,57 @@ export default function ModulesPage() {
           onClose={() => setModal(null)}
           width={560}
           footer={
-            <>
-              <button className="btn btn-ghost" onClick={() => setModal(null)}>
-                取消
-              </button>
-              <button className="btn btn-primary" onClick={submit}>
+            <Space>
+              <Button onClick={() => setModal(null)}>取消</Button>
+              <Button type="primary" onClick={submit}>
                 {modal.kind === 'create' ? '创建' : '保存'}
-              </button>
-            </>
+              </Button>
+            </Space>
           }
         >
           {error && <div className="form-error">{error}</div>}
-          <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
-            <label className="form-field">
-              <span className="form-label">菜单 ID *</span>
-              <input
-                className="input"
-                placeholder="如 crm（创建后不可改）"
-                value={draft.id}
-                disabled={modal.kind === 'edit'}
-                onChange={(e) => setDraft({ ...draft, id: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">名称 *（≤16 字）</span>
-              <input
-                className="input"
-                placeholder="如 客户管理"
-                value={draft.label}
-                onChange={(e) => setDraft({ ...draft, label: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">前端路由 *</span>
-              <input
-                className="input mono"
-                placeholder="如 /crm"
-                value={draft.route}
-                onChange={(e) => setDraft({ ...draft, route: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">描述</span>
-              <input
-                className="input"
-                placeholder="菜单用途说明（可选）"
-                value={draft.description}
-                onChange={(e) => setDraft({ ...draft, description: e.target.value })}
-              />
-            </label>
-          </div>
+          <Form layout="vertical">
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item label="菜单 ID" required extra={modal.kind === 'edit' ? '创建后不可修改' : undefined}>
+                  <Input
+                    placeholder="如 crm（创建后不可改）"
+                    value={draft.id}
+                    disabled={modal.kind === 'edit'}
+                    onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="名称（≤16 字）" required>
+                  <Input
+                    placeholder="如 客户管理"
+                    value={draft.label}
+                    maxLength={16}
+                    onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="前端路由" required>
+                  <Input
+                    className="mono"
+                    placeholder="如 /crm"
+                    value={draft.route}
+                    onChange={(e) => setDraft({ ...draft, route: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="描述">
+                  <Input
+                    placeholder="菜单用途说明（可选）"
+                    value={draft.description}
+                    onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
 
           <div className="form-field">
             <span className="form-label">图标（点选内置图标，或输入 emoji）</span>
@@ -417,8 +418,8 @@ export default function ModulesPage() {
                   ))}
                 </div>
                 <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                  <input
-                    className="input input-sm"
+                  <Input
+                    size="small"
                     placeholder="或输入 emoji，如 📊 🗓️ 🔧"
                     value={emojiInput}
                     onChange={(e) => setEmojiInput(e.target.value)}
@@ -429,9 +430,9 @@ export default function ModulesPage() {
                       }
                     }}
                   />
-                  <button className="btn btn-ghost btn-sm" onClick={useEmoji}>
+                  <Button size="small" onClick={useEmoji}>
                     使用
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -462,26 +463,23 @@ export default function ModulesPage() {
             </div>
           </div>
 
-          <div style={{ display: 'flex', gap: 24 }}>
-            <label className="chip-pick" style={{ alignSelf: 'flex-start' }}>
-              <input
-                type="checkbox"
-                checked={draft.enabled}
-                onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-              />
+          <Space size={24}>
+            <Checkbox
+              checked={draft.enabled}
+              onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
+            >
               启用（在员工端导航显示）
-            </label>
+            </Checkbox>
             {modal.kind === 'edit' && (
-              <label className="chip-pick" style={{ alignSelf: 'flex-start' }}>
-                <input
-                  type="checkbox"
-                  checked={draft.ready}
-                  onChange={(e) => setDraft({ ...draft, ready: e.target.checked })}
-                />
+              <Checkbox
+                checked={draft.ready}
+                onChange={(e) => setDraft({ ...draft, ready: e.target.checked })}
+              >
                 已实现（去掉「开发中」标记）
-              </label>
+              </Checkbox>
             )}
-          </div>
+          </Space>
+          </Form>
         </Modal>
       )}
     </div>
