@@ -98,3 +98,11 @@
 }
 .nav-settings-dialog .ui-dialog__body { padding: 0; }
 .nav-settings-dialog .nav-settings-list { max-height: 48vh; }
+
+/* 头像选择弹窗（试点迁移） */
+.avpick-dialog {
+  width: min(92vw, 560px);
+  padding: 16px;
+}
+.avpick-dialog .ui-dialog__body { padding: 0; }
+.avpick-dialog .ui-dialog__footer { margin-top: 8px; }

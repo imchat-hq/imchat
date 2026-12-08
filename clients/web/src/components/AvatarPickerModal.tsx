@@ -7,7 +7,7 @@
  */
 import { useRef, useState, type DragEvent } from 'react';
 import Avatar from './Avatar';
-import Icon from './Icons';
+import { Button, Dialog } from '../ui';
 import { AV_COLORS } from './avatarColor';
 
 export interface AvatarSelection {
@@ -112,15 +112,30 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
   const colorOn = (c: string) => !draft.avatar && draft.color === c;
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal avpick-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span>更换头像</span>
-          <button onClick={onClose} title="关闭">
-            <Icon name="close" size="sm" />
-          </button>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title="更换头像"
+      className="avpick-dialog"
+      footer={
+        <div className="avpick-foot">
+          <div className="avpick-preview">
+            <Avatar name={name} avatar={draft.avatar} color={draft.color || null} size={52} />
+            <span>预览</span>
+          </div>
+          <div className="avpick-btns">
+            <Button variant="secondary" size="sm" onClick={onClose}>
+              取消
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => onApply(draft)}>
+              确定
+            </Button>
+          </div>
         </div>
-
+      }
+    >
         <div className="avpick-tabs" role="tablist">
           {TABS.map((t) => (
             <button
@@ -219,22 +234,6 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
             </div>
           )}
         </div>
-
-        <div className="avpick-foot">
-          <div className="avpick-preview">
-            <Avatar name={name} avatar={draft.avatar} color={draft.color || null} size={52} />
-            <span>预览</span>
-          </div>
-          <div className="avpick-btns">
-            <button className="btn ghost sm" onClick={onClose}>
-              取消
-            </button>
-            <button className="btn sm" onClick={() => onApply(draft)}>
-              确定
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+    </Dialog>
   );
 }
