@@ -175,7 +175,14 @@ impl Notifier {
                     }
                 }
                 Err(e) => {
-                    tracing::debug!("桌面客户端：WS 连接失败 {e}");
+                    let text = e.to_string();
+                    if text.contains("401") {
+                        // access token 过期：停止重连，等 Web 端刷新后通过 set_session 重启，
+                        // 避免用旧 token 每 3s 打一次 401（网关/im 日志被刷屏）
+                        tracing::warn!("桌面客户端：会话令牌已过期（401），等待前端刷新后重启监听");
+                        return;
+                    }
+                    tracing::debug!("桌面客户端：WS 连接失败 {text}");
                 }
             }
 

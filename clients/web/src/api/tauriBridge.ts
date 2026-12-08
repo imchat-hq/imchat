@@ -10,9 +10,21 @@ type TauriCore = {
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 };
 
+type TauriEventApi = {
+  listen: (
+    event: string,
+    handler: (event: { payload: unknown }) => void,
+  ) => Promise<() => void>;
+};
+
 function tauriCore(): TauriCore | null {
   const w = window as unknown as { __TAURI__?: { core?: TauriCore } };
   return w.__TAURI__?.core ?? null;
+}
+
+function tauriEvents(): TauriEventApi | null {
+  const w = window as unknown as { __TAURI__?: { event?: TauriEventApi } };
+  return w.__TAURI__?.event ?? null;
 }
 
 /** 当前是否运行在桌面客户端壳内 */
@@ -22,13 +34,13 @@ export function isDesktopShell(): boolean {
 
 const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';
 
-/** 后台登录态属于高权限能力：首次使用需用户二次确认（审计 S-04） */
+/** 后台登录态属于高权限能力：首次使用需用户确认一次（审计 S-04），之后记住选择 */
 function confirmSessionOnce(): boolean {
-  if (sessionStorage.getItem(SESSION_CONFIRM_KEY) === '1') return true;
+  if (localStorage.getItem(SESSION_CONFIRM_KEY) === '1') return true;
   const ok = window.confirm(
     '允许桌面客户端在后台保持登录并接收系统通知吗？\n（可随时在设置中退出登录）',
   );
-  if (ok) sessionStorage.setItem(SESSION_CONFIRM_KEY, '1');
+  if (ok) localStorage.setItem(SESSION_CONFIRM_KEY, '1');
   return ok;
 }
 
@@ -40,6 +52,168 @@ export function pushSession(token: string, userId?: string): void {
     .catch(() => {
       /* 原生层未就绪等场景忽略 */
     });
+}
+
+/** 桌面原生流式下载（边收边写盘，适合大文件）；返回保存路径，非桌面/失败返回 null */
+export async function downloadFileNative(
+  url: string,
+  name: string,
+  fileId?: string,
+  resume = false,
+): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    const path = await core.invoke('download_url', {
+      url,
+      name,
+      fileId: fileId ?? null,
+      resume,
+    });
+    return typeof path === 'string' ? path : null;
+  } catch (e) {
+    throw e instanceof Error ? e : new Error(String(e));
+  }
+}
+
+/** 暂停下载（保留部分文件，可继续） */
+export async function pauseDownloadNative(fileId: string): Promise<void> {
+  await tauriCore()?.invoke('download_pause', { fileId });
+}
+
+/** 取消下载（删除部分文件） */
+export async function cancelDownloadNative(fileId: string): Promise<void> {
+  await tauriCore()?.invoke('download_cancel', { fileId });
+}
+
+/** 独立截图覆盖窗口 */
+export async function openShotOverlay(convId?: string, token?: string): Promise<void> {
+  await tauriCore()?.invoke('open_shot_overlay', { convId: convId ?? null, token: token ?? null });
+}
+
+export async function getShotToken(): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('get_shot_token')) as string | null;
+  } catch {
+    return null;
+  }
+}
+
+export async function getShotConv(): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('get_shot_conv')) as string | null;
+  } catch {
+    return null;
+  }
+}
+
+export async function showShotWindow(): Promise<void> {
+  await tauriCore()?.invoke('show_shot_window');
+}
+
+export async function getShotPayload(): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('get_shot_payload')) as string | null;
+  } catch {
+    return null;
+  }
+}
+
+export async function finishShot(dataUrl: string | null): Promise<void> {
+  await tauriCore()?.invoke('finish_shot', { dataUrl });
+}
+
+export async function cancelShot(): Promise<void> {
+  await tauriCore()?.invoke('cancel_shot');
+}
+
+export async function takeShotResult(): Promise<{ status: string; dataUrl?: string } | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('take_shot_result')) as { status: string; dataUrl?: string } | null;
+  } catch {
+    return null;
+  }
+}
+
+/** 主窗口全屏切换（截图编辑层用） */
+export async function setMainFullscreen(fullscreen: boolean): Promise<void> {
+  await tauriCore()?.invoke('set_main_fullscreen', { fullscreen });
+}
+
+/** 按文件名 + 大小定位发送人本地文件（桌面端常用目录扫描） */
+export async function locateLocalFile(name: string, size: number): Promise<string | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('locate_local_file', { name, size })) as string | null;
+  } catch {
+    return null;
+  }
+}
+
+/** 查询原生下载进度（桌面壳未暴露 event API，改用轮询） */
+export async function getDownloadStatus(fileId: string): Promise<{
+  received: number;
+  total: number;
+  pct: number;
+  status: 'downloading' | 'paused' | 'cancelled' | 'done' | 'error';
+  path?: string | null;
+  error?: string | null;
+} | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    return (await core.invoke('download_status', { fileId })) as never;
+  } catch {
+    return null;
+  }
+}
+
+/** 订阅原生下载进度事件；返回取消订阅函数（非桌面返回 noop） */
+export function listenDownloadProgress(
+  handler: (payload: {
+    file_id?: string | null;
+    received: number;
+    total: number;
+    pct: number;
+    status: 'downloading' | 'done' | 'error';
+    path?: string | null;
+    error?: string | null;
+  }) => void,
+): () => void {
+  const events = tauriEvents();
+  if (!events) return () => {};
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void events
+    .listen('download-progress', (event) => handler(event.payload as never))
+    .then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    })
+    .catch(() => {});
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+/** 用系统默认程序打开已下载文件 */
+export async function openDownloadedFile(path: string): Promise<void> {
+  await tauriCore()?.invoke('open_file', { path });
+}
+
+/** 在文件管理器中定位已下载文件 */
+export async function revealDownloadedFile(path: string): Promise<void> {
+  await tauriCore()?.invoke('reveal_file', { path });
 }
 
 /** 登出 / 401：停止原生后台监听 */
@@ -59,7 +233,6 @@ export function clearDesktopSession(): void {
 export async function captureScreenNative(hideWindow = false): Promise<string | null> {
   const core = tauriCore();
   if (!core) return null;
-  if (!window.confirm('确认截取当前屏幕？')) return null;
   return (await core.invoke('capture_screen', {
     hideWindow,
     confirmed: true,

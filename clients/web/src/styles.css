@@ -1215,7 +1215,9 @@ input, textarea { font-family: inherit; }
 .file-dl:hover { background: var(--panel); color: var(--accent2); }
 .file-thumb {
   max-width: 260px; max-height: 200px; border-radius: 8px;
-  object-fit: cover; cursor: zoom-in; display: block;
+  object-fit: contain;
+  background: var(--panel2);
+  cursor: zoom-in; display: block;
 }
 .file-thumb.placeholder {
   width: 260px; height: 120px;
@@ -1240,27 +1242,75 @@ input, textarea { font-family: inherit; }
 
 /* ===== 上传进度条（输入框上方） ===== */
 .upload-chips {
-  display: flex; flex-wrap: wrap; gap: 8px;
-  padding: 6px 12px 0;
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px 12px 0;
 }
 .upload-chip {
-  background: var(--panel); border: 1px solid var(--line);
-  border-radius: 8px; padding: 6px 10px; min-width: 160px; max-width: 260px;
+  display: flex; align-items: center; gap: 10px;
+  background: linear-gradient(180deg, var(--panel), color-mix(in srgb, var(--panel) 94%, var(--accent)));
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 9px 12px;
+  min-width: 240px; max-width: 440px;
+  box-shadow: 0 8px 22px -16px rgba(15, 23, 42, .45);
+  animation: uc-in .18s ease-out;
 }
-.upload-chip.err { border-color: #ef4444; }
-.upload-chip.err .uc-name { color: #ef4444; }
+@keyframes uc-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.upload-chip.err {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--line));
+  background: color-mix(in srgb, var(--red) 8%, var(--panel));
+}
+.uc-icon {
+  width: 32px; height: 32px; border-radius: 9px; flex: none;
+  display: grid; place-items: center;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.upload-chip.err .uc-icon {
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  color: var(--red);
+}
+.uc-main { flex: 1; min-width: 0; }
+.uc-top { display: flex; align-items: center; gap: 8px; }
 .uc-name {
-  font-size: 12px; color: var(--text);
+  flex: 1; min-width: 0;
+  font-size: 12.5px; font-weight: 500; color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.upload-chip.err .uc-name { color: var(--red); }
+.uc-pct {
+  flex: none; font-size: 12px; font-weight: 700;
+  color: var(--accent); font-variant-numeric: tabular-nums;
+}
 .uc-bar {
-  height: 4px; border-radius: 2px; background: rgba(148, 163, 184, 0.25);
-  margin-top: 5px; overflow: hidden;
+  position: relative; height: 6px; border-radius: 999px;
+  background: var(--panel2);
+  margin-top: 7px; overflow: hidden;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, .1);
 }
 .uc-fill {
-  height: 100%; border-radius: 2px;
-  background: var(--accent2);
-  transition: width 0.15s ease;
+  position: relative; height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  transition: width .25s cubic-bezier(.4, 0, .2, 1);
+  box-shadow: 0 0 10px -2px color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.uc-fill::after {
+  content: ''; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .38), transparent);
+  transform: translateX(-100%);
+  animation: uc-shine 1.5s ease-in-out infinite;
+}
+@keyframes uc-shine {
+  0% { transform: translateX(-100%); }
+  60%, 100% { transform: translateX(100%); }
+}
+.uc-sub {
+  margin-top: 5px;
+  font-size: 10.5px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 /* 待发送图片（输入框内预览，可补充文字） */
 .pending-files {
@@ -3061,4 +3111,287 @@ input, textarea { font-family: inherit; }
 @media (prefers-reduced-motion: reduce) {
   .emoji-anim, .emoji-anim * { animation: none !important; }
   .emoji-live-dot { animation: none; }
+}
+/* 分片上传：服务端合并阶段（无字节进度，条纹动画表示处理中） */
+.upload-chip.assembling .uc-pct { color: var(--accent2); }
+.uc-bar.assembling .uc-fill {
+  width: 100% !important;
+  background-image: repeating-linear-gradient(
+    45deg,
+    var(--accent) 0 10px,
+    color-mix(in srgb, var(--accent) 55%, var(--panel2)) 10px 20px
+  );
+  background-size: 28px 28px;
+  animation: uc-stripes 1s linear infinite;
+  box-shadow: none;
+}
+.uc-bar.assembling .uc-fill::after { display: none; }
+@keyframes uc-stripes {
+  from { background-position: 0 0; }
+  to { background-position: 28px 0; }
+}
+
+/* 上传中消息气泡（历史区末尾） */
+.msg.me.upload-msg .bub {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--text);
+  box-shadow: 0 8px 22px -18px rgba(15, 23, 42, .45);
+}
+.upload-msg-body { min-width: 240px; max-width: 360px; }
+.upload-msg-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--text);
+}
+.upload-msg-head .si { color: var(--accent); flex: none; }
+.upload-msg-name {
+  flex: 1; min-width: 0; font-weight: 500;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.upload-msg .uc-pct { color: var(--accent); }
+.upload-msg .uc-bar { margin-top: 8px; }
+.upload-msg .uc-sub { margin-top: 5px; }
+
+/* 文件消息：下载进度与已下载操作 */
+.file-progress {
+  display: flex; align-items: center; gap: 6px; flex: none;
+}
+.fp-bar {
+  width: 78px; height: 5px; border-radius: 999px;
+  background: var(--panel2); overflow: hidden;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, .1);
+}
+.fp-fill {
+  height: 100%; border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), var(--accent2));
+  transition: width .2s ease;
+}
+.file-progress span {
+  font-size: 10.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums; min-width: 30px; text-align: right;
+}
+.file-actions { display: flex; gap: 2px; flex: none; }
+.file-actions .file-dl:hover { color: var(--accent); }
+
+/* 文件消息：底部状态栏（下载进度 / 已下载操作统一放消息底部） */
+.file-card {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  min-width: 240px;
+  max-width: 340px;
+}
+.file-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.file-foot {
+  display: flex; align-items: center; gap: 8px;
+  margin-top: 9px; padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.file-state { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.file-state.done { color: var(--accent2); }
+.file-state.err { color: var(--red); }
+.file-actions { display: flex; gap: 6px; margin-left: auto; }
+.file-action {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 24px; padding: 0 8px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--panel);
+  color: var(--text); font-size: 11px; cursor: pointer; white-space: nowrap;
+}
+.file-action:hover { border-color: var(--accent); color: var(--accent); }
+.file-foot > .file-action { margin-left: auto; }
+.file-progress { flex: 1; display: flex; align-items: center; gap: 6px; min-width: 0; }
+.file-progress .fp-bar { flex: 1; width: auto; }
+
+/* 上传/发送消息气泡底部操作（取消 / 重试 / 移除） */
+.upload-msg-actions {
+  display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px;
+}
+.upload-msg-actions .file-action { height: 22px; padding: 0 8px; }
+
+/* 圆形进度（文件下载/上传）：放在文件信息右侧，圈内显示百分比 */
+.progress-ring { position: relative; display: grid; place-items: center; flex: none; }
+.progress-ring svg { position: absolute; inset: 0; }
+.pr-track { stroke: var(--panel2); }
+.pr-fill {
+  stroke: var(--accent);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent) 55%, transparent));
+  transition: stroke-dashoffset .25s cubic-bezier(.4, 0, .2, 1);
+}
+.pr-label {
+  font-size: 9.5px; font-weight: 700; color: var(--accent);
+  font-variant-numeric: tabular-nums; line-height: 1;
+}
+
+/* 进度环：相对整张文件卡片垂直居中（含底部操作栏），不再贴顶部 */
+.file-card.has-ring {
+  position: relative;
+  padding-right: 52px;
+}
+.file-card.has-ring .progress-ring {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.upload-msg-body.has-ring {
+  position: relative;
+  padding-right: 46px;
+}
+.upload-msg-body.has-ring .progress-ring {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+/* 进度环可见性/居中微调 */
+.progress-ring {
+  background: color-mix(in srgb, var(--panel2) 55%, transparent);
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 12%, transparent);
+  z-index: 1;
+}
+.pr-track { stroke: color-mix(in srgb, var(--text) 22%, transparent); }
+.pr-label { font-size: 10px; }
+
+/* 修正：进度圈放在「文件名+大小」两行文字右侧，并与这两行垂直居中 */
+.file-card.has-ring { padding-right: 0; }
+.file-card.has-ring .progress-ring {
+  position: static;
+  transform: none;
+  margin-left: 6px;
+  align-self: center;
+}
+.upload-msg-body.has-ring { padding-right: 0; }
+.upload-msg-body.has-ring .progress-ring {
+  position: static;
+  transform: none;
+  margin-left: 8px;
+  align-self: center;
+}
+.file-head { align-items: center; padding: 2px 0; }
+
+/* 圆环紧贴「文件名+大小」两行文字后面，不再被推到卡片最右侧 */
+.file-card.has-ring .file-main {
+  flex: 0 1 auto;
+  max-width: 238px;
+}
+.file-card.has-ring .file-name { max-width: 100%; }
+.file-card.has-ring .progress-ring { margin-left: 8px; }
+.upload-msg-body.has-ring .upload-msg-name {
+  flex: 0 1 auto;
+  max-width: 240px;
+}
+.upload-msg-body.has-ring .progress-ring { margin-left: 8px; }
+
+/* 回退到上一版：圆环放在两行文字右侧（卡片右边缘），与两行整体垂直居中 */
+.file-card.has-ring .file-main {
+  flex: 1;
+  max-width: none;
+}
+.file-card.has-ring .progress-ring { margin-left: 6px; }
+.upload-msg-body.has-ring .upload-msg-name {
+  flex: 1;
+  max-width: none;
+}
+.upload-msg-body.has-ring .progress-ring { margin-left: 8px; }
+
+/* 修复：SVG 必须相对圆环自身定位，避免绝对定位跑到文件图标左上角 */
+.file-card.has-ring .progress-ring {
+  position: relative;
+  transform: none;
+  margin-left: 6px;
+  align-self: center;
+}
+.upload-msg-body.has-ring .progress-ring {
+  position: relative;
+  transform: none;
+  margin-left: 8px;
+  align-self: center;
+}
+
+/* 上传气泡进度圈：略微下移，和文字视觉居中 */
+.upload-msg-body.has-ring .progress-ring {
+  top: 2px;
+}
+
+/* 上传气泡也保持「文件名 + 大小」两行，圆环与两行整体居中 */
+.upload-msg-main { flex: 1; min-width: 0; }
+.upload-msg-body.has-ring .upload-msg-name {
+  flex: none;
+  max-width: none;
+}
+.upload-msg-size {
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.upload-msg-body.has-ring .progress-ring { top: 0; }
+
+/* 上传气泡文件图标与文件卡片保持一致（38px） */
+.upload-msg-head .file-icon { flex: none; }
+
+/* 上传气泡与文件卡片统一：图标/文字/圆环尺寸与间距一致 */
+.upload-msg-head { gap: 10px; }
+.upload-msg-main { flex: 1; min-width: 0; }
+
+/* 微信式全屏截图编辑器 */
+.shot-editor {
+  position: fixed; inset: 0; z-index: 9999;
+  background: #0b0f19;
+  user-select: none;
+}
+.shot-canvas { display: block; cursor: crosshair; }
+.shot-toolbar {
+  position: fixed; z-index: 10000;
+  display: flex; align-items: center; gap: 2px;
+  padding: 4px;
+  background: rgba(22, 26, 36, .96);
+  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 9px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .45);
+}
+.shot-tool {
+  width: 30px; height: 30px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 6px;
+  background: transparent; color: #e5e7eb;
+  font-size: 15px; line-height: 1; cursor: pointer;
+}
+.shot-tool:hover { background: rgba(255, 255, 255, .12); }
+.shot-tool.active { background: #2563eb; color: #fff; }
+.shot-tool.primary { background: #2563eb; color: #fff; }
+.shot-tool.primary:hover { background: #1d4ed8; }
+.shot-tool.danger { color: #f87171; }
+.shot-sep { width: 1px; height: 20px; margin: 0 4px; background: rgba(255, 255, 255, .16); }
+
+/* 截图文字工具：点击位置直接输入（无弹框） */
+.shot-text-input {
+  position: fixed; z-index: 10001;
+  background: rgba(0, 0, 0, .22);
+  border: 1px dashed #ef4444;
+  border-radius: 2px;
+  font: 16px/20px system-ui, sans-serif;
+  padding: 3px 5px;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+}
+
+/* 截图工具条颜色选择 */
+.shot-color {
+  width: 18px; height: 18px; padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, .35);
+  cursor: pointer;
+}
+.shot-color.active {
+  border-color: #fff;
+  box-shadow: 0 0 0 2px #2563eb;
+}
+
+.shot-debug {
+  position: fixed; left: 8px; bottom: 8px; z-index: 10002;
+  color: #fbbf24; font: 12px monospace; background: rgba(0,0,0,.65);
+  padding: 2px 6px; border-radius: 4px;
 }

@@ -1,6 +1,6 @@
 /** 文件传输 API（经网关代理到 file-service） */
 import { api, ApiError, getToken } from './client';
-import { isDesktopShell } from './tauriBridge';
+import { downloadFileNative, isDesktopShell } from './tauriBridge';
 
 export interface FileMeta {
   file_id: string;
@@ -44,22 +44,27 @@ export function getFileConfig(): Promise<FileConfig> {
  * @param onProgress 0-100 进度回调
  * @param conversationId 聊天文件所属会话（下载 ACL 依据；文件页面留空）
  */
+export type UploadPhase = 'uploading' | 'assembling';
+export type UploadProgress = (pct: number, phase?: UploadPhase) => void;
+
 export async function uploadFile(
   file: File,
-  onProgress?: (pct: number) => void,
+  onProgress?: UploadProgress,
   conversationId?: string,
+  signal?: AbortSignal,
 ): Promise<FileMeta> {
   const cfg = await getFileConfig();
   if (file.size > cfg.chunk_threshold) {
-    return uploadChunked(file, onProgress, conversationId, cfg);
+    return uploadChunked(file, onProgress, conversationId, cfg, signal);
   }
-  return uploadSingle(file, onProgress, conversationId);
+  return uploadSingle(file, onProgress, conversationId, signal);
 }
 
 function uploadSingle(
   file: File,
-  onProgress?: (pct: number) => void,
+  onProgress?: UploadProgress,
   conversationId?: string,
+  signal?: AbortSignal,
 ): Promise<FileMeta> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -96,6 +101,9 @@ function uploadSingle(
     };
     xhr.onerror = () => reject(new ApiError('上传失败：网络错误', 0, 0));
     xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
     xhr.send(fd);
   });
 }
@@ -104,7 +112,7 @@ function uploadSingle(
 
 const RESUME_PREFIX = 'eim-upload:';
 const COMPLETE_POLL_MS = 500;
-const COMPLETE_TIMEOUT_MS = 10 * 60 * 1000;
+const COMPLETE_TIMEOUT_MS = 30 * 60 * 1000;
 
 interface UploadSession {
   upload_id: string;
@@ -172,9 +180,10 @@ async function getUploadView(uploadId: string): Promise<UploadView | null> {
 
 async function uploadChunked(
   file: File,
-  onProgress: ((pct: number) => void) | undefined,
+  onProgress: UploadProgress | undefined,
   conversationId: string | undefined,
   cfg: FileConfig,
+  signal?: AbortSignal,
 ): Promise<FileMeta> {
   const key = resumeKey(file, conversationId);
   let view: UploadView | null = null;
@@ -238,7 +247,7 @@ async function uploadChunked(
     if (!onProgress) return;
     let bytes = completedBytes;
     for (const n of loaded.values()) bytes += n;
-    onProgress(Math.min(99, Math.floor((bytes / file.size) * 100)));
+    onProgress(Math.min(95, Math.floor((bytes / file.size) * 100)), 'uploading');
   };
 
   const sendChunk = (index: number): Promise<void> =>
@@ -281,6 +290,10 @@ async function uploadChunked(
             reject(new ApiError(message, code, xhr.status));
           };
           xhr.onerror = () => reject(new ApiError('分片上传失败：网络错误', 0, 0));
+          xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+          const onAbort = () => xhr.abort();
+          signal?.addEventListener('abort', onAbort, { once: true });
+          xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
           xhr.send(buf);
         })
         .catch(reject);
@@ -290,6 +303,11 @@ async function uploadChunked(
     let failed = false;
     const pump = () => {
       if (failed) return;
+      if (signal?.aborted) {
+        failed = true;
+        reject(new ApiError('上传已取消', 0, 0));
+        return;
+      }
       if (cursor >= pending.length) {
         if (active === 0) resolve();
         return;
@@ -311,7 +329,8 @@ async function uploadChunked(
     pump();
   });
 
-  report();
+  if (signal?.aborted) throw new ApiError('上传已取消', 0, 0);
+  onProgress?.(95, 'assembling');
   // 5. 触发合并并轮询结果（202 → assembling → done/failed）
   const resp = await fetch(`/api/v1/files/uploads/${uploadId}/complete`, {
     method: 'POST',
@@ -325,12 +344,13 @@ async function uploadChunked(
     if (!state) throw new ApiError('上传会话已失效，请重新上传', 3004, 410);
     if (state.status === 'done' && state.file_id) {
       localStorage.removeItem(key);
-      onProgress?.(100);
+      onProgress?.(100, 'assembling');
       return api<FileMeta>(`/api/v1/files/${state.file_id}/meta`);
     }
     if (state.status === 'failed') {
       throw new ApiError(state.error ?? '文件合并失败', 500, 500);
     }
+    if (state.status === 'assembling') onProgress?.(95, 'assembling');
     await new Promise((r) => setTimeout(r, COMPLETE_POLL_MS));
   }
   throw new ApiError('文件合并超时，请稍后在文件列表确认', 504, 504);
@@ -419,11 +439,16 @@ function triggerAnchor(url: string, name: string): void {
  * 桌面壳：webview 对 `<a download>` 支持不一致，保留 Blob 兜底。
  */
 export async function downloadFile(fileId: string, name: string): Promise<void> {
-  if (isDesktopShell()) {
-    triggerAnchor(await fetchFileUrl(fileId), name);
-    return;
-  }
   const { url } = await getDownloadTicket(fileId);
+  if (isDesktopShell()) {
+    // 桌面端：原生流式下载到 ~/Downloads（避免 5GB 文件读进 WebView 内存）
+    const absolute = new URL(url, window.location.origin).toString();
+    const saved = await downloadFileNative(absolute, name);
+    if (saved) {
+      window.alert(`文件已下载到：\n${saved}`);
+      return;
+    }
+  }
   triggerAnchor(url, name);
 }
 

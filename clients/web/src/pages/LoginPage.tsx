@@ -197,12 +197,6 @@ export default function LoginPage() {
                 注册新账号
               </button>
             </div>
-            <div className="login-hint">
-              演示账号：<code>admin/admin123</code> · <code>zhangming/pass123</code> ·{' '}
-              <code>wangfang/pass123</code>
-              <br />
-              未绑定动码令的账号将引导现场绑定
-            </div>
           </form>
         )}
 

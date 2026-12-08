@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the cancel_shot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-shot",
+          "markdownDescription": "Enables the cancel_shot command without any pre-configured scope."
+        },
+        {
           "description": "Enables the capture_screen command without any pre-configured scope.",
           "type": "string",
           "const": "allow-capture-screen",
@@ -195,16 +201,94 @@
           "markdownDescription": "Enables the close_meeting_window command without any pre-configured scope."
         },
         {
+          "description": "Enables the download_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-cancel",
+          "markdownDescription": "Enables the download_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-pause",
+          "markdownDescription": "Enables the download_pause command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-status",
+          "markdownDescription": "Enables the download_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the download_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-url",
+          "markdownDescription": "Enables the download_url command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the finish_shot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-finish-shot",
+          "markdownDescription": "Enables the finish_shot command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_server_state command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-server-state",
           "markdownDescription": "Enables the get_server_state command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_shot_conv command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-shot-conv",
+          "markdownDescription": "Enables the get_shot_conv command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_shot_payload command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-shot-payload",
+          "markdownDescription": "Enables the get_shot_payload command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_shot_token command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-shot-token",
+          "markdownDescription": "Enables the get_shot_token command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the locate_local_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-locate-local-file",
+          "markdownDescription": "Enables the locate_local_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-file",
+          "markdownDescription": "Enables the open_file command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_meeting_window command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-meeting-window",
           "markdownDescription": "Enables the open_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the open_shot_overlay command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-shot-overlay",
+          "markdownDescription": "Enables the open_shot_overlay command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the reveal_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-reveal-file",
+          "markdownDescription": "Enables the reveal_file command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_main_fullscreen command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-main-fullscreen",
+          "markdownDescription": "Enables the set_main_fullscreen command without any pre-configured scope."
         },
         {
           "description": "Enables the set_server_urls command without any pre-configured scope.",
@@ -217,6 +301,18 @@
           "type": "string",
           "const": "allow-set-session",
           "markdownDescription": "Enables the set_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the show_shot_window command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-show-shot-window",
+          "markdownDescription": "Enables the show_shot_window command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the take_shot_result command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-take-shot-result",
+          "markdownDescription": "Enables the take_shot_result command without any pre-configured scope."
         },
         {
           "description": "Denies the capture_screen command without any pre-configured scope.",
@@ -237,16 +333,64 @@
           "markdownDescription": "Denies the close_meeting_window command without any pre-configured scope."
         },
         {
+          "description": "Denies the download_cancel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-cancel",
+          "markdownDescription": "Denies the download_cancel command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-pause",
+          "markdownDescription": "Denies the download_pause command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_status command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-status",
+          "markdownDescription": "Denies the download_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the download_url command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-url",
+          "markdownDescription": "Denies the download_url command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_server_state command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-server-state",
           "markdownDescription": "Denies the get_server_state command without any pre-configured scope."
         },
         {
+          "description": "Denies the locate_local_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-locate-local-file",
+          "markdownDescription": "Denies the locate_local_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-file",
+          "markdownDescription": "Denies the open_file command without any pre-configured scope."
+        },
+        {
           "description": "Denies the open_meeting_window command without any pre-configured scope.",
           "type": "string",
           "const": "deny-open-meeting-window",
           "markdownDescription": "Denies the open_meeting_window command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the reveal_file command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-reveal-file",
+          "markdownDescription": "Denies the reveal_file command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_main_fullscreen command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-main-fullscreen",
+          "markdownDescription": "Denies the set_main_fullscreen command without any pre-configured scope."
         },
         {
           "description": "Denies the set_server_urls command without any pre-configured scope.",

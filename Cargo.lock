@@ -1291,6 +1291,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "protocol",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tauri",

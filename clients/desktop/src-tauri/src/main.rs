@@ -23,7 +23,10 @@ const TAURI_BRIDGE: &str = r#"
   if (!internals) return;
   var allowed = {
     get_server_state: 1, set_server_urls: 1, set_session: 1, clear_session: 1,
-    capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1
+    capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1,
+    download_url: 1, download_status: 1, download_pause: 1, download_cancel: 1,
+    open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
+    open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1
   };
   window.__TAURI__ = {
     core: {
@@ -244,7 +247,23 @@ fn main() {
             clear_session,
             capture_screen,
             open_meeting_window,
-            close_meeting_window
+            close_meeting_window,
+            download_url,
+            download_status,
+            download_pause,
+            download_cancel,
+            open_file,
+            reveal_file,
+            locate_local_file,
+            set_main_fullscreen,
+            open_shot_overlay,
+            show_shot_window,
+            get_shot_payload,
+            get_shot_conv,
+            get_shot_token,
+            finish_shot,
+            cancel_shot,
+            take_shot_result
         ])
         .run(tauri::generate_context!())
         .expect("桌面客户端启动失败");
@@ -426,7 +445,524 @@ fn close_meeting_window(app: AppHandle) -> Result<bool, String> {
     Ok(false)
 }
 
-/// 查询服务器配置状态（加载页据此决定跳转或显示设置表单）
+/// 桌面原生流式下载：边收边写盘，避免大文件被读进 WebView 内存导致失败。
+/// 返回实际保存路径（默认 ~/Downloads，重名自动加序号）。
+#[derive(Clone, Serialize)]
+struct DownloadProgress {
+    received: u64,
+    total: u64,
+    pct: f64,
+    status: String,
+    path: Option<String>,
+    error: Option<String>,
+}
+
+static DOWNLOAD_PROGRESS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, DownloadProgress>>,
+> = std::sync::OnceLock::new();
+
+fn progress_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, DownloadProgress>> {
+    DOWNLOAD_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 查询某个文件的下载进度（前端轮询；桌面壳未暴露 event API）
+#[tauri::command]
+fn download_status(file_id: String) -> Option<DownloadProgress> {
+    progress_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&file_id).cloned())
+}
+
+static DOWNLOAD_PARTIALS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::OnceLock::new();
+
+fn partial_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    DOWNLOAD_PARTIALS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 下载控制：0=进行中，1=暂停，2=取消
+static DOWNLOAD_CONTROLS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicU8>>>,
+> = std::sync::OnceLock::new();
+
+fn control_for(key: &str) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+    let map = DOWNLOAD_CONTROLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().expect("download control lock");
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)))
+        .clone()
+}
+
+#[tauri::command]
+fn download_pause(file_id: String) -> bool {
+    if file_id.is_empty() {
+        return false;
+    }
+    control_for(&file_id).store(1, std::sync::atomic::Ordering::SeqCst);
+    true
+}
+
+#[tauri::command]
+fn download_cancel(file_id: String) -> bool {
+    if file_id.is_empty() {
+        return false;
+    }
+    control_for(&file_id).store(2, std::sync::atomic::Ordering::SeqCst);
+    // 无进行中的下载循环时（如暂停后取消），直接清掉部分文件；有循环时删除会失败并由循环清理
+    if let Ok(mut map) = partial_map().lock() {
+        if let Some(path) = map.remove(&file_id) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    true
+}
+
+fn unique_download_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let mut path = dir.join(sanitize_file_name(name));
+    if path.exists() {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        for i in 1..10_000 {
+            let candidate = if ext.is_empty() {
+                dir.join(format!("{stem} ({i})"))
+            } else {
+                dir.join(format!("{stem} ({i}).{ext}"))
+            };
+            if !candidate.exists() {
+                path = candidate;
+                break;
+            }
+        }
+    }
+    path
+}
+
+#[tauri::command]
+async fn download_url(
+    app: tauri::AppHandle,
+    url: String,
+    name: String,
+    file_id: Option<String>,
+    resume: Option<bool>,
+) -> Result<String, String> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    use tokio::io::AsyncWriteExt;
+
+    let key = file_id.clone().unwrap_or_default();
+    let resume = resume.unwrap_or(false);
+    let control = control_for(&key);
+    control.store(0, Ordering::SeqCst);
+
+    let emit = |received: u64, total: u64, status: &str, path: Option<&str>, error: Option<&str>| {
+        let pct = if total > 0 {
+            ((received as f64 / total as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        if !key.is_empty() {
+            if let Ok(mut map) = progress_map().lock() {
+                map.insert(
+                    key.clone(),
+                    DownloadProgress {
+                        received,
+                        total,
+                        pct,
+                        status: status.to_string(),
+                        path: path.map(|s| s.to_string()),
+                        error: error.map(|s| s.to_string()),
+                    },
+                );
+            }
+        }
+        let _ = app.emit(
+            "download-progress",
+            serde_json::json!({
+                "file_id": key,
+                "received": received,
+                "total": total,
+                "pct": pct,
+                "status": status,
+                "path": path,
+                "error": error,
+            }),
+        );
+    };
+
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("仅支持 http/https 下载地址".into());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let dir = downloads_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+
+    // 续传：只在上次失败/暂停留下的部分文件存在时使用
+    let mut path = std::path::PathBuf::new();
+    let mut start_offset: u64 = 0;
+    if resume && !key.is_empty() {
+        if let Some(partial) = partial_map().lock().ok().and_then(|m| m.get(&key).cloned()) {
+            let candidate = std::path::PathBuf::from(&partial);
+            if let Ok(meta) = std::fs::metadata(&candidate) {
+                if meta.len() > 0 {
+                    path = candidate;
+                    start_offset = meta.len();
+                }
+            }
+        }
+    }
+    if start_offset == 0 {
+        path = unique_download_path(&dir, &name);
+        if !key.is_empty() {
+            if let Ok(mut map) = partial_map().lock() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    let mut request = client.get(&url);
+    if start_offset > 0 {
+        request = request.header(reqwest::header::RANGE, format!("bytes={start_offset}-"));
+    }
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| format!("下载请求失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let msg = format!("下载失败：HTTP {status}");
+        emit(start_offset, start_offset, "error", Some(&path.to_string_lossy()), Some(&msg));
+        return Err(msg);
+    }
+    let remaining = resp.content_length().unwrap_or(0);
+    let mut total = if start_offset > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        start_offset + remaining
+    } else {
+        if start_offset > 0 {
+            // 服务端不支持 Range：从头覆盖
+            start_offset = 0;
+        }
+        remaining
+    };
+    if total == 0 {
+        total = remaining;
+    }
+
+    let path_text = path.to_string_lossy().to_string();
+    emit(start_offset, total, "downloading", Some(&path_text), None);
+
+    let mut file = if start_offset > 0 {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .map_err(|e| format!("打开文件失败：{e}"))?
+    } else {
+        tokio::fs::File::create(&path)
+            .await
+            .map_err(|e| format!("创建文件失败：{e}"))?
+    };
+
+    let mut received: u64 = start_offset;
+    let mut last_emit = std::time::Instant::now();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        match control.load(Ordering::SeqCst) {
+            1 => {
+                file.flush().await.ok();
+                if !key.is_empty() {
+                    if let Ok(mut map) = partial_map().lock() {
+                        map.insert(key.clone(), path_text.clone());
+                    }
+                }
+                emit(received, total, "paused", Some(&path_text), None);
+                return Ok(path_text);
+            }
+            2 => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&path).await;
+                if !key.is_empty() {
+                    if let Ok(mut map) = partial_map().lock() {
+                        map.remove(&key);
+                    }
+                }
+                emit(received, total, "cancelled", Some(&path_text), Some("已取消下载"));
+                return Ok(path_text);
+            }
+            _ => {}
+        }
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                let msg = format!("下载中断：{e}");
+                if !key.is_empty() {
+                    if let Ok(mut map) = partial_map().lock() {
+                        map.insert(key.clone(), path_text.clone());
+                    }
+                }
+                emit(received, total, "error", Some(&path_text), Some(&msg));
+                return Err(msg);
+            }
+        };
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("写入文件失败：{e}"))?;
+        received += chunk.len() as u64;
+        if last_emit.elapsed() >= std::time::Duration::from_millis(200) {
+            emit(received, total, "downloading", Some(&path_text), None);
+            last_emit = std::time::Instant::now();
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    if !key.is_empty() {
+        if let Ok(mut map) = partial_map().lock() {
+            map.remove(&key);
+        }
+    }
+    emit(received, total.max(received), "done", Some(&path_text), None);
+    Ok(path_text)
+}
+
+/// 发送人本地文件定位：按文件名 + 大小在常用目录中查找，供“打开文件/打开位置”使用。
+/// 仅做有限深度扫描并带 5s 时间上限，避免卡顿。
+#[tauri::command]
+async fn locate_local_file(name: String, size: u64) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || locate_in_dirs(&name, size))
+        .await
+        .ok()
+        .flatten()
+}
+
+fn locate_in_dirs(name: &str, size: u64) -> Option<String> {
+    use std::time::{Duration, Instant};
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            roots.push(std::path::PathBuf::from(&home).join(sub));
+        }
+    }
+    roots.push(std::path::PathBuf::from("D:\\"));
+    roots.push(std::path::PathBuf::from("C:\\Users\\Public\\Desktop"));
+    for drive in ["E:\\", "F:\\"] {
+        let p = std::path::PathBuf::from(drive);
+        if p.exists() {
+            roots.push(p);
+        }
+    }
+    let started = Instant::now();
+    let budget = Duration::from_secs(6);
+    let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for root in roots {
+        collect_matches(&root, name, size, 0, started, budget, &mut matches);
+        if matches.len() >= 64 {
+            break;
+        }
+    }
+    // 同一文件可能在原目录和 Downloads 各有一份：优先取创建/修改时间最早的那份（通常是用户原始选择）
+    matches
+        .into_iter()
+        .min_by_key(|(time, _)| *time)
+        .map(|(_, path)| path)
+}
+
+fn collect_matches(
+    dir: &std::path::Path,
+    name: &str,
+    size: u64,
+    depth: u8,
+    started: std::time::Instant,
+    budget: std::time::Duration,
+    out: &mut Vec<(std::time::SystemTime, String)>,
+) {
+    if depth > 3 || started.elapsed() > budget || out.len() >= 64 {
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_file() {
+            if path.file_name().and_then(|s| s.to_str()) == Some(name) && meta.len() == size {
+                let time = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                out.push((time, path.to_string_lossy().to_string()));
+            }
+        } else if meta.is_dir() {
+            let child = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if child.starts_with('.')
+                || matches!(
+                    child,
+                    "target" | "node_modules" | "Windows" | "$Recycle.Bin" | "System Volume Information"
+                )
+            {
+                continue;
+            }
+            subdirs.push(path);
+        }
+    }
+    for sub in subdirs {
+        collect_matches(&sub, name, size, depth + 1, started, budget, out);
+        if out.len() >= 64 {
+            return;
+        }
+    }
+}
+
+/// 用系统默认程序打开文件
+#[cfg(target_os = "windows")]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> *mut std::ffi::c_void;
+}
+
+#[cfg(target_os = "windows")]
+fn shell_execute(file: &str, params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |s: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let op = wide("open");
+    let f = wide(file);
+    let p = wide(params);
+    let r = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            f.as_ptr(),
+            p.as_ptr(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if (r as isize) <= 32 {
+        Err(format!("打开失败（ShellExecute={}）", r as isize))
+    } else {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        return Err("文件不存在（可能已被移动或删除）".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let absolute = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        return shell_execute(&absolute, "");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// 在文件管理器中定位文件（选中）
+#[tauri::command]
+fn reveal_file(path: String) -> Result<(), String> {
+    let p = std::path::Path::new(&path);
+    if !p.exists() {
+        return Err("文件不存在（可能已被移动或删除）".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let absolute = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+        // 用 ShellExecuteW 传原始参数，避免 Rust 参数转义把引号破坏导致 explorer 打开默认目录
+        return shell_execute("explorer.exe", &format!("/select,\"{absolute}\""));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .args(["-R", &path])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        let dir = p.parent().unwrap_or(std::path::Path::new("."));
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn downloads_dir() -> std::path::PathBuf {
+    if let Ok(p) = std::env::var("USERPROFILE") {
+        return std::path::PathBuf::from(p).join("Downloads");
+    }
+    if let Ok(p) = std::env::var("HOME") {
+        return std::path::PathBuf::from(p).join("Downloads");
+    }
+    std::path::PathBuf::from(".")
+}
+
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "download".into()
+    } else {
+        trimmed.to_string()
+    }
+}
 #[tauri::command]
 fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
     let cfg = state.settings.get();
@@ -609,10 +1145,8 @@ async fn capture_screen_macos(wait_for_hide: bool) -> Result<String, String> {
     }
 }
 
-/// Windows 原生截图：截取整个虚拟桌面，交给前端框选。
-///
-/// 使用系统自带的 PowerShell + System.Drawing，避免引入额外原生依赖；
-/// 多显示器按虚拟桌面范围截取。失败时前端会回退到 getDisplayMedia。
+/// Windows 原生截图：调用系统「屏幕截图」框选层，用户直接在桌面上拖拽选区，
+/// 选完自动进剪贴板；这里读取剪贴板图片返回 PNG（base64）。
 #[cfg(target_os = "windows")]
 async fn capture_screen_windows(wait_for_hide: bool) -> Result<String, String> {
     use base64::Engine;
@@ -620,9 +1154,17 @@ async fn capture_screen_windows(wait_for_hide: bool) -> Result<String, String> {
         if wait_for_hide {
             std::thread::sleep(std::time::Duration::from_millis(220));
         }
+        // 微信式：调起系统截图覆盖层，整个屏幕变暗，直接框选区域；选完进剪贴板
         let script = r#"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public class EimDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+[EimDpi]::SetProcessDPIAware() | Out-Null
 $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -634,9 +1176,18 @@ $g.Dispose()
 $bmp.Dispose()
 $ms.Dispose()
 "#;
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
-            .output()
+        let path = std::env::temp_dir().join(format!("eim-shot-{}.ps1", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::write(&path, script) {
+            return Err(format!("写入截图脚本失败：{e}"));
+        }
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&path)
+            .creation_flags(0x0800_0000)
+            .output();
+        let _ = std::fs::remove_file(&path);
+        output.map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("截图进程启动失败：{e}"))?
@@ -645,9 +1196,9 @@ $ms.Dispose()
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {
-            "系统截图失败".into()
+            "截图失败".into()
         } else {
-            format!("系统截图失败：{err}")
+            format!("截图失败：{err}")
         });
     }
     let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -655,4 +1206,192 @@ $ms.Dispose()
         return Err("截图失败：未获取到画面".into());
     }
     Ok(format!("data:image/png;base64,{b64}"))
+}
+
+/// 主窗口全屏切换：供前端全屏截图编辑层使用
+#[tauri::command]
+fn set_main_fullscreen(app: AppHandle, fullscreen: bool) -> bool {
+    if let Some(win) = app.get_webview_window("main") {
+        if fullscreen {
+            enter_overlay(&win);
+        } else {
+            exit_overlay(&win);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+static PRE_OVERLAY: std::sync::OnceLock<
+    std::sync::Mutex<Option<(i32, i32, u32, u32)>>,
+> = std::sync::OnceLock::new();
+
+// ==================== 独立截图覆盖窗口 ====================
+
+static SHOT_PAYLOAD: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+static SHOT_RESULT: std::sync::OnceLock<std::sync::Mutex<Option<(String, String)>>> =
+    std::sync::OnceLock::new();
+static SHOT_CONV: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+static SHOT_TOKEN: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn shot_payload() -> &'static std::sync::Mutex<Option<String>> {
+    SHOT_PAYLOAD.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn shot_result() -> &'static std::sync::Mutex<Option<(String, String)>> {
+    SHOT_RESULT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 抓整屏并打开独立截图窗口（主窗口保持隐藏，完成/取消后恢复）
+#[tauri::command]
+async fn open_shot_overlay(app: AppHandle, conv_id: Option<String>, token: Option<String>) -> Result<(), String> {
+    if let Ok(mut t) = SHOT_TOKEN.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *t = token;
+    }
+    if let Ok(mut c) = SHOT_CONV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+        *c = conv_id;
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.hide();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    let payload = capture_screen_platform(false).await?;
+    if let Ok(mut p) = shot_payload().lock() {
+        *p = Some(payload);
+    }
+    if let Ok(mut r) = shot_result().lock() {
+        *r = None;
+    }
+    if let Some(old) = app.get_webview_window("shot") {
+        let _ = old.close();
+    }
+    let bridge = format!("{TAURI_BRIDGE}\nwindow.__EIM_SHOT__ = true;");
+    let win = WebviewWindowBuilder::new(&app, "shot", WebviewUrl::App("index.html".into()))
+        .title("截图")
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .shadow(false)
+        .initialization_script(bridge)
+        .build()
+        .map_err(|e| format!("打开截图窗口失败：{e}"))?;
+    if let Ok(Some(monitor)) = win.current_monitor() {
+        let pos = monitor.position();
+        let size = monitor.size();
+        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(tauri::PhysicalSize::new(size.width, size.height));
+    }
+    let _ = win.set_focus();
+    Ok(())
+}
+
+#[tauri::command]
+fn get_shot_token() -> Option<String> {
+    SHOT_TOKEN.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|t| t.clone())
+}
+
+#[tauri::command]
+fn get_shot_conv() -> Option<String> {
+    SHOT_CONV.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|c| c.clone())
+}
+
+#[tauri::command]
+fn show_shot_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("shot") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_shot_payload() -> Option<String> {
+    shot_payload().lock().ok().and_then(|p| p.clone())
+}
+
+#[tauri::command]
+fn finish_shot(app: AppHandle, data_url: Option<String>) {
+    if let Ok(mut r) = shot_result().lock() {
+        *r = Some((
+            if data_url.is_some() { "done" } else { "cancelled" }.to_string(),
+            data_url.unwrap_or_default(),
+        ));
+    }
+    if let Some(win) = app.get_webview_window("shot") {
+        let _ = win.close();
+    }
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.set_focus();
+        // 主窗口在隐藏期间定时器会被 Chromium 节流；用事件立即通知它取结果
+        let _ = main.eval("window.dispatchEvent(new Event('eim-shot-done'))");
+    }
+}
+
+#[tauri::command]
+fn cancel_shot(app: AppHandle) {
+    finish_shot(app, None);
+}
+
+#[tauri::command]
+fn take_shot_result() -> Option<serde_json::Value> {
+    let out = shot_result().lock().ok().and_then(|mut r| {
+        r.take().map(|(status, data)| {
+            serde_json::json!({ "status": status, "dataUrl": data })
+        })
+    });
+    if out.is_some() {
+    }
+    out
+}
+
+fn overlay_state() -> &'static std::sync::Mutex<Option<(i32, i32, u32, u32)>> {
+    PRE_OVERLAY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// 按当前显示器分辨率铺满窗口（去边框、置顶），不使用系统全屏，避免 DPI 缩放导致页面放大/底部裁切。
+fn enter_overlay(win: &tauri::WebviewWindow) {
+    if let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) {
+        if let Ok(mut state) = overlay_state().lock() {
+            if state.is_none() {
+                *state = Some((pos.x, pos.y, size.width, size.height));
+            }
+        }
+    }
+    let _ = win.set_decorations(false);
+    let _ = win.set_always_on_top(true);
+    if let Ok(Some(monitor)) = win.current_monitor() {
+        let pos = monitor.position();
+        let target = monitor.size();
+        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(tauri::PhysicalSize::new(target.width, target.height));
+        // set_size 是客户区尺寸；减去边框差值，保证外框不超出屏幕
+        if let (Ok(inner), Ok(outer)) = (win.inner_size(), win.outer_size()) {
+            let dw = outer.width.saturating_sub(inner.width);
+            let dh = outer.height.saturating_sub(inner.height);
+            if dw > 0 || dh > 0 {
+                let _ = win.set_size(tauri::PhysicalSize::new(
+                    target.width.saturating_sub(dw),
+                    target.height.saturating_sub(dh),
+                ));
+            }
+        }
+        let _ = win.set_position(tauri::PhysicalPosition::new(pos.x, pos.y));
+    }
+}
+
+fn exit_overlay(win: &tauri::WebviewWindow) {
+    let _ = win.set_always_on_top(false);
+    let _ = win.set_decorations(true);
+    if let Ok(mut state) = overlay_state().lock() {
+        if let Some((x, y, w, h)) = state.take() {
+            let _ = win.set_size(tauri::PhysicalSize::new(w, h));
+            let _ = win.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
 }

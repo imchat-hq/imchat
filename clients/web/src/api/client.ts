@@ -7,6 +7,8 @@
  */
 import { ErrCode } from '../types';
 
+export const TOKEN_REFRESHED_EVENT = 'eim:token-refreshed';
+
 const TOKEN_KEY = 'eim_token';
 const REFRESH_KEY = 'eim_refresh_token';
 

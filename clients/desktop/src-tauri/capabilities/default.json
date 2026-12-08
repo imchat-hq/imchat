@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "主窗口/设置窗口默认能力：核心 IPC + 通知；允许远程加载的员工端页面调用自定义命令（截图等）",
-  "windows": ["main", "settings", "meeting"],
+  "windows": ["main", "settings", "meeting", "shot"],
   "remote": {
     "urls": ["http://127.0.0.1:*", "http://localhost:*", "https://*"]
   },
@@ -15,6 +15,22 @@
     "allow-clear-session",
     "allow-capture-screen",
     "allow-open-meeting-window",
-    "allow-close-meeting-window"
+    "allow-close-meeting-window",
+    "allow-download-url",
+    "allow-download-status",
+    "allow-download-pause",
+    "allow-download-cancel",
+    "allow-open-file",
+    "allow-reveal-file",
+    "allow-locate-local-file",
+    "allow-set-main-fullscreen",
+    "allow-open-shot-overlay",
+    "allow-show-shot-window",
+    "allow-get-shot-payload",
+    "allow-get-shot-conv",
+    "allow-get-shot-token",
+    "allow-finish-shot",
+    "allow-cancel-shot",
+    "allow-take-shot-result"
   ]
 }

@@ -16,6 +16,7 @@ import {
   getToken,
   setRefreshToken,
   setToken,
+  TOKEN_REFRESHED_EVENT,
   UNAUTHORIZED_EVENT,
 } from '../api/client';
 import {
@@ -104,6 +105,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // access token 自动刷新后，同步给桌面原生通知器（后台 WS 用新 token 重连）
+  useEffect(() => {
+    const onRefreshed = (event: Event) => {
+      const detail = (event as CustomEvent<{ token?: string }>).detail;
+      if (detail?.token && me?.user_id) pushSession(detail.token, me.user_id);
+    };
+    window.addEventListener(TOKEN_REFRESHED_EVENT, onRefreshed);
+    return () => window.removeEventListener(TOKEN_REFRESHED_EVENT, onRefreshed);
+  }, [me?.user_id]);
   // 任意 API 401 → 全局登出
   useEffect(() => {
     const onUnauthorized = () => {

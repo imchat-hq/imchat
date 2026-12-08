@@ -31,9 +31,10 @@ import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { getToken, wsTicketUrl } from '../api/client';
 import { createDm, createGroup, getHistory, listConversations } from '../api/im';
-import { fmtSize, uploadFile } from '../api/files';
+import { fmtSize } from '../api/files';
+import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
 import { listUsers } from '../api/users';
-import { captureScreenNative, isDesktopShell } from '../api/tauriBridge';
+import { captureScreenNative, isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
 
 /** 会话置顶（个人中心 → 聊天；localStorage 持久化，置顶会话恒排在列表最前） */
@@ -54,8 +55,11 @@ import {
   showDesktopNotification,
 } from '../alerts/notify';
 import Icon from '../components/Icons';
+import { fileIcon } from '../components/fileIcon';
+import { ProgressRing } from '../components/ProgressRing';
 import { FileCard } from '../components/FileCard';
 import ImageViewerModal from '../components/ImageViewerModal';
+import ScreenshotEditor from '../components/ScreenshotEditor';
 import ScreenshotCropModal from '../components/ScreenshotCropModal';
 import ToastStack, { type ToastItem } from '../components/Toasts';
 import UserProfileModal from '../components/UserProfileModal';
@@ -121,6 +125,8 @@ export default function ChatPage() {
   const [convs, setConvs] = useState<Conversation[]>([]);
   const [contacts, setContacts] = useState<UserSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
+  /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
+  const uploads = useUploads(activeId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -140,10 +146,8 @@ export default function ChatPage() {
   const [infoQuery, setInfoQuery] = useState('');
   /** 个人资料卡（点击头像打开） */
   const [profileUser, setProfileUser] = useState<UserSummary | null>(null);
-  /** 进行中的文件上传（输入框上方进度条） */
-  const [uploads, setUploads] = useState<
-    { id: string; name: string; pct: number; error?: string }[]
-  >([]);
+  /** 进行中的文件上传（已迁移到全局 store） */
+  // 兼容旧引用：状态由 useUploads 提供，见上方 uploads
   /** 文件拖拽悬停（聊天区投放遮罩） */
   const [dragOver, setDragOver] = useState(false);
   /** 待发送图片：在输入框中预览，可补充文字后一起发送 */
@@ -155,6 +159,8 @@ export default function ChatPage() {
   const [mentionIndex, setMentionIndex] = useState(0);
   /** 截图预览：先框选区域，再标注发送 */
   const [shotPick, setShotPick] = useState<{ url: string; name: string } | null>(null);
+  /** Windows 全屏截图编辑器（选区 + 底部工具条） */
+  const [shotEditor, setShotEditor] = useState<{ url: string; name: string } | null>(null);
   const [shot, setShot] = useState<{ url: string; name: string } | null>(null);
   /** 截图方式选择（仅 macOS 桌面壳）：隐藏当前窗口 / 直接截图 */
   const [shotMenu, setShotMenu] = useState(false);
@@ -182,6 +188,10 @@ export default function ChatPage() {
   const pendingReadRef = useRef<Record<string, number>>({});
   /** 本地已发送、等待回显的 client_msg_id 集合（用于区分"自己的回显"与"对方发来"） */
   const pendingCmidRef = useRef<Set<string>>(new Set());
+  /** 未收到回显的消息（client_msg_id → 内容）：重连后幂等重发，避免永远停留在“发送中” */
+  const pendingOutRef = useRef<Map<string, { convId: string; payload: MsgPayload; ts: number }>>(
+    new Map(),
+  );
   /** 会话元信息解析器（applyFrame 定义在前，用 ref 桥接）：提醒/气泡显示名 + 是否群聊 */
   const convMetaResolver = useRef<(convId: string) => { name: string; isGroup: boolean }>(
     () => ({ name: '新消息', isGroup: false }),
@@ -304,6 +314,7 @@ export default function ChatPage() {
       const isActive = activeRef.current === convId;
       // 是否为自己刚发消息的回显（匹配本地 pending 集合）
       const isEcho = !!frame.client_msg_id && pendingCmidRef.current.has(frame.client_msg_id);
+      if (isEcho && frame.client_msg_id) pendingOutRef.current.delete(frame.client_msg_id);
       const incoming: ChatMessage = {
         msg_id: msgId,
         conv_id: convId,
@@ -520,6 +531,19 @@ export default function ChatPage() {
         // 重连后刷新会话列表（对方可能新建了私聊），并补发暂存的已读位点
         void refreshConvs();
         flushReads();
+        // 重连后幂等重发未回显消息（同一 client_msg_id，服务端去重后仍会广播回显）
+        pendingOutRef.current.forEach((item, cmid) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          ws.send(
+            JSON.stringify({
+              msg_type: 'chat',
+              conv_id: item.convId,
+              client_msg_id: cmid,
+              payload: item.payload,
+              ts: item.ts,
+            }),
+          );
+        });
       };
       ws.onmessage = (ev) => {
         lastFrameAt.current = Date.now();
@@ -628,7 +652,7 @@ export default function ChatPage() {
   useEffect(() => {
     const el = listRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, activeId]);
+  }, [messages, activeId, uploads.length]);
 
   const loadMore = useCallback(async () => {
     if (!activeId || oldestSeqRef.current === null || loadingMore) return;
@@ -876,6 +900,7 @@ export default function ChatPage() {
       if (!ws || ws.readyState !== WebSocket.OPEN) return false;
       const cmid = crypto.randomUUID();
       pendingCmidRef.current.add(cmid);
+      pendingOutRef.current.set(cmid, { convId: activeId, payload, ts: Date.now() });
       const local: ChatMessage = {
         msg_id: `tmp-${cmid}`,
         conv_id: activeId,
@@ -952,31 +977,13 @@ export default function ChatPage() {
     setPending((prev) => prev.filter((p) => p.id !== id));
   };
 
-  /** 上传文件并作为文件消息发送（进度显示在输入框上方；FR-FILE-02/03 共用） */
+  /** 上传文件（全局任务：切换页面不中断，完成后用 REST 发消息） */
   const sendFile = useCallback(
-    async (file: File, text?: string) => {
+    (file: File, text?: string) => {
       if (!activeId) return;
-      const id = crypto.randomUUID();
-      setUploads((prev) => [...prev, { id, name: file.name, pct: 0 }]);
-      try {
-        const meta = await uploadFile(
-          file,
-          (pct) =>
-            setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, pct } : u))),
-          activeId,
-        );
-        setUploads((prev) => prev.filter((u) => u.id !== id));
-        sendPayload({
-          file: { file_id: meta.file_id, name: meta.name, size: meta.size, mime: meta.mime },
-          ...(text ? { text } : {}),
-        });
-      } catch (e) {
-        const msg = errMessage(e);
-        setUploads((prev) => prev.map((u) => (u.id === id ? { ...u, error: msg } : u)));
-        window.setTimeout(() => setUploads((prev) => prev.filter((u) => u.id !== id)), 6000);
-      }
+      startUpload(file, activeId, text);
     },
-    [activeId, sendPayload],
+    [activeId],
   );
 
   /** 工具栏文件/图片选择回调 */
@@ -1010,26 +1017,28 @@ export default function ChatPage() {
     const d = new Date();
     const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
 
-    // 桌面壳：macOS 直接框选；Windows 先截整屏，再在前端框选
+    // 桌面壳：Windows 走独立截图覆盖窗口；macOS 走系统 screencapture
     if (isDesktopShell()) {
       const isMac = /Mac/i.test(navigator.platform);
+      if (!isMac) {
+        try {
+          if (activeId) localStorage.setItem('eim-shot-conv', activeId);
+          await openShotOverlay(activeId ?? undefined, getToken() ?? undefined);
+        } catch (e) {
+          setNotice(`截图失败：${e instanceof Error ? e.message : String(e)}`);
+        }
+        return;
+      }
       try {
         const dataUrl = await captureScreenNative(hideWindow);
         if (dataUrl) {
-          if (isMac) {
-            setShot({ url: dataUrl, name: `截图-${stamp}.png` });
-          } else {
-            setShotPick({ url: dataUrl, name: `截图-${stamp}.png` });
-          }
+          setShot({ url: dataUrl, name: `截图-${stamp}.png` });
         }
         return;
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
-        if (isMac) {
-          if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
-          return;
-        }
-        // Windows 原生截图不可用时，继续回退到 getDisplayMedia
+        if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
+        return;
       }
     }
 
@@ -1070,7 +1079,7 @@ export default function ChatPage() {
     } catch {
       /* 用户取消选屏，静默 */
     }
-  }, []);
+  }, [sendFile, activeId]);
 
   // Ctrl+V 粘贴剪贴板图片/文件直接发送（FR-FILE-02）
   useEffect(() => {
@@ -1361,7 +1370,7 @@ export default function ChatPage() {
                 <div className="bub-text">
                   {m.payload.file ? (
                     <>
-                      <FileCard file={m.payload.file} onSend={addPending} />
+                      <FileCard file={m.payload.file} onSend={addPending} isMine={mine} />
                       {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                     </>
                   ) : m.payload.meeting_invite ? (
@@ -1377,7 +1386,7 @@ export default function ChatPage() {
               <div className="bub-text">
                 {m.payload.file ? (
                   <>
-                    <FileCard file={m.payload.file} onSend={addPending} />
+                    <FileCard file={m.payload.file} onSend={addPending} isMine={mine} />
                     {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                   </>
                 ) : m.payload.meeting_invite ? (
@@ -1707,28 +1716,87 @@ export default function ChatPage() {
                 </div>
               )}
               {renderMessages()}
+              {/* 上传中的文件：以消息气泡形式显示在历史区末尾 */}
+              {uploads.map((u) => (
+                <div className="msg me upload-msg" key={u.id}>
+                  <Avatar
+                    name={myProfile?.display_name || me?.username || '我'}
+                    avatar={myProfile?.avatar || ''}
+                    color={myProfile?.avatar_color || avColor(me?.username ?? 'me')}
+                  />
+                  <div className="bub">
+                    <div className={`upload-msg-body${!u.error ? ' has-ring' : ''}`}>
+                      <div className="upload-msg-head">
+                        <div className="file-icon">
+                          <Icon
+                            name={u.error ? 'close' : fileIcon(u.name, u.file.type)}
+                            size="lg"
+                          />
+                        </div>
+                        <div className="upload-msg-main">
+                          <div className="file-name" title={u.error ?? u.name}>
+                            {u.error ? u.error : u.name}
+                          </div>
+                          <div className="file-size">{fmtSize(u.size)}</div>
+                        </div>
+                        {!u.error && (
+                          <ProgressRing
+                            pct={u.pct}
+                            size={40}
+                            stroke={4}
+                            label={u.stage === 'send' ? '…' : undefined}
+                          />
+                        )}
+                      </div>
+                      <div className="uc-sub">
+                        {u.error
+                          ? `${u.stage === 'send' ? '发送失败' : '上传失败'}：${u.error}`
+                          : u.stage === 'send'
+                            ? '正在发送文件消息…'
+                            : u.phase === 'assembling'
+                              ? '服务端合并 / 校验中…'
+                              : '上传中'}
+                      </div>
+                      {(u.error || u.stage === 'upload') && (
+                        <div className="upload-msg-actions">
+                          {u.error ? (
+                            <>
+                              <button
+                                type="button"
+                                className="file-action"
+                                onClick={() => retryUpload(u.id)}
+                              >
+                                重试
+                              </button>
+                              <button
+                                type="button"
+                                className="file-action"
+                                onClick={() => dismissUpload(u.id)}
+                              >
+                                移除
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="file-action"
+                              onClick={() => cancelUpload(u.id)}
+                            >
+                              取消
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
             </div>
 
             <form className="inputbar" onSubmit={(e) => { e.preventDefault(); doSend(); }}>
               <input ref={fileInputRef} type="file" hidden onChange={onFilePicked} />
               <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={onFilePicked} />
-              {uploads.length > 0 && (
-                <div className="upload-chips">
-                  {uploads.map((u) => (
-                    <div key={u.id} className={`upload-chip${u.error ? ' err' : ''}`}>
-                      <div className="uc-name" title={u.error ?? u.name}>
-                        {u.error ? `⚠ ${u.error}` : u.name}
-                      </div>
-                      {!u.error && (
-                        <div className="uc-bar">
-                          <div className="uc-fill" style={{ width: `${u.pct}%` }} />
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
               {pending.length > 0 && (
                 <div className="pending-files" aria-label="待发送图片">
                   {pending.map((p) => (
@@ -2041,6 +2109,20 @@ export default function ChatPage() {
           onConfirm={(blob) => {
             setShot({ url: URL.createObjectURL(blob), name: shotPick.name });
             setShotPick(null);
+          }}
+        />
+      )}
+
+      {/* Windows 微信式截图编辑器 */}
+      {shotEditor && (
+        <ScreenshotEditor
+          src={shotEditor.url}
+          name={shotEditor.name}
+          onClose={() => setShotEditor(null)}
+          onSend={(blob) => {
+            const file = new File([blob], shotEditor.name, { type: 'image/png' });
+            sendFile(file);
+            setShotEditor(null);
           }}
         />
       )}
