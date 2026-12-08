@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
+import { Button } from 'antd';
 import { logout, type MeInfo } from '../api';
 
 const NAV_TOP = [
@@ -83,9 +84,9 @@ export default function Layout({ user }: { user: MeInfo }) {
             <div className="admin-user-name">{user.username}</div>
             <div className="admin-user-dept">{user.department || '—'}</div>
           </div>
-          <button className="btn btn-ghost btn-sm" onClick={logout}>
+          <Button size="small" onClick={logout}>
             退出登录
-          </button>
+          </Button>
         </div>
       </aside>
       <main className="admin-main">
