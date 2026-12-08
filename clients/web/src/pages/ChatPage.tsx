@@ -1892,8 +1892,10 @@ export default function ChatPage() {
                 <MentionPicker
                   items={mentionCandidates}
                   activeIndex={mentionIndex}
+                  anchorRef={inputRef}
                   onPick={pickMention}
                   onHover={setMentionIndex}
+                  onClose={() => setMention(null)}
                 />
               )}
               <div className="inputbox">

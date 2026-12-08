@@ -1,41 +1,79 @@
 /** @ 提及选择器：输入 @ 后弹出成员列表，支持键盘上下选择 */
+import type { RefObject } from 'react';
+import { Popover } from '@base-ui/react/popover';
 import Avatar from './Avatar';
 import type { UserSummary } from '../types';
 
 interface Props {
   items: UserSummary[];
   activeIndex: number;
+  anchorRef: RefObject<HTMLElement | null>;
   onPick: (user: UserSummary) => void;
   onHover: (index: number) => void;
+  onClose: () => void;
 }
 
-export default function MentionPicker({ items, activeIndex, onPick, onHover }: Props) {
+export default function MentionPicker({
+  items,
+  activeIndex,
+  anchorRef,
+  onPick,
+  onHover,
+  onClose,
+}: Props) {
   if (items.length === 0) return null;
   return (
-    <div className="mention-pop" role="listbox" aria-label="提及成员">
-      <div className="mention-hint">
-        <span>选择要提及的成员</span>
-        <span className="mention-keys">↑↓ 选择 · Enter 确认 · Esc 取消</span>
-      </div>
-      {items.map((user, index) => (
-        <button
-          key={user.id}
-          type="button"
-          role="option"
-          aria-selected={index === activeIndex}
-          className={`mention-item${index === activeIndex ? ' on' : ''}`}
-          // 用 mousedown 防止 textarea 先失焦导致光标位置丢失
-          onMouseDown={(e) => {
-            e.preventDefault();
-            onPick(user);
-          }}
-          onMouseEnter={() => onHover(index)}
+    <Popover.Root
+      open
+      modal={false}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Popover.Portal>
+        <Popover.Positioner
+          anchor={anchorRef}
+          side="top"
+          align="start"
+          sideOffset={8}
+          collisionPadding={8}
         >
-          <Avatar name={user.display_name || user.username} avatar={user.avatar || ''} color={user.avatar_color || ''} size={22} />
-          <span className="mention-name">{user.display_name || user.username}</span>
-          <span className="mention-dept">{user.department}</span>
-        </button>
-      ))}
-    </div>
+          <Popover.Popup
+            className="mention-pop mention-popup"
+            initialFocus={false}
+            finalFocus={false}
+          >
+            <div className="mention-hint">
+              <span>选择要提及的成员</span>
+              <span className="mention-keys">↑↓ 选择 · Enter 确认 · Esc 取消</span>
+            </div>
+            {items.map((user, index) => (
+              <button
+                key={user.id}
+                type="button"
+                role="option"
+                aria-selected={index === activeIndex}
+                className={`mention-item${index === activeIndex ? ' on' : ''}`}
+                // 用 mousedown 防止 textarea 先失焦导致光标位置丢失
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onPick(user);
+                }}
+                onMouseEnter={() => onHover(index)}
+              >
+                <Avatar
+                  name={user.display_name || user.username}
+                  avatar={user.avatar || ''}
+                  color={user.avatar_color || ''}
+                  size={22}
+                />
+                <span className="mention-name">{user.display_name || user.username}</span>
+                <span className="mention-dept">{user.department}</span>
+              </button>
+            ))}
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }

@@ -3395,3 +3395,11 @@ input, textarea { font-family: inherit; }
   color: #fbbf24; font: 12px monospace; background: rgba(0,0,0,.65);
   padding: 2px 6px; border-radius: 4px;
 }
+
+/* @ 提及弹层：Base UI Positioner 负责定位，移除旧的绝对定位 */
+.mention-popup {
+  position: static;
+  left: auto;
+  bottom: auto;
+  width: 278px;
+}
