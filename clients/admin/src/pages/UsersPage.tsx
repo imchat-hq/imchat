@@ -545,17 +545,15 @@ export default function UsersPage() {
           onClose={() => setModal(null)}
           width={560}
           footer={
-            <>
-              <button className="btn btn-ghost" onClick={() => setModal(null)}>
-                关闭
-              </button>
-              <button className="btn btn-ghost" onClick={() => void doTotpReset()} disabled={totpBusy}>
+            <Space>
+              <Button onClick={() => setModal(null)}>关闭</Button>
+              <Button onClick={() => void doTotpReset()} disabled={totpBusy}>
                 重置绑定
-              </button>
-              <button className="btn btn-primary" onClick={() => void doTotpBind()} disabled={totpBusy}>
+              </Button>
+              <Button type="primary" onClick={() => void doTotpBind()} disabled={totpBusy}>
                 {totpBusy ? '生成中…' : '生成绑定信息'}
-              </button>
-            </>
+              </Button>
+            </Space>
           }
         >
           {error && <div className="form-error">{error}</div>}
@@ -565,26 +563,24 @@ export default function UsersPage() {
             用户在手机验证器中录入后即可用 6 位验证码登录。生成新种子会使旧绑定立即失效。
           </div>
           {totpResult && (
-            <>
-              <label className="form-field">
-                <span className="form-label">密钥（Base32）</span>
-                <input
-                  className="input mono"
+            <Form layout="vertical">
+              <Form.Item label="密钥（Base32）">
+                <Input
                   readOnly
+                  className="mono"
                   value={totpResult.secret}
                   onFocus={(e) => e.currentTarget.select()}
                 />
-              </label>
-              <label className="form-field">
-                <span className="form-label">otpauth URI（可导入/粘贴到验证器）</span>
-                <input
-                  className="input mono"
+              </Form.Item>
+              <Form.Item label="otpauth URI（可导入/粘贴到验证器）">
+                <Input
                   readOnly
+                  className="mono"
                   value={totpResult.otpauth_uri}
                   onFocus={(e) => e.currentTarget.select()}
                 />
-              </label>
-            </>
+              </Form.Item>
+            </Form>
           )}
         </Modal>
       )}
