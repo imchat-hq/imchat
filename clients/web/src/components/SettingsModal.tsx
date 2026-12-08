@@ -11,6 +11,7 @@ import { listConversations } from '../api/im';
 import { getProfile, listUsers, updateProfile } from '../api/users';
 import { getTheme, setTheme, type Theme } from '../theme';
 import Icon from './Icons';
+import { Dialog } from '../ui';
 import Avatar from './Avatar';
 import AvatarPickerModal from './AvatarPickerModal';
 import SecuritySettingsPage from '../pages/SecuritySettingsPage';
@@ -45,19 +46,14 @@ export default function SettingsModal({ initialTab, onClose }: Props) {
   );
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div
-        className="modal setm-modal"
-        role="dialog"
-        aria-label="个人中心"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="modal-header">
-          <span>个人中心</span>
-          <button onClick={onClose} title="关闭">
-            <Icon name="close" size="sm" />
-          </button>
-        </div>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title="个人中心"
+      className="setm-dialog"
+    >
         <div className="setm-body">
           <nav className="setm-nav" aria-label="设置分类">
             {NAV.map((n) => (
@@ -78,8 +74,7 @@ export default function SettingsModal({ initialTab, onClose }: Props) {
             {tab === 'security' && <SecuritySettingsPage embedded />}
           </div>
         </div>
-      </div>
-    </div>
+    </Dialog>
   );
 }
 
