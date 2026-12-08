@@ -1,4 +1,5 @@
-import { useEffect, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
+import { Modal as AntModal } from 'antd';
 
 interface Props {
   title: string;
@@ -10,33 +11,22 @@ interface Props {
   width?: number;
 }
 
-/** 轻量弹窗：遮罩点击 / ESC 关闭；管理后台各页共用 */
+/**
+ * 管理端统一弹窗：基于 Ant Design Modal。
+ * 遮罩点击、Esc、焦点陷阱、滚动锁定由 AntD 负责。
+ */
 export default function Modal({ title, onClose, children, footer, width = 460 }: Props) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
-
   return (
-    <div
-      className="modal-mask"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <AntModal
+      open
+      title={title}
+      onCancel={onClose}
+      footer={footer ?? null}
+      width={width}
+      centered
+      maskClosable
     >
-      <div className="modal-card" style={{ width }}>
-        <div className="modal-head">
-          <div className="modal-title">{title}</div>
-          <button className="modal-x" onClick={onClose} title="关闭">
-            ×
-          </button>
-        </div>
-        <div className="modal-body">{children}</div>
-        {footer && <div className="modal-foot">{footer}</div>}
-      </div>
-    </div>
+      {children}
+    </AntModal>
   );
 }
