@@ -7,6 +7,7 @@
  */
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import Icon from './Icons';
+import { Dialog } from '../ui';
 
 interface Props {
   src: string;
@@ -331,8 +332,14 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
   const displayH = size.h * fit * zoom;
 
   return (
-    <div className="img-viewer-mask" onClick={onClose}>
-      <div className="img-viewer" onClick={(e) => e.stopPropagation()}>
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title={name}
+      className="img-viewer-dialog"
+    >
         <header className="iv-head">
           <Icon name="image" size="sm" />
           <span className="iv-name" title={name}>{name}</span>
@@ -432,7 +439,6 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
           </div>
         </footer>
         <div className="iv-hint">拖动图片可直接标注（画笔 / 矩形 / 箭头），序号工具点击即可编号；Ctrl / ⌘ + 滚轮缩放；Esc 关闭。</div>
-      </div>
-    </div>
+    </Dialog>
   );
 }
