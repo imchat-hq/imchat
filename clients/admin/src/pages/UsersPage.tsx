@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Select, Space, Table, Tag } from 'antd';
+import { Button, Card, Col, Form, Input, Row, Select, Space, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   adminTotpBind,
@@ -404,66 +404,64 @@ export default function UsersPage() {
           title="新增用户"
           onClose={() => setModal(null)}
           footer={
-            <>
-              <button className="btn btn-ghost" onClick={() => setModal(null)}>
-                取消
-              </button>
-              <button className="btn btn-primary" onClick={submitCreate}>
+            <Space>
+              <Button onClick={() => setModal(null)}>取消</Button>
+              <Button type="primary" onClick={submitCreate}>
                 创建
-              </button>
-            </>
+              </Button>
+            </Space>
           }
         >
           {error && <div className="form-error">{error}</div>}
-          <div className="form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
-            <label className="form-field">
-              <span className="form-label">用户名（登录账号）*</span>
-              <input
-                className="input"
-                placeholder="3~32 位字母/数字/_ . -"
-                value={newForm.username}
-                onChange={(e) => setNewForm({ ...newForm, username: e.target.value })}
+          <Form layout="vertical">
+            <Row gutter={16}>
+              <Col span={12}>
+                <Form.Item label="用户名（登录账号）" required>
+                  <Input
+                    placeholder="3~32 位字母/数字/_ . -"
+                    value={newForm.username}
+                    onChange={(e) => setNewForm({ ...newForm, username: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="昵称">
+                  <Input
+                    placeholder="缺省同用户名"
+                    value={newForm.display_name}
+                    onChange={(e) => setNewForm({ ...newForm, display_name: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="部门">
+                  <Input
+                    placeholder="如：技术部"
+                    value={newForm.department}
+                    onChange={(e) => setNewForm({ ...newForm, department: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col span={12}>
+                <Form.Item label="初始密码（至少 8 位）" required>
+                  <Input.Password
+                    value={newForm.password}
+                    onChange={(e) => setNewForm({ ...newForm, password: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+            <Form.Item label="角色（可稍后在编辑中调整）">
+              <RoleChips
+                library={roles}
+                selected={newForm.roles}
+                onToggle={(id) => setNewForm({ ...newForm, roles: toggleIn(newForm.roles, id) })}
+                extra={[]}
+                onRemoveExtra={() => undefined}
               />
-            </label>
-            <label className="form-field">
-              <span className="form-label">昵称</span>
-              <input
-                className="input"
-                placeholder="缺省同用户名"
-                value={newForm.display_name}
-                onChange={(e) => setNewForm({ ...newForm, display_name: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">部门</span>
-              <input
-                className="input"
-                placeholder="如：技术部"
-                value={newForm.department}
-                onChange={(e) => setNewForm({ ...newForm, department: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">初始密码（至少 8 位）*</span>
-              <input
-                className="input"
-                type="password"
-                value={newForm.password}
-                onChange={(e) => setNewForm({ ...newForm, password: e.target.value })}
-              />
-            </label>
-          </div>
-          <div className="form-field">
-            <span className="form-label">角色（可稍后在编辑中调整）</span>
-            <RoleChips
-              library={roles}
-              selected={newForm.roles}
-              onToggle={(id) => setNewForm({ ...newForm, roles: toggleIn(newForm.roles, id) })}
-              extra={[]}
-              onRemoveExtra={() => undefined}
-            />
-          </div>
-          <div className="cell-sub">新账号为本地账号，创建后直接启用（无需审核）。</div>
+            </Form.Item>
+            <div className="cell-sub">新账号为本地账号，创建后直接启用（无需审核）。</div>
+          </Form>
         </Modal>
       )}
 
@@ -473,46 +471,39 @@ export default function UsersPage() {
           title={`编辑用户 · ${modal.user.username}`}
           onClose={() => setModal(null)}
           footer={
-            <>
-              <button className="btn btn-ghost" onClick={() => setModal(null)}>
-                取消
-              </button>
-              <button className="btn btn-primary" onClick={submitEdit}>
+            <Space>
+              <Button onClick={() => setModal(null)}>取消</Button>
+              <Button type="primary" onClick={submitEdit}>
                 保存
-              </button>
-            </>
+              </Button>
+            </Space>
           }
         >
           {error && <div className="form-error">{error}</div>}
-          <label className="form-field">
-            <span className="form-label">昵称</span>
-            <input
-              className="input"
-              value={editDraft.display_name}
-              onChange={(e) =>
-                setEditDraft({ ...editDraft, display_name: e.target.value })
-              }
-            />
-          </label>
-          <div className="form-field">
-            <span className="form-label">
-              角色（已分配 {editDraft.roles.length} 个）
-            </span>
-            <RoleChips
-              library={roles}
-              selected={editDraft.roles}
-              onToggle={(id) =>
-                setEditDraft({ ...editDraft, roles: toggleIn(editDraft.roles, id) })
-              }
-              extra={editDraft.roles.filter((r) => !roles.some((x) => x.id === r))}
-              onRemoveExtra={(id) =>
-                setEditDraft({
-                  ...editDraft,
-                  roles: editDraft.roles.filter((x) => x !== id),
-                })
-              }
-            />
-          </div>
+          <Form layout="vertical">
+            <Form.Item label="昵称">
+              <Input
+                value={editDraft.display_name}
+                onChange={(e) => setEditDraft({ ...editDraft, display_name: e.target.value })}
+              />
+            </Form.Item>
+            <Form.Item label={`角色（已分配 ${editDraft.roles.length} 个）`}>
+              <RoleChips
+                library={roles}
+                selected={editDraft.roles}
+                onToggle={(id) =>
+                  setEditDraft({ ...editDraft, roles: toggleIn(editDraft.roles, id) })
+                }
+                extra={editDraft.roles.filter((r) => !roles.some((x) => x.id === r))}
+                onRemoveExtra={(id) =>
+                  setEditDraft({
+                    ...editDraft,
+                    roles: editDraft.roles.filter((x) => x !== id),
+                  })
+                }
+              />
+            </Form.Item>
+          </Form>
           <div className="cell-sub">
             账号状态与动码令策略在列表中直接切换；来源/部门由主数据决定。
           </div>
@@ -526,35 +517,23 @@ export default function UsersPage() {
           onClose={() => setModal(null)}
           width={400}
           footer={
-            <>
-              <button className="btn btn-ghost" onClick={() => setModal(null)}>
-                取消
-              </button>
-              <button className="btn btn-primary" onClick={submitReset}>
+            <Space>
+              <Button onClick={() => setModal(null)}>取消</Button>
+              <Button type="primary" onClick={submitReset}>
                 确认重置
-              </button>
-            </>
+              </Button>
+            </Space>
           }
         >
           {error && <div className="form-error">{error}</div>}
-          <label className="form-field">
-            <span className="form-label">新密码（至少 8 位）</span>
-            <input
-              className="input"
-              type="password"
-              value={pw1}
-              onChange={(e) => setPw1(e.target.value)}
-            />
-          </label>
-          <label className="form-field">
-            <span className="form-label">确认新密码</span>
-            <input
-              className="input"
-              type="password"
-              value={pw2}
-              onChange={(e) => setPw2(e.target.value)}
-            />
-          </label>
+          <Form layout="vertical">
+            <Form.Item label="新密码（至少 8 位）">
+              <Input.Password value={pw1} onChange={(e) => setPw1(e.target.value)} />
+            </Form.Item>
+            <Form.Item label="确认新密码">
+              <Input.Password value={pw2} onChange={(e) => setPw2(e.target.value)} />
+            </Form.Item>
+          </Form>
           <div className="cell-sub">重置后请通知用户尽快修改密码。</div>
         </Modal>
       )}
