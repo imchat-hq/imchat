@@ -1,5 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Form,
+  Input,
+  Row,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+} from 'antd';
+import type { ColumnsType } from 'antd/es/table';
+import {
   getCapability,
   listServices,
   putCapability,
@@ -225,6 +240,44 @@ export default function DeploymentPage() {
 
   const pubsubBlocked = busMode === 'pubsub' && mode === 'standalone';
 
+  const nodeColumns: ColumnsType<ServiceInstance> = [
+    {
+      title: '服务',
+      width: 140,
+      render: (_, inst) => <span className="mono">{inst.service}</span>,
+    },
+    {
+      title: '地址',
+      render: (_, inst) => <span className="mono">{inst.url}</span>,
+    },
+    {
+      title: '备注',
+      width: 160,
+      render: (_, inst) => inst.label ?? '—',
+    },
+    {
+      title: '状态',
+      width: 90,
+      render: (_, inst) => (
+        <Tag color={inst.enabled ? 'green' : 'default'}>{inst.enabled ? '启用' : '停用'}</Tag>
+      ),
+    },
+    {
+      title: '操作',
+      width: 140,
+      render: (_, inst) => (
+        <Space size={0}>
+          <Button type="link" size="small" disabled={busy} onClick={() => toggleNode(inst)}>
+            {inst.enabled ? '停用' : '启用'}
+          </Button>
+          <Button type="link" size="small" danger disabled={busy} onClick={() => deleteNode(inst)}>
+            删除
+          </Button>
+        </Space>
+      ),
+    },
+  ];
+
   return (
     <div>
       <h2 className="page-title">部署与总线</h2>
@@ -232,17 +285,21 @@ export default function DeploymentPage() {
         部署模式决定 im-service 的拓扑假设（重启生效）；消息总线负责多节点广播（热更新）。
         默认单机 + 内存总线，不依赖任何新增基础设施。
       </p>
-      {notice && <div className="form-notice">{notice}</div>}
-      {error && <div className="form-error">{error}</div>}
+      {notice && (
+        <Alert type="success" showIcon title={notice} style={{ marginBottom: 12 }} />
+      )}
+      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }} />}
 
       {/* ---------- 部署模式 ---------- */}
-      <div className="card section-card">
-        <div className="section-title">
-          部署模式
-          <span className="tag tag-off" style={{ marginLeft: 8 }}>
+      <Card
+        title="部署模式"
+        extra={
+          <Tag>
             v{deployment.version} · {deployment.updated_by}
-          </span>
-        </div>
+          </Tag>
+        }
+        style={{ marginBottom: 14 }}
+      >
         <div className="section-desc">
           拓扑变更需重启 im-service。当前：<b>{MODE_LABEL[deployment.params.mode]}</b>
         </div>
@@ -270,103 +327,102 @@ export default function DeploymentPage() {
         </div>
 
         {(mode === 'ha-pair' || mode === 'edge-core') && (
-          <div className="form-grid" style={{ marginTop: 14 }}>
-            <label className="form-field">
-              <span className="form-label">站点标识（site_id）</span>
-              <input
-                className="input mono"
+          <Form layout="vertical" style={{ marginTop: 14 }}>
+            <Form.Item
+              label="站点标识（site_id）"
+              extra="同城主备必填；用于节点归属与收敛展示"
+            >
+              <Input
+                className="mono"
                 value={siteId}
                 placeholder="dc-a"
                 onChange={(e) => setSiteId(e.target.value)}
               />
-              <span className="form-sub">同城主备必填；用于节点归属与收敛展示</span>
-            </label>
-          </div>
+            </Form.Item>
+          </Form>
         )}
 
-        <div className="form-row" style={{ marginTop: 16, justifyContent: 'flex-end' }}>
-          <button className="btn btn-primary" disabled={busy} onClick={saveDeployment}>
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
+          <Button type="primary" disabled={busy} onClick={saveDeployment}>
             {busy ? '保存中…' : '保存部署模式'}
-          </button>
+          </Button>
         </div>
-      </div>
+      </Card>
 
       {/* ---------- 消息总线 ---------- */}
-      <div className="card section-card">
-        <div className="section-title">
-          消息总线
-          <span className="tag tag-off" style={{ marginLeft: 8 }}>
+      <Card
+        title="消息总线"
+        extra={
+          <Tag>
             v{bus.version} · {bus.updated_by}
-          </span>
-        </div>
+          </Tag>
+        }
+        style={{ marginBottom: 14 }}
+      >
         <div className="section-desc">
           多节点部署时，消息通过 Redis Pub/Sub 投递到其他节点。未启用或 Redis 不可用时，
           按「允许降级」继续本地广播，消息仍落库，客户端重连可补拉。
         </div>
 
-        <label className="form-check" style={{ marginBottom: 12 }}>
-          <input
-            type="checkbox"
-            checked={busEnabled}
-            onChange={(e) => setBusEnabled(e.target.checked)}
-          />
-          <span>启用跨节点广播</span>
-        </label>
+        <Form layout="vertical">
+          <Form.Item label="启用跨节点广播">
+            <Switch checked={busEnabled} onChange={(checked) => setBusEnabled(checked)} />
+          </Form.Item>
 
-        <div className="form-grid">
-          <label className="form-field">
-            <span className="form-label">总线模式</span>
-            <select
-              className="input"
-              value={busMode}
-              onChange={(e) => setBusMode(e.target.value as BusMode)}
-            >
-              <option value="memory">memory（进程内）</option>
-              <option value="pubsub">pubsub（Redis 发布订阅）</option>
-              <option value="stream">stream（预留，未实现）</option>
-            </select>
-            <span className="form-sub">生产多节点请选择 pubsub</span>
-          </label>
-          <label className="form-field">
-            <span className="form-label">频道名</span>
-            <input
-              className="input mono"
-              value={channel}
-              placeholder="im:events"
-              onChange={(e) => setChannel(e.target.value)}
-            />
-            <span className="form-sub">所有 im-service 节点订阅同一频道</span>
-          </label>
-        </div>
+          <Row gutter={16}>
+            <Col xs={24} md={12}>
+              <Form.Item label="总线模式" extra="生产多节点请选择 pubsub">
+                <Select
+                  value={busMode}
+                  onChange={(value) => setBusMode(value as BusMode)}
+                  options={[
+                    { value: 'memory', label: 'memory（进程内）' },
+                    { value: 'pubsub', label: 'pubsub（Redis 发布订阅）' },
+                    { value: 'stream', label: 'stream（预留，未实现）' },
+                  ]}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item label="频道名" extra="所有 im-service 节点订阅同一频道">
+                <Input
+                  className="mono"
+                  value={channel}
+                  placeholder="im:events"
+                  onChange={(e) => setChannel(e.target.value)}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
 
-        <div className="form-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <label className="form-field">
-            <span className="form-label">Redis 地址</span>
-            <input
-              className="input mono"
+          <Form.Item
+            label="Redis 地址"
+            extra={
+              <>
+                支持 {'${ENV}'} 环境变量插值；已保存的密码在界面以 *** 显示，留空回传不会覆盖原密码
+              </>
+            }
+          >
+            <Input
+              className="mono"
               value={redisUrl}
               placeholder="redis://10.0.0.20:6379/0"
               onChange={(e) => setRedisUrl(e.target.value)}
             />
-            <span className="form-sub">
-              支持 {'${ENV}'} 环境变量插值；已保存的密码在界面以 *** 显示，留空回传不会覆盖原密码
-            </span>
-          </label>
-        </div>
+          </Form.Item>
 
-        <label className="form-check">
-          <input
-            type="checkbox"
-            checked={allowDegraded}
-            onChange={(e) => setAllowDegraded(e.target.checked)}
-          />
-          <span>Redis 不可用时允许降级为本地广播</span>
-        </label>
+          <Form.Item label="Redis 不可用时允许降级为本地广播">
+            <Switch checked={allowDegraded} onChange={(checked) => setAllowDegraded(checked)} />
+          </Form.Item>
+        </Form>
 
         {pubsubBlocked && (
-          <div className="form-info" style={{ marginTop: 12 }}>
-            当前部署模式为「单机」，保存 pubsub 会被拒绝：请先将部署模式切换为「单机房多节点」。
-          </div>
+          <Alert
+            type="warning"
+            showIcon
+            title="当前部署模式为「单机」，保存 pubsub 会被拒绝：请先将部署模式切换为「单机房多节点」。"
+            style={{ marginTop: 12 }}
+          />
         )}
 
         <div className="ldap-actions" style={{ marginTop: 16 }}>
@@ -374,111 +430,72 @@ export default function DeploymentPage() {
             <div className="form-label">连通测试</div>
             <div className="form-sub">对已保存的 Redis 地址做 TCP 连接 + PING 检测</div>
           </div>
-          <div className="ldap-actions-btns">
-            <button className="btn" disabled={testing} onClick={runTest}>
+          <Space className="ldap-actions-btns" size={10}>
+            <Button disabled={testing} onClick={runTest}>
               {testing ? '测试中…' : '测试连接'}
-            </button>
-            <button className="btn btn-primary" disabled={busy} onClick={saveBus}>
+            </Button>
+            <Button type="primary" disabled={busy} onClick={saveBus}>
               {busy ? '保存中…' : '保存总线配置'}
-            </button>
-          </div>
+            </Button>
+          </Space>
         </div>
         {testResult && (
-          <div className={`ldap-test-result ${testResult.reachable ? 'ok' : 'fail'}`}>
-            <span className="ltr-icon">{testResult.reachable ? '✓' : '✕'}</span>
-            <span>{testResult.detail}</span>
-          </div>
+          <Alert
+            type={testResult.reachable ? 'success' : 'error'}
+            showIcon
+            title={testResult.detail}
+            style={{ marginTop: 14 }}
+          />
         )}
-      </div>
+      </Card>
 
       {/* ---------- Redis 节点登记 ---------- */}
-      <div className="card section-card">
-        <div className="section-title">Redis 节点</div>
+      <Card title="Redis 节点" style={{ marginBottom: 14 }}>
         <div className="section-desc">
           登记可用的 Redis 实例（kind=redis）。此类条目不参与网关 HTTP 轮询，仅用于总线配置与探活。
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
-          <input
-            className="input"
+        <Space wrap style={{ marginBottom: 12 }}>
+          <Input
             value={newService}
             onChange={(e) => setNewService(e.target.value)}
             placeholder="服务名（如 bus）"
             style={{ width: 140 }}
           />
-          <input
-            className="input mono"
+          <Input
+            className="mono"
             value={newUrl}
             onChange={(e) => setNewUrl(e.target.value)}
             placeholder="redis://10.0.0.20:6379/0"
             style={{ width: 260 }}
           />
-          <input
-            className="input"
+          <Input
             value={newLabel}
             onChange={(e) => setNewLabel(e.target.value)}
             placeholder="备注（如：机房A）"
             style={{ width: 160 }}
           />
-          <button className="btn btn-primary btn-sm" disabled={busy} onClick={addRedisNode}>
+          <Button type="primary" size="small" disabled={busy} onClick={addRedisNode}>
             登记节点
-          </button>
-        </div>
+          </Button>
+        </Space>
 
-        <table className="table">
-          <thead>
-            <tr>
-              <th>服务</th>
-              <th>地址</th>
-              <th>备注</th>
-              <th>状态</th>
-              <th style={{ width: 140 }}>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {redisNodes.map((inst) => (
-              <tr key={`${inst.service}|${inst.url}`}>
-                <td className="mono">{inst.service}</td>
-                <td className="mono">{inst.url}</td>
-                <td>{inst.label ?? '—'}</td>
-                <td>
-                  <span className={`tag ${inst.enabled ? 'tag-ok' : 'tag-off'}`}>
-                    {inst.enabled ? '启用' : '停用'}
-                  </span>
-                </td>
-                <td>
-                  <button className="linkbtn" disabled={busy} onClick={() => toggleNode(inst)}>
-                    {inst.enabled ? '停用' : '启用'}
-                  </button>
-                  <button
-                    className="linkbtn text-danger"
-                    style={{ marginLeft: 10 }}
-                    disabled={busy}
-                    onClick={() => deleteNode(inst)}
-                  >
-                    删除
-                  </button>
-                </td>
-              </tr>
-            ))}
-            {redisNodes.length === 0 && (
-              <tr>
-                <td colSpan={5} className="empty-cell">
-                  尚未登记 Redis 节点
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+        <Table<ServiceInstance>
+          rowKey={(inst) => `${inst.service}|${inst.url}`}
+          dataSource={redisNodes}
+          columns={nodeColumns}
+          pagination={false}
+          size="middle"
+          locale={{ emptyText: '尚未登记 Redis 节点' }}
+        />
+      </Card>
 
-      <div className="card section-card">
-        <div className="section-title">节点收敛</div>
+      <Card title="节点收敛">
         <div className="section-desc">
           im-service 上报的生效版本将显示在「服务管理」页；部署模式变更需重启节点，总线参数变更在数秒内生效。
           当前配置版本：deployment v{deployment.version} / bus v{bus.version}。
         </div>
-      </div>
+      </Card>
     </div>
   );
 }

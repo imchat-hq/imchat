@@ -1,5 +1,18 @@
 import { useEffect, useState } from 'react';
 import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Form,
+  Input,
+  InputNumber,
+  Radio,
+  Row,
+  Space,
+  Tag,
+} from 'antd';
+import {
   getLdap,
   setLdap,
   testLdap,
@@ -103,176 +116,190 @@ export default function LdapPage() {
         企业目录（LDAP / OIDC）账号校验的连接参数。切换为真实目录后，登录将按
         「绑定服务账号 → 按过滤器搜索用户 → 映射角色」流程校验企业账号。
       </p>
-      {notice && <div className="form-notice">{notice}</div>}
-      {error && <div className="form-error">{error}</div>}
+      {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
+      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
 
       {/* ---------- 目录服务类型 ---------- */}
-      <div className="card section-card">
-        <div className="section-title">目录服务类型</div>
+      <Card title="目录服务类型" style={{ marginBottom: 16 }}>
         <div className="section-desc">
           选择登录账号的校验来源。生产环境建议使用 LDAP（ldaps 加密）或 OIDC。
         </div>
-        <div className="provider-cards">
-          {PROVIDERS.map((p) => (
-            <div
-              key={p.id}
-              className={`provider-card${cfg.provider === p.id ? ' sel' : ''}`}
-              role="radio"
-              aria-checked={cfg.provider === p.id}
-              tabIndex={0}
-              onClick={() => patch({ provider: p.id })}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') patch({ provider: p.id });
-              }}
-            >
-              <div className="pc-icon">{p.icon}</div>
-              <div className="pc-name">{p.name}</div>
-              <div className="pc-desc">{p.desc}</div>
-            </div>
-          ))}
-        </div>
+        <Radio.Group
+          value={cfg.provider}
+          onChange={(e) => patch({ provider: e.target.value as LdapProvider })}
+          style={{ display: 'block', width: '100%' }}
+        >
+          <Row gutter={[12, 12]} style={{ marginTop: 6 }}>
+            {PROVIDERS.map((p) => (
+              <Col key={p.id} xs={24} lg={8}>
+                <Radio
+                  value={p.id}
+                  className={`provider-card${cfg.provider === p.id ? ' sel' : ''}`}
+                  style={{
+                    marginInlineEnd: 0,
+                    width: '100%',
+                    // AntD 的 .ant-radio-wrapper 会重置 padding/color，这里钉住卡片外观
+                    padding: '14px 16px',
+                    color: 'var(--text)',
+                    fontFamily: 'inherit',
+                  }}
+                >
+                  <div className="pc-icon">{p.icon}</div>
+                  <div className="pc-name">{p.name}</div>
+                  <div className="pc-desc">{p.desc}</div>
+                </Radio>
+              </Col>
+            ))}
+          </Row>
+        </Radio.Group>
 
         {!real && (
-          <div className="form-info" style={{ marginTop: 14 }}>
-            当前使用内置演示目录：演示账号 admin / zhangming / wangfang（密码
-            pass123，admin 为 admin123）。真实 LDAP/OIDC Provider 将在后续迭代接入，
-            届时下方保存的连接参数将直接用于登录校验。
-          </div>
+          <Alert
+            type="info"
+            showIcon
+            style={{ marginTop: 14 }}
+            title="当前使用内置演示目录"
+            description="演示账号 admin / zhangming / wangfang（密码 pass123，admin 为 admin123）。真实 LDAP/OIDC Provider 将在后续迭代接入，届时下方保存的连接参数将直接用于登录校验。"
+          />
         )}
-      </div>
+      </Card>
 
       {/* ---------- 连接参数（真实目录） ---------- */}
       {real && (
-        <div className="card section-card">
-          <div className="section-title">连接参数</div>
+        <Card title="连接参数" style={{ marginBottom: 16 }}>
           <div className="section-desc">
             目录服务器连接信息。生产环境建议使用 <span className="mono">ldaps://</span>
             （TLS 加密，默认 636 端口）。
           </div>
 
-          <div className="form-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-            <label className="form-field">
-              <span className="form-label">服务器地址</span>
-              <input
-                className="input"
+          <Form layout="vertical">
+            <Form.Item
+              label="服务器地址"
+              extra="缺省端口：ldap 389 / ldaps 636；「测试连接」将校验此地址的网络可达性"
+            >
+              <Input
                 value={cfg.url}
                 placeholder="ldap://10.0.0.10:389 或 ldaps://dc.corp.example:636"
                 onChange={(e) => patch({ url: e.target.value })}
               />
-              <span className="form-sub">
-                缺省端口：ldap 389 / ldaps 636；「测试连接」将校验此地址的网络可达性
-              </span>
-            </label>
-          </div>
+            </Form.Item>
 
-          <div className="form-grid">
-            <label className="form-field">
-              <span className="form-label">搜索基准 DN（Base DN）</span>
-              <input
-                className="input mono"
-                value={cfg.base_dn}
-                placeholder="dc=corp,dc=example,dc=com"
-                onChange={(e) => patch({ base_dn: e.target.value })}
-              />
-              <span className="form-sub">用户搜索的根节点</span>
-            </label>
-            <label className="form-field">
-              <span className="form-label">绑定账号（只读 DN）</span>
-              <input
-                className="input mono"
-                value={cfg.bind_dn}
-                placeholder="cn=svc-im,ou=Service,dc=corp,dc=example,dc=com"
-                onChange={(e) => patch({ bind_dn: e.target.value })}
-              />
-              <span className="form-sub">用于搜索目录账号的专用只读账号</span>
-            </label>
-          </div>
+            <Row gutter={16}>
+              <Col xs={24} lg={12}>
+                <Form.Item label="搜索基准 DN（Base DN）" extra="用户搜索的根节点">
+                  <Input
+                    className="mono"
+                    value={cfg.base_dn}
+                    placeholder="dc=corp,dc=example,dc=com"
+                    onChange={(e) => patch({ base_dn: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+              <Col xs={24} lg={12}>
+                <Form.Item label="绑定账号（只读 DN）" extra="用于搜索目录账号的专用只读账号">
+                  <Input
+                    className="mono"
+                    value={cfg.bind_dn}
+                    placeholder="cn=svc-im,ou=Service,dc=corp,dc=example,dc=com"
+                    onChange={(e) => patch({ bind_dn: e.target.value })}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
 
-          <div className="form-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-            <label className="form-field">
-              <span className="form-label">
-                绑定密码
-                {cfg.bind_pass_set && <span className="pw-set-badge">已设置</span>}
-              </span>
-              <input
-                className="input"
+            <Form.Item
+              label={
+                <span>
+                  绑定密码
+                  {cfg.bind_pass_set && (
+                    <Tag color="success" style={{ marginLeft: 8 }}>
+                      已设置
+                    </Tag>
+                  )}
+                </span>
+              }
+              extra="密码仅存于服务器本地，界面永不回显"
+            >
+              <Input
                 type="password"
                 value={pass}
                 placeholder={cfg.bind_pass_set ? '留空则保持不变' : '请输入绑定密码'}
                 autoComplete="new-password"
                 onChange={(e) => setPass(e.target.value)}
               />
-              <span className="form-sub">密码仅存于服务器本地，界面永不回显</span>
-            </label>
-          </div>
+            </Form.Item>
 
-          <div className="form-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-            <label className="form-field">
-              <span className="form-label">用户过滤器模板</span>
-              <input
-                className="input mono"
+            <Form.Item
+              label="用户过滤器模板"
+              extra={
+                <>
+                  {'{username}'} 为登录名占位符。AD 常用{' '}
+                  <span className="mono">(sAMAccountName={'{username}'})</span>，OpenLDAP
+                  常用 <span className="mono">(uid={'{username}'})</span>
+                </>
+              }
+            >
+              <Input
+                className="mono"
                 value={cfg.user_filter}
                 placeholder="(sAMAccountName={username})"
                 onChange={(e) => patch({ user_filter: e.target.value })}
               />
-              <span className="form-sub">
-                {'{username}'} 为登录名占位符。AD 常用{' '}
-                <span className="mono">(sAMAccountName={'{username}'})</span>，OpenLDAP
-                常用 <span className="mono">(uid={'{username}'})</span>
-              </span>
-            </label>
-          </div>
+            </Form.Item>
 
-          <div className="form-grid">
-            <label className="form-field">
-              <span className="form-label">连接超时（秒）</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={30}
-                value={cfg.timeout_secs}
-                onChange={(e) => patch({ timeout_secs: Number(e.target.value) || 5 })}
-              />
-              <span className="form-sub">1~30 秒，默认 5</span>
-            </label>
-          </div>
-        </div>
+            <Row gutter={16}>
+              <Col xs={24} lg={12}>
+                <Form.Item label="连接超时（秒）" extra="1~30 秒，默认 5">
+                  <InputNumber
+                    min={1}
+                    max={30}
+                    value={cfg.timeout_secs}
+                    onChange={(v) => patch({ timeout_secs: v ?? 5 })}
+                    style={{ width: '100%' }}
+                  />
+                </Form.Item>
+              </Col>
+            </Row>
+          </Form>
+        </Card>
       )}
 
       {/* ---------- 操作区 ---------- */}
-      <div className="card section-card">
-        <div className="ldap-actions">
-          <div className="ldap-actions-main">
+      <Card>
+        <Row justify="space-between" align="middle" gutter={[12, 12]}>
+          <Col flex="auto">
             <div className="form-label">连通测试</div>
             <div className="form-sub">
               {real
                 ? '对已保存的服务器地址做 TCP 可达探测（账号绑定/搜索检测待 Provider 接入后补充）'
                 : '演示目录无需连接测试'}
             </div>
-          </div>
-          <div className="ldap-actions-btns">
-            <button
-              type="button"
-              className="btn"
-              disabled={testing || (real && !cfg.url)}
-              onClick={runTest}
-              title={real && !cfg.url ? '请先在上方填写服务器地址' : undefined}
-            >
-              {testing ? '测试中…' : '测试连接'}
-            </button>
-            <button type="button" className="btn btn-primary" disabled={busy} onClick={save}>
-              {busy ? '保存中…' : '保存配置'}
-            </button>
-          </div>
-        </div>
+          </Col>
+          <Col>
+            <Space>
+              <Button
+                onClick={runTest}
+                loading={testing}
+                disabled={real && !cfg.url}
+                title={real && !cfg.url ? '请先在上方填写服务器地址' : undefined}
+              >
+                {testing ? '测试中…' : '测试连接'}
+              </Button>
+              <Button type="primary" onClick={save} loading={busy}>
+                {busy ? '保存中…' : '保存配置'}
+              </Button>
+            </Space>
+          </Col>
+        </Row>
         {testResult && (
-          <div className={`ldap-test-result ${testResult.reachable ? 'ok' : 'fail'}`}>
-            <span className="ltr-icon">{testResult.reachable ? '✓' : '✕'}</span>
-            <span>{testResult.detail}</span>
-          </div>
+          <Alert
+            style={{ marginTop: 12 }}
+            type={testResult.reachable ? 'success' : 'error'}
+            showIcon
+            title={testResult.detail}
+          />
         )}
-      </div>
+      </Card>
     </div>
   );
 }

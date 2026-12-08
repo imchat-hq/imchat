@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Alert, Button, Card, Col, Form, Input, InputNumber, Row, Space, Switch, Tag } from 'antd';
 import {
   getMeet,
   setMeet,
@@ -83,109 +84,119 @@ export default function MeetPage() {
         客户端拿到令牌后直连 LiveKit 传输音视频。这里配置的是 LiveKit 的连接参数。
       </p>
 
-      {notice && <div className="form-notice">{notice}</div>}
-      {error && <div className="form-error">{error}</div>}
+      {notice && (
+        <Alert type="success" showIcon title={notice} style={{ marginBottom: 12 }} />
+      )}
+      {error && (
+        <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }} />
+      )}
 
-      <div className="card section-card">
-        <div className="section-title">
-          LiveKit 接入
-          <span className={`tag ${cfg.configured ? 'tag-ok' : 'tag-off'}`} style={{ marginLeft: 10 }}>
-            {cfg.configured ? '已配置' : '未配置'}
-          </span>
-        </div>
+      <Card
+        title={
+          <Space size={8}>
+            <span>LiveKit 接入</span>
+            <Tag color={cfg.configured ? 'green' : 'default'}>
+              {cfg.configured ? '已配置' : '未配置'}
+            </Tag>
+          </Space>
+        }
+        style={{ marginBottom: 16 }}
+      >
         <div className="section-desc">
           地址为客户端连接的信令地址（ws:// 或 wss://）；API Key / Secret 必须与
           LiveKit 服务端 <span className="mono">keys</span> 配置一致。
         </div>
 
-        <div className="form-row" style={{ flexDirection: 'column', alignItems: 'stretch' }}>
-          <label className="form-field">
-            <span className="form-label">LiveKit 信令地址</span>
-            <input
-              className="input mono"
+        <Form layout="vertical">
+          <Form.Item
+            label="LiveKit 信令地址"
+            extra="开发环境由 scripts/dev-livekit.sh 启动（7880 信令 / 7881 TCP / 7882 UDP）"
+          >
+            <Input
+              className="mono"
               value={cfg.url}
               placeholder="ws://127.0.0.1:7880 或 wss://livekit.example.com"
               onChange={(e) => patch({ url: e.target.value })}
             />
-            <span className="form-sub">
-              开发环境由 scripts/dev-livekit.sh 启动（7880 信令 / 7881 TCP / 7882 UDP）
-            </span>
-          </label>
-        </div>
+          </Form.Item>
 
-        <div className="form-grid">
-          <label className="form-field">
-            <span className="form-label">API Key</span>
-            <input
-              className="input mono"
-              value={cfg.api_key}
-              placeholder="devkey"
-              onChange={(e) => patch({ api_key: e.target.value })}
+          <Row gutter={16}>
+            <Col xs={24} md={12}>
+              <Form.Item label="API Key">
+                <Input
+                  className="mono"
+                  value={cfg.api_key}
+                  placeholder="devkey"
+                  onChange={(e) => patch({ api_key: e.target.value })}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item
+                label={
+                  <Space size={6}>
+                    <span>API Secret</span>
+                    {cfg.api_secret_set && <Tag color="green">已设置</Tag>}
+                  </Space>
+                }
+                extra="密钥仅存于服务器本地，界面永不回显"
+              >
+                <Input.Password
+                  value={secret}
+                  placeholder={cfg.api_secret_set ? '留空则保持不变' : '请输入 API Secret'}
+                  autoComplete="new-password"
+                  onChange={(e) => setSecret(e.target.value)}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Row gutter={16}>
+            <Col xs={24} md={12}>
+              <Form.Item label="入会令牌有效期（秒）" extra="范围 60 ~ 86400 秒（默认 3600）">
+                <InputNumber
+                  min={60}
+                  max={86400}
+                  value={cfg.token_ttl_secs}
+                  onChange={(v) => patch({ token_ttl_secs: v ?? 0 })}
+                  style={{ width: '100%' }}
+                />
+              </Form.Item>
+            </Col>
+            <Col xs={24} md={12}>
+              <Form.Item label="屏幕共享" extra="关闭后新签发的入会令牌不含屏幕共享权限">
+                <Space size={8}>
+                  <Switch
+                    checked={cfg.allow_screen_share}
+                    onChange={(checked) => patch({ allow_screen_share: checked })}
+                  />
+                  <span>允许参会人发布屏幕共享</span>
+                </Space>
+              </Form.Item>
+            </Col>
+          </Row>
+
+          <Space size={10}>
+            <Button type="primary" loading={busy} onClick={() => void save()}>
+              {busy ? '保存中…' : '保存配置'}
+            </Button>
+            <Button loading={testing} onClick={() => void runTest()}>
+              {testing ? '测试中…' : '测试连通性'}
+            </Button>
+          </Space>
+
+          {testResult && (
+            <Alert
+              type={testResult.reachable ? 'success' : 'error'}
+              showIcon
+              title={testResult.detail}
+              style={{ marginTop: 14 }}
             />
-          </label>
-          <label className="form-field">
-            <span className="form-label">
-              API Secret
-              {cfg.api_secret_set && <span className="pw-set-badge">已设置</span>}
-            </span>
-            <input
-              className="input"
-              type="password"
-              value={secret}
-              placeholder={cfg.api_secret_set ? '留空则保持不变' : '请输入 API Secret'}
-              autoComplete="new-password"
-              onChange={(e) => setSecret(e.target.value)}
-            />
-            <span className="form-sub">密钥仅存于服务器本地，界面永不回显</span>
-          </label>
-        </div>
+          )}
+        </Form>
+      </Card>
 
-        <div className="form-grid">
-          <label className="form-field">
-            <span className="form-label">入会令牌有效期（秒）</span>
-            <input
-              className="input"
-              type="number"
-              min={60}
-              max={86400}
-              value={cfg.token_ttl_secs}
-              onChange={(e) => patch({ token_ttl_secs: Number(e.target.value) || 0 })}
-            />
-            <span className="form-sub">范围 60 ~ 86400 秒（默认 3600）</span>
-          </label>
-          <label className="form-field">
-            <span className="form-label">屏幕共享</span>
-            <label className="form-check" style={{ marginTop: 8 }}>
-              <input
-                type="checkbox"
-                checked={cfg.allow_screen_share}
-                onChange={(e) => patch({ allow_screen_share: e.target.checked })}
-              />
-              <span>允许参会人发布屏幕共享</span>
-            </label>
-            <span className="form-sub">关闭后新签发的入会令牌不含屏幕共享权限</span>
-          </label>
-        </div>
-
-        <div className="form-actions" style={{ display: 'flex', gap: 10, marginTop: 16 }}>
-          <button className="btn" onClick={() => void save()} disabled={busy}>
-            {busy ? '保存中…' : '保存配置'}
-          </button>
-          <button className="btn ghost" onClick={() => void runTest()} disabled={testing}>
-            {testing ? '测试中…' : '测试连通性'}
-          </button>
-        </div>
-
-        {testResult && (
-          <div className={testResult.reachable ? 'form-notice' : 'form-error'} style={{ marginTop: 12 }}>
-            {testResult.reachable ? '✅ ' : '❌ '}
-            {testResult.detail}
-          </div>
-        )}
-      </div>
-
-      <div className="card section-card">
-        <div className="section-title">说明</div>
+      <Card title="说明">
         <div className="section-desc">
           <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.9 }}>
             <li>配置写入 <span className="mono">data/meet-config.json</span>，meet-service 热加载，无需重启。</li>
@@ -194,7 +205,7 @@ export default function MeetPage() {
             <li>「测试连通性」仅校验网络可达性，不校验 Key/Secret 是否与 LiveKit 一致。</li>
           </ul>
         </div>
-      </div>
+      </Card>
     </div>
   );
 }

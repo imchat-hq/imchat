@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Alert, Button, Card, Col, Form, Input, InputNumber, Row, Switch } from 'antd';
 import { api, type MailConfigView } from '../api';
 
 /** 邮箱服务配置：SMTP/IMAP 参数（邮件模块就绪后读取；密码只写不回显） */
@@ -57,135 +58,126 @@ export default function MailPage() {
       <p className="page-desc">
         企业邮箱桥接参数。配置保存后供邮件模块（开发中）使用；SMTP 密码仅写入、永不明文回显。
       </p>
-      {notice && <div className="form-notice">{notice}</div>}
-      {error && <div className="form-error">{error}</div>}
+      {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
+      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
 
       {/* 基础设置 */}
-      <div className="card section-card">
-        <div className="section-title">基础设置</div>
-        <div className="form-row">
-          <div className="form-row-main">
-            <div className="form-label">启用邮箱桥接</div>
-            <div className="form-sub">关闭后邮件模块即使上线也不连接企业邮箱。</div>
-          </div>
-          <button
-            className={`switch${cfg.enabled ? ' on' : ''}`}
-            onClick={() => set({ enabled: !cfg.enabled })}
-          >
-            <span className="switch-knob" />
-          </button>
-        </div>
-        <div className="form-grid">
-          <label className="form-field">
-            <span className="form-label">发件人显示名</span>
-            <input
-              className="input"
+      <Card title="基础设置" style={{ marginBottom: 16 }}>
+        <Form layout="vertical">
+          <Row gutter={16}>
+            <Col xs={24} lg={12}>
+              <Form.Item label="启用邮箱桥接" extra="关闭后邮件模块即使上线也不连接企业邮箱。">
+                <Switch checked={cfg.enabled} onChange={(checked) => set({ enabled: checked })} />
+              </Form.Item>
+            </Col>
+            <Col xs={24} lg={12}>
+              <Form.Item label="使用 TLS" extra="SMTP/IMAP 连接加密（推荐开启）。">
+                <Switch checked={cfg.use_tls} onChange={(checked) => set({ use_tls: checked })} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item label="发件人显示名">
+            <Input
               placeholder="企业助手"
               value={cfg.from_name}
               onChange={(e) => set({ from_name: e.target.value })}
             />
-          </label>
-          <div className="form-row" style={{ margin: 0, borderBottom: 'none', padding: 0 }}>
-            <div className="form-row-main">
-              <div className="form-label">使用 TLS</div>
-              <div className="form-sub">SMTP/IMAP 连接加密（推荐开启）。</div>
-            </div>
-            <button
-              className={`switch${cfg.use_tls ? ' on' : ''}`}
-              onClick={() => set({ use_tls: !cfg.use_tls })}
-            >
-              <span className="switch-knob" />
-            </button>
-          </div>
-        </div>
-      </div>
+          </Form.Item>
+        </Form>
+      </Card>
 
-      <div className="policy-grid">
+      <Row gutter={[16, 16]}>
         {/* SMTP 发信 */}
-        <div className="card section-card">
-          <div className="section-title">SMTP（发信）</div>
-          <div className="section-desc">企业邮件服务器发信通道，邮件模块由此发送邮件。</div>
-          <div className="form-grid">
-            <label className="form-field">
-              <span className="form-label">服务器地址</span>
-              <input
-                className="input"
-                placeholder="smtp.corp.com"
-                value={cfg.smtp_host}
-                onChange={(e) => set({ smtp_host: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">端口</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={65535}
-                value={cfg.smtp_port}
-                onChange={(e) => set({ smtp_port: Number(e.target.value) || 0 })}
-              />
-              <span className="form-sub">TLS 常用 465，STARTTLS 常用 587</span>
-            </label>
-            <label className="form-field">
-              <span className="form-label">账号</span>
-              <input
-                className="input"
-                placeholder="bot@corp.com"
-                value={cfg.smtp_user}
-                onChange={(e) => set({ smtp_user: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">
-                密码 {cfg.smtp_pass_set && <em className="form-hint">（已设置）</em>}
-              </span>
-              <input
-                className="input"
-                type="password"
-                placeholder={cfg.smtp_pass_set ? '留空保持原密码不变' : '请输入密码'}
-                value={pass}
-                onChange={(e) => setPass(e.target.value)}
-              />
-            </label>
-          </div>
-        </div>
+        <Col xs={24} xl={12}>
+          <Card title="SMTP（发信）" style={{ height: '100%' }}>
+            <div className="section-desc">企业邮件服务器发信通道，邮件模块由此发送邮件。</div>
+            <Form layout="vertical">
+              <Row gutter={16}>
+                <Col xs={24} md={12}>
+                  <Form.Item label="服务器地址">
+                    <Input
+                      placeholder="smtp.corp.com"
+                      value={cfg.smtp_host}
+                      onChange={(e) => set({ smtp_host: e.target.value })}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item label="端口" extra="TLS 常用 465，STARTTLS 常用 587">
+                    <InputNumber
+                      min={1}
+                      max={65535}
+                      value={cfg.smtp_port}
+                      onChange={(v) => set({ smtp_port: v ?? 0 })}
+                      style={{ width: '100%' }}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item label="账号">
+                    <Input
+                      placeholder="bot@corp.com"
+                      value={cfg.smtp_user}
+                      onChange={(e) => set({ smtp_user: e.target.value })}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    label={
+                      <span>
+                        密码 {cfg.smtp_pass_set && <em className="form-hint">（已设置）</em>}
+                      </span>
+                    }
+                  >
+                    <Input
+                      type="password"
+                      placeholder={cfg.smtp_pass_set ? '留空保持原密码不变' : '请输入密码'}
+                      value={pass}
+                      onChange={(e) => setPass(e.target.value)}
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </Form>
+          </Card>
+        </Col>
 
         {/* IMAP 收信 */}
-        <div className="card section-card">
-          <div className="section-title">IMAP（收信）</div>
-          <div className="section-desc">收取企业邮件的只读通道（邮件模块上线后启用）。</div>
-          <div className="form-grid">
-            <label className="form-field">
-              <span className="form-label">服务器地址</span>
-              <input
-                className="input"
-                placeholder="imap.corp.com"
-                value={cfg.imap_host}
-                onChange={(e) => set({ imap_host: e.target.value })}
-              />
-            </label>
-            <label className="form-field">
-              <span className="form-label">端口</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={65535}
-                value={cfg.imap_port}
-                onChange={(e) => set({ imap_port: Number(e.target.value) || 0 })}
-              />
-              <span className="form-sub">IMAPS 常用 993</span>
-            </label>
-          </div>
-        </div>
-      </div>
+        <Col xs={24} xl={12}>
+          <Card title="IMAP（收信）" style={{ height: '100%' }}>
+            <div className="section-desc">收取企业邮件的只读通道（邮件模块上线后启用）。</div>
+            <Form layout="vertical">
+              <Row gutter={16}>
+                <Col xs={24} md={12}>
+                  <Form.Item label="服务器地址">
+                    <Input
+                      placeholder="imap.corp.com"
+                      value={cfg.imap_host}
+                      onChange={(e) => set({ imap_host: e.target.value })}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item label="端口" extra="IMAPS 常用 993">
+                    <InputNumber
+                      min={1}
+                      max={65535}
+                      value={cfg.imap_port}
+                      onChange={(v) => set({ imap_port: v ?? 0 })}
+                      style={{ width: '100%' }}
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+            </Form>
+          </Card>
+        </Col>
+      </Row>
 
-      <div className="form-actions">
-        <button className="btn btn-primary" onClick={save} disabled={busy}>
-          {busy ? '保存中…' : '保存配置'}
-        </button>
-      </div>
+      <Button type="primary" loading={busy} onClick={save} style={{ marginTop: 16 }}>
+        {busy ? '保存中…' : '保存配置'}
+      </Button>
     </div>
   );
 }

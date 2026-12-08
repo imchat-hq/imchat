@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { systemOverview, type SystemOverview } from '../api';
-import { fmtBytes, fmtTime, fmtUptime, Meter, Sparkline, StatusDot } from '../components/monitor';
+import { Card, Col, Row, Statistic, Table, Tag } from 'antd';
+import {
+  systemOverview,
+  type DiskInfo,
+  type ServiceStatusView,
+  type SystemOverview,
+} from '../api';
+import { fmtBytes, fmtTime, fmtUptime, Meter, Sparkline } from '../components/monitor';
 
 const HISTORY_LEN = 40;
 const REFRESH_MS = 5000;
@@ -52,150 +58,182 @@ export default function DashboardPage() {
 
   return (
     <div>
-      <div className="page-head">
-        <div>
+      <Row justify="space-between" align="top" gutter={[12, 8]}>
+        <Col flex="auto">
           <h2 className="page-title">监控面板</h2>
           <p className="page-desc">
             节点 {h.hostname} · {h.kernel_version} · 开机 {fmtUptime(h.host_uptime_secs)} ·
             采集于 {fmtTime(data.collected_at)}
-            {stale && <span className="tag tag-warn" style={{ marginLeft: 8 }}>刷新失败，显示最近数据</span>}
+            {stale && (
+              <Tag color="warning" style={{ marginLeft: 8 }}>
+                刷新失败，显示最近数据
+              </Tag>
+            )}
           </p>
-        </div>
-        <div className="page-head-side">
-          <span className={`tag ${upCount === data.services.length ? 'tag-ok' : 'tag-warn'}`}>
+        </Col>
+        <Col flex="none">
+          <Tag color={upCount === data.services.length ? 'success' : 'warning'}>
             服务 {upCount}/{data.services.length} 在线
-          </span>
-        </div>
-      </div>
+          </Tag>
+        </Col>
+      </Row>
 
       {/* 资源卡片 */}
-      <div className="card-grid cols-4">
-        <div className="card">
-          <div className="card-label">CPU（{h.cpu_count} 核）</div>
-          <div className="card-value">{h.cpu_percent.toFixed(1)}<span className="card-value-sub"> %</span></div>
-          <Sparkline data={cpuHist.current} />
-          <div className="card-foot">负载 {h.load_1.toFixed(2)} / {h.load_5.toFixed(2)} / {h.load_15.toFixed(2)}</div>
-        </div>
-        <div className="card">
-          <div className="card-label">内存</div>
-          <div className="card-value">{h.mem_percent.toFixed(1)}<span className="card-value-sub"> %</span></div>
-          <Sparkline data={memHist.current} color="#38bdf8" />
-          <div className="card-foot">
-            {fmtBytes(h.mem_used_bytes)} / {fmtBytes(h.mem_total_bytes)}
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-label">交换分区</div>
-          <div className="card-value">
-            {h.swap_total_bytes > 0 ? (
-              <>
-                {((h.swap_used_bytes / h.swap_total_bytes) * 100).toFixed(1)}
-                <span className="card-value-sub"> %</span>
-              </>
-            ) : (
-              '—'
-            )}
-          </div>
-          <div className="card-foot">
-            {h.swap_total_bytes > 0
-              ? `${fmtBytes(h.swap_used_bytes)} / ${fmtBytes(h.swap_total_bytes)}`
-              : '未配置 swap'}
-          </div>
-        </div>
-        <div className="card">
-          <div className="card-label">磁盘（{h.disks.length} 个挂载点）</div>
-          <div className="card-value">
-            {h.disks.length > 0 ? (
-              <Meter pct={h.disks[0].used_percent} />
-            ) : '—'}
-          </div>
-          <div className="card-foot">
-            {h.disks.length > 0
-              ? `${h.disks[0].mount} 已用 ${h.disks[0].used_percent.toFixed(0)}%（余 ${fmtBytes(h.disks[0].free_bytes)}）`
-              : '无数据'}
-          </div>
-        </div>
-      </div>
+      <Row gutter={[14, 14]}>
+        <Col xs={24} md={12} xl={6}>
+          <Card style={{ height: '100%' }}>
+            <Statistic
+              title={`CPU（${h.cpu_count} 核）`}
+              value={h.cpu_percent}
+              precision={1}
+              suffix="%"
+            />
+            <Sparkline data={cpuHist.current} />
+            <div className="card-foot">
+              负载 {h.load_1.toFixed(2)} / {h.load_5.toFixed(2)} / {h.load_15.toFixed(2)}
+            </div>
+          </Card>
+        </Col>
+        <Col xs={24} md={12} xl={6}>
+          <Card style={{ height: '100%' }}>
+            <Statistic title="内存" value={h.mem_percent} precision={1} suffix="%" />
+            <Sparkline data={memHist.current} color="#38bdf8" />
+            <div className="card-foot">
+              {fmtBytes(h.mem_used_bytes)} / {fmtBytes(h.mem_total_bytes)}
+            </div>
+          </Card>
+        </Col>
+        <Col xs={24} md={12} xl={6}>
+          <Card style={{ height: '100%' }}>
+            <Statistic
+              title="交换分区"
+              value={h.swap_total_bytes > 0 ? (h.swap_used_bytes / h.swap_total_bytes) * 100 : '—'}
+              precision={h.swap_total_bytes > 0 ? 1 : undefined}
+              suffix={h.swap_total_bytes > 0 ? '%' : undefined}
+            />
+            <div className="card-foot">
+              {h.swap_total_bytes > 0
+                ? `${fmtBytes(h.swap_used_bytes)} / ${fmtBytes(h.swap_total_bytes)}`
+                : '未配置 swap'}
+            </div>
+          </Card>
+        </Col>
+        <Col xs={24} md={12} xl={6}>
+          <Card style={{ height: '100%' }}>
+            <Statistic
+              title={`磁盘（${h.disks.length} 个挂载点）`}
+              value={h.disks.length > 0 ? h.disks[0].used_percent : '—'}
+              precision={h.disks.length > 0 ? 0 : undefined}
+              suffix={h.disks.length > 0 ? '%' : undefined}
+            />
+            {h.disks.length > 0 && <Meter pct={h.disks[0].used_percent} />}
+            <div className="card-foot">
+              {h.disks.length > 0
+                ? `${h.disks[0].mount} 已用 ${h.disks[0].used_percent.toFixed(0)}%（余 ${fmtBytes(h.disks[0].free_bytes)}）`
+                : '无数据'}
+            </div>
+          </Card>
+        </Col>
+      </Row>
 
       {/* 磁盘明细 */}
       {h.disks.length > 0 && (
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="card-label">磁盘明细</div>
-          <table className="table">
-            <thead>
-              <tr>
-                <th>挂载点</th>
-                <th>文件系统</th>
-                <th style={{ width: 220 }}>使用率</th>
-                <th>总量</th>
-                <th>可用</th>
-              </tr>
-            </thead>
-            <tbody>
-              {h.disks.map((d) => (
-                <tr key={d.mount}>
-                  <td className="mono">{d.mount}</td>
-                  <td>{d.fs}</td>
-                  <td>
-                    <div className="meter-cell">
-                      <Meter pct={d.used_percent} />
-                      <span className="mono">{d.used_percent.toFixed(1)}%</span>
-                    </div>
-                  </td>
-                  <td>{fmtBytes(d.total_bytes)}</td>
-                  <td>{fmtBytes(d.free_bytes)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <Card title="磁盘明细" style={{ marginTop: 16 }}>
+          <Table<DiskInfo>
+            rowKey="mount"
+            dataSource={h.disks}
+            pagination={false}
+            size="middle"
+            columns={[
+              {
+                title: '挂载点',
+                dataIndex: 'mount',
+                render: (v: string) => <span className="mono">{v}</span>,
+              },
+              { title: '文件系统', dataIndex: 'fs' },
+              {
+                title: '使用率',
+                width: 220,
+                render: (_, d) => (
+                  <div className="meter-cell">
+                    <Meter pct={d.used_percent} />
+                    <span className="mono">{d.used_percent.toFixed(1)}%</span>
+                  </div>
+                ),
+              },
+              {
+                title: '总量',
+                dataIndex: 'total_bytes',
+                render: (v: number) => fmtBytes(v),
+              },
+              {
+                title: '可用',
+                dataIndex: 'free_bytes',
+                render: (v: number) => fmtBytes(v),
+              },
+            ]}
+          />
+        </Card>
       )}
 
       {/* 服务状态 */}
-      <div className="card" style={{ marginTop: 16 }}>
-        <div className="card-label">
-          服务运行状态
-          <Link className="card-link" to="/services" style={{ marginLeft: 12 }}>
-            服务管理 →
-          </Link>
-        </div>
-        <table className="table">
-          <thead>
-            <tr>
-              <th style={{ width: 150 }}>服务</th>
-              <th style={{ width: 70 }}>状态</th>
-              <th>版本</th>
-              <th>节点</th>
-              <th>监听</th>
-              <th>运行时长</th>
-              <th>内存</th>
-              <th>CPU</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.services.map((s) => (
-              <tr key={`${s.name}|${s.url ?? ''}`}>
-                <td className="cell-title">
-                  {s.name}
+      <Card
+        title="服务运行状态"
+        extra={<Link to="/services">服务管理 →</Link>}
+        style={{ marginTop: 16 }}
+      >
+        <Table<ServiceStatusView>
+          rowKey={(s) => `${s.name}|${s.url ?? ''}`}
+          dataSource={data.services}
+          pagination={false}
+          size="middle"
+          columns={[
+            {
+              title: '服务',
+              width: 150,
+              render: (_, s) => (
+                <div>
+                  <span style={{ fontWeight: 600 }}>{s.name}</span>
                   {s.label && <span className="cell-sub"> · {s.label}</span>}
-                </td>
-                <td>
-                  <span className="status-cell">
-                    <StatusDot up={s.up} />
-                    {s.up ? '在线' : '离线'}
-                  </span>
-                </td>
-                <td className="mono">{s.version ?? '—'}</td>
-                <td className="mono">{s.node ?? '—'}</td>
-                <td className="mono">{s.listen ?? '—'}</td>
-                <td>{s.up ? fmtUptime(s.uptime_secs) : <span className="text-danger">{s.error ?? '不可达'}</span>}</td>
-                <td>{s.up ? fmtBytes(s.rss_bytes) : '—'}</td>
-                <td>{s.up && s.cpu_percent != null ? `${s.cpu_percent.toFixed(1)}%` : '—'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                </div>
+              ),
+            },
+            {
+              title: '状态',
+              width: 80,
+              render: (_, s) => (
+                <Tag color={s.up ? 'success' : 'error'}>{s.up ? '在线' : '离线'}</Tag>
+              ),
+            },
+            {
+              title: '版本',
+              render: (_, s) => <span className="mono">{s.version ?? '—'}</span>,
+            },
+            {
+              title: '节点',
+              render: (_, s) => <span className="mono">{s.node ?? '—'}</span>,
+            },
+            {
+              title: '监听',
+              render: (_, s) => <span className="mono">{s.listen ?? '—'}</span>,
+            },
+            {
+              title: '运行时长',
+              render: (_, s) =>
+                s.up ? fmtUptime(s.uptime_secs) : <span className="text-danger">{s.error ?? '不可达'}</span>,
+            },
+            {
+              title: '内存',
+              render: (_, s) => (s.up ? fmtBytes(s.rss_bytes) : '—'),
+            },
+            {
+              title: 'CPU',
+              render: (_, s) =>
+                s.up && s.cpu_percent != null ? `${s.cpu_percent.toFixed(1)}%` : '—',
+            },
+          ]}
+        />
+      </Card>
     </div>
   );
 }

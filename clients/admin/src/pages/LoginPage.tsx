@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { Alert, Button, Form, Input } from 'antd';
 import { login } from '../api';
 
 export default function LoginPage() {
@@ -9,8 +10,7 @@ export default function LoginPage() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  async function submit(e: FormEvent) {
-    e.preventDefault();
+  async function submit() {
     setError('');
     setBusy(true);
     try {
@@ -31,30 +31,37 @@ export default function LoginPage() {
 
   return (
     <div className="page-center">
-      <form className="login-card" onSubmit={submit}>
+      <Form className="login-card" layout="vertical" requiredMark={false} onFinish={submit}>
         <div className="login-logo">IM</div>
         <h1>管理后台</h1>
         <p className="login-sub">企业通讯助手 · 仅限管理员</p>
-        <input
-          className="input"
-          placeholder="用户名"
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-          autoFocus
-        />
-        <input
-          className="input"
-          type="password"
-          placeholder="密码"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-        {error && <div className="form-error">{error}</div>}
-        <button className="btn btn-primary" disabled={busy || !username || !password}>
+        <Form.Item style={{ marginBottom: 0 }}>
+          <Input
+            placeholder="用户名"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            autoFocus
+          />
+        </Form.Item>
+        <Form.Item style={{ marginBottom: 0 }}>
+          <Input.Password
+            placeholder="密码"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+        </Form.Item>
+        {error && <Alert type="error" showIcon title={error} />}
+        <Button
+          type="primary"
+          htmlType="submit"
+          block
+          loading={busy}
+          disabled={busy || !username || !password}
+        >
           {busy ? '登录中…' : '登 录'}
-        </button>
+        </Button>
         <p className="login-hint">员工请使用员工端登录；本系统仅管理员可进入</p>
-      </form>
+      </Form>
     </div>
   );
 }

@@ -1,4 +1,6 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Button, Col, Form, Input, Row, Select, Space, Table, Tag } from 'antd';
+import type { ColumnsType } from 'antd/es/table';
 import {
   listServices,
   removeService,
@@ -45,6 +47,11 @@ function groupByKind<T>(items: T[], key: (t: T) => ServiceKind): [ServiceKind, T
     (k) => [k, items.filter((i) => key(i) === k)] as [ServiceKind, T[]],
   ).filter(([, list]) => list.length > 0);
 }
+
+/** 注册表表格行：分组标题行 + 实例行（单表渲染，保持 KIND_ORDER 分组顺序） */
+type RegistryRow =
+  | { rowType: 'group'; kind: ServiceKind; count: number }
+  | { rowType: 'instance'; inst: ServiceInstance };
 
 /** 服务管理：实例注册表（按类型分组）+ 与注册表同源的运行状态 */
 export default function ServicesPage() {
@@ -206,6 +213,15 @@ export default function ServicesPage() {
   };
 
   const registryGroups = useMemo(() => groupByKind(instances, kindOf), [instances]);
+  // 展平为「分组标题行 + 实例行」，交给 AntD Table 渲染（分组不丢失）
+  const registryRows = useMemo<RegistryRow[]>(
+    () =>
+      registryGroups.flatMap(([kind, list]) => [
+        { rowType: 'group' as const, kind, count: list.length },
+        ...list.map((inst) => ({ rowType: 'instance' as const, inst })),
+      ]),
+    [registryGroups],
+  );
   const monitorGroups = useMemo(
     () => groupByKind<ServiceStatusView>(data?.services ?? [], (s) => s.kind ?? 'http'),
     [data],
@@ -213,6 +229,104 @@ export default function ServicesPage() {
 
   // 仅启用但不可达的实例告警（停用项不算故障）
   const down = (data?.services ?? []).filter((s) => !s.up && s.enabled !== false);
+
+  // 分组标题行：首列横跨整行、其余列 colSpan=0 隐藏，保留按类型的视觉分组
+  const groupCell = (row: RegistryRow) =>
+    row.rowType === 'group'
+      ? { colSpan: 6, style: { background: 'rgba(79,140,255,0.08)' } }
+      : {};
+  const hideOnGroup = (row: RegistryRow) => (row.rowType === 'group' ? { colSpan: 0 } : {});
+
+  const registryColumns: ColumnsType<RegistryRow> = [
+    {
+      title: '服务实例',
+      width: 180,
+      onCell: groupCell,
+      render: (_, row) =>
+        row.rowType === 'group' ? (
+          <span style={{ fontWeight: 600 }}>
+            {KIND_LABEL[row.kind]}（{row.count}）
+          </span>
+        ) : (
+          <span className="mono">{row.inst.service}</span>
+        ),
+    },
+    {
+      title: '类型',
+      width: 150,
+      onCell: hideOnGroup,
+      render: (_, row) => (row.rowType === 'instance' ? KIND_LABEL[kindOf(row.inst)] : null),
+    },
+    {
+      title: '地址',
+      onCell: hideOnGroup,
+      render: (_, row) =>
+        row.rowType === 'instance' ? <span className="mono">{row.inst.url}</span> : null,
+    },
+    {
+      title: '描述',
+      onCell: hideOnGroup,
+      render: (_, row) => {
+        if (row.rowType === 'group') return null;
+        const test = rowTests[`${row.inst.service}|${row.inst.url}`];
+        return (
+          <>
+            {row.inst.label ?? '—'}
+            {test && (
+              <div className={test.reachable ? 'cell-sub' : 'cell-sub text-danger'}>
+                {test.reachable ? '✅ ' : '❌ '}
+                {test.detail}
+              </div>
+            )}
+          </>
+        );
+      },
+    },
+    {
+      title: '状态',
+      width: 80,
+      onCell: hideOnGroup,
+      render: (_, row) =>
+        row.rowType === 'instance' ? (
+          <Tag color={row.inst.enabled ? 'green' : 'default'}>
+            {row.inst.enabled ? '启用' : '停用'}
+          </Tag>
+        ) : null,
+    },
+    {
+      title: '操作',
+      width: 190,
+      onCell: hideOnGroup,
+      render: (_, row) => {
+        if (row.rowType === 'group') return null;
+        const inst = row.inst;
+        return (
+          <Space size={0} wrap>
+            <Button
+              type="link"
+              size="small"
+              disabled={busy}
+              onClick={() => void doRowTest(inst)}
+            >
+              测试
+            </Button>
+            <Button type="link" size="small" disabled={busy} onClick={() => void doToggle(inst)}>
+              {inst.enabled ? '停用' : '启用'}
+            </Button>
+            <Button
+              type="link"
+              size="small"
+              danger
+              disabled={busy}
+              onClick={() => void doRemove(inst)}
+            >
+              删除
+            </Button>
+          </Space>
+        );
+      },
+    },
+  ];
 
   return (
     <div>
@@ -229,9 +343,7 @@ export default function ServicesPage() {
             )}
           </p>
         </div>
-        <button className="btn btn-sm" onClick={load}>
-          立即刷新
-        </button>
+        <Button onClick={() => void load()}>立即刷新</Button>
       </div>
 
       {error && <div className="form-error">{error}</div>}
@@ -243,9 +355,9 @@ export default function ServicesPage() {
           style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
         >
           <span>服务实例（{instances.length}）</span>
-          <button className="btn btn-sm" onClick={() => setShowAdd((v) => !v)} disabled={busy}>
+          <Button size="small" onClick={() => setShowAdd((v) => !v)} disabled={busy}>
             {showAdd ? '取消' : '新增实例'}
-          </button>
+          </Button>
         </div>
 
         {showAdd && (
@@ -257,78 +369,71 @@ export default function ServicesPage() {
               marginBottom: 12,
             }}
           >
-            <div className="form-grid">
-              <label className="form-field">
-                <span className="form-label">服务实例名称</span>
-                <input
-                  className="input mono"
-                  placeholder="如 meet-service、livekit-sfu-1"
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                />
-                <span className="form-sub">同名 + 同地址视为同一实例（覆盖更新）</span>
-              </label>
-              <label className="form-field">
-                <span className="form-label">服务实例类型</span>
-                <select
-                  className="input"
-                  value={formKind}
-                  onChange={(e) => setFormKind(e.target.value as ServiceKind)}
-                >
-                  {KIND_OPTIONS.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.label}
-                    </option>
-                  ))}
-                </select>
-                <span className="form-sub">
-                  {KIND_OPTIONS.find((k) => k.id === formKind)?.hint}
-                </span>
-              </label>
-            </div>
-
-            <div className="form-grid">
-              <label className="form-field">
-                <span className="form-label">实例地址</span>
-                <input
-                  className="input mono"
-                  placeholder="http://192.168.1.20:8083 / redis://127.0.0.1:6379"
-                  value={formUrl}
-                  onChange={(e) => {
-                    setFormUrl(e.target.value);
-                    setFormTest(null);
-                  }}
-                />
-              </label>
-              <label className="form-field">
-                <span className="form-label">服务描述</span>
-                <input
-                  className="input"
-                  placeholder="如：机房B 节点2（用于识别节点位置/用途）"
-                  value={formDesc}
-                  onChange={(e) => setFormDesc(e.target.value)}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginTop: 10 }}>
-              <button
-                className="btn btn-sm ghost"
-                onClick={() => void doTestForm()}
-                disabled={formTesting}
-              >
-                {formTesting ? '测试中…' : '测试连通性'}
-              </button>
-              <button className="btn btn-primary btn-sm" onClick={doAdd} disabled={busy}>
-                登记实例
-              </button>
-              {formTest && (
-                <span className={formTest.reachable ? 'tag tag-ok' : 'tag tag-off'}>
-                  {formTest.reachable ? '✅ ' : '❌ '}
-                  {formTest.detail}
-                </span>
-              )}
-            </div>
+            <Form layout="vertical" style={{ marginBottom: 4 }}>
+              <Row gutter={16}>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    label="服务实例名称"
+                    extra="同名 + 同地址视为同一实例（覆盖更新）"
+                  >
+                    <Input
+                      className="mono"
+                      placeholder="如 meet-service、livekit-sfu-1"
+                      value={formName}
+                      onChange={(e) => setFormName(e.target.value)}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item
+                    label="服务实例类型"
+                    extra={KIND_OPTIONS.find((k) => k.id === formKind)?.hint}
+                  >
+                    <Select<ServiceKind>
+                      value={formKind}
+                      onChange={setFormKind}
+                      options={KIND_OPTIONS.map((k) => ({ value: k.id, label: k.label }))}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item label="实例地址">
+                    <Input
+                      className="mono"
+                      placeholder="http://192.168.1.20:8083 / redis://127.0.0.1:6379"
+                      value={formUrl}
+                      onChange={(e) => {
+                        setFormUrl(e.target.value);
+                        setFormTest(null);
+                      }}
+                    />
+                  </Form.Item>
+                </Col>
+                <Col xs={24} md={12}>
+                  <Form.Item label="服务描述">
+                    <Input
+                      placeholder="如：机房B 节点2（用于识别节点位置/用途）"
+                      value={formDesc}
+                      onChange={(e) => setFormDesc(e.target.value)}
+                    />
+                  </Form.Item>
+                </Col>
+              </Row>
+              <Space size={10} wrap align="center">
+                <Button onClick={() => void doTestForm()} disabled={formTesting}>
+                  {formTesting ? '测试中…' : '测试连通性'}
+                </Button>
+                <Button type="primary" disabled={busy} onClick={() => void doAdd()}>
+                  登记实例
+                </Button>
+                {formTest && (
+                  <span className={formTest.reachable ? 'tag tag-ok' : 'tag tag-off'}>
+                    {formTest.reachable ? '✅ ' : '❌ '}
+                    {formTest.detail}
+                  </span>
+                )}
+              </Space>
+            </Form>
           </div>
         )}
 
@@ -338,86 +443,18 @@ export default function ServicesPage() {
           </div>
         )}
 
-        <table className="table">
-          <thead>
-            <tr>
-              <th>服务实例</th>
-              <th style={{ width: 150 }}>类型</th>
-              <th>地址</th>
-              <th>描述</th>
-              <th style={{ width: 80 }}>状态</th>
-              <th style={{ width: 190 }}>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {registryGroups.map(([kind, list]) => (
-              <Fragment key={kind}>
-                <tr style={{ background: 'rgba(79,140,255,0.08)' }}>
-                  <td colSpan={6} style={{ fontWeight: 600 }}>
-                    {KIND_LABEL[kind]}（{list.length}）
-                  </td>
-                </tr>
-                {list.map((inst) => {
-                  const key = `${inst.service}|${inst.url}`;
-                  const test = rowTests[key];
-                  return (
-                    <tr key={key}>
-                      <td className="mono">{inst.service}</td>
-                      <td>{KIND_LABEL[kindOf(inst)]}</td>
-                      <td className="mono">{inst.url}</td>
-                      <td>
-                        {inst.label ?? '—'}
-                        {test && (
-                          <div className={test.reachable ? 'cell-sub' : 'cell-sub text-danger'}>
-                            {test.reachable ? '✅ ' : '❌ '}
-                            {test.detail}
-                          </div>
-                        )}
-                      </td>
-                      <td>
-                        <span className={`tag ${inst.enabled ? 'tag-ok' : 'tag-off'}`}>
-                          {inst.enabled ? '启用' : '停用'}
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          className="linkbtn"
-                          onClick={() => void doRowTest(inst)}
-                          disabled={busy}
-                        >
-                          测试
-                        </button>
-                        <button
-                          className="linkbtn"
-                          style={{ marginLeft: 10 }}
-                          onClick={() => doToggle(inst)}
-                          disabled={busy}
-                        >
-                          {inst.enabled ? '停用' : '启用'}
-                        </button>
-                        <button
-                          className="linkbtn text-danger"
-                          style={{ marginLeft: 10 }}
-                          onClick={() => doRemove(inst)}
-                          disabled={busy}
-                        >
-                          删除
-                        </button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </Fragment>
-            ))}
-            {instances.length === 0 && (
-              <tr>
-                <td colSpan={6} className="empty-cell">
-                  注册表为空（网关将回退静态配置上游）
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
+        <Table<RegistryRow>
+          rowKey={(row) =>
+            row.rowType === 'group'
+              ? `group:${row.kind}`
+              : `inst:${row.inst.service}|${row.inst.url}`
+          }
+          dataSource={registryRows}
+          columns={registryColumns}
+          pagination={false}
+          size="middle"
+          locale={{ emptyText: '注册表为空（网关将回退静态配置上游）' }}
+        />
         <p className="page-desc" style={{ marginTop: 8 }}>
           新增/停用实例后 ≤3 秒网关路由生效（轮询负载均衡）；停用实例不参与路由与探测，
           但仍保留在下方监控列表（标记“已停用”），保证注册表与监控列表始终一致。
