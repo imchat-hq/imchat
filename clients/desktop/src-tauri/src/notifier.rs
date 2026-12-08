@@ -13,6 +13,7 @@ use protocol::ws::{WsFrame, WsMessageType};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+#[cfg(not(windows))]
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
@@ -215,18 +216,37 @@ impl Notifier {
         }
         let body = extract_body(frame);
         tracing::debug!("桌面客户端：新消息通知「{body}」");
-        if let Err(e) = app
-            .notification()
-            .builder()
-            .title("新消息")
-            .body(&body)
-            .show()
-        {
-            tracing::warn!("桌面客户端：通知发送失败 {e}");
-        }
+        show_notification(app, &body);
     }
 }
 
+
+/// Windows 使用自定义 AppUserModelID 的 Toast，避免系统把通知归属为
+/// 「Windows PowerShell」；AUMID 在启动时已注册显示名与图标。
+#[cfg(windows)]
+fn show_notification(_app: &AppHandle, body: &str) {
+    use tauri_winrt_notification::Toast;
+    if let Err(e) = Toast::new("com.enterpriseim.desktop")
+        .title("新消息")
+        .text1(body)
+        .show()
+    {
+        tracing::warn!("桌面客户端：通知发送失败 {e}");
+    }
+}
+
+#[cfg(not(windows))]
+fn show_notification(app: &AppHandle, body: &str) {
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title("新消息")
+        .body(body)
+        .show()
+    {
+        tracing::warn!("桌面客户端：通知发送失败 {e}");
+    }
+}
 /// 通知正文：文本消息取 payload.text（截断），非文本消息标类型
 fn extract_body(frame: &WsFrame) -> String {
     let text = frame

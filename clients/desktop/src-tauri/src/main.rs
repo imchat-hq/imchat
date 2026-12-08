@@ -12,6 +12,31 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_notification::NotificationExt;
 
+/// 注册应用通知身份：否则未安装/绿色版 Windows 会把 Toast 归属为
+/// “Windows PowerShell”，标题也显示成 PowerShell。
+#[cfg(windows)]
+fn ensure_notification_identity() {
+    use std::os::windows::ffi::OsStrExt;
+    const AUMID: &str = "com.enterpriseim.desktop";
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(AUMID)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());
+    }
+
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(format!(r"Software\Classes\AppUserModelId\{AUMID}")) {
+        let _ = key.set_value("DisplayName", &"企业通讯助手");
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = key.set_value("IconUri", &exe.display().to_string());
+        }
+    }
+}
 /// 托盘图标（编译期嵌入，dev/prod 一致）
 const TRAY_ICON: &[u8] = include_bytes!("../icons/tray-32.png");
 
@@ -92,6 +117,8 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
         .setup(move |app| {
+            #[cfg(windows)]
+            ensure_notification_identity();
             // ---- 设置存储（按 profile 隔离；default 保持旧路径兼容）----
             let config_dir = app
                 .path()
