@@ -153,6 +153,29 @@ curl localhost:8080/api/v1/me -H "authorization: Bearer <TOKEN>"
 cargo test
 ```
 
+### 开发环境切换（内网 / 外网）
+
+数据库与 Redis 地址通过环境变量覆盖（`EIM_DATABASE_URL` / `EIM_REDIS_URL`），无需改 TOML：
+
+| 场景 | 说明 | 切换命令 |
+|------|------|----------|
+| 内网开发 | 数据库/Redis 在内网，直接连 IP:端口，无需端口映射 | `source scripts/dev-env.sh intranet` |
+| 外网开发 | 通过域名 + NAT 端口映射访问 | `source scripts/dev-env.sh wan` |
+
+首次使用先复制模板并填写真实地址与密码：
+
+```bash
+cp deploy/dev/env.intranet.example deploy/dev/env.intranet   # 或 env.wan.example
+vi deploy/dev/env.intranet
+source scripts/dev-env.sh intranet   # 每个启动服务的终端都要 source 一次
+source scripts/dev-env.sh status     # 查看当前地址（密码已脱敏）
+```
+
+- `EIM_DATABASE_URL` 由 auth / im / meet / task 读取；`EIM_REDIS_URL` 由 auth / gateway / im / file 读取。
+- 真实文件 `deploy/dev/env.intranet`、`deploy/dev/env.wan` 已加入 `.gitignore`，不会入库。
+- 外网访问需放行映射端口并配置来源白名单；共享环境建议 PostgreSQL 连接串加 `?sslmode=require`。
+- Docker Compose 同样生效：`source scripts/dev-env.sh wan && docker compose -f deploy/compose/docker-compose.a.yml up -d`。
+
 演示账号（仅 mock_ldap）：`admin/admin123`、`zhangming/pass123`、`wangfang/pass123`
 
 ## 目录结构
