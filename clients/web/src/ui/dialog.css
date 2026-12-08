@@ -82,3 +82,19 @@
   from { opacity: 0; transform: translate(-50%, -48%) scale(.98); }
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
+
+/* 个人资料弹窗（试点迁移） */
+.user-profile-dialog {
+  width: min(92vw, 440px);
+  padding: 16px;
+}
+.user-profile-dialog .ui-dialog__body { padding: 0; }
+.user-profile-dialog .ucm-body { padding: 8px 0 0; }
+
+/* 导航设置弹窗（试点迁移） */
+.nav-settings-dialog {
+  width: min(92vw, 420px);
+  padding: 16px;
+}
+.nav-settings-dialog .ui-dialog__body { padding: 0; }
+.nav-settings-dialog .nav-settings-list { max-height: 48vh; }

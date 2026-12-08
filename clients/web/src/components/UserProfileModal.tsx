@@ -10,6 +10,7 @@ import { getProfile, getUserCard } from '../api/users';
 import { presenceLabel, type PresenceStatus } from '../api/presence';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from './Avatar';
+import { Button, Dialog } from '../ui';
 import Icon from './Icons';
 import { avColor } from './avatarColor';
 import type { ProfileView, UserSummary } from '../types';
@@ -85,15 +86,27 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
   }, [profile, user]);
 
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="user-card-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span>个人资料</span>
-          <button onClick={onClose} title="关闭">
-            <Icon name="close" size="sm" />
-          </button>
-        </div>
-        <div className="ucm-body">
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title="个人资料"
+      className="user-profile-dialog"
+      footer={
+        <>
+          {!isSelf && onMessage && (
+            <Button variant="primary" size="sm" onClick={() => onMessage(user)}>
+              <Icon name="msg" size="sm" /> 发消息
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onClose}>
+            关闭
+          </Button>
+        </>
+      }
+    >
+      <div className="ucm-body">
           <div className="ucm-hero">
             <Avatar
               name={user.display_name}
@@ -133,18 +146,7 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
               </p>
             </>
           )}
-        </div>
-        <div className="ucm-foot">
-          {!isSelf && onMessage && (
-            <button className="primary" onClick={() => onMessage(user)}>
-              <Icon name="msg" size="sm" /> 发消息
-            </button>
-          )}
-          <button className="ghost" onClick={onClose}>
-            关闭
-          </button>
-        </div>
       </div>
-    </div>
+    </Dialog>
   );
 }

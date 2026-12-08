@@ -9,6 +9,7 @@
 import type { NavItem } from '../config/nav';
 import type { NavPrefs } from '../config/navPrefs';
 import Icon from './Icons';
+import { Button, Dialog } from '../ui';
 
 interface Props {
   onClose: () => void;
@@ -20,15 +21,24 @@ interface Props {
 
 export default function NavSettingsModal({ onClose, prefs, all, onToggle, onReset }: Props) {
   return (
-    <div className="modal-mask" onClick={onClose}>
-      <div className="modal nav-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
-          <span>导航设置</span>
-          <button onClick={onClose} title="关闭">
-            <Icon name="close" size="sm" />
-          </button>
-        </div>
-
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+      title="导航设置"
+      className="nav-settings-dialog"
+      footer={
+        <>
+          <Button variant="secondary" size="sm" onClick={onReset}>
+            恢复默认
+          </Button>
+          <Button variant="primary" size="sm" onClick={onClose}>
+            完成
+          </Button>
+        </>
+      }
+    >
         <div className="nav-settings-tip">
           勾选要在左侧导航栏显示的模块，改动即时生效并保存在本机。
           <br />
@@ -67,15 +77,6 @@ export default function NavSettingsModal({ onClose, prefs, all, onToggle, onRese
           })}
         </div>
 
-        <div className="nav-settings-foot">
-          <button className="btn ghost sm" onClick={onReset}>
-            恢复默认
-          </button>
-          <button className="btn sm" onClick={onClose}>
-            完成
-          </button>
-        </div>
-      </div>
-    </div>
+    </Dialog>
   );
 }
