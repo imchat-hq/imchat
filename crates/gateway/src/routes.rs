@@ -48,6 +48,29 @@ pub fn router(state: GatewayState) -> Router {
             "/api/v1/users/{*rest}",
             axum::routing::any(crate::proxy::proxy_auth),
         )
+        // 企业部门树（读接口；管理写接口由 admin-service 代理）
+        .route(
+            "/api/v1/departments",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
+        .route(
+            "/api/v1/departments/{*rest}",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
+        // 个人通讯录分组（仅本人可见；auth-service 处理）
+        .route(
+            "/api/v1/contacts",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
+        .route(
+            "/api/v1/contacts/{*rest}",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
+        // 用户偏好（/api/v1/me 是网关本地精确路由，此路径不冲突）
+        .route(
+            "/api/v1/me/preferences",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
         // 模块注册表（服务端驱动导航/功能开关）→ admin-service（管理面独立部署）
         .route(
             "/api/v1/modules",

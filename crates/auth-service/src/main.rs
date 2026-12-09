@@ -12,7 +12,14 @@ use auth_service::auth::crypto::SeedCipher;
 use auth_service::auth::service::{build_provider, seed_directory, AuthService};
 use auth_service::auth::store::{MemoryUserStore, UserStore};
 use auth_service::auth::store_pg::PgUserStore;
+use auth_service::contact_groups::{
+    ContactGroupStore, MemoryContactGroupStore, PgContactGroupStore,
+};
+use auth_service::departments::{DepartmentStore, MemoryDepartmentStore, PgDepartmentStore};
 use auth_service::routes::{self, AppState};
+use auth_service::user_preferences::{
+    MemoryUserPreferenceStore, PgUserPreferenceStore, UserPreferenceStore,
+};
 use common::config::AuthSettings;
 use common::runtime_config::{SecurityPolicy, SecurityPolicyStore};
 use std::collections::BTreeMap;
@@ -127,6 +134,52 @@ async fn main() -> anyhow::Result<()> {
     let seeded = seed_directory(&user_store, provider.as_ref()).await;
     tracing::info!(count = seeded, "用户目录预填充完成");
 
+    // 企业部门树：PG 用独立连接池 + 幂等 DDL；无 PG 时从已 seed 的用户目录种子化。
+    let departments: Arc<dyn DepartmentStore> = if settings.auth.database.url.is_empty() {
+        let users = user_store.list_all().await?;
+        let store = MemoryDepartmentStore::with_user_store(user_store.clone());
+        if store.backfill(&users).await? {
+            tracing::info!(count = users.len(), "内存部门树已按用户目录种子化");
+        }
+        Arc::new(store)
+    } else {
+        let store = PgDepartmentStore::connect(
+            &settings.auth.database.url,
+            settings.auth.database.max_connections,
+        )
+        .await?;
+        if store.backfill(&[]).await? {
+            tracing::info!("存量 users.department 文本已回填为部门树");
+        }
+        Arc::new(store)
+    };
+
+    // 个人通讯录分组：PG 用独立连接池 + 幂等 DDL；无 PG 时内存实现（成员校验用同一用户目录）。
+    let contact_groups: Arc<dyn ContactGroupStore> = if settings.auth.database.url.is_empty() {
+        Arc::new(MemoryContactGroupStore::new(user_store.clone()))
+    } else {
+        Arc::new(
+            PgContactGroupStore::connect(
+                &settings.auth.database.url,
+                settings.auth.database.max_connections,
+            )
+            .await?,
+        )
+    };
+
+    // 用户偏好：PG 用独立连接池 + 幂等 DDL；无 PG 时内存实现（重启丢数据）。
+    let preferences: Arc<dyn UserPreferenceStore> = if settings.auth.database.url.is_empty() {
+        Arc::new(MemoryUserPreferenceStore::new())
+    } else {
+        Arc::new(
+            PgUserPreferenceStore::connect(
+                &settings.auth.database.url,
+                settings.auth.database.max_connections,
+            )
+            .await?,
+        )
+    };
+
     let mut details = BTreeMap::new();
     details.insert("primary".into(), settings.auth.primary.clone());
     details.insert("mfa_enabled".into(), settings.auth.mfa.enabled.to_string());
@@ -150,6 +203,9 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         service,
+        departments,
+        contact_groups,
+        preferences,
         version: env!("CARGO_PKG_VERSION").to_string(),
         listen: settings.server.addr.clone(),
         details,

@@ -10,4 +10,7 @@
 //! 管理面（模块注册表/安全策略/邮箱配置）已迁至 admin-service。
 
 pub mod auth;
+pub mod contact_groups;
+pub mod departments;
 pub mod routes;
+pub mod user_preferences;

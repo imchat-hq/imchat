@@ -11,11 +11,24 @@
 
 use crate::auth::service::AuthService;
 use crate::auth::{password, AuthError};
-use axum::extract::{Path, Request, State};
+use crate::contact_groups::{
+    ContactGroup, ContactGroupError, ContactGroupStore, ContactGroupView,
+    CreateContactGroupRequest, SetContactGroupMembersRequest, UpdateContactGroupRequest,
+};
+use crate::departments::{
+    AuditEntry, CreateDepartmentRequest, Department, DepartmentDetail, DepartmentError,
+    DepartmentNode, DepartmentStore, MergeDepartmentRequest, MoveDepartmentRequest,
+    SetUserDepartmentsRequest, UpdateDepartmentRequest, UserDepartmentAssignment,
+};
+use crate::user_preferences::{
+    validate_key, validate_value, PreferenceError, PreferencesResponse, SetPreferenceRequest,
+    UserPreferenceStore,
+};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
@@ -27,7 +40,7 @@ use protocol::api::{
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -41,6 +54,12 @@ const PUBLIC_PATHS: &[&str] = &[
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<AuthService>,
+    /// 企业部门树存储（PG / 内存）
+    pub departments: Arc<dyn DepartmentStore>,
+    /// 个人通讯录分组存储（PG / 内存）
+    pub contact_groups: Arc<dyn ContactGroupStore>,
+    /// 用户偏好存储（PG / 内存；仅本人可读写）
+    pub preferences: Arc<dyn UserPreferenceStore>,
     pub version: String,
     /// 监听地址（/api/v1/system/stats 展示用）
     pub listen: String,
@@ -66,6 +85,53 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/users/{id}/profile",
             get(get_profile).put(update_profile),
+        )
+        // 部门树（读：登录即可）
+        .route("/api/v1/departments/tree", get(department_tree))
+        .route("/api/v1/departments/{id}", get(department_detail))
+        .route("/api/v1/departments/{id}/members", get(department_members))
+        // 个人通讯录分组（仅本人可见）
+        .route(
+            "/api/v1/contacts/groups",
+            get(list_contact_groups).post(create_contact_group),
+        )
+        .route(
+            "/api/v1/contacts/groups/{id}",
+            patch(update_contact_group).delete(delete_contact_group),
+        )
+        .route(
+            "/api/v1/contacts/groups/{id}/members",
+            get(get_contact_group_members).put(set_contact_group_members),
+        )
+        // 当前用户偏好（仅本人可读写）
+        .route(
+            "/api/v1/me/preferences",
+            get(get_preferences).put(put_preference),
+        )
+        // 部门管理（写：admin 角色）
+        .route(
+            "/api/v1/admin/departments",
+            get(admin_list_departments).post(admin_create_department),
+        )
+        .route(
+            "/api/v1/admin/departments/audit",
+            get(admin_department_audit),
+        )
+        .route(
+            "/api/v1/admin/departments/{id}",
+            patch(admin_update_department).delete(admin_delete_department),
+        )
+        .route(
+            "/api/v1/admin/departments/{id}/move",
+            post(admin_move_department),
+        )
+        .route(
+            "/api/v1/admin/departments/{id}/merge",
+            post(admin_merge_department),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/departments",
+            put(admin_set_user_departments),
         )
         // 管理用户管理（admin-service 代理调用；admin 角色校验见各 handler）
         .route(
@@ -315,6 +381,12 @@ pub struct UserSummary {
     pub username: String,
     pub display_name: String,
     pub department: String,
+    /// 主部门 id（未分配时缺省）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department_id: Option<Uuid>,
+    /// 主部门完整路径（如 "技术部/后端组"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub department_path: Option<String>,
     /// 头像（"" = 默认字母头像；/avatars/xx.png 或 data:image/...）
     pub avatar: String,
     /// 头像底色（#rrggbb；"" = 按用户名哈希取色）
@@ -330,10 +402,27 @@ impl From<&crate::auth::store::StoredUser> for UserSummary {
             username: u.username.clone(),
             display_name: u.display_name.clone(),
             department: u.department.clone(),
+            department_id: None,
+            department_path: None,
             avatar: u.avatar.clone(),
             avatar_color: u.avatar_color.clone(),
             title: u.title.clone(),
         }
+    }
+}
+
+impl UserSummary {
+    /// 批量映射填充主部门 id / 路径，避免逐用户查库。
+    fn with_department(
+        u: &crate::auth::store::StoredUser,
+        info: Option<&crate::departments::UserDepartmentInfo>,
+    ) -> Self {
+        let mut summary = Self::from(u);
+        if let Some(info) = info {
+            summary.department_id = Some(info.department_id);
+            summary.department_path = Some(info.path.clone());
+        }
+        summary
     }
 }
 
@@ -434,7 +523,17 @@ async fn list_users(
         .list_all()
         .await
         .map_err(|e| ApiError(AuthError::Internal(e.to_string())))?;
-    Ok(Json(users.iter().map(UserSummary::from).collect()))
+    let department_map = state
+        .departments
+        .user_department_map()
+        .await
+        .map_err(|e| ApiError(AuthError::Internal(e.to_string())))?;
+    Ok(Json(
+        users
+            .iter()
+            .map(|u| UserSummary::with_department(u, department_map.get(&u.id)))
+            .collect(),
+    ))
 }
 
 /// 包装 AuthError → 统一 API 错误响应
@@ -463,6 +562,11 @@ impl CodeError {
     fn bad_request(msg: impl Into<String>) -> Self {
         CodeError(ErrorCode::BadRequest, Some(msg.into()))
     }
+}
+
+/// 部门存储错误 → 统一错误体（message 保留部门错误语义标识）。
+fn dept_code_error(e: DepartmentError) -> CodeError {
+    CodeError(e.error_code(), Some(e.message()))
 }
 
 /// 返回第一个不在角色库（data/roles.json）中的角色名；文件缺失/损坏时跳过校验（返回 None）
@@ -670,6 +774,18 @@ fn build_profile_patch(
     Ok(p)
 }
 
+/// 单用户主部门信息（从批量映射中取，避免逐用户查库）。
+async fn department_info_for(
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<Option<crate::departments::UserDepartmentInfo>, CodeError> {
+    let map = state.departments.user_department_map().await.map_err(|e| {
+        tracing::warn!(err = %e, "部门映射查询失败");
+        CodeError(ErrorCode::Internal, None)
+    })?;
+    Ok(map.get(&user_id).cloned())
+}
+
 /// 读取同事联系卡片：任意登录用户可读；手机号/生日服务端掩码，座机/邮箱可见
 async fn get_user_card(
     State(state): State<AppState>,
@@ -687,7 +803,12 @@ async fn get_user_card(
             CodeError(ErrorCode::Internal, None)
         })?
         .ok_or(CodeError(ErrorCode::NotFound, None))?;
-    Ok(Json(UserCardView::from(&user)))
+    let mut view = UserCardView::from(&user);
+    if let Some(info) = department_info_for(&state, user.id).await? {
+        view.summary.department_id = Some(info.department_id);
+        view.summary.department_path = Some(info.path);
+    }
+    Ok(Json(view))
 }
 
 /// 读取完整个人资料：本人可查自己；admin 可查任何人
@@ -714,7 +835,12 @@ async fn get_profile(
             CodeError(ErrorCode::Internal, None)
         })?
         .ok_or(CodeError(ErrorCode::NotFound, None))?;
-    Ok(Json(ProfileView::from(&user)))
+    let mut view = ProfileView::from(&user);
+    if let Some(info) = department_info_for(&state, user.id).await? {
+        view.summary.department_id = Some(info.department_id);
+        view.summary.department_path = Some(info.path);
+    }
+    Ok(Json(view))
 }
 
 /// 修改用户个人信息：本人可改自己；admin 可改任何人
@@ -876,7 +1002,39 @@ async fn admin_create_user(
     if display_name.chars().count() > 32 {
         return Err(CodeError::bad_request("昵称不超过 32 字符"));
     }
-    let department = req.department.as_deref().map(str::trim).unwrap_or("");
+    // 部门：department_id 优先；兼容旧文本时仅精确匹配顶层部门（trim + 忽略大小写），
+    // 匹配不到返回 400 department_not_found，不自动建部门。
+    let legacy_department = req
+        .department
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut department_id = req.department_id;
+    let mut department_name = legacy_department.clone();
+    if let Some(id) = department_id {
+        let dept = state
+            .departments
+            .get(id)
+            .await
+            .map_err(dept_code_error)?
+            .ok_or_else(|| dept_code_error(DepartmentError::DepartmentNotFound))?;
+        department_name = dept.name;
+    } else if !legacy_department.is_empty() {
+        let key = legacy_department.to_lowercase();
+        let flat = state
+            .departments
+            .list_flat()
+            .await
+            .map_err(dept_code_error)?;
+        let matched = flat
+            .iter()
+            .find(|d| d.parent_id.is_none() && d.name.to_lowercase() == key)
+            .ok_or_else(|| dept_code_error(DepartmentError::DepartmentNotFound))?;
+        department_id = Some(matched.id);
+        department_name = matched.name.clone();
+    }
+
     // 角色须已在角色库定义（与 PATCH 分配角色同一校验）
     let roles: Vec<String> = req
         .roles
@@ -915,7 +1073,7 @@ async fn admin_create_user(
         Uuid::new_v4(),
         username,
         display_name,
-        department,
+        &department_name,
         hash,
     );
     // 管理端创建的账号直接启用（区别于自助注册的待审核）
@@ -925,6 +1083,20 @@ async fn admin_create_user(
         tracing::warn!(err = %e, "用户创建失败");
         CodeError(ErrorCode::Internal, None)
     })?;
+    if let Some(dept_id) = department_id {
+        state
+            .departments
+            .set_user_departments(
+                claims.user_id().ok(),
+                user.id,
+                &SetUserDepartmentsRequest {
+                    department_ids: vec![dept_id],
+                    primary_id: Some(dept_id),
+                },
+            )
+            .await
+            .map_err(dept_code_error)?;
+    }
     tracing::info!(user = %user.username, "管理员创建本地账号");
     Ok((StatusCode::CREATED, Json(admin_view(&user))))
 }
@@ -1011,5 +1183,464 @@ async fn admin_totp_reset(
         CodeError(ErrorCode::Internal, None)
     })?;
     tracing::info!(user_id = %target, by = %claims.username, "管理员重置用户动码令");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ==================== 企业部门树 ====================
+
+impl IntoResponse for DepartmentError {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if self.http_status() >= 500 {
+            tracing::error!(err = %self, "部门操作失败");
+        } else {
+            tracing::warn!(err = %self, "部门操作被拒绝");
+        }
+        let code = self.error_code().code();
+        let message = self.message();
+        // 合并冲突附带结构化冲突部门名列表（管理端据此提示改名后重试）。
+        let body = match &self {
+            DepartmentError::MergeConflict(conflicts) => serde_json::json!({
+                "code": code,
+                "message": message,
+                "conflicts": conflicts,
+            }),
+            _ => serde_json::to_value(ApiErrorBody::new(self.error_code(), message.clone()))
+                .unwrap_or_else(|_| serde_json::json!({ "code": code, "message": message })),
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+fn parse_department_id(raw: &str) -> Result<Uuid, DepartmentError> {
+    Uuid::parse_str(raw).map_err(|_| DepartmentError::InvalidInput("invalid_uuid".into()))
+}
+
+fn ensure_admin_dept(claims: &SessionClaims) -> Result<(), DepartmentError> {
+    if claims.roles.iter().any(|r| r == "admin") {
+        Ok(())
+    } else {
+        Err(DepartmentError::Forbidden)
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct TreeResponse {
+    nodes: Vec<DepartmentNode>,
+}
+
+#[derive(Debug, Serialize)]
+struct MembersResponse {
+    users: Vec<UserSummary>,
+    total: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditResponse {
+    entries: Vec<AuditEntry>,
+}
+
+/// 管理端扁平列表项（在部门字段上附带直属/合计人数，与管理端表格一致）。
+#[derive(Debug, Serialize)]
+struct FlatDepartment {
+    id: Uuid,
+    parent_id: Option<Uuid>,
+    name: String,
+    sort_order: i32,
+    manager_user_id: Option<Uuid>,
+    member_count: usize,
+    total_member_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct DepartmentListResponse {
+    departments: Vec<FlatDepartment>,
+}
+
+fn flatten_nodes(nodes: &[DepartmentNode], out: &mut Vec<FlatDepartment>) {
+    for node in nodes {
+        out.push(FlatDepartment {
+            id: node.id,
+            parent_id: node.parent_id,
+            name: node.name.clone(),
+            sort_order: node.sort_order,
+            manager_user_id: node.manager_user_id,
+            member_count: node.member_count,
+            total_member_count: node.total_member_count,
+        });
+        flatten_nodes(&node.children, out);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MembersQuery {
+    #[serde(default)]
+    recursive: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+fn page_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(100).clamp(1, 500)
+}
+
+/// 部门森林（登录即可）。
+async fn department_tree(
+    State(state): State<AppState>,
+    Extension(_claims): Extension<SessionClaims>,
+) -> Result<Json<TreeResponse>, DepartmentError> {
+    Ok(Json(TreeResponse {
+        nodes: state.departments.tree().await?,
+    }))
+}
+
+/// 部门详情（含 path_names；登录即可）。
+async fn department_detail(
+    State(state): State<AppState>,
+    Extension(_claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<Json<DepartmentDetail>, DepartmentError> {
+    let id = parse_department_id(&id)?;
+    state
+        .departments
+        .get_detail(id)
+        .await?
+        .map(Json)
+        .ok_or(DepartmentError::NotFound)
+}
+
+/// 部门成员（默认直属；recursive=1 含子树）。
+async fn department_members(
+    State(state): State<AppState>,
+    Extension(_claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Query(query): Query<MembersQuery>,
+) -> Result<Json<MembersResponse>, DepartmentError> {
+    let id = parse_department_id(&id)?;
+    let recursive = matches!(
+        query.recursive.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    let limit = page_limit(query.limit);
+    let offset = query.offset.unwrap_or(0);
+    let (ids, total) = state
+        .departments
+        .members(id, recursive, limit, offset)
+        .await?;
+
+    let wanted: HashSet<Uuid> = ids.into_iter().collect();
+    let users = state
+        .service
+        .user_store()
+        .list_all()
+        .await
+        .map_err(|e| DepartmentError::Backend(e.to_string()))?;
+    let department_map = state.departments.user_department_map().await?;
+    let users = users
+        .iter()
+        .filter(|u| wanted.contains(&u.id))
+        .map(|u| UserSummary::with_department(u, department_map.get(&u.id)))
+        .collect();
+    Ok(Json(MembersResponse { users, total }))
+}
+
+/// 管理端扁平部门列表（含人数，供表格/选择器用）。
+async fn admin_list_departments(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<DepartmentListResponse>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let nodes = state.departments.tree().await?;
+    let mut departments = Vec::new();
+    flatten_nodes(&nodes, &mut departments);
+    Ok(Json(DepartmentListResponse { departments }))
+}
+
+async fn admin_create_department(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<CreateDepartmentRequest>,
+) -> Result<Json<Department>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let actor = claims.user_id().ok();
+    Ok(Json(state.departments.create(actor, &req).await?))
+}
+
+async fn admin_update_department(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateDepartmentRequest>,
+) -> Result<Json<Department>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let id = parse_department_id(&id)?;
+    let actor = claims.user_id().ok();
+    Ok(Json(state.departments.update(actor, id, &req).await?))
+}
+
+async fn admin_delete_department(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let id = parse_department_id(&id)?;
+    state.departments.delete(claims.user_id().ok(), id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_move_department(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<MoveDepartmentRequest>,
+) -> Result<Json<Department>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let id = parse_department_id(&id)?;
+    Ok(Json(
+        state
+            .departments
+            .move_department(claims.user_id().ok(), id, &req)
+            .await?,
+    ))
+}
+
+async fn admin_merge_department(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<MergeDepartmentRequest>,
+) -> Result<StatusCode, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let id = parse_department_id(&id)?;
+    state
+        .departments
+        .merge(claims.user_id().ok(), id, &req)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_set_user_departments(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<SetUserDepartmentsRequest>,
+) -> Result<Json<UserDepartmentAssignment>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let user_id = parse_department_id(&id)?;
+    Ok(Json(
+        state
+            .departments
+            .set_user_departments(claims.user_id().ok(), user_id, &req)
+            .await?,
+    ))
+}
+
+async fn admin_department_audit(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<AuditResponse>, DepartmentError> {
+    ensure_admin_dept(&claims)?;
+    let entries = state
+        .departments
+        .audit(page_limit(query.limit), query.offset.unwrap_or(0))
+        .await?;
+    Ok(Json(AuditResponse { entries }))
+}
+
+// ==================== 个人通讯录分组 ====================
+
+impl IntoResponse for ContactGroupError {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if self.http_status() >= 500 {
+            tracing::error!(err = %self, "通讯录分组操作失败");
+        } else {
+            tracing::warn!(err = %self, "通讯录分组操作被拒绝");
+        }
+        let body = serde_json::to_value(ApiErrorBody::new(self.error_code(), self.message()))
+            .unwrap_or_else(|_| serde_json::json!({ "message": self.message() }));
+        (status, Json(body)).into_response()
+    }
+}
+
+fn contact_group_owner(claims: &SessionClaims) -> Result<Uuid, ContactGroupError> {
+    claims
+        .user_id()
+        .map_err(|_| ContactGroupError::Unauthorized)
+}
+
+fn parse_contact_group_id(raw: &str) -> Result<Uuid, ContactGroupError> {
+    Uuid::parse_str(raw).map_err(|_| ContactGroupError::InvalidInput("invalid_uuid".into()))
+}
+
+#[derive(Debug, Serialize)]
+struct ContactGroupsResponse {
+    groups: Vec<ContactGroupView>,
+}
+
+/// 当前用户的分组列表（含成员数；按 sort_order、name 排序）。
+async fn list_contact_groups(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<ContactGroupsResponse>, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    Ok(Json(ContactGroupsResponse {
+        groups: state.contact_groups.list(owner).await?,
+    }))
+}
+
+async fn create_contact_group(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<CreateContactGroupRequest>,
+) -> Result<Json<ContactGroup>, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    Ok(Json(state.contact_groups.create(owner, &req).await?))
+}
+
+async fn update_contact_group(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateContactGroupRequest>,
+) -> Result<Json<ContactGroup>, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    let id = parse_contact_group_id(&id)?;
+    Ok(Json(state.contact_groups.update(owner, id, &req).await?))
+}
+
+async fn delete_contact_group(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    let id = parse_contact_group_id(&id)?;
+    state.contact_groups.delete(owner, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 分组联系人在通讯录中的摘要（复用部门路径批量填充）。
+async fn get_contact_group_members(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<Json<MembersResponse>, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    let id = parse_contact_group_id(&id)?;
+    let ids = state.contact_groups.members(owner, id).await?;
+    let total = ids.len();
+    let wanted: HashSet<Uuid> = ids.into_iter().collect();
+
+    let users = state
+        .service
+        .user_store()
+        .list_all()
+        .await
+        .map_err(|e| ContactGroupError::Backend(e.to_string()))?;
+    let department_map = state
+        .departments
+        .user_department_map()
+        .await
+        .map_err(|e| ContactGroupError::Backend(e.to_string()))?;
+    let users = users
+        .iter()
+        .filter(|u| wanted.contains(&u.id))
+        .map(|u| UserSummary::with_department(u, department_map.get(&u.id)))
+        .collect();
+    Ok(Json(MembersResponse { users, total }))
+}
+
+/// 全量替换分组成员（去重；成员须为存在且 active 的用户）。
+async fn set_contact_group_members(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+    Json(req): Json<SetContactGroupMembersRequest>,
+) -> Result<StatusCode, ContactGroupError> {
+    let owner = contact_group_owner(&claims)?;
+    let id = parse_contact_group_id(&id)?;
+    state
+        .contact_groups
+        .set_members(owner, id, &req.user_ids)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ==================== 用户偏好 ====================
+
+impl IntoResponse for PreferenceError {
+    fn into_response(self) -> Response {
+        let status =
+            StatusCode::from_u16(self.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        if self.http_status() >= 500 {
+            tracing::error!(err = %self, "用户偏好操作失败");
+        } else {
+            tracing::warn!(err = %self, "用户偏好操作被拒绝");
+        }
+        let body = serde_json::to_value(ApiErrorBody::new(self.error_code(), self.message()))
+            .unwrap_or_else(|_| serde_json::json!({ "message": self.message() }));
+        (status, Json(body)).into_response()
+    }
+}
+
+fn preference_owner(claims: &SessionClaims) -> Result<Uuid, PreferenceError> {
+    claims.user_id().map_err(|_| PreferenceError::Unauthorized)
+}
+
+#[derive(Debug, Deserialize)]
+struct PreferencesQuery {
+    /// 逗号分隔的偏好键；缺省返回全部（最多 100 条）
+    #[serde(default)]
+    keys: Option<String>,
+}
+
+/// 读取当前用户偏好（keys 可选，逗号分隔）。
+async fn get_preferences(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(query): Query<PreferencesQuery>,
+) -> Result<Json<PreferencesResponse>, PreferenceError> {
+    let user_id = preference_owner(&claims)?;
+    let keys: Option<Vec<String>> = query.keys.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    if let Some(keys) = &keys {
+        for key in keys {
+            validate_key(key)?;
+        }
+    }
+    let values = state.preferences.list(user_id, keys.as_deref()).await?;
+    Ok(Json(PreferencesResponse { values }))
+}
+
+/// 写入当前用户单条偏好（存在则覆盖）。
+async fn put_preference(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<SetPreferenceRequest>,
+) -> Result<StatusCode, PreferenceError> {
+    let user_id = preference_owner(&claims)?;
+    validate_key(&req.key)?;
+    validate_value(&req.key, &req.value)?;
+    state.preferences.set(user_id, &req.key, &req.value).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -66,6 +66,8 @@ pub enum ErrorCode {
     ServiceUnavailable = 5003,
     /// 并发配置保存冲突（其他副本已修改，需刷新后重试）
     ConfigConflict = 5004,
+    /// 通用资源冲突（409；具体原因见响应 message）
+    Conflict = 5002,
 }
 
 impl ErrorCode {
@@ -91,7 +93,7 @@ impl ErrorCode {
             Self::AccountLocked => 423,
             Self::MfaRequired => 428,
             Self::RateLimited => 429,
-            Self::UsernameTaken | Self::ConfigConflict => 409,
+            Self::UsernameTaken | Self::ConfigConflict | Self::Conflict => 409,
             Self::FileTooLarge => 413,
             Self::BadRequest | Self::SeqGap | Self::FileTypeRejected => 400,
             Self::ServiceUnavailable | Self::LlmUnavailable => 503,
@@ -125,6 +127,7 @@ impl ErrorCode {
             Self::BadRequest => "请求参数错误",
             Self::ServiceUnavailable => "服务暂时不可用",
             Self::ConfigConflict => "配置已被其他副本修改，请刷新后重试",
+            Self::Conflict => "资源冲突",
         }
     }
 }
@@ -179,6 +182,7 @@ mod tests {
             ErrorCode::Internal,
             ErrorCode::BadRequest,
             ErrorCode::ServiceUnavailable,
+            ErrorCode::Conflict,
         ]
     }
 
@@ -196,7 +200,7 @@ mod tests {
             let json = serde_json::to_string(&body).unwrap();
             assert!(json.contains(&c.code().to_string()));
         }
-        assert_eq!(all_codes().len(), 20);
+        assert_eq!(all_codes().len(), 21);
     }
 
     #[test]

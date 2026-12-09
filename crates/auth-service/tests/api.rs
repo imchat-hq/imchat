@@ -7,7 +7,10 @@
 use auth_service::auth::crypto::SeedCipher;
 use auth_service::auth::service::{build_provider, seed_directory, AuthService};
 use auth_service::auth::store::{MemoryUserStore, UserStore};
+use auth_service::contact_groups::{ContactGroupStore, MemoryContactGroupStore};
+use auth_service::departments::{DepartmentStore, MemoryDepartmentStore};
 use auth_service::routes::{self, AppState};
+use auth_service::user_preferences::{MemoryUserPreferenceStore, UserPreferenceStore};
 use common::config::AuthSettings;
 use common::runtime_config::{SecurityPolicy, SecurityPolicyStore, TotpPolicy};
 use http_body_util::BodyExt;
@@ -45,11 +48,23 @@ async fn app(mfa: bool) -> axum::Router {
     let provider = build_provider("mock_ldap").unwrap();
     // 与 main 一致：启动预填充用户目录（联系人选择器依赖完整目录）
     seed_directory(&users, provider.as_ref()).await;
+    // 与 main 一致：无 PG 模式从用户目录种子化部门树
+    let user_list = users.list_all().await.unwrap();
+    let department_store = MemoryDepartmentStore::with_user_store(users.clone());
+    department_store.backfill(&user_list).await.unwrap();
+    let departments: Arc<dyn DepartmentStore> = Arc::new(department_store);
+    // 个人通讯录分组（内存实现，成员校验复用同一用户目录）
+    let contact_groups: Arc<dyn ContactGroupStore> =
+        Arc::new(MemoryContactGroupStore::new(users.clone()));
+    let preferences: Arc<dyn UserPreferenceStore> = Arc::new(MemoryUserPreferenceStore::new());
     let service = Arc::new(AuthService::new(&settings.auth, provider, users, security));
     let mut details = BTreeMap::new();
     details.insert("primary".into(), "mock_ldap".into());
     routes::router(AppState {
         service,
+        departments,
+        contact_groups,
+        preferences,
         version: "test".into(),
         listen: "127.0.0.1:0".into(),
         details,
@@ -453,7 +468,7 @@ async fn admin_create_user_flow() {
         Some(&admin),
         Some(serde_json::json!({
             "username": "created.user", "password": "passw0rd!",
-            "display_name": "新建账号", "department": "测试部", "roles": ["user"]
+            "display_name": "新建账号", "department": "IT", "roles": ["user"]
         })),
     )
     .await;
@@ -812,4 +827,822 @@ async fn profile_extended_fields_flow() {
     assert_eq!(v["bio"], "继续加油");
     assert_eq!(v["landline"], "021-6666-8888");
     assert_eq!(v["department"], "产品技术中心");
+}
+
+// ==================== 企业部门树 ====================
+
+fn find_node<'a>(nodes: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
+    for node in nodes.as_array()? {
+        if node["name"] == name {
+            return Some(node);
+        }
+        if let Some(found) = find_node(&node["children"], name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn department_tree_requires_login_and_lists_seeded_nodes() {
+    let app = app(false).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/departments/tree",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let token = login_token(&app, "zhangming", "pass123").await;
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/departments/tree",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["nodes"].as_array().unwrap().len(), 3);
+    let rd = find_node(&v["nodes"], "产品部").unwrap();
+    assert_eq!(rd["member_count"], 1);
+    assert_eq!(rd["total_member_count"], 1);
+}
+
+#[tokio::test]
+async fn department_admin_crud_move_merge_assign_and_audit() {
+    let app = app(false).await;
+    let admin = login_token(&app, "admin", "admin123").await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+
+    // 非 admin 写 → 403
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/departments",
+        Some(&zhang),
+        Some(serde_json::json!({"name": "越权部"})),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // 新建根 + 子部门
+    let (status, root) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/departments",
+        Some(&admin),
+        Some(serde_json::json!({"name": "技术中心", "sort_order": 5})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let root_id = root["id"].as_str().unwrap().to_string();
+    let (status, child) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/departments",
+        Some(&admin),
+        Some(serde_json::json!({"name": "后端组", "parent_id": root_id})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let child_id = child["id"].as_str().unwrap().to_string();
+
+    // 同级重名（大小写）→ 409 department_name_taken
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/departments",
+        Some(&admin),
+        Some(serde_json::json!({"name": "技术中心"})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(v["message"], "department_name_taken");
+
+    // 树与详情
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/departments/tree",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let node = find_node(&v["nodes"], "后端组").unwrap();
+    assert_eq!(node["id"], child_id);
+    let (status, detail) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/departments/{child_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        detail["path_names"],
+        serde_json::json!(["技术中心", "后端组"])
+    );
+
+    // 有子部门不可删
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::DELETE,
+        &format!("/api/v1/admin/departments/{root_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(v["message"], "department_not_empty");
+
+    // 改名 → 成员文本缓存同步
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        &format!("/api/v1/admin/departments/{child_id}"),
+        Some(&admin),
+        Some(serde_json::json!({"name": "服务端组"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // 调整成员：zhangming 主部门切到服务端组
+    let zhang_id = v_parent_id(&app, &admin, "zhangming").await;
+    let (status, assignment) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/admin/users/{zhang_id}/departments"),
+        Some(&admin),
+        Some(serde_json::json!({
+            "department_ids": [child_id], "primary_id": child_id
+        })),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(assignment["primary_id"], child_id);
+
+    let (_, users) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    let u = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "zhangming")
+        .unwrap();
+    assert_eq!(u["department_id"], child_id);
+    assert_eq!(u["department_path"], "技术中心/服务端组");
+
+    // 有成员不可删
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::DELETE,
+        &format!("/api/v1/admin/departments/{child_id}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 409);
+
+    // 成员列表（含子树）
+    let (status, members) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/departments/{root_id}/members?recursive=1"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(members["total"], 1);
+    assert_eq!(members["users"][0]["username"], "zhangming");
+
+    // 合并：服务端组 → 技术中心；成员随迁
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        &format!("/api/v1/admin/departments/{child_id}/merge"),
+        Some(&admin),
+        Some(serde_json::json!({"target_id": root_id})),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (_, users) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let u = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "zhangming")
+        .unwrap();
+    assert_eq!(u["department_path"], "技术中心");
+
+    // 审计可查（按时间倒序）
+    let (status, audit) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/departments/audit?limit=20",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let entries = audit["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries
+        .iter()
+        .any(|e| e["action"] == "move" || e["action"] == "merge"));
+}
+
+#[tokio::test]
+async fn create_user_department_validation_and_match() {
+    let app = app(false).await;
+    let admin = login_token(&app, "admin", "admin123").await;
+
+    // 不存在的部门名 → 400 department_not_found，不自动建部门
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({
+            "username": "nodep.user", "password": "passw0rd!",
+            "department": "不存在部"
+        })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(v["message"], "department_not_found");
+
+    // 旧文本精确匹配（trim + 忽略大小写，仅顶层）
+    let (status, created) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({
+            "username": "legacy.user", "password": "passw0rd!",
+            "department": " it "
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(created["department"], "IT");
+    let created_id = created["id"].as_str().unwrap().to_string();
+    let (_, users) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let u = users
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == created_id)
+        .unwrap();
+    assert_eq!(u["department_path"], "IT");
+    assert!(u["department_id"].as_str().is_some());
+
+    // 通过 department_id 指定（树接口取 IT 部门 id）
+    let (_, tree) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/departments/tree",
+        Some(&admin),
+        None,
+    )
+    .await;
+    let it_id = find_node(&tree["nodes"], "IT").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, created2) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/admin/users",
+        Some(&admin),
+        Some(serde_json::json!({
+            "username": "byid.user", "password": "passw0rd!",
+            "department_id": it_id
+        })),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert_eq!(created2["department"], "IT");
+}
+
+// ==================== 个人通讯录分组 ====================
+
+/// 从用户目录取指定用户名对应的 id
+async fn user_id_by_name(app: &axum::Router, token: &str, username: &str) -> String {
+    let (_, v) = api_req(
+        app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(token),
+        None,
+    )
+    .await;
+    v.as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == username)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn contact_groups_require_login() {
+    let app = app(false).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/contacts/groups",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn contact_groups_crud_and_owner_isolation() {
+    let app = app(false).await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+    let wang = login_token(&app, "wangfang", "pass123").await;
+
+    // 新建
+    let (status, group) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        Some(serde_json::json!({"name": "Work"})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let group_id = group["id"].as_str().unwrap().to_string();
+    assert_eq!(group["name"], "Work");
+
+    // 列表（含成员数）
+    let (status, list) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let groups = list["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["id"], group_id);
+    assert_eq!(groups[0]["member_count"], 0);
+
+    // 重名（大小写不敏感）→ 409
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        Some(serde_json::json!({"name": " work "})),
+    )
+    .await;
+    assert_eq!(status, 409);
+    assert_eq!(v["message"], "contact_group_name_taken");
+
+    // 改名 + 排序
+    let (status, updated) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        &format!("/api/v1/contacts/groups/{group_id}"),
+        Some(&zhang),
+        Some(serde_json::json!({"name": "同事", "sort_order": 5})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(updated["name"], "同事");
+    assert_eq!(updated["sort_order"], 5);
+
+    // owner 隔离：wang 看不到、改不了、删不了、设不了成员（一律 404）
+    let (_, wang_list) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/contacts/groups",
+        Some(&wang),
+        None,
+    )
+    .await;
+    assert!(wang_list["groups"].as_array().unwrap().is_empty());
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        &format!("/api/v1/contacts/groups/{group_id}"),
+        Some(&wang),
+        Some(serde_json::json!({"name": "hack"})),
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::DELETE,
+        &format!("/api/v1/contacts/groups/{group_id}"),
+        Some(&wang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&wang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&wang),
+        Some(serde_json::json!({"user_ids": []})),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // 空成员列表
+    let (status, members) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(members["total"], 0);
+    assert!(members["users"].as_array().unwrap().is_empty());
+
+    // 删除 → 204；列表清空
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::DELETE,
+        &format!("/api/v1/contacts/groups/{group_id}"),
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (_, list) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert!(list["groups"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn contact_group_members_replace_dedup_and_invalid() {
+    let app = app(false).await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+    let zhang_id = user_id_by_name(&app, &zhang, "zhangming").await;
+    let wang_id = user_id_by_name(&app, &zhang, "wangfang").await;
+
+    let (_, group) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        Some(serde_json::json!({"name": "常用"})),
+    )
+    .await;
+    let group_id = group["id"].as_str().unwrap().to_string();
+
+    // 全量替换 + 去重
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        Some(serde_json::json!({"user_ids": [zhang_id, wang_id, zhang_id]})),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let (status, members) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(members["total"], 2);
+    let usernames: Vec<&str> = members["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["username"].as_str().unwrap())
+        .collect();
+    assert!(usernames.contains(&"zhangming"));
+    assert!(usernames.contains(&"wangfang"));
+
+    // 成员数反映到列表
+    let (_, list) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(list["groups"][0]["member_count"], 2);
+
+    // 非法成员（不存在）→ 400，已有成员不变
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        Some(serde_json::json!({"user_ids": [uuid::Uuid::nil()]})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(v["message"], "invalid_member");
+    let (_, members) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(members["total"], 2);
+
+    // 超过 500 人 → 400
+    let too_many: Vec<uuid::Uuid> = (0..501u128).map(uuid::Uuid::from_u128).collect();
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        Some(serde_json::json!({ "user_ids": too_many })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(v["message"], "too_many_members");
+
+    // 清空
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        Some(serde_json::json!({"user_ids": []})),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (_, members) = api_req(
+        &app,
+        axum::http::Method::GET,
+        &format!("/api/v1/contacts/groups/{group_id}/members"),
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(members["total"], 0);
+}
+
+#[tokio::test]
+async fn contact_group_name_validation_and_limit() {
+    let app = app(false).await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+
+    // 空名 / 超长 → 400
+    let bad_names = vec![String::new(), "   ".to_string(), "x".repeat(21)];
+    for bad in &bad_names {
+        let (status, _) = api_req(
+            &app,
+            axum::http::Method::POST,
+            "/api/v1/contacts/groups",
+            Some(&zhang),
+            Some(serde_json::json!({ "name": bad })),
+        )
+        .await;
+        assert_eq!(status, 400, "应拒绝名称: {bad:?}");
+    }
+
+    // 单用户最多 50 个分组
+    for i in 0..50 {
+        let (status, _) = api_req(
+            &app,
+            axum::http::Method::POST,
+            "/api/v1/contacts/groups",
+            Some(&zhang),
+            Some(serde_json::json!({ "name": format!("g{i}") })),
+        )
+        .await;
+        assert_eq!(status, 200, "第 {i} 个分组应创建成功");
+    }
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/contacts/groups",
+        Some(&zhang),
+        Some(serde_json::json!({"name": "overflow"})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(v["message"], "too_many_groups");
+}
+
+// ==================== 用户偏好 ====================
+
+#[tokio::test]
+async fn preferences_require_login() {
+    let app = app(false).await;
+
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/me/preferences",
+        None,
+        Some(serde_json::json!({
+            "key": "contacts.section_order",
+            "value": ["departments", "groups", "chats"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 401);
+}
+
+#[tokio::test]
+async fn preferences_get_empty_put_then_get_and_user_isolation() {
+    let app = app(false).await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+    let wang = login_token(&app, "wangfang", "pass123").await;
+
+    // GET 空 → 200 且 values 为空对象
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences?keys=contacts.section_order",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["values"], serde_json::json!({}));
+
+    // PUT → 204
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/me/preferences",
+        Some(&zhang),
+        Some(serde_json::json!({
+            "key": "contacts.section_order",
+            "value": ["groups", "departments", "chats"]
+        })),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // 按 keys 过滤读取
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences?keys=contacts.section_order",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        v["values"]["contacts.section_order"],
+        serde_json::json!(["groups", "departments", "chats"])
+    );
+
+    // 不传 keys 返回全部偏好
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences",
+        Some(&zhang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["values"].as_object().unwrap().len(), 1);
+
+    // 用户隔离：他人读不到
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences",
+        Some(&wang),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["values"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn preferences_validation_rules() {
+    let app = app(false).await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
+
+    // 非法顺序：缺项 / 重复 / 非字符串 / 未知分区 → 400
+    for bad_value in [
+        serde_json::json!(["departments", "groups"]),
+        serde_json::json!(["departments", "groups", "chats", "chats"]),
+        serde_json::json!(["departments", "groups", 1]),
+        serde_json::json!(["departments", "groups", "unknown"]),
+        serde_json::json!("departments,groups,chats"),
+    ] {
+        let (status, v) = api_req(
+            &app,
+            axum::http::Method::PUT,
+            "/api/v1/me/preferences",
+            Some(&zhang),
+            Some(serde_json::json!({"key": "contacts.section_order", "value": bad_value})),
+        )
+        .await;
+        assert_eq!(status, 400, "应拒绝: {bad_value}");
+        assert_eq!(
+            v["message"],
+            "contacts.section_order 必须恰好包含 departments、groups、chats 各一次"
+        );
+    }
+
+    // 超大 value（序列化后 > 8KB）→ 400
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/me/preferences",
+        Some(&zhang),
+        Some(serde_json::json!({"key": "profile.bio", "value": "x".repeat(9000)})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(v["message"], "偏好值超过大小限制（最大 8192 字节）");
+
+    // 非法 key → 400
+    let mut bad_keys: Vec<String> = vec![
+        String::new(),
+        "Contacts.Section".into(),
+        "1abc".into(),
+        "a b".into(),
+    ];
+    bad_keys.push("a".repeat(65));
+    for bad_key in &bad_keys {
+        let (status, v) = api_req(
+            &app,
+            axum::http::Method::PUT,
+            "/api/v1/me/preferences",
+            Some(&zhang),
+            Some(serde_json::json!({"key": bad_key, "value": 1})),
+        )
+        .await;
+        assert_eq!(status, 400, "应拒绝键: {bad_key:?}");
+        assert_eq!(v["message"], "偏好键格式非法");
+    }
 }

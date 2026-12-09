@@ -194,6 +194,9 @@ pub struct CreateAdminUserRequest {
     pub username: String,
     #[serde(default)]
     pub display_name: Option<String>,
+    /// 部门 id（推荐方式；不传时兼容旧的 department 文本精确匹配）
+    #[serde(default)]
+    pub department_id: Option<Uuid>,
     #[serde(default)]
     pub department: Option<String>,
     pub password: String,
