@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EIM · 统一配置中心架构设计</title>
+<style>
+  :root {
+    --ink: #0f172a;
+    --muted: #64748b;
+    --line: #475569;
+    --bg: #f8fafc;
+    --indigo: #4f46e5;
+    --sky: #0284c7;
+    --emerald: #059669;
+    --amber: #b45309;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  }
+  .wrap { max-width: 1540px; margin: 0 auto; }
+  .doc-head { margin-bottom: 18px; }
+  h1 { font-size: 26px; margin: 0 0 8px; letter-spacing: .2px; }
+  .meta { margin: 0; font-size: 13px; color: var(--muted); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .chip {
+    font-size: 12px; padding: 5px 10px; border-radius: 999px;
+    background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe;
+  }
+  .chip.green { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+  .chip.amber { background: #fffbeb; color: #b45309; border-color: #fde68a; }
+  .chip.sky { background: #f0f9ff; color: #0369a1; border-color: #bae6fd; }
+  h2 { font-size: 16px; margin: 28px 0 10px; }
+  h3 { font-size: 14px; margin: 18px 0 8px; }
+  .diagram {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 8px 10px 2px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
+    overflow-x: auto;
+  }
+  svg { display: block; width: 100%; min-width: 1080px; height: auto; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); margin: 8px 2px 0; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    overflow: hidden;
+    font-size: 13px;
+    margin-top: 8px;
+  }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #eef2f7; vertical-align: top; line-height: 1.65; }
+  th { background: #f1f5f9; font-weight: 600; color: #334155; white-space: nowrap; }
+  tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; background: #f1f5f9; padding: 1px 5px; border-radius: 4px; }
+  .note {
+    margin-top: 12px;
+    padding: 12px 14px;
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-left: 3px solid #6366f1;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #334155;
+    line-height: 1.8;
+  }
+  .note.warn { border-left-color: #f59e0b; }
+  .note.ok { border-left-color: #10b981; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 8px; }
+  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 14px; }
+  .card b { font-size: 13px; }
+  .card p { margin: 6px 0 0; font-size: 12.5px; color: #475569; line-height: 1.75; }
+  ol.q { margin: 6px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.95; color: #334155; }
+  ol.q b { color: #0f172a; }
+  footer { margin: 28px 0 8px; font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header class="doc-head">
+    <h1>企业通讯助手（EIM）· 统一配置中心架构设计</h1>
+    <p class="meta">设计稿 v1.0 · 2026-12-09 · 状态：待评审 · 覆盖 9 个后端服务 + 员工端 / 管理后台 / 桌面壳</p>
+    <div class="chips">
+      <span class="chip">单一事实源，环境分层</span>
+      <span class="chip green">分级热更新（restart / hot / snapshot）</span>
+      <span class="chip amber">版本化 · 灰度 · 一键回滚</span>
+      <span class="chip sky">中心故障仍可启动（本地快照）</span>
+    </div>
+  </header>
+
+  <h2>1. 总体架构</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 1480 1040" role="img" aria-label="统一配置中心总体架构图">
+      <defs>
+        <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+        </marker>
+        <marker id="ar-d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#6366f1" />
+        </marker>
+      </defs>
+
+      <text x="60" y="48" font-size="24" font-weight="700" fill="#0f172a">企业通讯助手（EIM）· 统一配置中心</text>
+      <text x="60" y="74" font-size="13" fill="#64748b">控制面 / 数据面分离：配置在中心生产与发布，服务进程通过 SDK 拉取、校验、按策略生效</text>
+
+      <!-- ① 配置来源 -->
+      <text x="60" y="110" font-size="12.5" font-weight="600" fill="#64748b">① 配置来源（谁生产配置）</text>
+
+      <rect x="60" y="120" width="330" height="86" rx="10" fill="#eff6ff" stroke="#93c5fd" />
+      <text x="78" y="149" font-size="13.5" font-weight="700" fill="#1e3a8a">Git 配置基线</text>
+      <text x="78" y="173" font-size="11.5" fill="#334155">environments/{dev,test,staging,prod}</text>
+      <text x="78" y="193" font-size="11.5" fill="#334155">*.toml + JSON Schema（CI 校验，可回溯）</text>
+
+      <rect x="410" y="120" width="280" height="86" rx="10" fill="#fdf4ff" stroke="#e9d5ff" />
+      <text x="428" y="149" font-size="13.5" font-weight="700" fill="#6b21a8">Vault / KMS</text>
+      <text x="428" y="173" font-size="11.5" fill="#334155">Secret 真值：DB 密码、JWT 密钥、</text>
+      <text x="428" y="193" font-size="11.5" fill="#334155">LLM Key、邮件加密密钥</text>
+
+      <rect x="710" y="120" width="300" height="86" rx="10" fill="#ecfeff" stroke="#a5f3fc" />
+      <text x="728" y="149" font-size="13.5" font-weight="700" fill="#155e75">K8s ConfigMap / Secret</text>
+      <text x="728" y="173" font-size="11.5" fill="#334155">仅 bootstrap：中心地址、实例令牌、</text>
+      <text x="728" y="193" font-size="11.5" fill="#334155">环境标识（业务配置不再进 ConfigMap）</text>
+
+      <rect x="1030" y="120" width="370" height="86" rx="10" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="1048" y="149" font-size="13.5" font-weight="700" fill="#334155">本地快照 last-known-good</text>
+      <text x="1048" y="173" font-size="11.5" fill="#334155">data/.config-cache/&lt;service&gt;.json</text>
+      <text x="1048" y="193" font-size="11.5" fill="#334155">中心不可达时保障启动与运行</text>
+
+      <!-- ② 控制面 -->
+      <text x="60" y="229" font-size="12.5" font-weight="600" fill="#64748b">② 配置中心（控制面，多副本无状态）</text>
+      <rect x="60" y="244" width="1340" height="330" rx="14" fill="#eef2ff" stroke="#c7d2fe" stroke-width="1.5" />
+      <text x="78" y="268" font-size="12" font-weight="700" fill="#4338ca">config-service · 配置发布与分发</text>
+
+      <rect x="90" y="286" width="300" height="150" rx="10" fill="#ffffff" stroke="#c7d2fe" />
+      <text x="108" y="316" font-size="13.5" font-weight="700" fill="#312e81">管理控制台（admin）</text>
+      <text x="108" y="341" font-size="11.5" fill="#334155">命名空间浏览、Diff、Schema 校验、</text>
+      <text x="108" y="362" font-size="11.5" fill="#334155">灰度发布、一键回滚、审计查询；</text>
+      <text x="108" y="383" font-size="11.5" fill="#334155">复用现有管理后台，新增「配置中心」页</text>
+
+      <rect x="410" y="286" width="290" height="150" rx="10" fill="#ffffff" stroke="#c7d2fe" />
+      <text x="428" y="316" font-size="13.5" font-weight="700" fill="#312e81">Config API 与鉴权</text>
+      <text x="428" y="341" font-size="11.5" fill="#334155">RBAC：查看 / 编辑 / 发布 / 回滚分权</text>
+      <text x="428" y="362" font-size="11.5" fill="#334155">环境与命名空间隔离、ETag、审计埋点</text>
+      <text x="428" y="383" font-size="11.5" fill="#334155">实例身份校验（K8s SA / mTLS）</text>
+
+      <rect x="720" y="286" width="290" height="150" rx="10" fill="#ffffff" stroke="#c7d2fe" />
+      <text x="738" y="316" font-size="13.5" font-weight="700" fill="#312e81">版本与发布引擎</text>
+      <text x="738" y="341" font-size="11.5" fill="#334155">草稿 → 校验 → 灰度 → 全量 → 完成</text>
+      <text x="738" y="362" font-size="11.5" fill="#334155">每次发布生成不可变版本快照</text>
+      <text x="738" y="383" font-size="11.5" fill="#334155">revision 乐观锁，防并发覆盖</text>
+
+      <rect x="1030" y="286" width="340" height="150" rx="10" fill="#ffffff" stroke="#c7d2fe" />
+      <text x="1048" y="316" font-size="13.5" font-weight="700" fill="#312e81">分发通道</text>
+      <text x="1048" y="341" font-size="11.5" fill="#334155">SSE 推送 + Redis Pub/Sub（多副本一致）</text>
+      <text x="1048" y="362" font-size="11.5" fill="#334155">推送失败降级：30s 长轮询</text>
+      <text x="1048" y="383" font-size="11.5" fill="#334155">实例上报 applied revision，识别配置漂移</text>
+
+      <rect x="90" y="456" width="1280" height="92" rx="10" fill="#ffffff" stroke="#c7d2fe" stroke-dasharray="4 3" />
+      <text x="108" y="482" font-size="13" font-weight="700" fill="#312e81">配置模型（Namespace × Key）</text>
+      <text x="108" y="506" font-size="11.5" fill="#334155">env：dev / test / staging / prod　·　namespace：global / gateway / auth / im / file / ai / task / mail / meet / admin / ui　·　key：业务字段路径</text>
+      <text x="108" y="528" font-size="11.5" fill="#334155">属性：type（string/int/bool/json）· reload（restart | hot | snapshot）· sensitivity（public/internal/secret）· scope（global/group/user-whitelist）· schema_version</text>
+
+      <!-- ③ 存储 -->
+      <text x="60" y="598" font-size="12.5" font-weight="600" fill="#64748b">③ 配置存储（事实源与分发支撑）</text>
+
+      <rect x="90" y="612" width="380" height="92" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+      <text x="108" y="640" font-size="13.5" font-weight="700" fill="#065f46">PostgreSQL（事实源）</text>
+      <text x="108" y="664" font-size="11.5" fill="#334155">config_namespace / config_version / config_release</text>
+      <text x="108" y="684" font-size="11.5" fill="#334155">config_audit（append-only）/ 实例 applied revision</text>
+
+      <rect x="490" y="612" width="330" height="92" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+      <text x="508" y="640" font-size="13.5" font-weight="700" fill="#065f46">Redis</text>
+      <text x="508" y="664" font-size="11.5" fill="#334155">发布事件 Pub/Sub、热点快照缓存、</text>
+      <text x="508" y="684" font-size="11.5" fill="#334155">在线实例 applied revision 视图</text>
+
+      <rect x="840" y="612" width="310" height="92" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+      <text x="858" y="640" font-size="13.5" font-weight="700" fill="#065f46">Vault</text>
+      <text x="858" y="664" font-size="11.5" fill="#334155">密钥真值与轮换；业务快照只存 secret_ref</text>
+      <text x="858" y="684" font-size="11.5" fill="#334155">SDK 按实例身份换取短期凭据</text>
+
+      <!-- ④ SDK -->
+      <text x="60" y="722" font-size="12.5" font-weight="600" fill="#64748b">④ 统一接入层：common::ConfigClient（Rust SDK，9 个服务共用）</text>
+      <rect x="60" y="736" width="1290" height="64" rx="10" fill="#f5f3ff" stroke="#ddd6fe" />
+      <text x="78" y="762" font-size="12.5" font-weight="700" fill="#5b21b6">bootstrap → 拉取快照 → 合并 → 校验 → 应用 → 落盘 last-known-good → 订阅变更</text>
+      <text x="78" y="784" font-size="11.5" fill="#334155">合并优先级：内置默认 &lt; TOML 基线 &lt; 配置中心发布值 &lt; 环境变量白名单（仅 bootstrap / 紧急覆盖，使用时告警并审计）；校验失败保留旧快照，不阻断启动</text>
+
+      <rect x="60" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="124" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">gateway</text>
+      <text x="124" y="881" font-size="11" fill="#64748b" text-anchor="middle">8180</text>
+
+      <rect x="198" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="262" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">auth</text>
+      <text x="262" y="881" font-size="11" fill="#64748b" text-anchor="middle">8081</text>
+
+      <rect x="336" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="400" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">im</text>
+      <text x="400" y="881" font-size="11" fill="#64748b" text-anchor="middle">8082</text>
+
+      <rect x="474" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="538" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">file</text>
+      <text x="538" y="881" font-size="11" fill="#64748b" text-anchor="middle">8083</text>
+
+      <rect x="612" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="676" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">ai</text>
+      <text x="676" y="881" font-size="11" fill="#64748b" text-anchor="middle">8084</text>
+
+      <rect x="750" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="814" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">task</text>
+      <text x="814" y="881" font-size="11" fill="#64748b" text-anchor="middle">8085</text>
+
+      <rect x="888" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="952" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">mail</text>
+      <text x="952" y="881" font-size="11" fill="#64748b" text-anchor="middle">8086</text>
+
+      <rect x="1026" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="1090" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">meet</text>
+      <text x="1090" y="881" font-size="11" fill="#64748b" text-anchor="middle">8087</text>
+
+      <rect x="1164" y="832" width="128" height="66" rx="9" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="1228" y="860" font-size="13" font-weight="700" fill="#0f172a" text-anchor="middle">admin</text>
+      <text x="1228" y="881" font-size="11" fill="#64748b" text-anchor="middle">8090</text>
+
+      <!-- ⑤ 前端 -->
+      <rect x="60" y="920" width="1290" height="64" rx="10" fill="#f0f9ff" stroke="#bae6fd" />
+      <text x="78" y="946" font-size="13" font-weight="700" fill="#0c4a6e">前端（员工端 Web / 管理后台 / 桌面壳）</text>
+      <text x="78" y="968" font-size="11.5" fill="#334155">经网关 GET /api/v1/runtime-config 获取 public 配置（品牌、功能开关、上传分片参数）；环境差异不再进入构建产物</text>
+
+      <!-- 箭头 -->
+      <line x1="225" y1="206" x2="225" y2="242" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="550" y1="206" x2="550" y2="242" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="860" y1="206" x2="860" y2="242" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="1215" y1="206" x2="1215" y2="242" stroke="#475569" marker-end="url(#ar)" />
+
+      <line x1="390" y1="361" x2="406" y2="361" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="700" y1="361" x2="716" y2="361" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="1010" y1="361" x2="1026" y2="361" stroke="#475569" marker-end="url(#ar)" />
+
+      <path d="M1360 436 L1390 436 L1390 768 L1354 768" fill="none" stroke="#6366f1" stroke-dasharray="5 4" marker-end="url(#ar-d)" />
+      <text x="1180" y="728" font-size="11" fill="#4338ca">变更推送（SSE / 轮询降级）</text>
+
+      <line x1="280" y1="574" x2="280" y2="610" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="655" y1="574" x2="655" y2="610" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="995" y1="574" x2="995" y2="610" stroke="#475569" marker-end="url(#ar)" />
+
+      <line x1="280" y1="704" x2="280" y2="734" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="655" y1="704" x2="655" y2="734" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="995" y1="704" x2="995" y2="734" stroke="#475569" marker-end="url(#ar)" />
+
+      <line x1="705" y1="800" x2="705" y2="830" stroke="#475569" marker-end="url(#ar)" />
+      <line x1="124" y1="898" x2="124" y2="918" stroke="#475569" marker-end="url(#ar)" />
+
+      <text x="60" y="1014" font-size="11.5" fill="#64748b">说明：配置中心不承载用户级业务数据（邮件账号、星标、标签等仍由业务库或上游邮箱维护）；灰度所需的用户白名单只作为发布目标存在。</text>
+    </svg>
+  </div>
+  <div class="legend">
+    <span><i style="background:#eff6ff;border:1px solid #93c5fd"></i>配置来源</span>
+    <span><i style="background:#eef2ff;border:1px solid #c7d2fe"></i>控制面</span>
+    <span><i style="background:#ecfdf5;border:1px solid #a7f3d0"></i>存储</span>
+    <span><i style="background:#f5f3ff;border:1px solid #ddd6fe"></i>SDK / 接入层</span>
+    <span><i style="background:#f0f9ff;border:1px solid #bae6fd"></i>前端</span>
+  </div>
+
+  <h2 id="sec2">2. 启动加载与热更新时序</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 1400 700" role="img" aria-label="启动加载与热更新时序图">
+      <defs>
+        <marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+        </marker>
+        <marker id="ar2d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#6366f1" />
+        </marker>
+      </defs>
+
+      <text x="60" y="44" font-size="20" font-weight="700" fill="#0f172a">启动加载与热更新（一次启动 + 一次变更）</text>
+      <text x="60" y="68" font-size="12" fill="#64748b">关键原则：任何网络异常都不能阻止服务启动；错误配置一律不进入运行态</text>
+
+      <rect x="135" y="84" width="170" height="46" rx="8" fill="#f5f3ff" stroke="#ddd6fe" />
+      <text x="220" y="112" font-size="12.5" font-weight="700" fill="#5b21b6" text-anchor="middle">服务进程 / SDK</text>
+
+      <rect x="515" y="84" width="170" height="46" rx="8" fill="#eef2ff" stroke="#c7d2fe" />
+      <text x="600" y="112" font-size="12.5" font-weight="700" fill="#3730a3" text-anchor="middle">config-service</text>
+
+      <rect x="865" y="84" width="170" height="46" rx="8" fill="#ecfdf5" stroke="#a7f3d0" />
+      <text x="950" y="112" font-size="12.5" font-weight="700" fill="#065f46" text-anchor="middle">PostgreSQL / Redis</text>
+
+      <rect x="1155" y="84" width="170" height="46" rx="8" fill="#fdf4ff" stroke="#e9d5ff" />
+      <text x="1240" y="112" font-size="12.5" font-weight="700" fill="#6b21a8" text-anchor="middle">Vault / KMS</text>
+
+      <line x1="220" y1="130" x2="220" y2="664" stroke="#cbd5e1" stroke-dasharray="5 5" />
+      <line x1="600" y1="130" x2="600" y2="664" stroke="#cbd5e1" stroke-dasharray="5 5" />
+      <line x1="950" y1="130" x2="950" y2="664" stroke="#cbd5e1" stroke-dasharray="5 5" />
+      <line x1="1240" y1="130" x2="1240" y2="664" stroke="#cbd5e1" stroke-dasharray="5 5" />
+
+      <rect x="42" y="148" width="356" height="40" rx="7" fill="#fffbeb" stroke="#fde68a" />
+      <text x="58" y="173" font-size="11.5" fill="#92400e">启动：仅读 bootstrap（EIM_ENV / CONFIG_URL / TOKEN）</text>
+
+      <line x1="220" y1="214" x2="600" y2="214" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="410" y="207" font-size="11.5" fill="#334155" text-anchor="middle">① GET /snapshot?ns=gateway（ETag）</text>
+
+      <line x1="600" y1="252" x2="950" y2="252" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="775" y="245" font-size="11.5" fill="#334155" text-anchor="middle">② 读取 active release</text>
+
+      <line x1="950" y1="290" x2="600" y2="290" stroke="#6366f1" stroke-dasharray="5 4" marker-end="url(#ar2d)" />
+      <text x="775" y="283" font-size="11.5" fill="#4338ca" text-anchor="middle">版本内容 + checksum</text>
+
+      <line x1="600" y1="328" x2="1240" y2="328" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="920" y="321" font-size="11.5" fill="#334155" text-anchor="middle">③ 按实例身份解析 secret_ref</text>
+
+      <line x1="1240" y1="366" x2="600" y2="366" stroke="#6366f1" stroke-dasharray="5 4" marker-end="url(#ar2d)" />
+      <text x="920" y="359" font-size="11.5" fill="#4338ca" text-anchor="middle">短期凭据（仅内存，不落盘）</text>
+
+      <line x1="600" y1="404" x2="220" y2="404" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="410" y="397" font-size="11.5" fill="#334155" text-anchor="middle">④ snapshot + revision</text>
+
+      <rect x="42" y="424" width="356" height="48" rx="7" fill="#fffbeb" stroke="#fde68a" />
+      <text x="58" y="444" font-size="11.5" fill="#92400e">合并：默认 &lt; TOML 基线 &lt; 中心 &lt; env 白名单</text>
+      <text x="58" y="463" font-size="11.5" fill="#92400e">校验失败 → 保留旧快照，告警并继续启动</text>
+
+      <line x1="220" y1="502" x2="600" y2="502" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="410" y="495" font-size="11.5" fill="#334155" text-anchor="middle">⑤ POST /applied（revision）</text>
+
+      <line x1="600" y1="540" x2="220" y2="540" stroke="#6366f1" stroke-dasharray="5 4" marker-end="url(#ar2d)" />
+      <text x="410" y="533" font-size="11.5" fill="#4338ca" text-anchor="middle">⑥ config.changed（SSE，失败降级为轮询）</text>
+
+      <rect x="42" y="560" width="356" height="48" rx="7" fill="#fffbeb" stroke="#fde68a" />
+      <text x="58" y="580" font-size="11.5" fill="#92400e">按 reload 应用：hot 原子替换 / restart 标记 pending</text>
+      <text x="58" y="599" font-size="11.5" fill="#92400e">snapshot 仅对新会话生效（如分片大小）</text>
+
+      <line x1="220" y1="638" x2="600" y2="638" stroke="#475569" marker-end="url(#ar2)" />
+      <text x="410" y="631" font-size="11.5" fill="#334155" text-anchor="middle">⑦ 上报新 revision（漂移检测，落后实例可见）</text>
+    </svg>
+  </div>
+  <div class="note">
+    <b>与现状的差异：</b>现在每个服务各自 <code>load_or_default(config/&lt;svc&gt;.toml)</code>，环境变量只在代码里零散覆盖；管理端 <code>data/*.json</code> 由 admin 写文件、跨节点依赖共享卷。统一后所有服务走同一个 SDK，读取路径、优先级、校验和降级行为完全一致。
+  </div>
+
+  <h2 id="sec3">3. 发布、灰度与回滚</h2>
+  <div class="diagram">
+    <svg viewBox="0 0 1400 320" role="img" aria-label="发布灰度与回滚流程">
+      <defs>
+        <marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#475569" />
+        </marker>
+        <marker id="ar3d" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M0,0 L10,5 L0,10 z" fill="#b45309" />
+        </marker>
+      </defs>
+
+      <text x="60" y="42" font-size="20" font-weight="700" fill="#0f172a">配置发布流水线（每次发布 = 不可变版本 + 审计记录）</text>
+
+      <rect x="60" y="86" width="190" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="78" y="116" font-size="13" font-weight="700" fill="#0f172a">① 草稿编辑</text>
+      <text x="78" y="140" font-size="11.5" fill="#475569">按 env / namespace</text>
+      <text x="78" y="159" font-size="11.5" fill="#475569">与线上版本 Diff</text>
+
+      <rect x="274" y="86" width="190" height="92" rx="10" fill="#f8fafc" stroke="#cbd5e1" />
+      <text x="292" y="116" font-size="13" font-weight="700" fill="#0f172a">② 校验</text>
+      <text x="292" y="140" font-size="11.5" fill="#475569">JSON Schema + 引用</text>
+      <text x="292" y="159" font-size="11.5" fill="#475569">secret_ref 可解析</text>
+
+      <rect x="488" y="86" width="200" height="92" rx="10" fill="#fffbeb" stroke="#fde68a" />
+      <text x="506" y="116" font-size="13" font-weight="700" fill="#92400e">③ 灰度发布</text>
+      <text x="506" y="140" font-size="11.5" fill="#92400e">实例组 / 用户白名单</text>
+      <text x="506" y="159" font-size="11.5" fill="#92400e">如先 5 个账号</text>
+
+      <rect x="712" y="86" width="200" height="92" rx="10" fill="#fffbeb" stroke="#fde68a" />
+      <text x="730" y="116" font-size="13" font-weight="700" fill="#92400e">④ 观察</text>
+      <text x="730" y="140" font-size="11.5" fill="#92400e">错误率 / 延迟 / 配置漂移</text>
+      <text x="730" y="159" font-size="11.5" fill="#92400e">实例 applied revision</text>
+
+      <rect x="936" y="86" width="190" height="92" rx="10" fill="#ecfdf5" stroke="#a7f3d0" />
+      <text x="954" y="116" font-size="13" font-weight="700" fill="#065f46">⑤ 全量发布</text>
+      <text x="954" y="140" font-size="11.5" fill="#065f46">所有实例拉取</text>
+      <text x="954" y="159" font-size="11.5" fill="#065f46">并上报 revision</text>
+
+      <rect x="1150" y="86" width="190" height="92" rx="10" fill="#eef2ff" stroke="#c7d2fe" />
+      <text x="1168" y="116" font-size="13" font-weight="700" fill="#3730a3">⑥ 完成（active）</text>
+      <text x="1168" y="140" font-size="11.5" fill="#3730a3">版本冻结，可随时</text>
+      <text x="1168" y="159" font-size="11.5" fill="#3730a3">回滚到任一历史版本</text>
+
+      <line x1="250" y1="132" x2="270" y2="132" stroke="#475569" marker-end="url(#ar3)" />
+      <line x1="464" y1="132" x2="484" y2="132" stroke="#475569" marker-end="url(#ar3)" />
+      <line x1="688" y1="132" x2="708" y2="132" stroke="#475569" marker-end="url(#ar3)" />
+      <line x1="912" y1="132" x2="932" y2="132" stroke="#475569" marker-end="url(#ar3)" />
+      <line x1="1126" y1="132" x2="1146" y2="132" stroke="#475569" marker-end="url(#ar3)" />
+
+      <path d="M812 178 L812 232" stroke="#b45309" stroke-dasharray="5 4" marker-end="url(#ar3d)" />
+      <path d="M1040 178 L1040 232" stroke="#b45309" stroke-dasharray="5 4" marker-end="url(#ar3d)" />
+
+      <rect x="300" y="236" width="700" height="54" rx="10" fill="#fff7ed" stroke="#fdba74" />
+      <text x="318" y="259" font-size="12.5" font-weight="700" fill="#9a3412">回滚：生成新 release 指回上一 active 版本，不改历史、不删数据；全程写审计</text>
+      <text x="318" y="279" font-size="11.5" fill="#9a3412">触发条件：灰度指标劣化 / 配置错误 / 安全事件；目标 30s 内所有实例回到旧 revision</text>
+    </svg>
+  </div>
+
+  <h2>4. 配置分层与合并优先级</h2>
+  <table>
+    <thead><tr><th>优先级</th><th>来源</th><th>典型内容</th><th>规则</th></tr></thead>
+    <tbody>
+      <tr><td>1（最低）</td><td>代码内置默认值</td><td>端口、TTL、限流默认值</td><td>始终存在，保证零配置可启动</td></tr>
+      <tr><td>2</td><td>Git 基线 <code>environments/&lt;env&gt;/*.toml</code></td><td>环境差异、业务开关</td><td>CI 做 Schema 校验；可离线部署</td></tr>
+      <tr><td>3</td><td>配置中心发布值（active release）</td><td>运行期调整、灰度值</td><td>版本不可变；按 namespace 覆盖基线</td></tr>
+      <tr><td>4（最高）</td><td>环境变量白名单</td><td><code>EIM_ENV</code>、<code>EIM_CONFIG_URL</code>、<code>EIM_CONFIG_TOKEN</code>、紧急密钥</td><td>仅限白名单；每次使用写告警与审计，防止双源失控</td></tr>
+    </tbody>
+  </table>
+  <div class="note warn">
+    <b>双源约束：</b>K8s ConfigMap 只保留 bootstrap 四项，业务配置不再进入 ConfigMap；环境变量只在启动阶段读取一次，运行期修改不生效，避免“文件 / 环境变量 / 配置中心”三套值互相打架。
+  </div>
+
+  <h2>5. 配置分类与热更新策略</h2>
+  <table>
+    <thead><tr><th>类别</th><th>示例</th><th>reload</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td>bootstrap</td><td>环境标识、中心地址、实例令牌</td><td>restart</td><td>来自 K8s Secret / 环境变量，不参与中心覆盖</td></tr>
+      <tr><td>启动静态</td><td>监听端口、DB/Redis URL、存储路径、上游地址</td><td>restart</td><td>变更后标记 <code>config_stale=true</code>，由滚动发布生效</td></tr>
+      <tr><td>运行热更</td><td>限流阈值、功能开关、日志级别、安全策略（MFA/锁定）</td><td>hot</td><td>SDK 原子替换 <code>ArcSwap</code> 快照，请求立即使用新值</td></tr>
+      <tr><td>会话快照</td><td>上传分片大小、会话 TTL、配额</td><td>snapshot</td><td>新请求/新会话生效，进行中的会话保持旧值（沿用文件服务现有做法）</td></tr>
+      <tr><td>Secret</td><td>JWT secret、DB 密码、邮件加密密钥、LLM Key</td><td>轮换流程</td><td>中心只存 <code>secret_ref</code>；SDK 向 Vault 换短期凭据，不写快照、不打日志</td></tr>
+      <tr><td>前端 public</td><td>品牌、菜单开关、上传参数、公告</td><td>hot</td><td>网关聚合 <code>/api/v1/runtime-config</code> 下发，前端启动时拉取并订阅</td></tr>
+    </tbody>
+  </table>
+
+  <h3>配置模型字段</h3>
+  <table>
+    <thead><tr><th>字段</th><th>取值</th><th>作用</th></tr></thead>
+    <tbody>
+      <tr><td><code>env</code></td><td>dev / test / staging / prod</td><td>环境隔离，禁止跨环境引用</td></tr>
+      <tr><td><code>namespace</code></td><td>global / 服务名 / ui</td><td>按服务授权，避免越权读取（如 mail 不能读 auth 的 secret）</td></tr>
+      <tr><td><code>key</code></td><td>点路径，如 <code>lockout.max_failures</code></td><td>与现有 <code>Settings</code> 结构一一映射，SDK 反序列化即得类型安全配置</td></tr>
+      <tr><td><code>reload</code></td><td>restart / hot / snapshot</td><td>决定变更如何生效，发布前即校验该字段是否允许热改</td></tr>
+      <tr><td><code>sensitivity</code></td><td>public / internal / secret</td><td>public 才允许下发前端；secret 只存引用</td></tr>
+      <tr><td><code>scope</code></td><td>global / group / user-whitelist</td><td>灰度维度；用户级业务数据不进入配置中心</td></tr>
+      <tr><td><code>schema_version</code></td><td>整数</td><td>结构演进与兼容校验，旧版本快照可回放</td></tr>
+    </tbody>
+  </table>
+
+  <h2>6. 核心接口草案</h2>
+  <table>
+    <thead><tr><th>接口</th><th>调用方</th><th>说明</th></tr></thead>
+    <tbody>
+      <tr><td><code>GET /internal/config/snapshot?env=&amp;ns=</code></td><td>各服务 SDK</td><td>返回 active release + revision + ETag；304 表示无变化</td></tr>
+      <tr><td><code>GET /internal/config/stream</code></td><td>各服务 SDK</td><td>SSE 订阅变更事件；断线自动降级为 30s 轮询</td></tr>
+      <tr><td><code>POST /internal/config/instances/{id}/applied</code></td><td>各服务 SDK</td><td>上报已应用 revision，用于漂移检测与灰度进度</td></tr>
+      <tr><td><code>POST /api/v1/admin/config/versions</code></td><td>管理后台</td><td>创建草稿版本（含 Diff、校验结果）</td></tr>
+      <tr><td><code>POST /api/v1/admin/config/releases</code></td><td>管理后台</td><td>发布：指定 env、namespace、目标实例组 / 用户白名单</td></tr>
+      <tr><td><code>POST /api/v1/admin/config/releases/{id}/rollback</code></td><td>管理后台</td><td>回滚到指定历史版本（生成新 release，保留审计）</td></tr>
+      <tr><td><code>GET /api/v1/admin/config/audit</code></td><td>管理后台 / 审计</td><td>按人、时间、namespace、动作检索变更记录</td></tr>
+      <tr><td><code>GET /api/v1/runtime-config</code></td><td>员工端 / 桌面壳</td><td>聚合 public 配置（品牌、开关、上传参数），经网关鉴权或登录前放行</td></tr>
+    </tbody>
+  </table>
+
+  <h2>7. 与现有系统的接入改造</h2>
+  <table>
+    <thead><tr><th>阶段</th><th>范围</th><th>关键改动</th><th>验收</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>M1 抽象层</td>
+        <td><code>crates/common</code></td>
+        <td>新增 <code>SettingsSource</code> trait 与 <code>ConfigClient</code> 骨架；各服务 <code>main.rs</code> 从 <code>load_or_default</code> 切到统一 loader，行为保持不变</td>
+        <td>现有 TOML / 环境变量用法完全兼容，全部测试通过</td>
+      </tr>
+      <tr>
+        <td>M2 只读接入</td>
+        <td>auth / gateway / admin</td>
+        <td>配置中心只读 API 先复用 admin 的 <code>runtime_config</code>（安全策略、服务注册表、品牌、模块），SDK 拉取快照</td>
+        <td>安全策略、上游注册表不再依赖共享卷</td>
+      </tr>
+      <tr>
+        <td>M3 发布能力</td>
+        <td>新增 <code>crates/config-service</code></td>
+        <td>PG 存版本/发布/审计；管理后台「配置中心」页；灰度与回滚；密码/密钥仍走环境变量或 Vault</td>
+        <td>限流阈值热更 5s 内生效；错误配置不生效；回滚 30s 完成</td>
+      </tr>
+      <tr>
+        <td>M4 Secret 与前端</td>
+        <td>全部服务 + 前端</td>
+        <td>Secret 改 Vault 引用；<code>/api/v1/runtime-config</code> 下发前端；清理 K8s ConfigMap 业务项</td>
+        <td>快照与日志中无明文密钥；前端切环境无需重新构建</td>
+      </tr>
+      <tr>
+        <td>M5 全量与演练</td>
+        <td>9 服务 + 3 前端</td>
+        <td>迁移 <code>data/*.json</code>、各服务 TOML；故障演练（中心宕机、Redis 断连、错误配置）</td>
+        <td>中心全挂时服务仍可启动并提供既有功能</td>
+      </tr>
+    </tbody>
+  </table>
+  <div class="note ok">
+    <b>复用点：</b>文件服务的 <code>FilePolicyProvider</code>、邮件服务的开关粒度约定、admin 的 <code>runtime_config</code>（安全策略 mtime 热加载、服务注册表 3s 轮询）都已经是“配置中心”的雏形；本方案是把这些散点收敛成统一模型，而不是推翻重做。
+  </div>
+
+  <h2>8. 高可用、安全与降级</h2>
+  <div class="grid">
+    <div class="card">
+      <b>高可用</b>
+      <p>config-service 无状态多副本，PG 主从 + Redis 哨兵；SDK 缓存 last-known-good 并落盘，中心不可用时启动与运行均不受影响；推送失败自动降级为轮询。</p>
+    </div>
+    <div class="card">
+      <b>安全</b>
+      <p>Secret 只存 Vault 引用；实例身份（K8s SA / mTLS）换短期凭据；RBAC 分权 + 生产发布复核；审计 append-only；管理接口经网关鉴权。</p>
+    </div>
+    <div class="card">
+      <b>一致性与漂移</b>
+      <p>发布 revision 单调递增 + 乐观锁；实例定期上报 applied revision，管理端展示落后实例；灰度为“目标集合”，不改变全局值。</p>
+    </div>
+    <div class="card">
+      <b>错误配置防护</b>
+      <p>发布前 Schema + 业务校验；非法值不进入运行态（保留上一份快照并告警）；restart 类字段标记 pending，不即时生效。</p>
+    </div>
+    <div class="card">
+      <b>边界</b>
+      <p>配置中心只管“平台/服务级参数”；邮件账号、标签、星标、待办等用户数据仍在业务库或上游系统，不进入配置中心。</p>
+    </div>
+    <div class="card">
+      <b>可观测</b>
+      <p>指标：发布次数、下发延迟、应用成功/失败数、配置漂移实例数、快照加载耗时；日志统一带 revision 与 namespace。</p>
+    </div>
+  </div>
+
+  <h2>9. 风险与对策</h2>
+  <table>
+    <thead><tr><th>风险</th><th>影响</th><th>对策</th></tr></thead>
+    <tbody>
+      <tr><td>配置中心成为单点</td><td>全站不可启动 / 无法变更</td><td>多副本 + 本地快照 + 启动不依赖中心可达；保留 Git 基线离线部署</td></tr>
+      <tr><td>错误配置全量下发</td><td>服务异常或不可用</td><td>Schema/业务校验、灰度、观察指标、30s 回滚；restart 字段不热更</td></tr>
+      <tr><td>Secret 泄漏</td><td>密钥、数据库、邮件凭据暴露</td><td>Vault 存储 + 短凭据 + 脱敏 + 禁止进入快照和日志；密钥轮换流程</td></tr>
+      <tr><td>双源冲突（ConfigMap / env / 中心）</td><td>行为不可预期</td><td>ConfigMap 只留 bootstrap；env 白名单最小化并审计；启动日志打印最终来源</td></tr>
+      <tr><td>迁移成本与回退</td><td>改造周期长、线上风险</td><td>M1 只做抽象不改行为；按服务灰度迁移；任一阶段可回退到 TOML + 环境变量</td></tr>
+      <tr><td>多环境漂移</td><td>测试与生产不一致</td><td>环境差异显式化；支持“从 test 提升到 prod”的发布模板与 Diff</td></tr>
+    </tbody>
+  </table>
+
+  <h2>10. 待确认决策</h2>
+  <ol class="q">
+    <li><b>形态：</b>新建独立 <code>config-service</code>，还是先把 admin-service 的 <code>runtime_config</code> 扩展为配置中心？（当前图按“独立服务 + 管理后台页面”设计，后端可先复用 admin 实现 M2。）</li>
+    <li><b>技术选型：</b>自研轻量中心，还是接入企业已有的 Nacos / Apollo？如果企业已统一用 Nacos，可用 <code>SettingsSource</code> 做适配层，前端页面仍走管理后台。</li>
+    <li><b>Secret 落点：</b>已有 Vault / KMS 吗？没有的话先用 K8s Secret + AES 加密列过渡，但必须预留 Vault 接口。</li>
+    <li><b>灰度维度：</b>优先“实例组”（基础设施维度）还是“用户白名单”（业务维度）？建议两者都支持，但首个版本只做实例组，避免用户维度带来状态分裂。</li>
+    <li><b>热更新边界：</b>端口、DB/Redis、JWT secret 一律 restart；限流、开关、日志级别、安全策略 hot；分片/配额 snapshot。是否认可这个粒度？</li>
+    <li><b>前端配置：</b><code>/api/v1/runtime-config</code> 由网关聚合，还是各服务自行下发？建议网关聚合，减少前端请求数并统一鉴权。</li>
+  </ol>
+
+  <footer>文档：docs/14-统一配置中心架构设计.html · 设计稿 v1.0 · 2026-12-09 · 与 docs/12（FilePolicyProvider）、docs/13（SettingsSource 边界）保持一致</footer>
+</div>
+</body>
+</html>
