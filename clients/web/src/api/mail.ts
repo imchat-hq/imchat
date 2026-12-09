@@ -5,7 +5,7 @@
  */
 import { api, ApiError } from './client';
 
-export type MailFolder = 'inbox' | 'sent' | 'drafts';
+export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash';
 
 export interface MailAddr {
   name: string;
@@ -22,6 +22,8 @@ export interface MailSummary {
   preview: string;
   ts: number;
   read: boolean;
+  /** 星标（落邮件服务器 \Flagged） */
+  flagged: boolean;
 }
 
 export interface MailMessage extends MailSummary {
@@ -103,6 +105,56 @@ export function saveDraft(input: SaveDraftInput): Promise<MailMessage> {
 
 export async function deleteMessage(id: string): Promise<void> {
   await api<void>(`/api/v1/mail/messages/${id}`, { method: 'DELETE' });
+}
+
+/** 星标：落邮件服务器 `\Flagged`，第三方客户端同样可见 */
+export function setFlagged(id: string, flagged: boolean): Promise<{ id: string; flagged: boolean }> {
+  return api<{ id: string; flagged: boolean }>(`/api/v1/mail/messages/${id}/flag`, {
+    method: 'POST',
+    body: JSON.stringify({ flagged }),
+  });
+}
+
+export interface MoveOutcome {
+  folder: MailFolder;
+  /** server = 真移动；flag = 仅 \Deleted 标记；noop = 已在目标文件夹 */
+  mode: 'server' | 'flag' | 'noop';
+}
+
+/**
+ * 移动邮件（回收站 / 归档 / 还原）。
+ *
+ * 移动后邮件在新文件夹里会拿到新 id，调用方需重新拉取列表，不能沿用旧 id。
+ */
+export function moveMessage(id: string, folder: MailFolder): Promise<MoveOutcome> {
+  return api<MoveOutcome>(`/api/v1/mail/messages/${id}/move`, {
+    method: 'POST',
+    body: JSON.stringify({ folder }),
+  });
+}
+
+/** 邮件服务器没有该角色文件夹（HTTP 409 + 5008） */
+export const MAIL_FOLDER_UNAVAILABLE_CODE = 5008;
+
+/** 能力视图：前端据此决定回收站/归档/标签的展示形态，不做本地猜测 */
+export interface MailCapabilities {
+  flagged: boolean;
+  trash: 'server' | 'flag';
+  archive: 'server' | 'database';
+  labels: 'imchat';
+  can_move: boolean;
+  can_uidplus: boolean;
+  folders: {
+    sent: string | null;
+    drafts: string | null;
+    trash: string | null;
+    archive: string | null;
+  };
+  listed: string[];
+}
+
+export function getCapabilities(): Promise<MailCapabilities> {
+  return api<MailCapabilities>('/api/v1/mail/capabilities');
 }
 
 // ==================== 邮箱账号绑定 ====================

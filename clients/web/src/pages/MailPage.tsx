@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   deleteMessage,
+  getCapabilities,
   getMailAccount,
   getMessage,
   isMailNotConfigured,
   listFolders,
   listMessages,
+  moveMessage,
   saveMailAccount,
   saveDraft,
   sendMessage,
+  setFlagged,
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
   MAIL_TEST_KIND_LABEL,
   type MailAccount,
   type MailAccountInput,
+  type MailCapabilities,
+  type MailFolder,
   type MailMessage,
   type MailSummary,
 } from '../api/mail';
@@ -25,17 +30,14 @@ import { useOpenSettings } from '../components/SettingsModal';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
 
-type Location = 'archive' | 'trash';
 type LabelTone = 'clay' | 'olive' | 'slate' | 'plum';
 interface MailPreferences {
-  starred: string[];
   labels: string[];
   labelColors: Record<string, LabelTone>;
   tagged: Record<string, string[]>;
-  moved: Record<string, Location>;
 }
 
-const empty: MailPreferences = { starred: [], labels: [], labelColors: {}, tagged: {}, moved: {} };
+const empty: MailPreferences = { labels: [], labelColors: {}, tagged: {} };
 const tones: [LabelTone, string][] = [['clay', '#6366F1'], ['olive', '#10B981'], ['slate', '#0EA5E9'], ['plum', '#8B5CF6']];
 const folders = [
   ['inbox', '收件箱', 'inbox'], ['starred', '星标邮件', 'star'], ['sent', '已发送', 'send'],
@@ -79,7 +81,7 @@ function serverPreset(email: string): { imap: string; smtp: string } | null {
   }
 }
 
-async function fetchMailbox(folder: 'inbox' | 'sent' | 'drafts', q?: string) {
+async function fetchMailbox(folder: MailFolder, q?: string) {
   const messages = new Map<string, MailSummary>();
   const limit = 200;
   for (let offset = 0; ; offset += limit) {
@@ -87,6 +89,16 @@ async function fetchMailbox(folder: 'inbox' | 'sent' | 'drafts', q?: string) {
     result.messages.forEach(message => messages.set(message.id, message));
     if (!result.messages.length || offset + result.messages.length >= result.total) return [...messages.values()];
   }
+}
+
+/** 服务端有文件夹的集合：星标不是文件夹，是 flag 视图 */
+const FETCH_FOLDERS: MailFolder[] = ['inbox', 'sent', 'drafts', 'archive', 'trash'];
+
+async function fetchAllFolders() {
+  const lists = await Promise.all(FETCH_FOLDERS.map(folder => fetchMailbox(folder).catch(() => [])));
+  const merged = new Map<string, MailSummary>();
+  lists.flat().forEach(mail => merged.set(mail.id, mail));
+  return [...merged.values()].sort((a, b) => b.ts - a.ts);
 }
 
 function dayLabel(ts: number) {
@@ -120,6 +132,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const [domain, setDomain] = useState('eim.demo');
   const [mode, setMode] = useState<'demo' | 'bridge'>('demo');
   const [account, setAccount] = useState<MailAccount | null>(null);
+  const [caps, setCaps] = useState<MailCapabilities | null>(null);
   const [view, setView] = useState('inbox');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -175,9 +188,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           setAccount(null);
           setMode('demo');
         }
-        const [inbox, sent, drafts] = await Promise.all([fetchMailbox('inbox'), fetchMailbox('sent'), fetchMailbox('drafts')]);
+        const all = await fetchAllFolders();
         if (!active) return;
-        setMessages([...inbox, ...sent, ...drafts].sort((a, b) => b.ts - a.ts));
+        setMessages(all);
       } catch (error) {
         if (!active) return;
         if (isMailNotConfigured(error)) {
@@ -201,6 +214,14 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     return () => window.removeEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
   }, []);
 
+  // 能力单独探测：只影响归档按钮的可用态，不阻塞列表
+  useEffect(() => {
+    if (!mailboxReady) return;
+    let active = true;
+    void getCapabilities().then(value => { if (active) setCaps(value); }).catch(() => {});
+    return () => { active = false; };
+  }, [mailboxReady, revision]);
+
   useEffect(() => {
     if (!term || view === 'drafts') return;
     let active = true;
@@ -211,6 +232,17 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     }, 250);
     return () => { active = false; window.clearTimeout(timer); };
   }, [term, view, revision]);
+
+  // 列表刷新后把星标/已读同步回阅读区，避免阅读器显示旧状态
+  useEffect(() => {
+    if (!selected) return;
+    const fresh = messages.find(mail => mail.id === selected.id);
+    if (!fresh) return;
+    if (fresh.flagged === selected.flagged && fresh.read === selected.read) return;
+    setSelected(current => current && current.id === fresh.id
+      ? { ...current, flagged: fresh.flagged, read: fresh.read }
+      : current);
+  }, [messages, selected]);
 
   function newMail(preset: Partial<Draft> = {}) {
     setCompose({ id: crypto.randomUUID(), to: [], subject: '', body: '', updated: Date.now(), ...preset });
@@ -236,18 +268,17 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     return () => document.removeEventListener('keydown', shortcut);
   }, [compose, mailboxReady]);
 
+  // 文件夹归属直接来自服务端：星标是 \Flagged，回收站/归档是服务器文件夹，前端不再本地记账
   const inFolder = (mail: MailSummary, folder: string) => {
-    const moved = preferences.moved[mail.id];
-    if (folder === 'trash' || folder === 'archive') return moved === folder;
-    if (folder === 'starred') return moved !== 'trash' && preferences.starred.includes(mail.id);
-    if (folder.startsWith('label:')) return moved !== 'trash' && preferences.tagged[mail.id]?.includes(folder.slice(6));
-    return !moved && mail.folder === folder;
+    if (folder === 'starred') return mail.flagged && mail.folder !== 'trash';
+    if (folder.startsWith('label:')) return mail.folder !== 'trash' && preferences.tagged[mail.id]?.includes(folder.slice(6));
+    return mail.folder === folder;
   };
   const matches = messages.filter(mail => inFolder(mail, view) &&
     ((bodyMatches?.term === term && bodyMatches.ids.has(mail.id)) ||
       [mail.subject, mail.preview, mail.from.name, mail.from.addr, ...mail.to.flatMap(person => [person.name, person.addr])]
         .some(text => text.toLowerCase().includes(term))));
-  const visible = matches.filter(mail => filter === 'all' || (filter === 'unread' ? !mail.read : preferences.starred.includes(mail.id)));
+  const visible = matches.filter(mail => filter === 'all' || (filter === 'unread' ? !mail.read : mail.flagged));
   const drafts = messages.filter(mail => inFolder(mail, 'drafts') &&
     [mail.subject, mail.preview, ...mail.to.flatMap(person => [person.name, person.addr])]
       .some(text => text.toLowerCase().includes(term))).sort((a, b) => b.ts - a.ts);
@@ -256,6 +287,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const inboxMessages = messages.filter(mail => inFolder(mail, 'inbox'));
   const unread = inboxMessages.filter(mail => !mail.read).length;
   const sentCount = messages.filter(mail => inFolder(mail, 'sent')).length;
+  const starredCount = messages.filter(mail => inFolder(mail, 'starred')).length;
+  const trashCount = messages.filter(mail => inFolder(mail, 'trash')).length;
+  /** 服务器真有归档文件夹才允许归档；演示邮箱在内存里能承载，视为可用 */
+  const canArchive = mode === 'demo' || caps?.archive === 'server';
   const title = folders.find(([id]) => id === view)?.[1] ?? view.slice(6);
   const selectedIndex = visible.findIndex(mail => mail.id === selected?.id);
   const unreadPercent = inboxMessages.length ? Math.round(unread * 100 / inboxMessages.length) : 0;
@@ -298,11 +333,19 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     }
   }
 
-  function toggleStar(id: string) {
-    setPreferences(current => ({
-      ...current,
-      starred: current.starred.includes(id) ? current.starred.filter(item => item !== id) : [...current.starred, id],
-    }));
+  /** 星标：写邮件服务器 \Flagged，失败回滚（不再写本地存储） */
+  async function toggleStar(mail: MailSummary) {
+    const next = !mail.flagged;
+    setMessages(current => current.map(item => item.id === mail.id ? { ...item, flagged: next } : item));
+    if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: next } : current);
+    try {
+      await setFlagged(mail.id, next);
+      setNotice(next ? '已加星标（已同步到邮箱服务器）' : '已取消星标');
+    } catch (err) {
+      setMessages(current => current.map(item => item.id === mail.id ? { ...item, flagged: mail.flagged } : item));
+      if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: mail.flagged } : current);
+      setNotice(err instanceof Error ? err.message : '星标失败');
+    }
   }
 
   function addLabel(event: FormEvent<HTMLFormElement>) {
@@ -330,18 +373,36 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     });
   }
 
-  function move(ids: string[], next?: Location) {
-    setPreferences(current => {
-      const moved = { ...current.moved };
-      for (const id of ids) {
-        if (next) moved[id] = next;
-        else delete moved[id];
-      }
-      return { ...current, moved };
-    });
+  /**
+   * 移动邮件：回收站 / 归档 / 还原，全部走邮件服务器。
+   *
+   * 移动后邮件在新文件夹里会拿到新 id，因此从当前列表移除并重新拉取，
+   * 不能在前端“假装”它换了个文件夹（旧 id 之后会 404）。
+   */
+  async function move(ids: string[], next?: MailFolder) {
+    if (busy || !ids.length) return;
+    const target: MailFolder = next ?? 'inbox';
+    if (target === 'archive' && !canArchive) {
+      setNotice('当前邮箱服务器没有归档文件夹，归档功能暂不可用');
+      return;
+    }
+    setBusy(true);
+    const results = await Promise.allSettled(ids.map(id => moveMessage(id, target)));
+    const done = ids.filter((_, index) => results[index].status === 'fulfilled');
+    const failed = results.filter(result => result.status === 'rejected')
+      .map(result => (result as PromiseRejectedResult).reason as unknown);
+    setMessages(current => current.filter(mail => !done.includes(mail.id)));
     setChecked([]);
-    if (ids.includes(selected?.id ?? '') || ids.includes(opening)) closeReader();
-    setNotice(next === 'trash' ? '已移入回收站' : next === 'archive' ? '已归档' : '已恢复');
+    if (done.includes(selected?.id ?? '') || done.includes(opening)) closeReader();
+    if (done.length) {
+      setNotice(target === 'trash' ? `已移入回收站 ${done.length} 封`
+        : target === 'archive' ? `已归档 ${done.length} 封`
+        : `已还原 ${done.length} 封`);
+      refresh(value => value + 1);
+    }
+    const error = failed.find(item => item instanceof Error) as Error | undefined;
+    if (error) setNotice(error.message);
+    setBusy(false);
   }
 
   async function permanentlyDelete(ids: string[]) {
@@ -364,13 +425,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const removed = ids.filter((_, index) => results[index].status === 'fulfilled');
     setMessages(current => current.filter(mail => !removed.includes(mail.id)));
     setPreferences(current => {
-      const moved = { ...current.moved };
       const tagged = { ...current.tagged };
-      for (const id of removed) {
-        delete moved[id];
-        delete tagged[id];
-      }
-      return { ...current, moved, tagged, starred: current.starred.filter(id => !removed.includes(id)) };
+      for (const id of removed) delete tagged[id];
+      return { ...current, tagged };
     });
     if (removed.includes(selected?.id ?? '') || removed.includes(opening)) closeReader();
     setChecked(current => current.filter(id => !removed.includes(id)));
@@ -441,13 +498,15 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     .map(label => <span className={`maildesk-tag ${toneOf(label)}`} key={label}>{label}</span>);
 
   const actionButtons = (ids: string[]) => view === 'trash' ? <>
-    <MailAction icon="restore" label="恢复" disabled={busy} onClick={() => move(ids)} />
+    <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
     <MailAction icon="trash" label="永久删除" disabled={busy} onClick={() => void permanentlyDelete(ids)} />
+  </> : view === 'archive' ? <>
+    <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
+    <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
   </> : <>
-    {view === 'archive'
-      ? <MailAction icon="restore" label="恢复" onClick={() => move(ids)} />
-      : <MailAction icon="archive" label="归档" onClick={() => move(ids, 'archive')} />}
-    <MailAction icon="trash" label="移入回收站" onClick={() => move(ids, 'trash')} />
+    <MailAction icon="archive" label={canArchive ? '归档' : '归档（当前邮箱服务器没有归档文件夹）'}
+      disabled={busy || !canArchive} onClick={() => void move(ids, 'archive')} />
+    <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
   </>;
 
   const labelForm = <form className="maildesk-label-form" onSubmit={addLabel}>
@@ -500,7 +559,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         <nav className="maildesk-folders" aria-label="邮件文件夹">
           {folders.map(([id, name, icon]) => {
             const count = id === 'inbox' ? unread : id === 'drafts' ? draftCount
-              : id === 'starred' ? messages.filter(mail => inFolder(mail, id)).length : 0;
+              : id === 'starred' ? starredCount : id === 'trash' ? trashCount : 0;
             return <button key={id} title={name} aria-label={name} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
               <span className={`maildesk-folder-ico ${id}`}><Icon name={icon} size="sm" /></span>
               <span>{name}</span>{count > 0 && <small className={id === 'inbox' ? 'hot' : ''}>{count}</small>}
@@ -589,7 +648,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               return <section key={group}>
                 <div className="maildesk-group-label"><span>{group}</span><small>{rows.length}</small></div>
                 {rows.map(mail => <div className="maildesk-row" key={mail.id}
-                  data-selected={selected?.id === mail.id || opening === mail.id} data-unread={!mail.read} data-starred={preferences.starred.includes(mail.id)}>
+                  data-selected={selected?.id === mail.id || opening === mail.id} data-unread={!mail.read} data-starred={mail.flagged}>
                   <input type="checkbox" aria-label={`选择 ${mail.subject}`} checked={checked.includes(mail.id)}
                     onChange={event => setChecked(current => event.target.checked ? [...current, mail.id] : current.filter(id => id !== mail.id))} />
                   <button className="maildesk-row-content" onClick={() => void open(mail)}>
@@ -605,8 +664,8 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
                       <small className="maildesk-snippet">{mail.preview}</small>
                     </span>
                   </button>
-                  <button className="maildesk-star" aria-pressed={preferences.starred.includes(mail.id)} aria-label={`星标 ${mail.subject}`}
-                    onClick={() => toggleStar(mail.id)}><Icon name="star" size="sm" /></button>
+                  <button className="maildesk-star" aria-pressed={mail.flagged} aria-label={`星标 ${mail.subject}`}
+                    onClick={() => void toggleStar(mail)}><Icon name="star" size="sm" /></button>
                 </div>)}
               </section>;
             })}
@@ -652,8 +711,8 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
             </div>}
             <div className="maildesk-subject-line">
               <h1 className="maildesk-reader-subject">{selected.subject || '（无主题）'}</h1>
-              <button className="maildesk-action maildesk-subject-star" aria-label="星标当前邮件" aria-pressed={preferences.starred.includes(selected.id)}
-                onClick={() => toggleStar(selected.id)}><Icon name="star" /></button>
+              <button className="maildesk-action maildesk-subject-star" aria-label="星标当前邮件" aria-pressed={selected.flagged}
+                onClick={() => void toggleStar(selected)}><Icon name="star" /></button>
             </div>
             <div className="maildesk-sender">
               <Avatar name={selected.from.name || selected.from.addr} size={40} className="maildesk-sender-avatar" />
@@ -666,7 +725,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
             </div>
             <div className="maildesk-body">{selected.body || '（无正文）'}</div>
           </article>
-          {selected.folder === 'inbox' && !preferences.moved[selected.id] && <QuickReply key={selected.id} message={selected}
+          {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
             onSent={message => {
               setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
               setNotice(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
@@ -681,7 +740,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           <div className="maildesk-empty-stats">
             <div><strong>{inboxMessages.length}</strong><span>收件箱</span></div>
             <div><strong>{unread}</strong><span>未读</span></div>
-            <div><strong>{preferences.starred.length}</strong><span>星标</span></div>
+            <div><strong>{starredCount}</strong><span>星标</span></div>
           </div>
           {visible.length > 0 && <button className="maildesk-empty-cta" onClick={() => void open(visible[0])}>
             阅读最新邮件 <Icon name="chevron-right" size="sm" />
