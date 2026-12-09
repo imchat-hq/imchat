@@ -11,6 +11,10 @@ export interface UserSummary {
   avatar_color: string;
   /** 职务/职位（通讯录展示；"" = 未设置） */
   title: string;
+  /** 主部门 id（部门树归属；可选，向后兼容） */
+  department_id?: string;
+  /** 主部门完整路径，以 / 分隔（可选，向后兼容） */
+  department_path?: string;
 }
 
 /** 完整个人资料（含隐私字段；仅本人与 admin 可读） */

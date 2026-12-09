@@ -19,6 +19,14 @@ import {
   type MailAccount,
   type MailAccountInput,
 } from '../api/mail';
+import {
+  CONTACTS_SECTION_ORDER_KEY,
+  DEFAULT_CONTACTS_SECTION_ORDER,
+  notifyContactsSectionOrder,
+  readLocalContactsSectionOrder,
+  savePreference,
+  writeLocalContactsSectionOrder,
+} from '../api/preferences';
 import { getTheme, setTheme, type Theme } from '../theme';
 import Icon from './Icons';
 import { Dialog } from '../ui';
@@ -104,36 +112,93 @@ function loadPinnedIds(): string[] {
 /* ---------- 通用：主题 ---------- */
 
 function GeneralTab() {
+  const { me } = useAuth();
   const [theme, setThemeState] = useState<Theme>(getTheme);
+  const [resettingOrder, setResettingOrder] = useState(false);
+  const [orderMsg, setOrderMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const pick = (t: Theme) => {
     setTheme(t);
     setThemeState(t);
   };
 
+  /** 恢复通讯录左栏默认顺序：本地即时生效 + 通知通讯录页 + 写入服务端 */
+  const restoreSectionOrder = async () => {
+    const uid = me?.user_id;
+    if (!uid || resettingOrder) return;
+    setResettingOrder(true);
+    setOrderMsg(null);
+    const previous = readLocalContactsSectionOrder(uid);
+    const next = [...DEFAULT_CONTACTS_SECTION_ORDER];
+    writeLocalContactsSectionOrder(uid, next);
+    notifyContactsSectionOrder(next);
+    try {
+      await savePreference(CONTACTS_SECTION_ORDER_KEY, next);
+      setOrderMsg({ ok: true, text: '已恢复默认顺序' });
+    } catch {
+      if (previous) {
+        writeLocalContactsSectionOrder(uid, previous);
+        notifyContactsSectionOrder(previous);
+      }
+      setOrderMsg({ ok: false, text: '恢复默认失败' });
+    } finally {
+      setResettingOrder(false);
+    }
+  };
+
   return (
-    <div className="pcard">
-      <div className="h">主题</div>
-      <p className="psub" style={{ marginBottom: 12 }}>
-        切换界面配色，立即生效并记忆偏好。
-      </p>
-      <div className="theme-opt-row">
-        <button
-          className={`theme-opt${theme === 'light' ? ' on' : ''}`}
-          onClick={() => pick('light')}
-        >
-          <div className="theme-swatch light" />
-          浅色（默认）
-        </button>
-        <button
-          className={`theme-opt${theme === 'dark' ? ' on' : ''}`}
-          onClick={() => pick('dark')}
-        >
-          <div className="theme-swatch dark" />
-          深色
-        </button>
+    <>
+      <div className="pcard">
+        <div className="h">主题</div>
+        <p className="psub" style={{ marginBottom: 12 }}>
+          切换界面配色，立即生效并记忆偏好。
+        </p>
+        <div className="theme-opt-row">
+          <button
+            className={`theme-opt${theme === 'light' ? ' on' : ''}`}
+            onClick={() => pick('light')}
+          >
+            <div className="theme-swatch light" />
+            浅色（默认）
+          </button>
+          <button
+            className={`theme-opt${theme === 'dark' ? ' on' : ''}`}
+            onClick={() => pick('dark')}
+          >
+            <div className="theme-swatch dark" />
+            深色
+          </button>
+        </div>
       </div>
-    </div>
+
+      <div className="pcard" style={{ marginTop: 12 }}>
+        <div className="h">通讯录区块顺序</div>
+        <p className="psub" style={{ marginBottom: 12 }}>
+          在通讯录左栏拖动「组织架构 / 我的分组 / 群聊」的标题即可调整顺序，偏好按账号保存。
+        </p>
+        <div className="pf-foot">
+          <span className="pf-foot-hint">
+            默认顺序：组织架构 → 我的分组 → 群聊
+          </span>
+          <button
+            type="button"
+            className="btn ghost sm"
+            onClick={() => void restoreSectionOrder()}
+            disabled={resettingOrder || !me?.user_id}
+          >
+            {resettingOrder ? '恢复中…' : '恢复默认'}
+          </button>
+        </div>
+        {orderMsg && (
+          <div
+            className={orderMsg.ok ? 'form-notice' : 'login-error'}
+            style={{ margin: '10px 0 0' }}
+          >
+            {orderMsg.text}
+          </div>
+        )}
+      </div>
+    </>
   );
 }
 

@@ -1,27 +1,62 @@
 /**
- * 通讯录页（微信风格双栏）：
+ * 通讯录页（企业微信风格三栏）：
  *
- * - 左栏：搜索框 + 按拼音首字母分组的人名列表（pinyin-pro 取首字母，
- *   zh-CN collator 组内排序）+ 右侧 A-Z 快速索引（点击滚动到分组）
+ * - 左栏：搜索框 + 部门树 + 我的分组（同一滚动容器）
+ *   · 组织架构：部门树（展开/收起、名称与人数），点击节点查看成员，
+ *     默认直属，可切换「包含子部门」；树为空或加载失败时回退字母视图
+ *   · 我的分组：个人可见的成员分组，支持新建 / 重命名 / 删除
+ *   · 字母索引：按拼音首字母分组 + 右侧 A-Z 快速索引（点击滚动到分组）
+ * - 搜索时统一按姓名 / 账号 / 部门（含 department_path）过滤
+ * - 中栏：部门成员 / 全部同事 / 选中分组成员
  * - 右栏：选中的同事资料卡——公开字段（账号/部门/职务）始终可见；
  *   同事联系卡片经 GET /users/{id}/card 获取（手机号/生日掩码，座机/邮箱可见）；
  *   本人或 admin 经 GET /users/{id}/profile 获取完整资料（含未掩码隐私字段）。
  * - 单击选中看资料，双击（或卡片「发消息」）发起私聊：createDm → 跳转会话
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { DragEvent, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { pinyin } from 'pinyin-pro';
-import { getProfile, getUserCard, listUsers } from '../api/users';
-import { createDm } from '../api/im';
+import {
+  getDepartmentMembers,
+  getDepartmentTree,
+  getProfile,
+  getUserCard,
+  listUsers,
+} from '../api/users';
+import type { DepartmentNode } from '../api/users';
+import {
+  createContactGroup,
+  deleteContactGroup,
+  getContactGroupMembers,
+  listContactGroups,
+  setContactGroupMembers,
+  updateContactGroup,
+} from '../api/contactGroups';
+import type { ContactGroup } from '../api/contactGroups';
+import { createDm, listConversations } from '../api/im';
+import {
+  CONTACTS_SECTION_ORDER_EVENT,
+  CONTACTS_SECTION_ORDER_KEY,
+  DEFAULT_CONTACTS_SECTION_ORDER,
+  getPreferences,
+  normalizeContactsSectionOrder,
+  readLocalContactsSectionOrder,
+  savePreference,
+  writeLocalContactsSectionOrder,
+} from '../api/preferences';
+import type { ContactsSectionId } from '../api/preferences';
 import { useAuth } from '../auth/AuthContext';
 import Icon from '../components/Icons';
 import { avColor } from '../components/Shell';
 import { usePresence } from '../components/PresenceProvider';
 import { presenceLabel } from '../api/presence';
 import Avatar from '../components/Avatar';
-import type { ProfileView, UserSummary } from '../types';
+import { Button, Dialog } from '../ui';
+import type { Conversation, ProfileView, UserSummary } from '../types';
 
 const INDEX_LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '#'];
+const DEPT_MEMBER_LIMIT = 200;
 
 /** 姓名首字母分组键：中文取拼音首字母，英文取字母，数字/符号归 # */
 function initialOf(name: string): string {
@@ -42,7 +77,99 @@ function genderLabel(g: string): string {
   return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
 }
 
+/** 资料卡部门展示：优先完整路径，路径层级以 " / " 分隔 */
+function departmentLabel(u: UserSummary): string {
+  const raw = (u.department_path || u.department || '').trim();
+  if (!raw) return '';
+  return raw
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join(' / ');
+}
+
+/** 群聊名称：空标题回退为「未命名群聊」 */
+function convTitle(c: Conversation): string {
+  return (c.title || '').trim() || '未命名群聊';
+}
+
+/** 时间戳 → YYYY-MM-DD */
+function convDate(ts: number): string {
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+type ContactsView = 'org' | 'alpha';
+
 type DetailState = 'idle' | 'loading' | 'ok' | 'card' | 'forbidden';
+
+/** 部门树节点行（递归渲染，展开态由父级 Set 维护） */
+function DepartmentTree({
+  nodes,
+  depth,
+  expanded,
+  selectedId,
+  onToggle,
+  onSelect,
+}: {
+  nodes: DepartmentNode[];
+  depth: number;
+  expanded: Set<string>;
+  selectedId: string | null;
+  onToggle: (id: string) => void;
+  onSelect: (node: DepartmentNode) => void;
+}) {
+  return (
+    <>
+      {nodes.map((node) => {
+        const children = node.children ?? [];
+        const hasChildren = children.length > 0;
+        const isOpen = expanded.has(node.id);
+        return (
+          <div key={node.id}>
+            <div
+              className={`ct-dept-row${selectedId === node.id ? ' on' : ''}`}
+              style={{ paddingLeft: 10 + depth * 14 + (hasChildren ? 0 : 22) }}
+              title={`直属 ${node.member_count} 人 · 含子部门 ${node.total_member_count} 人`}
+              onClick={() => onSelect(node)}
+            >
+              {hasChildren && (
+                <button
+                  type="button"
+                  className="ct-dept-toggle"
+                  aria-label={isOpen ? '收起子部门' : '展开子部门'}
+                  aria-expanded={isOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggle(node.id);
+                  }}
+                >
+                  <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size="xs" />
+                </button>
+              )}
+              <Icon name="building" size="sm" className="ct-dept-icon" />
+              <span className="ct-dept-name">{node.name}</span>
+              <span className="ct-dept-count">{node.total_member_count}</span>
+            </div>
+            {hasChildren && isOpen && (
+              <DepartmentTree
+                nodes={children}
+                depth={depth + 1}
+                expanded={expanded}
+                selectedId={selectedId}
+                onToggle={onToggle}
+                onSelect={onSelect}
+              />
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
 
 export default function ContactsPage() {
   const { me } = useAuth();
@@ -55,6 +182,59 @@ export default function ContactsPage() {
   const [selected, setSelected] = useState<UserSummary | null>(null);
   const [profile, setProfile] = useState<ProfileView | null>(null);
   const [detailState, setDetailState] = useState<DetailState>('idle');
+
+  // 组织架构视图
+  const [view, setView] = useState<ContactsView>('org');
+  const [tree, setTree] = useState<DepartmentNode[]>([]);
+  const [treeLoading, setTreeLoading] = useState(true);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [selectedDept, setSelectedDept] = useState<DepartmentNode | null>(null);
+  const [recursive, setRecursive] = useState(false);
+  const [deptMembers, setDeptMembers] = useState<UserSummary[]>([]);
+  const [deptMembersTotal, setDeptMembersTotal] = useState(0);
+  const [deptMembersLoading, setDeptMembersLoading] = useState(false);
+
+  // 我的分组（仅本人可见）
+  const [contactGroups, setContactGroups] = useState<ContactGroup[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsError, setGroupsError] = useState(false);
+  const [selectedGroup, setSelectedGroup] = useState<ContactGroup | null>(null);
+  const [groupMembers, setGroupMembers] = useState<UserSummary[]>([]);
+  const [groupMembersTotal, setGroupMembersTotal] = useState(0);
+  const [groupMembersLoading, setGroupMembersLoading] = useState(false);
+  const [groupMemberBusy, setGroupMemberBusy] = useState(false);
+  const [groupFormOpen, setGroupFormOpen] = useState<'create' | 'rename' | null>(null);
+  const [groupFormTarget, setGroupFormTarget] = useState<ContactGroup | null>(null);
+  const [groupFormName, setGroupFormName] = useState('');
+  const [groupFormErr, setGroupFormErr] = useState('');
+  const [groupSaving, setGroupSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ContactGroup | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [memberModalOpen, setMemberModalOpen] = useState(false);
+  const [memberOptions, setMemberOptions] = useState<UserSummary[]>([]);
+  const [memberSel, setMemberSel] = useState<Set<string>>(new Set());
+  const [memberQuery, setMemberQuery] = useState('');
+  const [memberErr, setMemberErr] = useState('');
+  const [memberLoading, setMemberLoading] = useState(false);
+  const [memberSaving, setMemberSaving] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // 群聊（我所在的群会话，仅前端读取）
+  const [groupChats, setGroupChats] = useState<Conversation[]>([]);
+  const [groupChatsLoading, setGroupChatsLoading] = useState(true);
+  const [groupChatsError, setGroupChatsError] = useState(false);
+  const [selectedChat, setSelectedChat] = useState<Conversation | null>(null);
+
+  // 左栏区块顺序（组织架构 / 我的分组 / 群聊），按用户持久化
+  const [sectionOrder, setSectionOrder] = useState<ContactsSectionId[]>(
+    () =>
+      (me?.user_id && readLocalContactsSectionOrder(me.user_id)) ||
+      DEFAULT_CONTACTS_SECTION_ORDER,
+  );
+  const [dragSectionId, setDragSectionId] = useState<ContactsSectionId | null>(null);
+  const [dropTargetId, setDropTargetId] = useState<ContactsSectionId | null>(null);
+  /** 拖拽开始前的顺序，保存失败时用于回滚 */
+  const orderBeforeDrag = useRef<ContactsSectionId[] | null>(null);
 
   const isAdmin = useMemo(() => (me?.roles ?? []).includes('admin'), [me]);
 
@@ -71,6 +251,186 @@ export default function ContactsPage() {
       alive = false;
     };
   }, []);
+
+  // 部门树：为空或加载失败时自动回退字母视图，不阻塞通讯录使用
+  useEffect(() => {
+    let alive = true;
+    getDepartmentTree()
+      .then((res) => {
+        if (!alive) return;
+        const nodes = res?.nodes ?? [];
+        setTree(nodes);
+        setExpanded(new Set());
+        // 默认选中第一个部门，中栏直接展示成员（企业微信/钉钉式）
+        if (nodes.length > 0) setSelectedDept((cur) => cur ?? nodes[0]);
+        if (nodes.length === 0) {
+          setView('alpha');
+          setNotice('暂无组织架构数据，已切换到字母索引');
+        }
+      })
+      .catch(() => {
+        if (!alive) return;
+        setTree([]);
+        setView('alpha');
+        setNotice('组织架构加载失败，已切换到字母索引');
+      })
+      .finally(() => {
+        if (alive) setTreeLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 选中部门 / 切换「包含子部门」时拉取成员（P1 一次取前 200）
+  useEffect(() => {
+    if (!selectedDept) {
+      setDeptMembers([]);
+      setDeptMembersTotal(0);
+      return;
+    }
+    let alive = true;
+    setDeptMembersLoading(true);
+    getDepartmentMembers(selectedDept.id, { recursive, limit: DEPT_MEMBER_LIMIT })
+      .then((res) => {
+        if (!alive) return;
+        setDeptMembers(res?.users ?? []);
+        setDeptMembersTotal(res?.total ?? 0);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setDeptMembers([]);
+        setDeptMembersTotal(0);
+        setNotice('部门成员加载失败');
+      })
+      .finally(() => {
+        if (alive) setDeptMembersLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedDept, recursive]);
+
+  // 我的分组列表（后端未就绪时保持空态，不阻塞通讯录）
+  useEffect(() => {
+    let alive = true;
+    listContactGroups()
+      .then((res) => {
+        if (!alive) return;
+        setContactGroups(res?.groups ?? []);
+        setGroupsError(false);
+      })
+      .catch(() => {
+        if (alive) {
+          setContactGroups([]);
+          setGroupsError(true);
+        }
+      })
+      .finally(() => {
+        if (alive) setGroupsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 群聊列表：失败时仅提示，不影响部门与个人分组
+  useEffect(() => {
+    let alive = true;
+    listConversations()
+      .then((list) => {
+        if (!alive) return;
+        setGroupChats((list ?? []).filter((c) => c.kind === 'group'));
+        setGroupChatsError(false);
+      })
+      .catch(() => {
+        if (alive) {
+          setGroupChats([]);
+          setGroupChatsError(true);
+        }
+      })
+      .finally(() => {
+        if (alive) setGroupChatsLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // 左栏区块顺序：先用 localStorage 即时渲染，再用服务端偏好覆盖
+  useEffect(() => {
+    const uid = me?.user_id;
+    if (!uid) return;
+    let alive = true;
+    const local = readLocalContactsSectionOrder(uid);
+    if (local) setSectionOrder(local);
+    getPreferences([CONTACTS_SECTION_ORDER_KEY])
+      .then((values) => {
+        if (!alive) return;
+        if (values[CONTACTS_SECTION_ORDER_KEY] === undefined) return;
+        const remote = normalizeContactsSectionOrder(values[CONTACTS_SECTION_ORDER_KEY]);
+        setSectionOrder(remote);
+        writeLocalContactsSectionOrder(uid, remote);
+      })
+      .catch(() => {
+        /* 读取失败时保留本地/默认顺序 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [me?.user_id]);
+
+  // 个人中心「恢复默认」等其它入口修改顺序后即时同步
+  useEffect(() => {
+    const onOrderChange = (event: Event) => {
+      const detail = (event as CustomEvent<unknown>).detail;
+      setSectionOrder(normalizeContactsSectionOrder(detail));
+    };
+    window.addEventListener(CONTACTS_SECTION_ORDER_EVENT, onOrderChange);
+    return () => window.removeEventListener(CONTACTS_SECTION_ORDER_EVENT, onOrderChange);
+  }, []);
+
+  // 搜索时退出群聊视图，保持原有搜索结果交互
+  useEffect(() => {
+    if (query.trim()) setSelectedChat((cur) => (cur ? null : cur));
+  }, [query]);
+
+  // 选中分组 → 拉取分组成员
+  const selectedGroupId = selectedGroup?.id ?? null;
+  useEffect(() => {
+    if (!selectedGroupId) {
+      setGroupMembers([]);
+      setGroupMembersTotal(0);
+      setGroupMembersLoading(false);
+      return;
+    }
+    let alive = true;
+    setGroupMembersLoading(true);
+    getContactGroupMembers(selectedGroupId)
+      .then((res) => {
+        if (!alive) return;
+        setGroupMembers(res?.users ?? []);
+        setGroupMembersTotal(res?.total ?? 0);
+      })
+      .catch(() => {
+        if (!alive) return;
+        setGroupMembers([]);
+        setGroupMembersTotal(0);
+        setNotice('分组成员加载失败');
+      })
+      .finally(() => {
+        if (alive) setGroupMembersLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selectedGroupId]);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [toast]);
 
   useEffect(() => {
     if (!notice) return;
@@ -128,10 +488,11 @@ export default function ContactsPage() {
     const list = users.filter((u) => {
       if (u.id === me?.user_id) return false;
       if (!q) return true;
+      const dept = `${u.department || ''} ${u.department_path || ''}`.toLowerCase();
       return (
         u.username.toLowerCase().includes(q) ||
         u.display_name.toLowerCase().includes(q) ||
-        u.department.toLowerCase().includes(q) ||
+        dept.includes(q) ||
         u.title.toLowerCase().includes(q)
       );
     });
@@ -158,10 +519,358 @@ export default function ContactsPage() {
     [groups],
   );
 
+  const userMap = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
+  // 群成员：按 UUID 映射到用户，未知用户跳过
+  const chatMembers = useMemo(() => {
+    if (!selectedChat) return [] as UserSummary[];
+    return selectedChat.members
+      .map((id) => userMap.get(id))
+      .filter((u): u is UserSummary => Boolean(u));
+  }, [selectedChat, userMap]);
+  // 群聊列表：按搜索词过滤群名
+  const visibleChats = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return groupChats;
+    return groupChats.filter((c) => (c.title || '').toLowerCase().includes(q));
+  }, [groupChats, query]);
+
+  const searching = query.trim().length > 0;
+  const groupView = selectedGroup !== null;
+  const chatView = selectedChat !== null;
+  const searchTotal = groups.reduce((n, [, list]) => n + list.length, 0);
+  const middleTitle = searching
+    ? '搜索结果'
+    : selectedChat
+      ? convTitle(selectedChat)
+      : selectedGroup
+        ? selectedGroup.name
+        : view === 'alpha'
+          ? '全部同事'
+          : selectedDept?.name ?? '通讯录';
+  const middleCount = searching
+    ? `${searchTotal} 人`
+    : selectedChat
+      ? `${selectedChat.members.length} 人`
+      : selectedGroup
+        ? `${groupMembersTotal} 人`
+        : view === 'alpha'
+          ? `${searchTotal} 人`
+          : selectedDept
+            ? `${deptMembersTotal} 人`
+            : '';
+  const selectedDeptText = selected ? departmentLabel(selected) : '';
+  const visibleDeptMembers = useMemo(
+    () => deptMembers.filter((u) => u.id !== me?.user_id),
+    [deptMembers, me?.user_id],
+  );
+  const memberFiltered = useMemo(() => {
+    const q = memberQuery.trim().toLowerCase();
+    if (!q) return memberOptions;
+    return memberOptions.filter((u) => {
+      const dept = `${u.department || ''} ${u.department_path || ''}`.toLowerCase();
+      return (
+        u.username.toLowerCase().includes(q) ||
+        u.display_name.toLowerCase().includes(q) ||
+        dept.includes(q) ||
+        u.title.toLowerCase().includes(q)
+      );
+    });
+  }, [memberOptions, memberQuery]);
+
   const scrollToGroup = (letter: string) => {
     document
       .getElementById(`ct-g-${letter}`)
       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const toggleDept = (id: string) => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const showToast = (msg: string) => setToast(msg);
+
+  /** 保存区块顺序：先写 localStorage，PUT 失败回滚并提示 */
+  const persistSectionOrder = async (
+    next: ContactsSectionId[],
+    previous: ContactsSectionId[],
+  ) => {
+    const uid = me?.user_id;
+    if (uid) writeLocalContactsSectionOrder(uid, next);
+    if (!uid) return;
+    try {
+      await savePreference(CONTACTS_SECTION_ORDER_KEY, next);
+    } catch {
+      setSectionOrder(previous);
+      writeLocalContactsSectionOrder(uid, previous);
+      showToast('区块顺序保存失败');
+    }
+  };
+
+  const endSectionDrag = () => {
+    setDragSectionId(null);
+    setDropTargetId(null);
+    orderBeforeDrag.current = null;
+  };
+
+  const startSectionDrag = (e: DragEvent<HTMLElement>, id: ContactsSectionId) => {
+    orderBeforeDrag.current = sectionOrder;
+    setDragSectionId(id);
+    setDropTargetId(null);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', id);
+  };
+
+  const dropSection = (e: DragEvent<HTMLElement>, targetId: ContactsSectionId) => {
+    e.preventDefault();
+    const fromId = dragSectionId;
+    const previous = orderBeforeDrag.current ?? sectionOrder;
+    endSectionDrag();
+    if (!fromId || fromId === targetId) return;
+    const fromIndex = sectionOrder.indexOf(fromId);
+    const toIndex = sectionOrder.indexOf(targetId);
+    if (fromIndex < 0 || toIndex < 0) return;
+    const next = sectionOrder.filter((id) => id !== fromId);
+    // 向下拖放插到目标之后，向上拖放插到目标之前
+    const insertAt = next.indexOf(targetId) + (fromIndex < toIndex ? 1 : 0);
+    next.splice(insertAt, 0, fromId);
+    if (next.every((id, i) => id === sectionOrder[i])) return;
+    setSectionOrder(next);
+    void persistSectionOrder(next, previous);
+  };
+
+  /** 区块容器：仅 header 可拖动，拖动经过其它区块时整块高亮 */
+  const renderSection = (
+    id: ContactsSectionId,
+    title: string,
+    tools: ReactNode,
+    body: ReactNode,
+  ) => (
+    <section
+      key={id}
+      className={[
+        'ct-section',
+        dragSectionId === id ? 'dragging' : '',
+        dragSectionId && dragSectionId !== id && dropTargetId === id ? 'drop-target' : '',
+      ]
+        .filter(Boolean)
+        .join(' ')}
+      onDragOver={(e) => {
+        if (!dragSectionId) return;
+        if (dragSectionId === id) {
+          // 回到被拖区块本身时取消其它区块的插入高亮
+          if (dropTargetId !== null) setDropTargetId(null);
+          return;
+        }
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dropTargetId !== id) setDropTargetId(id);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setDropTargetId((cur) => (cur === id ? null : cur));
+      }}
+      onDrop={(e) => dropSection(e, id)}
+    >
+      <div
+        className="ct-section-head"
+        draggable
+        title="拖动调整区块顺序"
+        onDragStart={(e) => startSectionDrag(e, id)}
+        onDragEnd={endSectionDrag}
+      >
+        <span className="ct-section-title">{title}</span>
+        <span className="ct-section-tools">
+          {tools}
+          <Icon name="grip" size="sm" className="ct-drag-handle" />
+        </span>
+      </div>
+      {body}
+    </section>
+  );
+
+
+  /** 重新拉取分组列表，并同步已选中分组（被删除时自动退出分组视图） */
+  const refreshGroups = async () => {
+    try {
+      const res = await listContactGroups();
+      const list = res?.groups ?? [];
+      setContactGroups(list);
+      setGroupsError(false);
+      setSelectedGroup((cur) => (cur ? list.find((g) => g.id === cur.id) ?? null : null));
+      return list;
+    } catch {
+      return null;
+    }
+  };
+
+  const selectGroup = (g: ContactGroup) => {
+    setSelectedChat(null);
+    setSelectedGroup(g);
+    setView('org');
+    setQuery('');
+    setGroupMembers([]);
+    setGroupMembersTotal(g.member_count ?? 0);
+  };
+
+  /** 选中群聊：清空部门 / 个人分组 / 人员的选中态 */
+  const selectChat = (c: Conversation) => {
+    setSelectedChat(c);
+    setSelectedDept(null);
+    setSelectedGroup(null);
+    setSelected(null);
+    setView('org');
+    setQuery('');
+  };
+
+  const openCreateGroup = () => {
+    setGroupFormTarget(null);
+    setGroupFormName('');
+    setGroupFormErr('');
+    setGroupFormOpen('create');
+  };
+
+  const openRenameGroup = (g: ContactGroup) => {
+    setGroupFormTarget(g);
+    setGroupFormName(g.name);
+    setGroupFormErr('');
+    setGroupFormOpen('rename');
+  };
+
+  const closeGroupForm = () => {
+    if (groupSaving) return;
+    setGroupFormOpen(null);
+    setGroupFormTarget(null);
+    setGroupFormErr('');
+  };
+
+  const submitGroupForm = async () => {
+    if (!groupFormOpen || groupSaving) return;
+    const name = groupFormName.trim();
+    if (!name) {
+      setGroupFormErr('请输入分组名称');
+      return;
+    }
+    if ([...name].length > 20) {
+      setGroupFormErr('分组名称最多 20 个字');
+      return;
+    }
+    setGroupSaving(true);
+    setGroupFormErr('');
+    try {
+      if (groupFormOpen === 'rename' && groupFormTarget) {
+        const updated = await updateContactGroup(groupFormTarget.id, { name });
+        setContactGroups((prev) =>
+          prev.map((g) => (g.id === updated.id ? { ...g, ...updated } : g)),
+        );
+        setSelectedGroup((cur) => (cur && cur.id === updated.id ? { ...cur, ...updated } : cur));
+      } else {
+        await createContactGroup(name);
+        await refreshGroups();
+      }
+      setGroupFormOpen(null);
+      setGroupFormTarget(null);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '保存分组失败';
+      setGroupFormErr(msg);
+      showToast(msg);
+    } finally {
+      setGroupSaving(false);
+    }
+  };
+
+  const confirmDeleteGroup = async () => {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteContactGroup(deleteTarget.id);
+      setContactGroups((prev) => prev.filter((g) => g.id !== deleteTarget.id));
+      setSelectedGroup((cur) => (cur?.id === deleteTarget.id ? null : cur));
+      setDeleteTarget(null);
+      void refreshGroups();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '删除分组失败');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const openMemberModal = async () => {
+    if (!selectedGroup) return;
+    setMemberModalOpen(true);
+    setMemberQuery('');
+    setMemberErr('');
+    setMemberOptions(users);
+    setMemberSel(new Set(groupMembers.map((u) => u.id)));
+    setMemberLoading(true);
+    try {
+      const [members, all] = await Promise.all([
+        getContactGroupMembers(selectedGroup.id),
+        users.length > 0
+          ? Promise.resolve(users)
+          : listUsers().catch(() => [] as UserSummary[]),
+      ]);
+      setMemberSel(new Set((members?.users ?? []).map((u) => u.id)));
+      if (all.length > 0) {
+        setMemberOptions(all);
+        if (users.length === 0) setUsers(all);
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '成员加载失败';
+      setMemberErr(msg);
+      showToast(msg);
+    } finally {
+      setMemberLoading(false);
+    }
+  };
+
+  const toggleMember = (id: string) => {
+    setMemberSel((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const saveGroupMembers = async () => {
+    if (!selectedGroup || memberSaving || memberLoading) return;
+    setMemberSaving(true);
+    setMemberErr('');
+    try {
+      await setContactGroupMembers(selectedGroup.id, [...memberSel]);
+      setGroupMembers(memberOptions.filter((u) => memberSel.has(u.id)));
+      setGroupMembersTotal(memberSel.size);
+      setMemberModalOpen(false);
+      setMemberQuery('');
+      void refreshGroups();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : '保存成员失败';
+      setMemberErr(msg);
+      showToast(msg);
+    } finally {
+      setMemberSaving(false);
+    }
+  };
+
+  const removeGroupMember = async (u: UserSummary) => {
+    if (!selectedGroup || groupMemberBusy) return;
+    const ids = groupMembers.filter((m) => m.id !== u.id).map((m) => m.id);
+    setGroupMemberBusy(true);
+    try {
+      await setContactGroupMembers(selectedGroup.id, ids);
+      setGroupMembers((prev) => prev.filter((m) => m.id !== u.id));
+      setGroupMembersTotal((prev) => Math.max(0, prev - 1));
+      void refreshGroups();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : '移除成员失败');
+    } finally {
+      setGroupMemberBusy(false);
+    }
   };
 
   /** 发起私聊 → 创建/复用会话 → 跳转聊天页并打开 */
@@ -177,72 +886,406 @@ export default function ContactsPage() {
     }
   };
 
+  /** 成员行：字母视图、部门成员与分组成员共用（头像/在线状态/选中/双击私聊） */
+  const renderUserRow = (
+    u: UserSummary,
+    opts?: { showDept?: boolean; onRemove?: () => void },
+  ) => {
+    const sub = u.title || (opts?.showDept ? departmentLabel(u) : '');
+    return (
+      <div
+        key={u.id}
+        className={`ct-row${selected?.id === u.id ? ' on' : ''}`}
+        title="双击发起私聊"
+        onClick={() => setSelected(u)}
+        onDoubleClick={() => startDm(u)}
+      >
+        <Avatar
+          name={u.display_name}
+          avatar={u.avatar || ''}
+          color={u.avatar_color || avColor(u.username)}
+          size={38}
+          className="ct-av"
+          status={statuses[u.id] ?? 'offline'}
+        />
+        <div className="ct-row-text">
+          <span className="ct-row-name">{u.display_name}</span>
+          {sub && <span className="ct-row-sub">{sub}</span>}
+        </div>
+        {opts?.onRemove && (
+          <button
+            type="button"
+            className="ct-row-remove"
+            title="从分组移除"
+            disabled={groupMemberBusy}
+            onClick={(e) => {
+              e.stopPropagation();
+              opts.onRemove?.();
+            }}
+            onDoubleClick={(e) => e.stopPropagation()}
+          >
+            移除
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const groupList = groups.map(([letter, list]) => (
+    <div key={letter}>
+      <div className="ct-group-head" id={`ct-g-${letter}`}>
+        {letter}
+      </div>
+      {list.map((u) => renderUserRow(u, { showDept: true }))}
+    </div>
+  ));
+
   return (
     <div className="contacts-page">
-      {/* ---- 左栏：搜索 + 分组列表 + A-Z 索引 ---- */}
-      <div className="ct-left">
-        <div className="ct-search">
-          <Icon name="search" size="sm" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索姓名 / 账号 / 部门"
-          />
+      {/* ---- 左栏：组织架构树 ---- */}
+      <aside className="ct-left">
+        <div className="ct-left-head">
+          <div className="ct-search">
+            <Icon name="search" size="sm" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder="搜索姓名 / 账号 / 部门"
+            />
+          </div>
         </div>
-        <div className="ct-list">
-          {notice && (
-            <div
-              className="chat-notice"
-              style={{ position: 'static', transform: 'none', marginBottom: 8, display: 'block' }}
-            >
-              {notice}
-            </div>
-          )}
-          {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
-          {groups.map(([letter, list]) => (
-            <div key={letter}>
-              <div className="ct-group-head" id={`ct-g-${letter}`}>
-                {letter}
-              </div>
-              {list.map((u) => (
-                <div
-                  key={u.id}
-                  className={`ct-row${selected?.id === u.id ? ' on' : ''}`}
-                  title="双击发起私聊"
-                  onClick={() => setSelected(u)}
-                  onDoubleClick={() => startDm(u)}
+        <div className="ct-tree-scroll">
+          {sectionOrder.map((id) => {
+            // 组织架构：部门树（加载中 / 空态 / 树）
+            if (id === 'departments') {
+              return renderSection(
+                id,
+                '组织架构',
+                null,
+                <>
+                  {treeLoading && <div className="ct-dept-empty">组织架构加载中…</div>}
+                  {!treeLoading && tree.length === 0 && (
+                    <div className="ct-dept-empty">暂无组织架构</div>
+                  )}
+                  {tree.length > 0 && (
+                    <div className="ct-tree">
+                      <DepartmentTree
+                        nodes={tree}
+                        depth={0}
+                        expanded={expanded}
+                        selectedId={
+                          selectedGroup || selectedChat ? null : selectedDept?.id ?? null
+                        }
+                        onToggle={toggleDept}
+                        onSelect={(node) => {
+                          setSelectedChat(null);
+                          setSelectedGroup(null);
+                          setSelectedDept(node);
+                          setView('org');
+                        }}
+                      />
+                    </div>
+                  )}
+                </>,
+              );
+            }
+
+            // 我的分组：个人可见分组，支持新建 / 重命名 / 删除
+            if (id === 'groups') {
+              return renderSection(
+                id,
+                '我的分组',
+                <button
+                  type="button"
+                  className="ct-section-add"
+                  title="新建分组"
+                  aria-label="新建分组"
+                  onClick={openCreateGroup}
                 >
-                  <Avatar
-                    name={u.display_name}
-                    avatar={u.avatar || ''}
-                    color={u.avatar_color || avColor(u.username)}
-                    size={38}
-                    className="ct-av"
-                    status={statuses[u.id] ?? 'offline'}
-                  />
-                  <span className="ct-row-name">{u.display_name}</span>
-                </div>
-              ))}
-            </div>
-          ))}
+                  <Icon name="plus" size="xs" />
+                </button>,
+                <>
+                  {groupsLoading && <div className="ct-dept-empty">分组加载中…</div>}
+                  {!groupsLoading && groupsError && (
+                    <div className="ct-group-empty">分组加载失败，请稍后刷新</div>
+                  )}
+                  {!groupsLoading && !groupsError && contactGroups.length === 0 && (
+                    <div className="ct-group-empty">还没有分组，点击＋新建</div>
+                  )}
+                  {contactGroups.map((g) => (
+                    <div
+                      key={g.id}
+                      className={`ct-group-row${selectedGroup?.id === g.id ? ' on' : ''}`}
+                      title={`${g.name} · ${g.member_count ?? 0} 人`}
+                      onClick={() => selectGroup(g)}
+                    >
+                      <Icon name="tag" size="sm" className="ct-group-icon" />
+                      <span className="ct-group-name">{g.name}</span>
+                      <span className="ct-group-count">{g.member_count ?? 0}</span>
+                      <div className="ct-group-actions">
+                        <button
+                          type="button"
+                          title="重命名"
+                          aria-label={`重命名分组 ${g.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openRenameGroup(g);
+                          }}
+                        >
+                          <Icon name="pencil" size="xs" />
+                        </button>
+                        <button
+                          type="button"
+                          className="danger"
+                          title="删除"
+                          aria-label={`删除分组 ${g.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDeleteTarget(g);
+                          }}
+                        >
+                          <Icon name="trash" size="xs" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </>,
+              );
+            }
+
+            // 群聊：我所在的群，失败仅提示，不影响其它区块
+            return renderSection(
+              id,
+              '群聊',
+              <span className="ct-section-count">{groupChats.length}</span>,
+              <>
+                {groupChatsLoading && <div className="ct-dept-empty">群聊加载中…</div>}
+                {!groupChatsLoading && groupChatsError && (
+                  <div className="ct-group-empty">群聊加载失败</div>
+                )}
+                {!groupChatsLoading && !groupChatsError && groupChats.length === 0 && (
+                  <div className="ct-group-empty">还没有群聊</div>
+                )}
+                {!groupChatsLoading &&
+                  !groupChatsError &&
+                  groupChats.length > 0 &&
+                  visibleChats.length === 0 && (
+                    <div className="ct-group-empty">没有匹配的群聊</div>
+                  )}
+                {!groupChatsLoading &&
+                  !groupChatsError &&
+                  visibleChats.map((c) => (
+                    <div
+                      key={c.id}
+                      className={`ct-group-row ct-chat-row${
+                        selectedChat?.id === c.id ? ' on' : ''
+                      }`}
+                      title={`${convTitle(c)} · ${c.members.length} 人`}
+                      onClick={() => selectChat(c)}
+                    >
+                      <Icon name="users" size="sm" className="ct-group-icon" />
+                      <span className="ct-group-name">{convTitle(c)}</span>
+                      <span className="ct-group-count">{c.members.length}</span>
+                    </div>
+                  ))}
+              </>,
+            );
+          })}
         </div>
-        <div className="ct-index" aria-label="快速索引">
-          {INDEX_LETTERS.map((l) => (
+      </aside>
+
+      {/* ---- 中栏：部门成员 / 全部同事 / 分组成员 ---- */}
+      <section className="ct-mid">
+        <header className="ct-mid-head">
+          <div className="ct-mid-title-wrap">
+            <span className="ct-mid-title">{middleTitle}</span>
+            <span className="ct-mid-count">{middleCount}</span>
+          </div>
+          <div className="ct-view-switch" role="tablist" aria-label="通讯录视图">
             <button
-              key={l}
-              className={`ct-index-l${presentLetters.has(l) ? '' : ' off'}`}
-              disabled={!presentLetters.has(l)}
-              onClick={() => scrollToGroup(l)}
+              type="button"
+              role="tab"
+              aria-selected={!groupView && !chatView && view === 'org'}
+              className={!groupView && !chatView && view === 'org' ? 'on' : ''}
+              onClick={() => {
+                setSelectedGroup(null);
+                setSelectedChat(null);
+                setView('org');
+              }}
             >
-              {l}
+              部门
             </button>
-          ))}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!groupView && !chatView && view === 'alpha'}
+              className={!groupView && !chatView && view === 'alpha' ? 'on' : ''}
+              onClick={() => {
+                setSelectedGroup(null);
+                setSelectedChat(null);
+                setView('alpha');
+              }}
+            >
+              全部
+            </button>
+          </div>
+        </header>
+        {selectedChat && !searching && (
+          <div className="ct-mid-sub">
+            <span>
+              群聊 · {selectedChat.members.length} 人 · 创建于{' '}
+              {convDate(selectedChat.created_at)}
+            </span>
+          </div>
+        )}
+        {groupView && !searching && (
+          <div className="ct-mid-sub">
+            <span>个人分组 · 仅自己可见</span>
+            <button
+              type="button"
+              className="btn sm ct-add-member"
+              onClick={() => void openMemberModal()}
+            >
+              <Icon name="plus" size="xs" />
+              添加成员
+            </button>
+          </div>
+        )}
+        {!groupView && view === 'org' && !searching && selectedDept && (
+          <div className="ct-mid-sub">
+            <span>含子部门 {selectedDept.total_member_count} 人</span>
+            <label className="ct-dept-recursive">
+              <input
+                type="checkbox"
+                checked={recursive}
+                onChange={(e) => setRecursive(e.target.checked)}
+              />
+              包含子部门
+            </label>
+          </div>
+        )}
+        {notice && <div className="ct-notice">{notice}</div>}
+        <div className="ct-list">
+          {searching ? (
+            <>
+              {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
+              {groupList}
+            </>
+          ) : selectedChat ? (
+            chatMembers.length === 0 ? (
+              <div className="ct-dept-empty">该群暂无可见成员</div>
+            ) : (
+              chatMembers.map((u) => renderUserRow(u))
+            )
+          ) : groupView ? (
+            groupMembersLoading ? (
+              <div className="ct-dept-empty">成员加载中…</div>
+            ) : groupMembers.length === 0 ? (
+              <div className="ct-dept-empty">该分组暂无成员，点击「＋ 添加成员」</div>
+            ) : (
+              groupMembers.map((u) =>
+                renderUserRow(u, { onRemove: () => void removeGroupMember(u) }),
+              )
+            )
+          ) : view === 'alpha' ? (
+            <>
+              {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
+              {groupList}
+            </>
+          ) : !selectedDept ? (
+            <div className="modal-empty">选择左侧部门查看成员</div>
+          ) : deptMembersLoading ? (
+            <div className="ct-dept-empty">成员加载中…</div>
+          ) : visibleDeptMembers.length === 0 ? (
+            <div className="ct-dept-empty">该部门暂无成员</div>
+          ) : (
+            <>
+              {visibleDeptMembers.map((u) => renderUserRow(u))}
+              {deptMembersTotal > DEPT_MEMBER_LIMIT && (
+                <div className="ct-dept-empty">仅显示前 {DEPT_MEMBER_LIMIT} 人</div>
+              )}
+            </>
+          )}
         </div>
-      </div>
+        {!groupView && !chatView && view === 'alpha' && !searching && (
+          <div className="ct-index" aria-label="快速索引">
+            {INDEX_LETTERS.map((l) => (
+              <button
+                key={l}
+                className={`ct-index-l${presentLetters.has(l) ? '' : ' off'}`}
+                disabled={!presentLetters.has(l)}
+                onClick={() => {
+                  setSelectedChat(null);
+                  scrollToGroup(l);
+                }}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
 
       {/* ---- 右栏：资料卡 ---- */}
       <div className="ct-detail">
-        {!selected ? (
+        {selectedChat ? (
+          <div className="ct-card ct-group-card">
+            <div className="ct-card-head ct-group-card-head">
+              <Avatar
+                name={convTitle(selectedChat)}
+                color={avColor(selectedChat.id)}
+                size={72}
+                className="ct-card-av"
+              />
+              <div className="ct-card-id">
+                <div className="ct-card-name">{convTitle(selectedChat)}</div>
+                <div className="ct-card-line">群聊 · {selectedChat.members.length} 人</div>
+                <div className="ct-card-line">
+                  创建于 {convDate(selectedChat.created_at)}
+                </div>
+              </div>
+            </div>
+
+            <div className="pcard ct-info">
+              <div className="ct-info-row">
+                <span>成员</span>
+                <b>{selectedChat.members.length} 人</b>
+              </div>
+              <div className="ct-info-row">
+                <span>创建时间</span>
+                <b>{convDate(selectedChat.created_at) || '未知'}</b>
+              </div>
+              <div className="ct-group-members">
+                <span>成员</span>
+                <div className="ct-group-avs">
+                  {chatMembers.length === 0 && (
+                    <b className="ct-group-members-empty">暂无可见成员</b>
+                  )}
+                  {chatMembers.slice(0, 8).map((u) => (
+                    <span key={u.id} className="ct-group-av-item" title={u.display_name}>
+                      <Avatar
+                        name={u.display_name}
+                        avatar={u.avatar || ''}
+                        color={u.avatar_color || avColor(u.username)}
+                        size={28}
+                      />
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="ct-card-actions">
+              <button
+                className="btn"
+                onClick={() => navigate(`/chat?conv=${selectedChat.id}`)}
+              >
+                <Icon name="msg" size="sm" />
+                发消息
+              </button>
+            </div>
+          </div>
+        ) : !selected ? (
           <div className="ct-detail-empty">
             <Icon name="users" size="lg" />
             <p>选择同事查看资料</p>
@@ -278,10 +1321,10 @@ export default function ContactsPage() {
                 <span>账号</span>
                 <b>{selected.username}</b>
               </div>
-              {selected.department && (
+              {selectedDeptText && (
                 <div className="ct-info-row">
                   <span>部门</span>
-                  <b>{selected.department}</b>
+                  <b>{selectedDeptText}</b>
                 </div>
               )}
               {selected.title && (
@@ -353,6 +1396,172 @@ export default function ContactsPage() {
           </div>
         )}
       </div>
+
+      {/* ---- 新建 / 重命名分组 ---- */}
+      <Dialog
+        open={groupFormOpen !== null}
+        onOpenChange={(open) => {
+          if (!open) closeGroupForm();
+        }}
+        title={groupFormOpen === 'rename' ? '重命名分组' : '新建分组'}
+        className="ct-group-dialog"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" onClick={closeGroupForm} disabled={groupSaving}>
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => void submitGroupForm()}
+              loading={groupSaving}
+            >
+              确定
+            </Button>
+          </>
+        }
+      >
+        <label className="ct-form-label" htmlFor="ct-group-name">
+          分组名称
+        </label>
+        <input
+          id="ct-group-name"
+          className="ct-form-input"
+          value={groupFormName}
+          maxLength={20}
+          placeholder="1–20 个字"
+          autoFocus
+          onChange={(e) => {
+            setGroupFormName(e.target.value);
+            if (groupFormErr) setGroupFormErr('');
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void submitGroupForm();
+          }}
+        />
+        {groupFormErr && <div className="ct-form-err">{groupFormErr}</div>}
+      </Dialog>
+
+      {/* ---- 删除分组确认 ---- */}
+      <Dialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !deleting) setDeleteTarget(null);
+        }}
+        title="删除分组"
+        className="ct-group-dialog"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setDeleteTarget(null)}
+              disabled={deleting}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              onClick={() => void confirmDeleteGroup()}
+              loading={deleting}
+            >
+              删除
+            </Button>
+          </>
+        }
+      >
+        <p className="ct-confirm-text">
+          确定删除分组「{deleteTarget?.name ?? ''}」吗？组内成员不会被删除。
+        </p>
+      </Dialog>
+
+      {/* ---- 添加分组成员 ---- */}
+      <Dialog
+        open={memberModalOpen}
+        onOpenChange={(open) => {
+          if (!open && !memberSaving) {
+            setMemberModalOpen(false);
+            setMemberQuery('');
+            setMemberErr('');
+          }
+        }}
+        title="添加成员"
+        className="ct-member-dialog"
+        footer={
+          <>
+            <span className="ct-member-count">已选 {memberSel.size} 人</span>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setMemberModalOpen(false)}
+              disabled={memberSaving}
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => void saveGroupMembers()}
+              loading={memberSaving}
+              disabled={memberLoading}
+            >
+              保存
+            </Button>
+          </>
+        }
+      >
+        <input
+          className="modal-search ct-member-search"
+          value={memberQuery}
+          placeholder="搜索姓名 / 账号 / 部门"
+          disabled={memberLoading}
+          onChange={(e) => setMemberQuery(e.target.value)}
+        />
+        {memberErr && <div className="ct-form-err">{memberErr}</div>}
+        <div className="modal-list ct-member-list">
+          {memberLoading ? (
+            <div className="modal-empty">成员加载中…</div>
+          ) : memberFiltered.length === 0 ? (
+            <div className="modal-empty">没有匹配的同事</div>
+          ) : (
+            memberFiltered.map((u) => {
+              const on = memberSel.has(u.id);
+              return (
+                <button
+                  key={u.id}
+                  type="button"
+                  className={`ct-member-item${on ? ' sel' : ''}`}
+                  onClick={() => toggleMember(u.id)}
+                >
+                  <Avatar
+                    name={u.display_name}
+                    avatar={u.avatar || ''}
+                    color={u.avatar_color || avColor(u.username)}
+                    size={28}
+                  />
+                  <div className="ct-member-info">
+                    <div className="ct-member-name">{u.display_name}</div>
+                    <div className="ct-member-sub">
+                      {u.username}
+                      {u.department ? ` · ${departmentLabel(u)}` : ''}
+                    </div>
+                  </div>
+                  <span className={`ct-member-check${on ? ' on' : ''}`}>
+                    {on ? '✓' : ''}
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </Dialog>
+
+      {toast && (
+        <div className="ct-toast" role="alert">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }
