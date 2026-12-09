@@ -9,7 +9,38 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+
+/// 邮件的稳定标识（跨文件夹、跨端、跨 UIDVALIDITY 都不变）。
+///
+/// IMAP 的 UID 会随移动/重建失效，所以「归档标记」「标签」这类关系数据
+/// 不能挂在 `id` 上，只能挂在邮件本身的头信息上：
+/// - 有 `Message-ID` 就用它（同一封邮件在任何文件夹里都一样）；
+/// - 没有（部分系统通知）就用 `发件人|时间|主题` 的哈希兜底。
+pub fn message_key(message_id: Option<&str>, from_addr: &str, ts: i64, subject: &str) -> String {
+    if let Some(mid) = message_id.map(normalize_message_id).filter(|s| !s.is_empty()) {
+        return format!("mid:{mid}");
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(from_addr.to_lowercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(ts.to_string().as_bytes());
+    hasher.update(b"|");
+    hasher.update(subject.trim().as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+    format!("h:{hex}")
+}
+
+/// 去掉 `Message-ID` 的尖括号与大小写差异
+fn normalize_message_id(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_lowercase()
+}
 
 /// 邮箱文件夹（收件箱 / 发件箱 / 草稿箱 / 归档 / 回收站）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +132,24 @@ pub struct MailMessage {
     pub read: bool,
     /// 星标（IMAP `\Flagged`，跨端一致）
     pub flagged: bool,
+    /// 原始 `Message-ID` 头（用于生成稳定 `key`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// 是否已归档（服务器没有归档文件夹时由数据库标记合成）
+    #[serde(default)]
+    pub archived: bool,
+}
+
+impl MailMessage {
+    /// 稳定标识（归档标记 / 标签都用它）
+    pub fn key(&self) -> String {
+        message_key(
+            self.message_id.as_deref(),
+            &self.from.addr,
+            self.ts,
+            &self.subject,
+        )
+    }
 }
 
 /// 列表摘要（不含正文，减少传输）
@@ -117,6 +166,11 @@ pub struct MailSummary {
     pub read: bool,
     /// 星标（IMAP `\Flagged`）
     pub flagged: bool,
+    /// 稳定标识（前端打标签、判断归档归属）
+    pub key: String,
+    /// 是否已归档（归档视图里为真）
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// 移动结果（前端据此刷新源/目标文件夹列表）
@@ -144,6 +198,8 @@ impl MailMessage {
             ts: self.ts,
             read: self.read,
             flagged: self.flagged,
+            key: self.key(),
+            archived: self.archived,
         }
     }
 }
@@ -255,9 +311,30 @@ mod tests {
             ts: 0,
             read: false,
             flagged: true,
+            message_id: None,
+            archived: false,
         };
         let s = m.summary();
         assert_eq!(s.preview.chars().count(), 80);
         assert!(s.flagged);
+        assert!(!s.archived);
+        assert!(s.key.starts_with("h:"));
+    }
+
+    #[test]
+    fn message_key_prefers_message_id_and_is_stable() {
+        // 同一封邮件在不同文件夹 / 不同 UID 下 key 不变
+        let a = message_key(Some("<ABC@qq.com>"), "a@b.c", 1, "主题");
+        let b = message_key(Some("<abc@qq.com>"), "a@b.c", 999, "别的主题");
+        assert_eq!(a, b);
+        assert_eq!(a, "mid:abc@qq.com");
+
+        // 无 Message-ID 时按发件人/时间/主题生成，同输入稳定、不同输入不同
+        let h1 = message_key(None, "a@b.c", 1, "主题");
+        let h2 = message_key(None, "a@b.c", 1, "主题");
+        let h3 = message_key(None, "a@b.c", 2, "主题");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+        assert!(h1.starts_with("h:"));
     }
 }

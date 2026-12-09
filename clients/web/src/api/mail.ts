@@ -24,6 +24,10 @@ export interface MailSummary {
   read: boolean;
   /** 星标（落邮件服务器 \Flagged） */
   flagged: boolean;
+  /** 稳定标识（跨文件夹不变，归档/标签都用它） */
+  key: string;
+  /** 是否已归档（服务器没有归档文件夹时由服务端数据库标记合成） */
+  archived?: boolean;
 }
 
 export interface MailMessage extends MailSummary {
@@ -117,8 +121,12 @@ export function setFlagged(id: string, flagged: boolean): Promise<{ id: string; 
 
 export interface MoveOutcome {
   folder: MailFolder;
-  /** server = 真移动；flag = 仅 \Deleted 标记；noop = 已在目标文件夹 */
-  mode: 'server' | 'flag' | 'noop';
+  /**
+   * server = 真移动；flag = 仅 \Deleted 标记；
+   * database = 归档落服务端数据库（服务器无 Archive 文件夹，仅本应用可见）；
+   * noop = 已在目标文件夹
+   */
+  mode: 'server' | 'flag' | 'database' | 'noop';
 }
 
 /**

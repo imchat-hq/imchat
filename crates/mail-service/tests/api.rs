@@ -355,6 +355,72 @@ async fn move_to_archive_and_validate_folder() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// 归档三处一致：从收件箱移除、归档视图出现且带 archived 标记、还原后回收件箱
+#[tokio::test]
+async fn archive_removes_from_inbox_and_restores() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (_, inbox) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let total_before = inbox["total"].as_u64().unwrap();
+    let id = inbox["messages"][0]["id"].as_str().unwrap().to_string();
+    let key = inbox["messages"][0]["key"].as_str().unwrap().to_string();
+
+    // 归档 → 真移动到服务器 Archive
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t),
+        Some(json!({"folder": "archive"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["mode"], "server");
+
+    // 收件箱少一封
+    let (_, inbox2) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    assert_eq!(inbox2["total"].as_u64().unwrap(), total_before - 1);
+    assert!(inbox2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["id"] != id.as_str()));
+
+    // 归档视图有它，且带 archived 标记与稳定 key
+    let (_, arch) = call(
+        "GET",
+        "/api/v1/mail/messages?folder=archive",
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(arch["total"], 1);
+    assert_eq!(arch["messages"][0]["archived"], true);
+    assert_eq!(arch["messages"][0]["key"], key);
+    let arch_id = arch["messages"][0]["id"].as_str().unwrap().to_string();
+
+    // 还原 → 回收件箱
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{arch_id}/move"),
+        Some(&t),
+        Some(json!({"folder": "inbox"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["folder"], "inbox");
+    let (_, inbox3) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    assert_eq!(inbox3["total"].as_u64().unwrap(), total_before);
+    let (_, arch2) = call(
+        "GET",
+        "/api/v1/mail/messages?folder=archive",
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(arch2["total"], 0);
+}
+
 /// 星标/移动都不能跨用户操作（id 属于别人 → 404）
 #[tokio::test]
 async fn flag_and_move_are_user_scoped() {
@@ -395,13 +461,13 @@ async fn capabilities_reflect_folder_roles() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["flagged"], true);
     assert_eq!(body["trash"], "server");
-    // 没有归档文件夹时不能声称落服务器
-    assert_eq!(body["archive"], "database");
+    // 演示邮箱有归档文件夹 → 归档落服务器
+    assert_eq!(body["archive"], "server");
     assert_eq!(body["labels"], "imchat");
     assert_eq!(body["can_move"], true);
     assert_eq!(body["folders"]["drafts"], "Drafts");
     assert_eq!(body["folders"]["trash"], "Trash");
-    assert!(body["folders"]["archive"].is_null());
+    assert_eq!(body["folders"]["archive"], "Archive");
     assert!(body["listed"]
         .as_array()
         .is_some_and(|v| v.iter().any(|x| x == "INBOX")));

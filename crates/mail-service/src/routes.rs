@@ -532,12 +532,147 @@ async fn list_messages(
     };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-    let (messages, total) = state
-        .provider
-        .list(me, folder, query, limit, q.offset.unwrap_or(0))
-        .await
-        .map_err(mail_err)?;
+    let (messages, total) = list_folder(
+        &state,
+        me,
+        folder,
+        query,
+        limit,
+        q.offset.unwrap_or(0),
+    )
+    .await
+    .map_err(mail_err)?;
     Ok(Json(MessageListView { messages, total }))
+}
+
+/// 归档落地方式：服务器有归档文件夹就真移动，没有就用数据库标记（仅 IMChat 内可见）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArchiveTarget {
+    Server,
+    Database,
+}
+
+async fn archive_target(state: &AppState, user: Uuid) -> ArchiveTarget {
+    // 演示邮箱没有数据库：内存邮箱里 Archive 是真实文件夹
+    let Some(store) = &state.folders else {
+        return ArchiveTarget::Server;
+    };
+    match store.archive_role(user).await {
+        // 有映射且未失效 → 真移动
+        Ok(Some((_, false))) => return ArchiveTarget::Server,
+        // 手动映射已失效：本次先降级，等管理端重新探测
+        Ok(Some((_, true))) => return ArchiveTarget::Database,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "读取归档角色映射失败，按数据库降级处理");
+            return ArchiveTarget::Database;
+        }
+    }
+    // 已探测过且仍没有 archive 行 = 服务器确实没有该文件夹，不必每次都连 IMAP 重探
+    if store.has_probe(user).await.unwrap_or(false) {
+        return ArchiveTarget::Database;
+    }
+    // 首次：探测一次并落库，避免有 Archive 的账号被误判为降级
+    match state.provider.discover_folders(user).await {
+        Ok(mut d) => {
+            if let Ok(manual) = store.manual_roles(user).await {
+                apply_manual(&mut d, &manual);
+            }
+            if let Err(e) = store.save_discovery(user, &d).await {
+                tracing::warn!(error = %e, "保存归档角色探测结果失败");
+            }
+            if d.archive.is_some() {
+                ArchiveTarget::Server
+            } else {
+                ArchiveTarget::Database
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "探测归档角色失败，按数据库降级处理");
+            ArchiveTarget::Database
+        }
+    }
+}
+
+/// 归档视图里的条目统一带上 `archived` 标记（前端据此显示还原按钮）
+fn tag_archived(
+    mut items: Vec<crate::store::MailSummary>,
+    folder: Folder,
+) -> Vec<crate::store::MailSummary> {
+    if folder == Folder::Archive {
+        for m in &mut items {
+            m.folder = Folder::Archive;
+            m.archived = true;
+        }
+    }
+    items
+}
+
+/// 拉取列表，并按需合成「数据库归档」视图：
+/// 收件箱剔除已归档邮件，归档视图只显示被标记的邮件。
+async fn list_folder(
+    state: &AppState,
+    user: Uuid,
+    folder: Folder,
+    query: Option<&str>,
+    limit: u32,
+    offset: u32,
+) -> crate::store::MailResult<(Vec<crate::store::MailSummary>, u64)> {
+    if folder != Folder::Inbox && folder != Folder::Archive {
+        return state.provider.list(user, folder, query, limit, offset).await;
+    }
+    let store = state.folders.as_ref();
+    // 演示邮箱（无库）与服务器有归档文件夹：直接读服务器文件夹
+    let database_archive = match store {
+        Some(_) => archive_target(state, user).await == ArchiveTarget::Database,
+        None => false,
+    };
+    if !database_archive {
+        let (items, total) = state.provider.list(user, folder, query, limit, offset).await?;
+        return Ok((tag_archived(items, folder), total));
+    }
+    let Some(store) = store else {
+        let (items, total) = state.provider.list(user, folder, query, limit, offset).await?;
+        return Ok((tag_archived(items, folder), total));
+    };
+
+    // 降级模式：归档与收件箱都从收件箱取，再按标记拆分
+    let (all, _) = state
+        .provider
+        .list(user, Folder::Inbox, query, MAX_LIMIT, 0)
+        .await?;
+    let keys = store.archived_keys(user).await.unwrap_or_default();
+    let mut items: Vec<crate::store::MailSummary> = all
+        .into_iter()
+        .filter(|m| (folder == Folder::Archive) == keys.contains(&m.key))
+        .map(|mut m| {
+            if folder == Folder::Archive {
+                m.folder = Folder::Archive;
+                m.archived = true;
+            }
+            m
+        })
+        .collect();
+    let total = items.len() as u64;
+    let page = items
+        .drain(..)
+        .skip(offset as usize)
+        .take(limit as usize)
+        .collect();
+    Ok((page, total))
+}
+
+/// 在收件箱里按 id 找摘要（不触发已读），用于归档时取稳定标识
+async fn find_in_inbox(
+    state: &AppState,
+    user: Uuid,
+    id: Uuid,
+) -> crate::store::MailResult<Option<crate::store::MailSummary>> {
+    let (items, _) = state
+        .provider
+        .list(user, Folder::Inbox, None, MAX_LIMIT, 0)
+        .await?;
+    Ok(items.into_iter().find(|m| m.id == id))
 }
 
 /// GET /api/v1/mail/messages/{id} — 读取（自动标记已读）
@@ -552,12 +687,20 @@ async fn get_message(
         .ensure_mailbox(me, &claims.username)
         .await
         .map_err(mail_err)?;
-    let msg = state
+    let mut msg = state
         .provider
         .get(me, id)
         .await
         .map_err(mail_err)?
         .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    // 数据库归档：邮件物理上还在收件箱，归档状态只在库里
+    if msg.folder == Folder::Archive {
+        msg.archived = true;
+    } else if let Some(store) = &state.folders {
+        if let Ok(true) = store.is_archived(me, &msg.key()).await {
+            msg.archived = true;
+        }
+    }
     Ok(Json(msg))
 }
 
@@ -716,11 +859,72 @@ async fn move_message(
         .map_err(mail_err)?;
     let to = Folder::parse(body.folder.trim())
         .ok_or_else(|| bad_request("folder 无效（inbox/sent/drafts/archive/trash）"))?;
-    let outcome = state
-        .provider
-        .move_message(me, id, to)
-        .await
-        .map_err(mail_err)?;
+
+    // 归档在服务器没有 Archive 文件夹时降级为数据库标记（仅本应用可见）
+    if let Some(store) = &state.folders {
+        let target = archive_target(&state, me).await;
+        if to == Folder::Archive && target == ArchiveTarget::Database {
+            let summary = find_in_inbox(&state, me, id)
+                .await
+                .map_err(mail_err)?
+                .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+            store
+                .set_archived(me, &summary.key, true)
+                .await
+                .map_err(mail_err)?;
+            return Ok(Json(MoveOutcome {
+                folder: Folder::Archive,
+                mode: "database",
+            }));
+        }
+        // 从归档还原：先清数据库标记（服务器归档时还要继续走真移动）
+        if to == Folder::Inbox {
+            if let Some(summary) = find_in_inbox(&state, me, id).await.map_err(mail_err)? {
+                if store
+                    .is_archived(me, &summary.key)
+                    .await
+                    .unwrap_or(false)
+                {
+                    store
+                        .set_archived(me, &summary.key, false)
+                        .await
+                        .map_err(mail_err)?;
+                    if target == ArchiveTarget::Database {
+                        return Ok(Json(MoveOutcome {
+                            folder: Folder::Inbox,
+                            mode: "database",
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    let outcome = match state.provider.move_message(me, id, to).await {
+        Ok(o) => o,
+        // 手动映射的归档文件夹失效：退到数据库标记，并让管理端看到 stale
+        Err(crate::store::MailError::FolderUnavailable(role))
+            if to == Folder::Archive && role == "archive" =>
+        {
+            let Some(store) = &state.folders else {
+                return Err(mail_err(crate::store::MailError::FolderUnavailable(role)));
+            };
+            let summary = find_in_inbox(&state, me, id)
+                .await
+                .map_err(mail_err)?
+                .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+            store
+                .set_archived(me, &summary.key, true)
+                .await
+                .map_err(mail_err)?;
+            let _ = store.mark_stale(me, "archive").await;
+            MoveOutcome {
+                folder: Folder::Archive,
+                mode: "database",
+            }
+        }
+        Err(e) => return Err(mail_err(e)),
+    };
     Ok(Json(outcome))
 }
 

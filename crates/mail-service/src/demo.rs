@@ -61,6 +61,8 @@ impl DemoProvider {
                 ts: now - 2 * h,
                 read: false,
                 flagged: false,
+                message_id: None,
+                archived: false,
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -81,6 +83,8 @@ impl DemoProvider {
                 ts: now - 26 * h,
                 read: false,
                 flagged: false,
+                message_id: None,
+                archived: false,
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -96,6 +100,8 @@ impl DemoProvider {
                 ts: now - 72 * h,
                 read: true,
                 flagged: true,
+                message_id: None,
+                archived: false,
             },
         ]
     }
@@ -111,13 +117,13 @@ impl MailProvider for DemoProvider {
         Ok(())
     }
 
-    /// 演示邮箱：固定四个文件夹，能力按“标准服务器”给出，便于本地验证三种路径。
+    /// 演示邮箱：固定五个文件夹（含归档），能力按“标准服务器”给出，便于本地验证三种路径。
     async fn discover_folders(&self, _user: Uuid) -> MailResult<FolderDiscovery> {
         Ok(FolderDiscovery {
             sent: Some("Sent".into()),
             drafts: Some("Drafts".into()),
             trash: Some("Trash".into()),
-            archive: None,
+            archive: Some("Archive".into()),
             can_move: true,
             can_uidplus: true,
             listed: vec![
@@ -125,6 +131,7 @@ impl MailProvider for DemoProvider {
                 "Sent".into(),
                 "Drafts".into(),
                 "Trash".into(),
+                "Archive".into(),
             ],
         })
     }
@@ -200,6 +207,8 @@ impl MailProvider for DemoProvider {
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
+            message_id: None,
+            archived: false,
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -229,6 +238,8 @@ impl MailProvider for DemoProvider {
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
+            message_id: None,
+            archived: false,
         };
         mb.messages.push(msg.clone());
         Ok(msg)

@@ -600,6 +600,8 @@ impl MailProvider for ImapSmtpProvider {
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
+            message_id: None,
+            archived: false,
         })
     }
 
@@ -691,6 +693,8 @@ impl MailProvider for ImapSmtpProvider {
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
+            message_id: None,
+            archived: false,
         })
     }
 
@@ -1227,9 +1231,12 @@ fn parse_message(
             ts: now,
             read: seen,
             flagged,
+            message_id: None,
+            archived: false,
         };
     };
 
+    let message_id = parsed.message_id().map(str::to_string);
     let subject = parsed.subject().unwrap_or("（无主题）").to_string();
     let from = parsed
         .from()
@@ -1272,6 +1279,8 @@ fn parse_message(
         ts,
         read: seen,
         flagged,
+        message_id,
+        archived: false,
     }
 }
 

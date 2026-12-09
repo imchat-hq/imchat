@@ -337,6 +337,84 @@ impl FolderRoleStore {
         Ok(())
     }
 
+    /// 归档角色当前映射到的文件夹（`None` = 服务器没有归档文件夹，功能需降级到数据库）
+    pub async fn archive_mailbox(&self, user: Uuid) -> MailResult<Option<String>> {
+        self.current_mailbox(user, "archive").await
+    }
+
+    /// 归档角色映射及是否已被标记失效（管理端手动指定的文件夹 SELECT 失败）
+    pub async fn archive_role(&self, user: Uuid) -> MailResult<Option<(String, bool)>> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT mailbox, stale FROM mail_folder_roles WHERE user_id = $1 AND role = 'archive'",
+        )
+        .bind(user)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row)
+    }
+
+    /// 该账号是否已探测过文件夹能力（避免每次列表都连 IMAP 重探）
+    pub async fn has_probe(&self, user: Uuid) -> MailResult<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT probed_at FROM mail_capabilities WHERE user_id = $1")
+                .bind(user)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
+    /// 该用户所有「已归档」邮件的稳定标识
+    pub async fn archived_keys(&self, user: Uuid) -> MailResult<std::collections::HashSet<String>> {
+        let rows: Vec<(String,)> =
+            sqlx::query_as("SELECT message_key FROM mail_archive_marks WHERE user_id = $1")
+                .bind(user)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    /// 单封邮件是否已归档
+    pub async fn is_archived(&self, user: Uuid, key: &str) -> MailResult<bool> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT message_key FROM mail_archive_marks WHERE user_id = $1 AND message_key = $2",
+        )
+        .bind(user)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
+    /// 写入/清除归档标记（服务器没有归档文件夹时的唯一事实来源）
+    pub async fn set_archived(&self, user: Uuid, key: &str, archived: bool) -> MailResult<()> {
+        if archived {
+            sqlx::query(
+                "INSERT INTO mail_archive_marks (user_id, message_key, created_at) \
+                 VALUES ($1, $2, $3) ON CONFLICT (user_id, message_key) DO NOTHING",
+            )
+            .bind(user)
+            .bind(key)
+            .bind(chrono::Utc::now().timestamp_millis())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "DELETE FROM mail_archive_marks WHERE user_id = $1 AND message_key = $2",
+            )
+            .bind(user)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
     async fn current_mailbox(&self, user: Uuid, role: &str) -> MailResult<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT mailbox FROM mail_folder_roles WHERE user_id = $1 AND role = $2",

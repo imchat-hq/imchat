@@ -272,6 +272,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const inFolder = (mail: MailSummary, folder: string) => {
     if (folder === 'starred') return mail.flagged && mail.folder !== 'trash';
     if (folder.startsWith('label:')) return mail.folder !== 'trash' && preferences.tagged[mail.id]?.includes(folder.slice(6));
+    // 归档：服务器无 Archive 文件夹时服务端用数据库标记合成，邮件的 folder 仍是收件箱
+    if (folder === 'archive') return mail.archived === true || mail.folder === 'archive';
+    if (folder === 'inbox') return mail.folder === 'inbox' && mail.archived !== true;
     return mail.folder === folder;
   };
   const matches = messages.filter(mail => inFolder(mail, view) &&
@@ -289,8 +292,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const sentCount = messages.filter(mail => inFolder(mail, 'sent')).length;
   const starredCount = messages.filter(mail => inFolder(mail, 'starred')).length;
   const trashCount = messages.filter(mail => inFolder(mail, 'trash')).length;
-  /** 服务器真有归档文件夹才允许归档；演示邮箱在内存里能承载，视为可用 */
-  const canArchive = mode === 'demo' || caps?.archive === 'server';
+  /** 归档可用：服务器有 Archive 就真移动，没有则落服务端数据库（仅本应用可见） */
+  const canArchive = mode === 'demo' || caps?.archive === 'server' || caps?.archive === 'database';
+  const archiveLabel = canArchive ? '归档'
+    : '归档（当前邮箱服务器没有归档文件夹）';
   const title = folders.find(([id]) => id === view)?.[1] ?? view.slice(6);
   const selectedIndex = visible.findIndex(mail => mail.id === selected?.id);
   const unreadPercent = inboxMessages.length ? Math.round(unread * 100 / inboxMessages.length) : 0;
@@ -389,15 +394,18 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     setBusy(true);
     const results = await Promise.allSettled(ids.map(id => moveMessage(id, target)));
     const done = ids.filter((_, index) => results[index].status === 'fulfilled');
+    const archivedInDb = results.some(result => result.status === 'fulfilled'
+      && (result.value as { mode?: string }).mode === 'database');
     const failed = results.filter(result => result.status === 'rejected')
       .map(result => (result as PromiseRejectedResult).reason as unknown);
     setMessages(current => current.filter(mail => !done.includes(mail.id)));
     setChecked([]);
     if (done.includes(selected?.id ?? '') || done.includes(opening)) closeReader();
     if (done.length) {
-      setNotice(target === 'trash' ? `已移入回收站 ${done.length} 封`
+      const base = target === 'trash' ? `已移入回收站 ${done.length} 封`
         : target === 'archive' ? `已归档 ${done.length} 封`
-        : `已还原 ${done.length} 封`);
+        : `已还原 ${done.length} 封`;
+      setNotice(archivedInDb && target === 'archive' ? `${base}（仅在星辰IM 内可见）` : base);
       refresh(value => value + 1);
     }
     const error = failed.find(item => item instanceof Error) as Error | undefined;
@@ -504,7 +512,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
     <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
   </> : <>
-    <MailAction icon="archive" label={canArchive ? '归档' : '归档（当前邮箱服务器没有归档文件夹）'}
+    <MailAction icon="archive" label={archiveLabel}
       disabled={busy || !canArchive} onClick={() => void move(ids, 'archive')} />
     <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
   </>;
