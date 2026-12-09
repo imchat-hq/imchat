@@ -1,11 +1,16 @@
-/** 消息文本渲染：@提及高亮 + 动态表情动画 */
+/** 消息文本渲染：@提及高亮 + 表情统一放大（大特效由聊天区浮层播放） */
 import { useMemo, type ReactNode } from 'react';
-import { ANIM_BY_CHAR } from './emojiData';
 import type { UserSummary } from '../types';
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
+
+/**
+ * 完整表情序列：基础字符 + 变体选择符 + 肤色 + ZWJ 组合，
+ * 另含国旗（区域指示符对）与键帽（#️⃣/1️⃣ 等）。
+ */
+const EMOJI_SEQUENCE = String.raw`[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:[\u{1F3FB}-\u{1F3FF}])?)*`;
 
 function namesOf(members: UserSummary[]): { name: string; id: string }[] {
   return members
@@ -29,16 +34,13 @@ interface Props {
 export default function MessageText({ text, members, meId }: Props) {
   const parts = useMemo(() => {
     const names = namesOf(members);
-    const chars = Object.keys(ANIM_BY_CHAR).sort((a, b) => b.length - a.length);
-    if (names.length === 0 && chars.length === 0) return [text];
+    if (names.length === 0 && !/\p{Extended_Pictographic}/u.test(text)) return [text];
 
     const alternatives: string[] = [];
     if (names.length > 0) {
       alternatives.push(`(@(?:${names.map((n) => escapeRe(n.name)).join('|')}))`);
     }
-    if (chars.length > 0) {
-      alternatives.push(`(${chars.map(escapeRe).join('|')})`);
-    }
+    alternatives.push(`(${EMOJI_SEQUENCE})`);
     const pattern = new RegExp(alternatives.join('|'), 'gu');
     const out: ReactNode[] = [];
     let last = 0;
@@ -57,9 +59,9 @@ export default function MessageText({ text, members, meId }: Props) {
           </span>,
         );
       } else {
-        const anim = ANIM_BY_CHAR[token];
+        // 气泡内统一静态展示；动态表情的“一次性大特效”在 ChatPage 浮层完成
         out.push(
-          <span key={`e-${key++}`} className={`emoji-anim anim-${anim}`}>
+          <span key={`e-${key++}`} className="emoji-glyph">
             {token}
           </span>,
         );

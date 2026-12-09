@@ -7,9 +7,15 @@ secret = "dev-only-secret-change-me"
 ttl_secs = 28800
 idle_ttl_secs = 1800
 
-# 企业邮箱桥接：imap_host/smtp_host 均非空 = 桥接模式（IMAP/SMTP 实现规划中）；
-# 留空 = 演示邮箱（内存 + 种子数据，仅限开发联调）。
-# 密码等敏感项生产环境由 Vault 注入，勿提交真实值。
+# 邮箱账号库：每个用户通过客户端绑定自己的上游邮箱（凭据加密保存）。
+# 留空 = 演示邮箱（内存种子数据，仅限本地联调）；生产必须配置，
+# 也可用环境变量 EIM_DATABASE_URL 覆盖。
+# 邮箱密码加密密钥由环境变量 EIM_MAIL_KEY 提供（生产必填，开发未设置会告警并使用固定开发密钥）。
+[database]
+url = ""
+max_connections = 5
+
+# 旧版全局企业邮箱配置（已废弃，仅为兼容旧配置文件保留，新部署无需填写）
 [mail]
 imap_host = ""
 imap_port = 993

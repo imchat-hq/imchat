@@ -149,11 +149,11 @@ mod tests {
             derive_ws_url("http://127.0.0.1:8180"),
             "ws://127.0.0.1:8180/ws"
         );
+        assert_eq!(derive_ws_url("https://im.corp.com"), "wss://im.corp.com/ws");
         assert_eq!(
-            derive_ws_url("https://im.corp.com"),
-            "wss://im.corp.com/ws"
+            derive_ws_url("http://10.0.0.5:8080/"),
+            "ws://10.0.0.5:8080/ws"
         );
-        assert_eq!(derive_ws_url("http://10.0.0.5:8080/"), "ws://10.0.0.5:8080/ws");
         assert_eq!(derive_ws_url("not-a-url"), "");
     }
 

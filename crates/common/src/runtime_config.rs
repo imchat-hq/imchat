@@ -116,7 +116,9 @@ impl SecurityPolicyStore {
             .ok()
             .and_then(|t| serde_json::from_str::<SecurityPolicy>(&t).ok())
             .unwrap_or(defaults);
-        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         Self {
             path,
             data: Mutex::new(data),
@@ -462,23 +464,44 @@ impl ServiceRegistryStore {
         anyhow::ensure!(!service.is_empty(), "服务名不能为空");
         validate_instance_url(inst.kind, &url)?;
         let mut guard = lock(&self.data);
-        match guard.iter_mut().find(|i| i.service == service && i.url == url) {
+        match guard
+            .iter_mut()
+            .find(|i| i.service == service && i.url == url)
+        {
             Some(existing) => {
                 existing.enabled = inst.enabled;
-                existing.label = inst.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                existing.label = inst
+                    .label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 existing.kind = inst.kind;
-                existing.region = inst.region.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                existing.zone = inst.zone.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                existing.region = inst
+                    .region
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                existing.zone = inst
+                    .zone
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 existing.weight = inst.weight;
             }
             None => guard.push(ServiceInstance {
                 service,
                 url,
                 enabled: inst.enabled,
-                label: inst.label.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                label: inst
+                    .label
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 kind: inst.kind,
-                region: inst.region.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-                zone: inst.zone.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                region: inst
+                    .region
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                zone: inst
+                    .zone
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
                 weight: inst.weight,
             }),
         }
@@ -770,8 +793,13 @@ impl LdapConfigStore {
                 let ok_url = (c.url.starts_with("ldap://") || c.url.starts_with("ldaps://"))
                     && c.url.trim_end_matches('/').chars().count() > "ldap://x".len();
                 if !ok_url {
-                    anyhow::bail!("选择 {} provider 时需填写服务器地址（ldap:// 或 ldaps:// 开头）",
-                        match c.provider { LdapProviderKind::Ldap => "LDAP", _ => "OIDC" });
+                    anyhow::bail!(
+                        "选择 {} provider 时需填写服务器地址（ldap:// 或 ldaps:// 开头）",
+                        match c.provider {
+                            LdapProviderKind::Ldap => "LDAP",
+                            _ => "OIDC",
+                        }
+                    );
                 }
                 if c.base_dn.is_empty() {
                     anyhow::bail!("选择真实目录服务时需填写搜索基准 DN（Base DN）");
@@ -903,7 +931,9 @@ impl MeetConfigStore {
             .ok()
             .and_then(|t| serde_json::from_str::<MeetServiceConfig>(&t).ok())
             .unwrap_or(defaults);
-        let mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         Self {
             path,
             data: Mutex::new(data),
@@ -946,7 +976,9 @@ impl MeetConfigStore {
             if let Some(url) = &patch.url {
                 let url = url.trim();
                 if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-                    anyhow::bail!("LiveKit 地址需以 ws:// 或 wss:// 开头（如 ws://127.0.0.1:7880）");
+                    anyhow::bail!(
+                        "LiveKit 地址需以 ws:// 或 wss:// 开头（如 ws://127.0.0.1:7880）"
+                    );
                 }
                 c.url = url.trim_end_matches('/').to_string();
             }
@@ -975,7 +1007,9 @@ impl MeetConfigStore {
         }
         let text = serde_json::to_string_pretty(&snapshot)?;
         crate::fsutil::write_private(&self.path, text.as_bytes())?;
-        *lock(&self.mtime) = std::fs::metadata(&self.path).ok().and_then(|m| m.modified().ok());
+        *lock(&self.mtime) = std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         tracing::info!(path = %self.path.display(), "会议服务配置已持久化");
         Ok(MeetConfigView::from(&snapshot))
     }
@@ -1251,7 +1285,9 @@ mod tests {
         );
 
         // upsert 同键 = 更新（停用）
-        store.upsert(inst("file-service", "http://b:8083", false)).unwrap();
+        store
+            .upsert(inst("file-service", "http://b:8083", false))
+            .unwrap();
         assert_eq!(store.enabled_urls("file-service"), vec!["http://a:8083"]);
         assert_eq!(store.list().len(), 2, "更新不得重复插入");
 

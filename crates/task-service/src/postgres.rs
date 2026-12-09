@@ -57,10 +57,8 @@ fn map_row(row: &sqlx::postgres::PgRow) -> Result<Task, sqlx::Error> {
         title: row.try_get("title")?,
         description: row.try_get("description")?,
         status: TaskStatus::parse(&row.try_get::<String, _>("status")?).unwrap_or_default(),
-        priority: crate::store::TaskPriority::parse(
-            &row.try_get::<String, _>("priority")?,
-        )
-        .unwrap_or_default(),
+        priority: crate::store::TaskPriority::parse(&row.try_get::<String, _>("priority")?)
+            .unwrap_or_default(),
         due_at: row.try_get("due_at")?,
         assignee_id: row.try_get("assignee_id")?,
         creator_id: row.try_get("creator_id")?,
@@ -144,10 +142,7 @@ impl TaskStore for PgStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(Self::db_err)?;
-        row.as_ref()
-            .map(map_row)
-            .transpose()
-            .map_err(Self::db_err)
+        row.as_ref().map(map_row).transpose().map_err(Self::db_err)
     }
 
     async fn list(&self, user_id: Uuid, filter: &TaskFilter) -> StoreResult<(Vec<Task>, u64)> {
@@ -301,13 +296,13 @@ impl TaskStore for PgStore {
             "UPDATE eim_tasks SET status=$2, done_at=$3, updated_at=$4 WHERE id=$1 RETURNING {COLS}"
         );
         let row = sqlx::query(&sql)
-        .bind(id)
-        .bind(status.as_str())
-        .bind(done_at)
-        .bind(now)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(Self::db_err)?;
+            .bind(id)
+            .bind(status.as_str())
+            .bind(done_at)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Self::db_err)?;
         row.as_ref()
             .map(map_row)
             .transpose()

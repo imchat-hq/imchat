@@ -7,7 +7,7 @@ fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
         0x4E00..=0x9FFF |  // CJK 统一表意文字
         0x3400..=0x4DBF |  // 扩展 A
-        0xF900..=0xFAFF)   // 兼容表意文字
+        0xF900..=0xFAFF) // 兼容表意文字
 }
 
 /// 分词：返回 ASCII 词 + CJK 单字 + CJK bigram

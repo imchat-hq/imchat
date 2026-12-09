@@ -30,11 +30,10 @@ pub fn parse_document(name: &str, bytes: &[u8]) -> Result<String, ErrorCode> {
             Ok(s)
         }
         "pdf" => {
-            let text = pdf_extract::extract_text_from_mem(bytes)
-                .map_err(|e| {
-                    tracing::warn!(err = %e, "PDF 文本提取失败");
-                    ErrorCode::BadRequest
-                })?;
+            let text = pdf_extract::extract_text_from_mem(bytes).map_err(|e| {
+                tracing::warn!(err = %e, "PDF 文本提取失败");
+                ErrorCode::BadRequest
+            })?;
             if text.trim().is_empty() {
                 // 扫描件等无文本层：M2.5 接 OCR
                 return Err(ErrorCode::FileTypeRejected);
@@ -120,7 +119,9 @@ fn extract_ooxml_text(xml: &str, text_tag: &str, para_tag: &str) -> String {
                 let after = &rest[t..];
                 let Some(gt) = after.find('>') else { break };
                 let content = &after[gt + 1..];
-                let Some(end) = content.find(&close) else { break };
+                let Some(end) = content.find(&close) else {
+                    break;
+                };
                 out.push_str(&unescape_xml(&content[..end]));
                 rest = &content[end + close.len()..];
             }
@@ -153,7 +154,10 @@ fn unescape_xml(s: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             _ => {
-                if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
                 } else if let Some(dec) = entity.strip_prefix('#') {
                     dec.parse::<u32>().ok().and_then(char::from_u32)

@@ -38,12 +38,20 @@ fn sort_tasks(v: &mut [Task]) {
 #[async_trait]
 impl TaskStore for MemoryStore {
     async fn create(&self, task: Task) -> StoreResult<Task> {
-        self.tasks.write().unwrap_or_else(|e| e.into_inner()).insert(task.id, task.clone());
+        self.tasks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.id, task.clone());
         Ok(task)
     }
 
     async fn get(&self, id: Uuid) -> StoreResult<Option<Task>> {
-        Ok(self.tasks.read().unwrap_or_else(|e| e.into_inner()).get(&id).cloned())
+        Ok(self
+            .tasks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned())
     }
 
     async fn list(&self, user_id: Uuid, filter: &TaskFilter) -> StoreResult<(Vec<Task>, u64)> {
@@ -143,7 +151,12 @@ impl TaskStore for MemoryStore {
     }
 
     async fn delete(&self, id: Uuid) -> StoreResult<bool> {
-        Ok(self.tasks.write().unwrap_or_else(|e| e.into_inner()).remove(&id).is_some())
+        Ok(self
+            .tasks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id)
+            .is_some())
     }
 }
 
@@ -183,14 +196,47 @@ mod tests {
         let t = s.create(task("写周报", a, b, 100)).await.unwrap();
 
         // 负责人可见
-        let (list, total) = s.list(a, &TaskFilter { scope: TaskScope::Assigned, limit: 20, offset: 0, ..Default::default() }).await.unwrap();
+        let (list, total) = s
+            .list(
+                a,
+                &TaskFilter {
+                    scope: TaskScope::Assigned,
+                    limit: 20,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(total, 1);
         assert_eq!(list[0].id, t.id);
         // 创建者 scope=created 可见；无关人不可见
-        let (list2, total2) = s.list(b, &TaskFilter { scope: TaskScope::Created, limit: 20, offset: 0, ..Default::default() }).await.unwrap();
+        let (list2, total2) = s
+            .list(
+                b,
+                &TaskFilter {
+                    scope: TaskScope::Created,
+                    limit: 20,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(total2, 1);
         let c = Uuid::new_v4();
-        let (_, total3) = s.list(c, &TaskFilter { scope: TaskScope::All, limit: 20, offset: 0, ..Default::default() }).await.unwrap();
+        let (_, total3) = s
+            .list(
+                c,
+                &TaskFilter {
+                    scope: TaskScope::All,
+                    limit: 20,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(total3, 0);
 
         // 完成 → done 排序最后 + done_at 设置
@@ -201,7 +247,17 @@ mod tests {
         assert!(reopened.done_at.is_none());
 
         // 更新标题 + 清除截止时间
-        let up = s.update(t.id, &TaskPatch { title: Some("写月报".into()), due_at: Some(None), ..Default::default() }).await.unwrap();
+        let up = s
+            .update(
+                t.id,
+                &TaskPatch {
+                    title: Some("写月报".into()),
+                    due_at: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(up.title, "写月报");
         assert!(up.due_at.is_none());
 
@@ -213,7 +269,10 @@ mod tests {
                     project: Some(Some("工作".into())),
                     tags: Some(vec!["紧急".into()]),
                     starred: Some(true),
-                    subtasks: Some(vec![crate::store::Subtask { title: "a".into(), done: false }]),
+                    subtasks: Some(vec![crate::store::Subtask {
+                        title: "a".into(),
+                        done: false,
+                    }]),
                     ..Default::default()
                 },
             )
@@ -225,7 +284,13 @@ mod tests {
         assert_eq!(ext.subtasks.len(), 1);
         // 清除项目
         let cleared = s
-            .update(t.id, &TaskPatch { project: Some(None), ..Default::default() })
+            .update(
+                t.id,
+                &TaskPatch {
+                    project: Some(None),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
         assert!(cleared.project.is_none());
@@ -235,14 +300,22 @@ mod tests {
         let with_c = s
             .add_comment(
                 t.id,
-                crate::store::TaskComment { id: cid, author: "alice".into(), text: "进展如何".into(), ts: 1 },
+                crate::store::TaskComment {
+                    id: cid,
+                    author: "alice".into(),
+                    text: "进展如何".into(),
+                    ts: 1,
+                },
             )
             .await
             .unwrap();
         assert_eq!(with_c.comments.len(), 1);
         let no_c = s.remove_comment(t.id, cid).await.unwrap();
         assert!(no_c.comments.is_empty());
-        assert!(matches!(s.remove_comment(t.id, cid).await, Err(StoreError::NotFound)));
+        assert!(matches!(
+            s.remove_comment(t.id, cid).await,
+            Err(StoreError::NotFound)
+        ));
 
         // 删除
         assert!(s.delete(t.id).await.unwrap());
@@ -258,14 +331,31 @@ mod tests {
         s.create(task("修复支付BUG", a, a, 200)).await.unwrap();
         s.create(task(" unrelated", a, a, 100)).await.unwrap();
 
-        let f = TaskFilter { scope: TaskScope::Assigned, query: Some("bug".into()), limit: 20, offset: 0, ..Default::default() };
+        let f = TaskFilter {
+            scope: TaskScope::Assigned,
+            query: Some("bug".into()),
+            limit: 20,
+            offset: 0,
+            ..Default::default()
+        };
         let (list, total) = s.list(a, &f).await.unwrap();
         assert_eq!(total, 2); // 不区分大小写
-        // 新创建的在前
+                              // 新创建的在前
         assert_eq!(list[0].title, "修复登录BUG");
 
         // 分页
-        let (page, total) = s.list(a, &TaskFilter { scope: TaskScope::Assigned, limit: 1, offset: 1, ..Default::default() }).await.unwrap();
+        let (page, total) = s
+            .list(
+                a,
+                &TaskFilter {
+                    scope: TaskScope::Assigned,
+                    limit: 1,
+                    offset: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(total, 3);
         assert_eq!(page.len(), 1);
     }

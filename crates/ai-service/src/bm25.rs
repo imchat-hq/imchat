@@ -42,7 +42,15 @@ impl Bm25 {
         } else {
             doc_lens.iter().sum::<usize>() as f64 / n as f64
         };
-        Self { k1, b, doc_lens, avg_len, df, tfs, n }
+        Self {
+            k1,
+            b,
+            doc_lens,
+            avg_len,
+            df,
+            tfs,
+            n,
+        }
     }
 
     /// 检索：返回 (文档下标, 分数)，按分数降序，最多 top_k 条
@@ -59,9 +67,14 @@ impl Bm25 {
                 let mut s = 0.0f64;
                 let dl = self.doc_lens[i] as f64;
                 for term in &q_toks {
-                    let Some(&f) = self.tfs[i].get(term) else { continue };
-                    let Some(&n_t) = self.df.get(term) else { continue };
-                    let idf = (((self.n as f64 - n_t as f64 + 0.5) / (n_t as f64 + 0.5)) + 1.0).ln();
+                    let Some(&f) = self.tfs[i].get(term) else {
+                        continue;
+                    };
+                    let Some(&n_t) = self.df.get(term) else {
+                        continue;
+                    };
+                    let idf =
+                        (((self.n as f64 - n_t as f64 + 0.5) / (n_t as f64 + 0.5)) + 1.0).ln();
                     s += idf * (f as f64 * (self.k1 + 1.0))
                         / (f as f64 + self.k1 * (1.0 - self.b + self.b * dl / self.avg_len));
                 }

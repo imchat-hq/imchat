@@ -2,13 +2,13 @@
 //!
 //! 用 tower oneshot 直接打 router；知识库用临时目录；LLM 关闭（摘录式回答，确定性）。
 
-use axum::body::Body;
-use axum::http::{Request, StatusCode};
 use ai_service::embed::HashEmbedder;
 use ai_service::kb::KbStore;
 use ai_service::llm::LlmGateway;
 use ai_service::routes;
 use ai_service::AppState;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use common::config::{AiSettings, JwtConfig, KbConfig, LlmConfig, ServerConfig};
 use http_body_util::BodyExt;
 use std::sync::Arc;
@@ -26,9 +26,15 @@ fn jwt_cfg() -> JwtConfig {
 }
 
 fn issue_token(user_id: Uuid, username: &str, dept: &str, roles: &[&str]) -> String {
-    common::jwt::issue(&jwt_cfg(), username, dept, &roles.iter().map(|s| s.to_string()).collect::<Vec<_>>(), user_id)
-        .unwrap()
-        .0
+    common::jwt::issue(
+        &jwt_cfg(),
+        username,
+        dept,
+        &roles.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        user_id,
+    )
+    .unwrap()
+    .0
 }
 
 fn zhangming_token() -> String {
@@ -124,7 +130,10 @@ fn ingest_req(token: &str, file_name: &str, content: &[u8], depts: Option<&str>)
         .method("POST")
         .uri("/api/v1/ai/kb/documents")
         .header("authorization", format!("Bearer {token}"))
-        .header("content-type", format!("multipart/form-data; boundary={BOUNDARY}"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
         .body(Body::from(ingest_body(file_name, content, depts)))
         .unwrap()
 }
@@ -178,11 +187,17 @@ async fn ingest_list_and_chat_with_citations() {
     // 摄取（仅管理员可维护知识库）
     let resp = router
         .clone()
-        .oneshot(ingest_req(&admin_token(), "考勤制度.md", KB_DOC.as_bytes(), None))
+        .oneshot(ingest_req(
+            &admin_token(),
+            "考勤制度.md",
+            KB_DOC.as_bytes(),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let v: serde_json::Value = serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
     let doc_id = v["document"]["doc_id"].as_str().unwrap().to_string();
     assert_eq!(v["document"]["name"], "考勤制度.md");
     assert!(v["document"]["chunk_count"].as_u64().unwrap() >= 1);
@@ -200,7 +215,8 @@ async fn ingest_list_and_chat_with_citations() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let v: serde_json::Value = serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
     assert_eq!(v["documents"].as_array().unwrap().len(), 1);
     assert_eq!(v["documents"][0]["doc_id"].as_str().unwrap(), doc_id);
 
@@ -219,7 +235,10 @@ async fn ingest_list_and_chat_with_citations() {
     assert!(sse.contains("event: citations"), "缺 citations 事件: {sse}");
     assert!(sse.contains("考勤制度.md"), "引用缺文档名: {sse}");
     assert!(sse.contains("event: answer"), "缺 answer 事件");
-    assert!(sse.contains("\"mode\":\"extractive\""), "LLM 关闭时应为摘录式: {sse}");
+    assert!(
+        sse.contains("\"mode\":\"extractive\""),
+        "LLM 关闭时应为摘录式: {sse}"
+    );
     assert!(sse.contains("event: done"), "缺 done 事件");
     assert!(sse.contains("confidence"), "缺置信度");
 }
@@ -244,7 +263,12 @@ async fn dept_isolation_and_admin_override() {
     // 同时存在全员可见文档（E2E 回归：跨部门查询不得因哈希碰撞误命中它）
     let resp = router
         .clone()
-        .oneshot(ingest_req(&admin_token(), "考勤.md", KB_DOC.as_bytes(), None))
+        .oneshot(ingest_req(
+            &admin_token(),
+            "考勤.md",
+            KB_DOC.as_bytes(),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
@@ -313,7 +337,12 @@ async fn non_admin_cannot_manage_kb() {
     // 管理员上传后再验证普通用户不能删除
     let resp = router
         .clone()
-        .oneshot(ingest_req(&admin_token(), "制度.md", KB_DOC.as_bytes(), None))
+        .oneshot(ingest_req(
+            &admin_token(),
+            "制度.md",
+            KB_DOC.as_bytes(),
+            None,
+        ))
         .await
         .unwrap();
     let v: serde_json::Value =
@@ -348,11 +377,17 @@ async fn unsupported_type_rejected() {
     let dir = TempDir::new("type");
     let router = app(&dir).await;
     let resp = router
-        .oneshot(ingest_req(&admin_token(), "报表.doc", b"\xd0\xcf\x11\xe0fake", None))
+        .oneshot(ingest_req(
+            &admin_token(),
+            "报表.doc",
+            b"\xd0\xcf\x11\xe0fake",
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let v: serde_json::Value = serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
     assert_eq!(v["code"], 3002);
 }
 
@@ -366,7 +401,8 @@ async fn delete_document_flow() {
         .oneshot(ingest_req(&admin_token(), "a.md", KB_DOC.as_bytes(), None))
         .await
         .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
     let doc_id = v["document"]["doc_id"].as_str().unwrap().to_string();
 
     // 删除 → 204
@@ -408,7 +444,10 @@ async fn delete_document_flow() {
             .unwrap(),
     )
     .await;
-    assert!(sse.contains("\"mode\":\"no_basis\""), "删除后应无依据: {sse}");
+    assert!(
+        sse.contains("\"mode\":\"no_basis\""),
+        "删除后应无依据: {sse}"
+    );
 }
 
 #[tokio::test]
@@ -420,7 +459,8 @@ async fn empty_question_rejected() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let v: serde_json::Value = serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
     assert_eq!(v["code"], 5001);
 }
 
@@ -429,7 +469,12 @@ async fn healthz_is_public() {
     let dir = TempDir::new("health");
     let router = app(&dir).await;
     let resp = router
-        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);

@@ -51,7 +51,9 @@ const TAURI_BRIDGE: &str = r#"
     capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1,
     download_url: 1, download_status: 1, download_pause: 1, download_cancel: 1,
     open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
-    open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1
+    open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1,
+    window_minimize: 1, window_toggle_maximize: 1, window_close: 1, window_start_drag: 1,
+    window_set_auth_mode: 1
   };
   window.__TAURI__ = {
     core: {
@@ -115,7 +117,10 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(move |app| {
             #[cfg(windows)]
             ensure_notification_identity();
@@ -167,6 +172,11 @@ fn main() {
                     .inner_size(1280.0, 800.0)
                     .min_inner_size(1024.0, 680.0)
                     .center();
+            // 自定义标题栏：macOS / Windows 去掉系统装饰并透明化，由 Web 端自绘并裁圆角
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                builder = builder.decorations(false).transparent(true);
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 // macOS 14+/Windows WebView2 101+：按 profile 隔离 cookie/localStorage
@@ -186,11 +196,18 @@ fn main() {
 
             // ---- 托盘 ----
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-            let settings_item = MenuItem::with_id(app, "settings", "服务器设置…", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "服务器设置…", true, None::<&str>)?;
             // 开机自启仅由 default profile 管理，避免多开时互相覆盖
             let autostart_on = is_default && app.autolaunch().is_enabled().unwrap_or(false);
-            let autostart_item =
-                CheckMenuItem::with_id(app, "autostart", "开机自启", true, autostart_on, None::<&str>)?;
+            let autostart_item = CheckMenuItem::with_id(
+                app,
+                "autostart",
+                "开机自启",
+                true,
+                autostart_on,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
 
             let menu = Menu::with_items(
@@ -204,8 +221,8 @@ fn main() {
                 ],
             )?;
 
-            let tray_icon =
-                tauri::image::Image::from_bytes(TRAY_ICON).map_err(|e| format!("托盘图标解析失败: {e}"))?;
+            let tray_icon = tauri::image::Image::from_bytes(TRAY_ICON)
+                .map_err(|e| format!("托盘图标解析失败: {e}"))?;
             let tooltip = if is_default {
                 "企业通讯助手".to_string()
             } else {
@@ -283,6 +300,11 @@ fn main() {
             reveal_file,
             locate_local_file,
             set_main_fullscreen,
+            window_minimize,
+            window_toggle_maximize,
+            window_close,
+            window_start_drag,
+            window_set_auth_mode,
             open_shot_overlay,
             show_shot_window,
             get_shot_payload,
@@ -424,11 +446,17 @@ fn toggle_autostart(app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) -> anyhow
 ///
 /// 已存在会议窗口时复用并导航到新会议；URL 仅允许 http/https。
 #[tauri::command]
-async fn open_meeting_window(app: AppHandle, url: String, title: Option<String>) -> Result<(), String> {
+async fn open_meeting_window(
+    app: AppHandle,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("仅支持 http/https 会议地址".into());
     }
-    let parsed = url.parse::<tauri::Url>().map_err(|_| "无效的会议地址".to_string())?;
+    let parsed = url
+        .parse::<tauri::Url>()
+        .map_err(|_| "无效的会议地址".to_string())?;
     let title = title.unwrap_or_else(|| "会议".into());
 
     if let Some(win) = app.get_webview_window("meeting") {
@@ -446,6 +474,11 @@ async fn open_meeting_window(app: AppHandle, url: String, title: Option<String>)
         .inner_size(1200.0, 800.0)
         .min_inner_size(900.0, 600.0)
         .center();
+    // 自定义标题栏：去掉系统装饰并透明化，由会议页自绘红绿灯并裁圆角
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        builder = builder.decorations(false).transparent(true);
+    }
     // 与主窗口共用同一 profile 的 cookie/localStorage，会议窗口无需重新登录
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
@@ -488,8 +521,8 @@ static DOWNLOAD_PROGRESS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, DownloadProgress>>,
 > = std::sync::OnceLock::new();
 
-fn progress_map(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, DownloadProgress>> {
+fn progress_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, DownloadProgress>>
+{
     DOWNLOAD_PROGRESS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
@@ -512,11 +545,14 @@ fn partial_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, 
 
 /// 下载控制：0=进行中，1=暂停，2=取消
 static DOWNLOAD_CONTROLS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicU8>>>,
+    std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    >,
 > = std::sync::OnceLock::new();
 
 fn control_for(key: &str) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
-    let map = DOWNLOAD_CONTROLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let map =
+        DOWNLOAD_CONTROLS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut guard = map.lock().expect("download control lock");
     guard
         .entry(key.to_string())
@@ -593,40 +629,41 @@ async fn download_url(
     let control = control_for(&key);
     control.store(0, Ordering::SeqCst);
 
-    let emit = |received: u64, total: u64, status: &str, path: Option<&str>, error: Option<&str>| {
-        let pct = if total > 0 {
-            ((received as f64 / total as f64) * 100.0).min(100.0)
-        } else {
-            0.0
-        };
-        if !key.is_empty() {
-            if let Ok(mut map) = progress_map().lock() {
-                map.insert(
-                    key.clone(),
-                    DownloadProgress {
-                        received,
-                        total,
-                        pct,
-                        status: status.to_string(),
-                        path: path.map(|s| s.to_string()),
-                        error: error.map(|s| s.to_string()),
-                    },
-                );
+    let emit =
+        |received: u64, total: u64, status: &str, path: Option<&str>, error: Option<&str>| {
+            let pct = if total > 0 {
+                ((received as f64 / total as f64) * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            if !key.is_empty() {
+                if let Ok(mut map) = progress_map().lock() {
+                    map.insert(
+                        key.clone(),
+                        DownloadProgress {
+                            received,
+                            total,
+                            pct,
+                            status: status.to_string(),
+                            path: path.map(|s| s.to_string()),
+                            error: error.map(|s| s.to_string()),
+                        },
+                    );
+                }
             }
-        }
-        let _ = app.emit(
-            "download-progress",
-            serde_json::json!({
-                "file_id": key,
-                "received": received,
-                "total": total,
-                "pct": pct,
-                "status": status,
-                "path": path,
-                "error": error,
-            }),
-        );
-    };
+            let _ = app.emit(
+                "download-progress",
+                serde_json::json!({
+                    "file_id": key,
+                    "received": received,
+                    "total": total,
+                    "pct": pct,
+                    "status": status,
+                    "path": path,
+                    "error": error,
+                }),
+            );
+        };
 
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("仅支持 http/https 下载地址".into());
@@ -674,7 +711,13 @@ async fn download_url(
     let status = resp.status();
     if !status.is_success() {
         let msg = format!("下载失败：HTTP {status}");
-        emit(start_offset, start_offset, "error", Some(&path.to_string_lossy()), Some(&msg));
+        emit(
+            start_offset,
+            start_offset,
+            "error",
+            Some(&path.to_string_lossy()),
+            Some(&msg),
+        );
         return Err(msg);
     }
     let remaining = resp.content_length().unwrap_or(0);
@@ -729,7 +772,13 @@ async fn download_url(
                         map.remove(&key);
                     }
                 }
-                emit(received, total, "cancelled", Some(&path_text), Some("已取消下载"));
+                emit(
+                    received,
+                    total,
+                    "cancelled",
+                    Some(&path_text),
+                    Some("已取消下载"),
+                );
                 return Ok(path_text);
             }
             _ => {}
@@ -762,7 +811,13 @@ async fn download_url(
             map.remove(&key);
         }
     }
-    emit(received, total.max(received), "done", Some(&path_text), None);
+    emit(
+        received,
+        total.max(received),
+        "done",
+        Some(&path_text),
+        None,
+    );
     Ok(path_text)
 }
 
@@ -838,7 +893,11 @@ fn collect_matches(
             if child.starts_with('.')
                 || matches!(
                     child,
-                    "target" | "node_modules" | "Windows" | "$Recycle.Bin" | "System Volume Information"
+                    "target"
+                        | "node_modules"
+                        | "Windows"
+                        | "$Recycle.Bin"
+                        | "System Volume Information"
                 )
             {
                 continue;
@@ -1021,10 +1080,9 @@ async fn set_server_urls(
 
     // 主窗口跳转新网关（SPA 路由兜底 /chat）
     if let Some(win) = app.get_webview_window("main") {
-        if let Ok(url) = tauri::Url::parse(&format!(
-            "{}/chat",
-            cfg.server_url.trim_end_matches('/')
-        )) {
+        if let Ok(url) =
+            tauri::Url::parse(&format!("{}/chat", cfg.server_url.trim_end_matches('/')))
+        {
             let _ = win.navigate(url);
         }
         let _ = win.show();
@@ -1074,8 +1132,7 @@ extern "C" {
 
 /// 原生截图。
 ///
-/// - macOS：调用系统 `screencapture -i` 直接框选区域，返回裁剪后的 PNG。
-/// - Windows：用系统绘制 API 截取整个虚拟桌面，返回整屏 PNG，由前端框选区域。
+/// - macOS / Windows：截取整屏返回 PNG，由应用内覆盖窗口统一框选和编辑。
 ///
 /// `hide_window` 为 true 时先隐藏主窗口（避免截到自己），截图结束后自动恢复。
 /// 用户按 Esc 取消时返回 Err("截图已取消")，前端静默处理。
@@ -1136,8 +1193,9 @@ async fn capture_screen_macos(wait_for_hide: bool) -> Result<String, String> {
             if wait_for_hide {
                 std::thread::sleep(std::time::Duration::from_millis(220));
             }
+            // 与 Windows 保持一致：先抓整屏，框选交给应用内覆盖窗口
             std::process::Command::new("/usr/sbin/screencapture")
-                .args(["-i", "-x", "-t", "png"])
+                .args(["-x", "-t", "png"])
                 .arg(&target)
                 .output()
         })
@@ -1209,7 +1267,14 @@ $ms.Dispose()
         }
         use std::os::windows::process::CommandExt;
         let output = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File"])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+            ])
             .arg(&path)
             .creation_flags(0x0800_0000)
             .output();
@@ -1250,9 +1315,77 @@ fn set_main_fullscreen(app: AppHandle, fullscreen: bool) -> bool {
     }
 }
 
-static PRE_OVERLAY: std::sync::OnceLock<
-    std::sync::Mutex<Option<(i32, i32, u32, u32)>>,
-> = std::sync::OnceLock::new();
+/// 自定义标题栏：最小化
+#[tauri::command]
+fn window_minimize(win: tauri::WebviewWindow) {
+    let _ = win.minimize();
+}
+
+/// 自定义标题栏：最大化 / 还原（macOS 为 zoom）
+#[tauri::command]
+fn window_toggle_maximize(win: tauri::WebviewWindow) -> bool {
+    if win.is_maximized().unwrap_or(false) {
+        let _ = win.unmaximize();
+        false
+    } else {
+        let _ = win.maximize();
+        true
+    }
+}
+
+/// 自定义标题栏：关闭
+#[tauri::command]
+fn window_close(win: tauri::WebviewWindow) {
+    let _ = win.close();
+}
+
+/// 自定义标题栏：拖动窗口（页面头部 / 侧栏拖拽区调用）
+#[tauri::command]
+fn window_start_drag(win: tauri::WebviewWindow) {
+    let _ = win.start_dragging();
+}
+
+/// 登录页 / 主界面窗口尺寸切换：登录页用小窗（微信风格），登录后恢复主窗口尺寸。
+#[tauri::command]
+fn window_set_auth_mode(win: tauri::WebviewWindow, login: bool) {
+    /// 按目标逻辑尺寸在所在显示器上居中（显式定位，避免 center() 早于尺寸生效）
+    fn place_centered(win: &tauri::WebviewWindow, w: f64, h: f64) {
+        let scale = win.scale_factor().unwrap_or(1.0);
+        if let Ok(Some(monitor)) = win.current_monitor() {
+            let mp = monitor.position();
+            let ms = monitor.size();
+            let x = mp.x as f64 + (ms.width as f64 - w * scale) / 2.0;
+            let y = mp.y as f64 + (ms.height as f64 - h * scale) / 2.0;
+            let _ = win.set_position(tauri::PhysicalPosition::new(
+                x.round() as i32,
+                y.round() as i32,
+            ));
+        }
+    }
+
+    if login {
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(360.0, 480.0)));
+        let _ = win.set_size(tauri::LogicalSize::new(420.0, 600.0));
+        place_centered(&win, 420.0, 600.0);
+    } else {
+        // 仅当仍处于登录小窗尺寸时恢复，避免覆盖用户自定义的窗口大小
+        let small = win
+            .inner_size()
+            .map(|s| {
+                let scale = win.scale_factor().unwrap_or(1.0);
+                s.width as f64 / scale < 900.0
+            })
+            .unwrap_or(false);
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(1024.0, 680.0)));
+        if small {
+            let _ = win.set_size(tauri::LogicalSize::new(1280.0, 800.0));
+            place_centered(&win, 1280.0, 800.0);
+        }
+    }
+}
+
+static PRE_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, u32, u32)>>> =
+    std::sync::OnceLock::new();
 
 // ==================== 独立截图覆盖窗口 ====================
 
@@ -1273,20 +1406,43 @@ fn shot_result() -> &'static std::sync::Mutex<Option<(String, String)>> {
     SHOT_RESULT.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// 抓整屏并打开独立截图窗口（主窗口保持隐藏，完成/取消后恢复）
+/// 抓整屏并打开独立截图窗口（框选、编辑都在覆盖窗口内完成）
 #[tauri::command]
-async fn open_shot_overlay(app: AppHandle, conv_id: Option<String>, token: Option<String>) -> Result<(), String> {
-    if let Ok(mut t) = SHOT_TOKEN.get_or_init(|| std::sync::Mutex::new(None)).lock() {
+async fn open_shot_overlay(
+    app: AppHandle,
+    conv_id: Option<String>,
+    token: Option<String>,
+    hide_main: Option<bool>,
+) -> Result<(), String> {
+    if let Ok(mut t) = SHOT_TOKEN
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
         *t = token;
     }
     if let Ok(mut c) = SHOT_CONV.get_or_init(|| std::sync::Mutex::new(None)).lock() {
         *c = conv_id;
     }
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.hide();
+    let hide = hide_main.unwrap_or(true);
+    if hide {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(260)).await;
-    let payload = capture_screen_platform(false).await?;
+    let payload = match capture_screen_platform(false).await {
+        Ok(p) => p,
+        Err(e) => {
+            // 抓屏失败（如未授权）时恢复主窗口，避免客户端看起来“消失”
+            if hide {
+                if let Some(main) = app.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
+            return Err(e);
+        }
+    };
     if let Ok(mut p) = shot_payload().lock() {
         *p = Some(payload);
     }
@@ -1320,12 +1476,20 @@ async fn open_shot_overlay(app: AppHandle, conv_id: Option<String>, token: Optio
 
 #[tauri::command]
 fn get_shot_token() -> Option<String> {
-    SHOT_TOKEN.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|t| t.clone())
+    SHOT_TOKEN
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|t| t.clone())
 }
 
 #[tauri::command]
 fn get_shot_conv() -> Option<String> {
-    SHOT_CONV.get_or_init(|| std::sync::Mutex::new(None)).lock().ok().and_then(|c| c.clone())
+    SHOT_CONV
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
 }
 
 #[tauri::command]
@@ -1345,7 +1509,12 @@ fn get_shot_payload() -> Option<String> {
 fn finish_shot(app: AppHandle, data_url: Option<String>) {
     if let Ok(mut r) = shot_result().lock() {
         *r = Some((
-            if data_url.is_some() { "done" } else { "cancelled" }.to_string(),
+            if data_url.is_some() {
+                "done"
+            } else {
+                "cancelled"
+            }
+            .to_string(),
             data_url.unwrap_or_default(),
         ));
     }
@@ -1368,12 +1537,10 @@ fn cancel_shot(app: AppHandle) {
 #[tauri::command]
 fn take_shot_result() -> Option<serde_json::Value> {
     let out = shot_result().lock().ok().and_then(|mut r| {
-        r.take().map(|(status, data)| {
-            serde_json::json!({ "status": status, "dataUrl": data })
-        })
+        r.take()
+            .map(|(status, data)| serde_json::json!({ "status": status, "dataUrl": data }))
     });
-    if out.is_some() {
-    }
+    if out.is_some() {}
     out
 }
 

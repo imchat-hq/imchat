@@ -105,26 +105,28 @@ impl Embedder for HttpEmbedder {
         if !self.api_key.is_empty() {
             req = req.bearer_auth(&self.api_key);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| {
-                tracing::warn!(err = %e, "embedding 服务请求失败");
-                ErrorCode::ServiceUnavailable
-            })?;
+        let resp = req.send().await.map_err(|e| {
+            tracing::warn!(err = %e, "embedding 服务请求失败");
+            ErrorCode::ServiceUnavailable
+        })?;
         if !resp.status().is_success() {
             tracing::warn!(status = %resp.status(), "embedding 服务返回错误");
             return Err(ErrorCode::ServiceUnavailable);
         }
-        let v: serde_json::Value = resp.json().await.map_err(|_| ErrorCode::ServiceUnavailable)?;
+        let v: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
         let arr = v["data"].as_array().ok_or(ErrorCode::ServiceUnavailable)?;
         // OpenAI 兼容响应带 index 字段，按 index 排序保证顺序
         let mut items: Vec<(u64, Vec<f32>)> = Vec::with_capacity(arr.len());
         for item in arr {
             let idx = item["index"].as_u64().unwrap_or(items.len() as u64);
-            let emb: Option<Vec<f32>> = item["embedding"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect());
+            let emb: Option<Vec<f32>> = item["embedding"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_f64().map(|f| f as f32))
+                    .collect()
+            });
             if let Some(e) = emb {
                 items.push((idx, e));
             }
@@ -184,7 +186,8 @@ mod tests {
         // 碰撞贡献期望抵消，余弦应低于检索最小相似度门槛 0.15。
         let e = HashEmbedder::new(512);
         let q = "Q3 重点是什么".to_string();
-        let d = "差旅报销需要在 OA 系统提交，附发票照片。市内交通补贴每天 50 元，无需发票。".to_string();
+        let d = "差旅报销需要在 OA 系统提交，附发票照片。市内交通补贴每天 50 元，无需发票。"
+            .to_string();
         let vs = e.embed(&[q, d]).await.unwrap();
         let sim = cosine(&vs[0], &vs[1]);
         assert!(sim < 0.15, "无关文本余弦应低于检索门槛: {sim}");

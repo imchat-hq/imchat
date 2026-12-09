@@ -7,8 +7,8 @@
 //! 会话元信息只读；分片路径按 index 互不重叠，写入用 tmp + rename 保证原子。
 
 use crate::policy::{FilePolicy, FilePolicyProvider};
-use crate::scan::{check_extension, sanitize_name};
 use crate::scan::VirusScanner;
+use crate::scan::{check_extension, sanitize_name};
 use crate::store::DiskStore;
 use protocol::error::ErrorCode;
 use serde::{Deserialize, Serialize};
@@ -155,7 +155,9 @@ pub async fn create_session(
         return Err(ErrorCode::FileTooLarge);
     }
     let name = sanitize_name(raw_name);
-    check_extension(&name, store.blocked_exts())?;
+    if !store.allow_any_file_type() {
+        check_extension(&name, store.blocked_exts())?;
+    }
 
     let chunk_size = policy.chunk_size;
     let chunk_count =
@@ -464,9 +466,8 @@ const COMPLETE_LOCK_TTL_SECS: u64 = 600;
 /// 启动清理任务：启动即执行一次，之后每小时一次（TTL 每轮从策略读取）
 pub fn spawn_cleanup_task(store: Arc<DiskStore>, policy: Arc<dyn FilePolicyProvider>) {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-            CLEANUP_INTERVAL_SECS,
-        ));
+        let mut ticker =
+            tokio::time::interval(std::time::Duration::from_secs(CLEANUP_INTERVAL_SECS));
         // 上一轮清理超时不要追赶补跑
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -590,7 +591,7 @@ mod tests {
     }
 
     fn store(dir: &Path) -> DiskStore {
-        DiskStore::new(dir, 64, vec!["exe".into()]).unwrap()
+        DiskStore::new(dir, 64, vec!["exe".into()], false).unwrap()
     }
 
     fn sha(data: &[u8]) -> String {
@@ -606,7 +607,9 @@ mod tests {
         let tmp = TempDir::new();
         let s = store(&tmp.0);
         let u = Uuid::new_v4();
-        let sess = create_session(&s, &policy(), "../报告.pdf", 12, u, None, None, None).await.unwrap();
+        let sess = create_session(&s, &policy(), "../报告.pdf", 12, u, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(sess.name, "报告.pdf");
         assert_eq!(sess.chunk_count, 1);
         let v = view(&s, &policy(), sess.upload_id, u).await.unwrap();
@@ -681,7 +684,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            view(&s, &policy(), sess.upload_id, other).await.unwrap_err(),
+            view(&s, &policy(), sess.upload_id, other)
+                .await
+                .unwrap_err(),
             ErrorCode::NotFound
         );
         cancel(&s, sess.upload_id, owner).await.unwrap();

@@ -438,6 +438,23 @@ impl ImStore for MemoryStore {
         }
         Ok(())
     }
+
+    async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        let before = conv.members.len();
+        conv.members.retain(|m| *m != user);
+        if conv.members.len() == before {
+            return Err(StoreError::NotMember);
+        }
+        // 最后一名成员退出后会话失去意义，直接删除
+        if conv.members.is_empty() {
+            convs.remove(&conv_id);
+        }
+        Ok(())
+    }
 }
 
 impl MemoryStore {

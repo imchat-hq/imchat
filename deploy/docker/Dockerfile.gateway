@@ -1,7 +1,7 @@
 # 网关镜像：内置 Web 端构建产物（网关负责托管 SPA + 反向代理 + WS 代理）
 #
 #   docker build -f deploy/docker/Dockerfile.gateway -t eim/gateway:0.1.0 .
-ARG RUST_VERSION=1.83
+ARG RUST_VERSION=1.97.0
 ARG NODE_VERSION=22
 
 FROM node:${NODE_VERSION}-bookworm-slim AS web
@@ -19,10 +19,15 @@ RUN cargo build --release -p gateway
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 eim \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /bin/false eim \
+    && mkdir -p /app/data \
+    && chown -R eim:eim /app
 WORKDIR /app
 COPY --from=build /src/target/release/gateway /app/service
 COPY --from=web /src/clients/web/dist /app/clients/web/dist
+USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/app/service"]

@@ -22,7 +22,9 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
@@ -30,11 +32,11 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { getToken, wsTicketUrl } from '../api/client';
-import { createDm, createGroup, getHistory, listConversations } from '../api/im';
+import { createDm, createGroup, getHistory, leaveGroup, listConversations } from '../api/im';
 import { fmtSize } from '../api/files';
 import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
 import { listUsers } from '../api/users';
-import { captureScreenNative, isDesktopShell, openShotOverlay } from '../api/tauriBridge';
+import { isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
 
 /** 会话置顶（个人中心 → 聊天；localStorage 持久化，置顶会话恒排在列表最前） */
@@ -42,6 +44,17 @@ const PIN_KEY = 'eim-pinned-chats';
 function loadPinnedIds(): string[] {
   try {
     const v = JSON.parse(localStorage.getItem(PIN_KEY) ?? '[]');
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 本地删除（隐藏）的会话（localStorage 持久化；收到新消息时自动取消隐藏） */
+const HIDDEN_KEY = 'eim.hidden-convs';
+function loadHiddenConvIds(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(HIDDEN_KEY) ?? '[]');
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
   } catch {
     return [];
@@ -70,6 +83,7 @@ import { presenceLabel } from '../api/presence';
 import { useMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
 import EmojiPicker from '../components/EmojiPicker';
+import { ANIMATED_EMOJIS } from '../components/emojiData';
 import MentionPicker from '../components/MentionPicker';
 import MessageText, { mentionsMe } from '../components/MessageText';
 import type { ChatMessage, Conversation, MsgPayload, UserSummary, WsFrame } from '../types';
@@ -80,12 +94,95 @@ const HISTORY_LIMIT = 50;
 /** 两条消息间隔超过 5 分钟插入时间分隔（同原型 sysmsg） */
 const TIME_GAP_MS = 5 * 60 * 1000;
 
-function fmtTime(ts: number): string {
+/** 找出文本中最先出现的动态表情（用于聊天区大特效） */
+function findAnimatedEmoji(text?: string) {
+  if (!text) return null;
+  let best: (typeof ANIMATED_EMOJIS)[number] | null = null;
+  let bestIndex = Number.POSITIVE_INFINITY;
+  for (const e of ANIMATED_EMOJIS) {
+    const i = text.indexOf(e.char);
+    if (i >= 0 && i < bestIndex) {
+      best = e;
+      bestIndex = i;
+    }
+  }
+  return best;
+}
+
+const BURST_PARTICLES = ['✨', '💖', '🎉', '⭐', '💫', '🌸', '💕', '🌟'];
+
+/** 动态表情大特效：在聊天区中心播放一次，结束后消息气泡按静态表情展示 */
+function EmojiBurst({ char, anim }: { char: string; anim: string }) {
+  return (
+    <div className="emoji-burst" aria-hidden="true">
+      <span className="eb-glow" />
+      <span className="eb-ring" />
+      <span className="eb-ring eb-ring-2" />
+      <span className="eb-core">
+        <span className={`eb-emoji anim-${anim}`}>{char}</span>
+      </span>
+      {BURST_PARTICLES.map((p, i) => (
+        <span
+          key={i}
+          className="eb-p"
+          style={{ '--angle': `${i * 45}deg` } as CSSProperties}
+        >
+          <span
+            className="eb-particle"
+            style={
+              {
+                '--delay': `${i * 32}ms`,
+                '--dist': `${88 + (i % 3) * 26}px`,
+              } as CSSProperties
+            }
+          >
+            {p}
+          </span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/** 仅时分，用于气泡右下角 */
+function fmtClock(ts: number): string {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** 自然日差值：0=今天，1=昨天，以此类推 */
+function dayDiff(ts: number, now: Date): number {
+  const d = new Date(ts);
+  const a = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const b = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  return Math.round((b - a) / 86_400_000);
+}
+
+/** 会话列表时间：今天显示时分，昨天/周几/日期逐级降级 */
+function fmtConvTime(ts: number): string {
   const d = new Date(ts);
   const now = new Date();
-  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-  if (d.toDateString() === now.toDateString()) return hm;
-  return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  const diff = dayDiff(ts, now);
+  if (diff === 0) return fmtClock(ts);
+  if (diff === 1) return '昨天';
+  if (diff > 1 && diff < 7) return `周${'日一二三四五六'[d.getDay()]}`;
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}/${d.getDate()}`;
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+/** 消息流日期分隔：始终带日期语义，跨天一眼可见 */
+function fmtMsgTime(ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const diff = dayDiff(ts, now);
+  const hm = fmtClock(ts);
+  if (diff === 0) return `今天 ${hm}`;
+  if (diff === 1) return `昨天 ${hm}`;
+  if (diff > 1 && diff < 7) return `周${'日一二三四五六'[d.getDay()]} ${hm}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  }
+  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
 }
 
 function errMessage(e: unknown): string {
@@ -112,6 +209,7 @@ interface PendingFile {
   url: string;
 }
 
+/** 桌面壳：会话列表头 / 聊天顶栏按住可拖动窗口（交互控件除外） */
 export default function ChatPage() {
   const { me } = useAuth();
   const meId = me?.user_id ?? '';
@@ -167,12 +265,41 @@ export default function ChatPage() {
   const [shotMenu, setShotMenu] = useState(false);
   const [contactQuery, setContactQuery] = useState('');
   const [convQuery, setConvQuery] = useState('');
+  /** 会话列表宽度（可拖动分隔条调整，localStorage 记忆） */
+  const [convWidth, setConvWidth] = useState(() => {
+    const saved = Number(localStorage.getItem('eim.conv-width'));
+    return saved >= 240 && saved <= 420 ? saved : 300;
+  });
+  useEffect(() => {
+    localStorage.setItem('eim.conv-width', String(convWidth));
+  }, [convWidth]);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [shaking, setShaking] = useState(false);
   /** 右上角消息气泡（最多叠 3 条，5s 自动消失） */
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<number[]>([]);
+  /** 动态表情大特效（聊天区中心播放一次） */
+  const [emojiBurst, setEmojiBurst] = useState<{ id: number; char: string; anim: string } | null>(
+    null,
+  );
+  const burstSeq = useRef(0);
+  const burstTimer = useRef<number | null>(null);
+  const triggerEmojiBurst = useCallback((char: string, anim: string) => {
+    burstSeq.current += 1;
+    const id = burstSeq.current;
+    setEmojiBurst({ id, char, anim });
+    if (burstTimer.current) window.clearTimeout(burstTimer.current);
+    burstTimer.current = window.setTimeout(() => {
+      setEmojiBurst((cur) => (cur?.id === id ? null : cur));
+    }, 1900);
+  }, []);
+  useEffect(
+    () => () => {
+      if (burstTimer.current) window.clearTimeout(burstTimer.current);
+    },
+    [],
+  );
   // 桌面通知 + 提示音开关（铃铛按钮；权限需用户手势授予）
   const [notifyOn, setNotifyOn] = useState(() => {
     if (typeof Notification === 'undefined') return false;
@@ -312,6 +439,13 @@ export default function ChatPage() {
       seenRef.current.add(msgId);
 
       const convId = frame.conv_id;
+      // 隐藏会话收到新消息 → 自动取消隐藏（微信式：新消息重新出现）
+      setHiddenConvIds((prev) => {
+        if (!prev.includes(convId)) return prev;
+        const next = prev.filter((id) => id !== convId);
+        localStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
+        return next;
+      });
       const isActive = activeRef.current === convId;
       // 是否为自己刚发消息的回显（匹配本地 pending 集合）
       const isEcho = !!frame.client_msg_id && pendingCmidRef.current.has(frame.client_msg_id);
@@ -389,6 +523,11 @@ export default function ChatPage() {
       const shakePayload = (frame.payload ?? {}) as MsgPayload;
       const isShake = shakePayload.shake === true;
       const fresh = Date.now() - frame.ts < 10000;
+      // 对方发来动态表情：仅在当前会话播放一次大特效
+      if (!isEcho && fresh && isActive) {
+        const burst = findAnimatedEmoji(shakePayload.text);
+        if (burst) triggerEmojiBurst(burst.char, burst.anim);
+      }
       if (isShake && !isEcho && fresh) {
         setShaking(true);
         window.setTimeout(() => setShaking(false), 600);
@@ -445,7 +584,7 @@ export default function ChatPage() {
         ),
       );
     },
-    [meId, notifyOn, pushToast, reportRead],
+    [meId, notifyOn, pushToast, reportRead, triggerEmojiBurst],
   );
 
   const applyFrameRef = useRef(applyFrame);
@@ -926,9 +1065,11 @@ export default function ChatPage() {
           ts: local.ts,
         }),
       );
+      const burst = findAnimatedEmoji(payload.text);
+      if (burst) triggerEmojiBurst(burst.char, burst.anim);
       return true;
     },
-    [activeId, me],
+    [activeId, me, triggerEmojiBurst],
   );
 
   const startDm = async (peer: UserSummary) => {
@@ -1012,35 +1153,21 @@ export default function ChatPage() {
     return () => URL.revokeObjectURL(url);
   }, [shotPick]);
 
-  /** 截图：macOS 桌面壳走系统原生框选；浏览器 / Windows WebView2 走 getDisplayMedia */
+  /** 截图：桌面壳统一走独立截图覆盖窗口（整屏抓取 + 应用内框选/编辑） */
   const takeScreenshot = useCallback(async (hideWindow = false) => {
     const p2 = (n: number) => String(n).padStart(2, '0');
     const d = new Date();
     const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
 
-    // 桌面壳：Windows 走独立截图覆盖窗口；macOS 走系统 screencapture
+    // 桌面壳：与 Windows 一致，macOS 也先抓整屏，再在覆盖窗口里框选
     if (isDesktopShell()) {
-      const isMac = /Mac/i.test(navigator.platform);
-      if (!isMac) {
-        try {
-          if (activeId) localStorage.setItem('eim-shot-conv', activeId);
-          await openShotOverlay(activeId ?? undefined, getToken() ?? undefined);
-        } catch (e) {
-          setNotice(`截图失败：${e instanceof Error ? e.message : String(e)}`);
-        }
-        return;
-      }
       try {
-        const dataUrl = await captureScreenNative(hideWindow);
-        if (dataUrl) {
-          setShot({ url: dataUrl, name: `截图-${stamp}.png` });
-        }
-        return;
+        if (activeId) localStorage.setItem('eim-shot-conv', activeId);
+        await openShotOverlay(activeId ?? undefined, getToken() ?? undefined, hideWindow);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!msg.includes('取消')) setNotice(`截图失败：${msg}`);
-        return;
+        setNotice(`截图失败：${e instanceof Error ? e.message : String(e)}`);
       }
+      return;
     }
 
     if (!navigator.mediaDevices?.getDisplayMedia) {
@@ -1169,6 +1296,14 @@ export default function ChatPage() {
 
   /** 置顶会话集合（localStorage 持久化） */
   const [pinnedIds, setPinnedIds] = useState<string[]>(loadPinnedIds);
+  /** 本地删除（隐藏）的会话集合（localStorage 持久化） */
+  const [hiddenConvIds, setHiddenConvIds] = useState<string[]>(loadHiddenConvIds);
+  /** 会话右键菜单：鼠标位置 + 目标会话（null = 未打开） */
+  const [convMenu, setConvMenu] = useState<{
+    x: number;
+    y: number;
+    conv: Conversation;
+  } | null>(null);
   const togglePin = useCallback((id: string) => {
     setPinnedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
@@ -1179,17 +1314,19 @@ export default function ChatPage() {
 
   const sortedConvs = useMemo(
     () =>
-      [...convs].sort((a, b) => {
-        // 置顶优先，其次按最后消息时间倒序（无消息时回退到创建时间）
-        const ap = pinnedIds.includes(a.id) ? 0 : 1;
-        const bp = pinnedIds.includes(b.id) ? 0 : 1;
-        if (ap !== bp) return ap - bp;
-        return (
-          (b.last_msg_ts ?? 0) - (a.last_msg_ts ?? 0) ||
-          b.created_at - a.created_at
-        );
-      }),
-    [convs, pinnedIds],
+      convs
+        .filter((c) => !hiddenConvIds.includes(c.id))
+        .sort((a, b) => {
+          // 置顶优先，其次按最后消息时间倒序（无消息时回退到创建时间）
+          const ap = pinnedIds.includes(a.id) ? 0 : 1;
+          const bp = pinnedIds.includes(b.id) ? 0 : 1;
+          if (ap !== bp) return ap - bp;
+          return (
+            (b.last_msg_ts ?? 0) - (a.last_msg_ts ?? 0) ||
+            b.created_at - a.created_at
+          );
+        }),
+    [convs, pinnedIds, hiddenConvIds],
   );
 
   const filteredConvs = useMemo(() => {
@@ -1197,6 +1334,63 @@ export default function ChatPage() {
     if (!q) return sortedConvs;
     return sortedConvs.filter((c) => convName(c).toLowerCase().includes(q));
   }, [sortedConvs, convQuery, convName]);
+
+  /** 本地删除会话：加入隐藏集合并持久化；若删的是当前会话则切到剩余第一个 */
+  const hideConv = useCallback(
+    (id: string) => {
+      setConvMenu(null);
+      setHiddenConvIds((prev) => {
+        if (prev.includes(id)) return prev;
+        const next = [...prev, id];
+        localStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
+        return next;
+      });
+      setActiveId((prev) => {
+        if (prev !== id) return prev;
+        const rest = sortedConvs.filter((c) => c.id !== id);
+        return rest.length ? rest[0].id : null;
+      });
+    },
+    [sortedConvs],
+  );
+
+  /** 退出群聊：确认后调用后端移除成员，成功后从本地列表移除并处理选中态 */
+  const leaveGroupNow = async (conv: Conversation) => {
+    setConvMenu(null);
+    if (!window.confirm('确定退出该群聊？')) return;
+    try {
+      await leaveGroup(conv.id);
+      setConvs((prev) => prev.filter((c) => c.id !== conv.id));
+      setActiveId((prev) => {
+        if (prev !== conv.id) return prev;
+        const rest = sortedConvs.filter((c) => c.id !== conv.id);
+        return rest.length ? rest[0].id : null;
+      });
+    } catch (e) {
+      setNotice(errMessage(e));
+    }
+  };
+
+  /** 打开会话右键菜单（fixed 定位，按视口边界收敛避免溢出） */
+  const openConvMenu = (e: ReactMouseEvent, conv: Conversation) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const width = 160;
+    const height = 92;
+    const x = Math.min(e.clientX, window.innerWidth - width - 8);
+    const y = Math.min(e.clientY, window.innerHeight - height - 8);
+    setConvMenu({ x: Math.max(8, x), y: Math.max(8, y), conv });
+  };
+
+  // Esc 关闭会话右键菜单
+  useEffect(() => {
+    if (!convMenu) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setConvMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [convMenu]);
 
   const activeConv = convs.find((c) => c.id === activeId) ?? null;
   const activePeer = activeConv ? peerOf(activeConv) : null;
@@ -1299,6 +1493,7 @@ export default function ChatPage() {
   const renderMessages = (): ReactNode[] => {
     const nodes: ReactNode[] = [];
     let prevTs = 0;
+    let prevDay = '';
     const isGroup = activeConv?.kind === 'group';
     const senderLabel = (id: string): string => {
       const u = contactMap.get(id);
@@ -1308,6 +1503,7 @@ export default function ChatPage() {
       const mine = m.sender_id === meId;
       if (m.payload.shake === true) {
         prevTs = m.ts;
+        prevDay = new Date(m.ts).toDateString();
         const text = isGroup
           ? `${mine ? '你' : senderLabel(m.sender_id)} 抖了抖群`
           : mine
@@ -1320,14 +1516,17 @@ export default function ChatPage() {
         );
         continue;
       }
-      if (m.ts - prevTs > TIME_GAP_MS) {
+      // 间隔超过 5 分钟或跨天，都插入时间分隔（跨天不再依赖间隔判断）
+      const day = new Date(m.ts).toDateString();
+      if (day !== prevDay || m.ts - prevTs > TIME_GAP_MS) {
         nodes.push(
           <div key={`t-${m.msg_id}`} className="sysmsg">
-            {fmtTime(m.ts)}
+            {fmtMsgTime(m.ts)}
           </div>,
         );
       }
       prevTs = m.ts;
+      prevDay = day;
       const othersAv = isGroup
         ? senderLabel(m.sender_id)
         : (activePeer?.username ?? (activeConv ? convName(activeConv) : '?'));
@@ -1397,7 +1596,7 @@ export default function ChatPage() {
                 )}
               </div>
               <div className="meta">
-                <span>{fmtTime(m.ts)}</span>
+                <span>{fmtClock(m.ts)}</span>
                 {mine && <span>{m.pending ? '发送中…' : '已送达 ✓'}</span>}
               </div>
             </div>
@@ -1408,33 +1607,50 @@ export default function ChatPage() {
     return nodes;
   };
 
+  /** 拖动会话列表与聊天区之间的分隔条，调整列表宽度 */
+  function startConvResize(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = convWidth;
+    const onMove = (ev: PointerEvent) => {
+      setConvWidth(Math.min(420, Math.max(240, startWidth + ev.clientX - startX)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }
+
   return (
     <div className={`chat-layout${shaking ? ' shaking' : ''}`}>
       {/* 左：会话列表（同原型 .list） */}
-      <div className="conv-list">
+      <div className="conv-list" style={{ width: convWidth }}>
         <div className="head">
-          <span>消息</span>
-          <div className="head-ops">
-            <button className="plus" onClick={() => setShowGroup(true)} title="发起群聊">
-              <Icon name="users" size="sm" />
-            </button>
-            <button className="plus" onClick={() => setShowContacts(true)} title="发起私聊">
-              <Icon name="plus" size="sm" />
-            </button>
+          <div className="search">
+            <Icon name="search" size="xs" />
+            <input
+              value={convQuery}
+              onChange={(e) => setConvQuery(e.target.value)}
+              placeholder="搜索联系人 / 会话"
+            />
           </div>
-        </div>
-        <div className="search">
-          <Icon name="search" size="xs" />
-          <input
-            value={convQuery}
-            onChange={(e) => setConvQuery(e.target.value)}
-            placeholder="搜索联系人 / 会话"
-          />
+          <button className="plus" onClick={() => setShowContacts(true)} title="发起私聊">
+            <Icon name="plus" size="sm" />
+          </button>
         </div>
         <div className="conv-scroll">
           {filteredConvs.length === 0 && (
             <div className="conv-empty">
-              {sortedConvs.length === 0 ? '还没有会话\n点上方「＋」发起私聊或群聊' : '没有匹配的会话'}
+              {sortedConvs.length === 0 ? '还没有会话\n点右上「＋」发起私聊' : '没有匹配的会话'}
             </div>
           )}
           {filteredConvs.map((conv) => {
@@ -1454,6 +1670,7 @@ export default function ChatPage() {
                 tabIndex={0}
                 className={`conv${conv.id === activeId ? ' on' : ''}${isPinned ? ' pinned' : ''}`}
                 onClick={() => setActiveId(conv.id)}
+                onContextMenu={(e) => openConvMenu(e, conv)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
@@ -1510,13 +1727,23 @@ export default function ChatPage() {
                   >
                     <Icon name="pin" size="xs" />
                   </button>
-                  {pv && <div className="time">{fmtTime(pv.ts)}</div>}
+                  {pv && <div className="time">{fmtConvTime(pv.ts)}</div>}
                 </div>
               </div>
             );
           })}
         </div>
       </div>
+
+      {/* 会话列表与聊天区之间的拖动分隔条 */}
+      <div
+        className="conv-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整会话列表宽度"
+        title="拖动调整列表宽度"
+        onPointerDown={startConvResize}
+      />
 
       {/* 右：聊天区（同原型 .chat）；支持拖拽文件投放发送（FR-FILE-03） */}
       <div
@@ -1560,10 +1787,14 @@ export default function ChatPage() {
                 title={activeConv.kind === 'group' ? '查看群聊信息与成员' : undefined}
               >
                 <span>{convName(activeConv)}</span>
-                {activePeer && <span className="dept">{activePeer.department}</span>}
+                {activePeer && (
+                  <span className="dept">
+                    - {activePeer.title || activePeer.department}
+                  </span>
+                )}
                 {activeConv.kind === 'group' && (
                   <span className="dept">
-                    {activeMembers.length} 名成员 · {activeOnlineCount} 在线
+                    ({activeOnlineCount}/{activeMembers.length})
                   </span>
                 )}
                 <span className={`conn ${wsBadge.cls}`}>
@@ -1602,6 +1833,9 @@ export default function ChatPage() {
 
             {/* 消息区容器：群信息抽屉只覆盖顶栏下方的聊天内容，不遮挡顶栏 */}
             <div className="chat-body">
+              {emojiBurst && (
+                <EmojiBurst key={emojiBurst.id} char={emojiBurst.char} anim={emojiBurst.anim} />
+              )}
             {/* 群聊信息抽屉：群名 / 成员 / 在线状态，可点击成员发起私聊 */}
             {showInfo && activeConv.kind === 'group' && (
               <>
@@ -2137,6 +2371,69 @@ export default function ChatPage() {
             setShot(null);
           }}
         />
+      )}
+
+      {/* 会话右键菜单（fixed 定位；点击空白 / Esc / 选择菜单项后关闭） */}
+      {convMenu && (
+        <>
+          <div className="conv-menu-backdrop" onMouseDown={() => setConvMenu(null)} />
+          <div
+            className="conv-menu"
+            style={{ left: convMenu.x, top: convMenu.y }}
+            role="menu"
+          >
+            {convMenu.conv.kind === 'group' ? (
+              <>
+                <button
+                  className="conv-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = convMenu.conv.id;
+                    setConvMenu(null);
+                    togglePin(id);
+                  }}
+                >
+                  {pinnedIds.includes(convMenu.conv.id) ? '取消置顶' : '置顶群聊'}
+                </button>
+                <button
+                  className="conv-menu-item danger"
+                  role="menuitem"
+                  onClick={() => hideConv(convMenu.conv.id)}
+                >
+                  删除群聊
+                </button>
+                <button
+                  className="conv-menu-item danger"
+                  role="menuitem"
+                  onClick={() => void leaveGroupNow(convMenu.conv)}
+                >
+                  退出群聊
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  className="conv-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    const id = convMenu.conv.id;
+                    setConvMenu(null);
+                    togglePin(id);
+                  }}
+                >
+                  {pinnedIds.includes(convMenu.conv.id) ? '取消置顶' : '置顶用户'}
+                </button>
+                <button
+                  className="conv-menu-item danger"
+                  role="menuitem"
+                  onClick={() => hideConv(convMenu.conv.id)}
+                >
+                  删除聊天
+                </button>
+              </>
+            )}
+          </div>
+        </>
       )}
 
       {/* 右上角消息气泡 */}

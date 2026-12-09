@@ -12,6 +12,7 @@
  * 注：管理后台为独立 Web 系统（/console/），不在员工端内嵌。
  */
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import type { MouseEvent as ReactMouseEvent } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import Icon from './Icons';
@@ -19,6 +20,8 @@ import Avatar from './Avatar';
 import NavSettingsModal from './NavSettingsModal';
 import SettingsModal, { SettingsOpenContext } from './SettingsModal';
 import { BADGE_ITEM_ID, NAV_REGISTRY, type NavItem } from '../config/nav';
+import TitleBar, { MacTrafficLights, isMacDesktopShell } from './TitleBar';
+import { isDesktopShell, setAuthWindowMode, windowStartDrag } from '../api/tauriBridge';
 import { useNavPrefs } from '../config/navPrefs';
 import { useBrand } from '../config/brand';
 import { useMyProfile, loadMyProfile, clearMyProfile } from '../config/myProfile';
@@ -39,13 +42,24 @@ export default function Shell() {
   const brand = useBrand();
   const myProfile = useMyProfile();
   const navigate = useNavigate();
+  const desktop = isDesktopShell();
+  const macShell = isMacDesktopShell();
+  // 桌面壳无边框窗口：html/body 透明，圆角与底色交给 .app 容器；
+  // 进入主界面后从登录小窗恢复为主窗口尺寸
+  useEffect(() => {
+    document.documentElement.classList.toggle('tauri-shell', desktop);
+    if (desktop) setAuthWindowMode(false);
+    return () => document.documentElement.classList.remove('tauri-shell');
+  }, [desktop]);
   const location = useLocation();
   const [badge, setBadge] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [gearOpen, setGearOpen] = useState(false);
   const [navSettingsOpen, setNavSettingsOpen] = useState(false);
   // 个人中心弹窗（微信式左菜单右配置）；null = 关闭
   const [settingsTab, setSettingsTab] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const gearRef = useRef<HTMLDivElement | null>(null);
   /** 全局在线状态（PresenceProvider 轮询，会中页面同样保持心跳） */
   const { statuses, manualStatus, setManualStatus } = usePresence();
   /** 自己的有效状态：会中为 meeting，其余取手动状态 */
@@ -97,24 +111,116 @@ export default function Shell() {
   const navBase = serverNav ?? NAV_REGISTRY;
   const { prefs, items: navItems, all: allNav, toggleVisible, reset } = useNavPrefs(navBase);
 
-  // 点击外部关闭用户菜单
+  // 点击外部关闭用户菜单 / 设置菜单
   useEffect(() => {
-    if (!menuOpen) return;
+    if (!menuOpen && !gearOpen) return;
     const onDown = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+      if (gearRef.current && !gearRef.current.contains(e.target as Node)) setGearOpen(false);
     };
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
-  }, [menuOpen]);
+  }, [menuOpen, gearOpen]);
 
   const avName = myProfile?.display_name || me?.username || '?';
   const avAvatar = myProfile?.avatar || '';
   const avBg = myProfile?.avatar_color || avColor(me?.username ?? '?');
+  const infoRows: Array<[string, string]> = [
+    ['账号', me?.username || '未设置'],
+    ['部门', me?.department || myProfile?.department || '未设置'],
+    ['手机', myProfile?.phone || '未设置'],
+    ['邮箱', myProfile?.email || '未设置'],
+  ];
+  if (myProfile?.landline) infoRows.push(['座机', myProfile.landline]);
+  if (myProfile?.bio) infoRows.push(['签名', myProfile.bio]);
+
+  // 顶部头像：个人信息面板（基础资料 + 联系方式）
+  const profileCard = menuOpen && (
+    <div className="user-menu profile-card">
+      <div className="um-head">
+        <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
+        <div>
+          <div className="um-name">{avName}</div>
+          <div className="um-sub">
+            {me?.department}
+            {myProfile?.title ? ` · ${myProfile.title}` : ''}
+          </div>
+          <div className="um-state">
+            <i className={`presence-dot ${myStatus}`} aria-hidden="true" />
+            {PRESENCE_LABELS[myStatus]}
+          </div>
+        </div>
+      </div>
+      <dl className="um-rows">
+        {infoRows.map(([label, value]) => (
+          <div className="um-row" key={label}>
+            <dt>{label}</dt>
+            <dd title={value}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+
+  // 底部设置：在线状态、导航设置、个人中心、退出登录
+  const gearMenu = gearOpen && (
+    <div className="user-menu gear-menu">
+      <div className="um-status" role="group" aria-label="我的状态">
+        {(Object.keys(PRESENCE_LABELS) as Array<keyof typeof PRESENCE_LABELS>)
+          .filter((s): s is ManualPresence => s !== 'meeting' && s !== 'offline')
+          .map((s) => (
+            <button
+              key={s}
+              className={`um-status-item${manualStatus === s ? ' on' : ''}`}
+              onClick={() => void setManualStatus(s)}
+            >
+              <i className={`presence-dot ${s}`} aria-hidden="true" />
+              {PRESENCE_LABELS[s]}
+            </button>
+          ))}
+      </div>
+      <button className="um-item" onClick={() => { setGearOpen(false); setNavSettingsOpen(true); }}>
+        <Icon name="dots" size="sm" /> 导航设置
+      </button>
+      <button className="um-item" onClick={() => { setGearOpen(false); openSettings(); }}>
+        <Icon name="gear" size="sm" /> 系统设置
+      </button>
+      <button className="um-item danger" onClick={() => { setGearOpen(false); logout(); }}>
+        <Icon name="logout" size="sm" /> 退出登录
+      </button>
+    </div>
+  );
+
+  // 桌面壳：侧栏空白处按住可拖动窗口（链接/按钮/红绿灯不受影响）
+  function onRailMouseDown(event: ReactMouseEvent<HTMLElement>) {
+    if (!desktop || event.button !== 0) return;
+    if ((event.target as HTMLElement).closest('a, button, .logo, .rail-user, .rail-titlebar')) return;
+    windowStartDrag();
+  }
+
+  // 桌面壳：窗口顶部 60px 为拖动区域（按区域划分，跨所有菜单；交互控件除外）
+  function onAppMouseDown(event: ReactMouseEvent<HTMLDivElement>) {
+    if (!desktop || event.button !== 0) return;
+    const target = event.target as HTMLElement;
+    // 左侧导航栏由 onRailMouseDown 处理，避免重复触发
+    if (target.closest('.rail')) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.clientY - rect.top > 60) return;
+    if (
+      target.closest(
+        'a, button, input, select, textarea, label, [role="button"], .search, [class*="search"]',
+      )
+    ) {
+      return;
+    }
+    windowStartDrag();
+  }
 
   return (
     <MsgBadgeContext.Provider value={setBadge}>
      <SettingsOpenContext.Provider value={settingsCtx}>
-      <div className="app">
+      <TitleBar title={brand.app_name || '企业通讯助手'} />
+      <div className={`app${desktop ? ' shell-rounded' : ''}${desktop && !macShell ? ' has-titlebar' : ''}`} onMouseDown={onAppMouseDown}>
         {mfaBindRemaining !== null && (
           <div className="mfa-bind-banner" role="alert">
             <span>
@@ -131,13 +237,18 @@ export default function Shell() {
             </button>
           </div>
         )}
-        <aside className="rail">
-          <div className="logo" onClick={() => navigate('/chat')} title={brand.app_name}>
-            {brand.logo ? (
-              <img className="logo-brand-img" src={brand.logo} alt={brand.app_name} />
-            ) : (
-              <Icon name="msg" />
-            )}
+        <aside className="rail" onMouseDown={onRailMouseDown}>
+          <MacTrafficLights />
+          <div className="rail-user rail-top" ref={menuRef}>
+            <button
+              className="avatar-btn"
+              onClick={() => { setGearOpen(false); setMenuOpen((v) => !v); }}
+              title={avName}
+              aria-label={avName}
+            >
+              <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
+            </button>
+            {profileCard}
           </div>
           {navItems.map((item) => (
             <NavLink
@@ -153,51 +264,16 @@ export default function Shell() {
             </NavLink>
           ))}
           <div className="spacer" />
-          <div className="rail-user" ref={menuRef}>
+          <div className="rail-user" ref={gearRef}>
             <button
-              className="avatar-btn"
-              onClick={() => setMenuOpen((v) => !v)}
-              title={me?.username}
+              className="avatar-btn gear-btn"
+              onClick={() => { setMenuOpen(false); setGearOpen((v) => !v); }}
+              title="设置"
+              aria-label="设置"
             >
-              <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
+              <Icon name="sliders" size="sm" />
             </button>
-            {menuOpen && (
-              <div className="user-menu">
-                <div className="um-head">
-                  <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
-                  <div>
-                    <div className="um-name">{avName}</div>
-                    <div className="um-sub">
-                      {me?.department}
-                      {myProfile?.title ? ` · ${myProfile.title}` : ''}
-                    </div>
-                  </div>
-                </div>
-                <div className="um-status" role="group" aria-label="我的状态">
-                  {(Object.keys(PRESENCE_LABELS) as Array<keyof typeof PRESENCE_LABELS>)
-                    .filter((s): s is ManualPresence => s !== 'meeting' && s !== 'offline')
-                    .map((s) => (
-                      <button
-                        key={s}
-                        className={`um-status-item${manualStatus === s ? ' on' : ''}`}
-                        onClick={() => void setManualStatus(s)}
-                      >
-                        <i className={`presence-dot ${s}`} aria-hidden="true" />
-                        {PRESENCE_LABELS[s]}
-                      </button>
-                    ))}
-                </div>
-                <button className="um-item" onClick={() => { setMenuOpen(false); setNavSettingsOpen(true); }}>
-                  <Icon name="dots" size="sm" /> 导航设置
-                </button>
-                <button className="um-item" onClick={() => { setMenuOpen(false); openSettings(); }}>
-                  <Icon name="gear" size="sm" /> 个人中心
-                </button>
-                <button className="um-item danger" onClick={() => { setMenuOpen(false); logout(); }}>
-                  <Icon name="logout" size="sm" /> 退出登录
-                </button>
-              </div>
-            )}
+            {gearMenu}
           </div>
         </aside>
         <Outlet />

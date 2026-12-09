@@ -1,9 +1,9 @@
 /** 邮件 API（经网关代理到 mail-service）
  *
- * 当前后端为演示邮箱（DemoProvider：内存 + 种子数据）；
- * 企业 IMAP/SMTP 桥接接入后接口不变，mode 字段变为 "bridge"。
+ * 每个用户可在客户端绑定自己的上游邮箱；服务端加密保存凭据并代理 IMAP/SMTP。
+ * 未配置数据库时后端为演示邮箱（mode = "demo"）。
  */
-import { api } from './client';
+import { api, ApiError } from './client';
 
 export type MailFolder = 'inbox' | 'sent';
 
@@ -88,3 +88,81 @@ export function sendMessage(input: SendMailInput): Promise<MailMessage> {
 export async function deleteMessage(id: string): Promise<void> {
   await api<void>(`/api/v1/mail/messages/${id}`, { method: 'DELETE' });
 }
+
+// ==================== 邮箱账号绑定 ====================
+
+/** 未绑定邮箱时后端返回的业务码（HTTP 409） */
+export const MAIL_NOT_CONFIGURED_CODE = 5005;
+/** 账号绑定变化（保存/解绑）后广播，邮件页监听刷新 */
+export const MAIL_ACCOUNT_UPDATED_EVENT = 'eim:mail-account-updated';
+
+export interface MailAccount {
+  configured: boolean;
+  email: string;
+  imap_host: string;
+  imap_port: number;
+  smtp_host: string;
+  smtp_port: number;
+  username: string;
+  password_set: boolean;
+}
+
+export interface MailAccountInput {
+  email: string;
+  /** 留空 = 沿用已保存密码 */
+  password?: string;
+  imap_host: string;
+  imap_port: number;
+  smtp_host: string;
+  smtp_port: number;
+  /** 留空默认与邮箱地址相同 */
+  username?: string;
+}
+
+export type MailTestErrorKind = 'auth' | 'dns' | 'port' | 'tls' | 'timeout' | 'other';
+
+export interface MailTestResult {
+  ok: boolean;
+  error?: string;
+  kind?: MailTestErrorKind;
+}
+
+export function getMailAccount(): Promise<MailAccount> {
+  return api<MailAccount>('/api/v1/mail/account');
+}
+
+export function saveMailAccount(input: MailAccountInput): Promise<MailAccount> {
+  return api<MailAccount>('/api/v1/mail/account', {
+    method: 'PUT',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteMailAccount(): Promise<void> {
+  await api<void>('/api/v1/mail/account', { method: 'DELETE' });
+}
+
+export function testMailAccount(input: MailAccountInput): Promise<MailTestResult> {
+  return api<MailTestResult>('/api/v1/mail/account/test', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** 后端提示“尚未绑定邮箱账号” */
+export function isMailNotConfigured(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.code === MAIL_NOT_CONFIGURED_CODE || error.status === 409)
+  );
+}
+
+/** 连接测试错误类型 → 中文提示 */
+export const MAIL_TEST_KIND_LABEL: Record<MailTestErrorKind, string> = {
+  auth: '账号或密码/授权码错误',
+  dns: '服务器地址无法解析',
+  port: '无法连接服务器（端口或地址不正确）',
+  tls: 'TLS/SSL 握手失败（端口与加密方式不匹配）',
+  timeout: '连接超时',
+  other: '连接失败',
+};

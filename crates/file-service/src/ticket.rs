@@ -40,7 +40,9 @@ impl DownloadTickets {
     pub fn new() -> Self {
         let redis = RedisClient::from_env();
         if redis.is_none() {
-            tracing::warn!("EIM_REDIS_URL 未配置：下载票据仅在本副本有效（多副本部署请配置 Redis）");
+            tracing::warn!(
+                "EIM_REDIS_URL 未配置：下载票据仅在本副本有效（多副本部署请配置 Redis）"
+            );
         }
         Self {
             redis,
@@ -69,11 +71,7 @@ impl DownloadTickets {
         if let Some(redis) = &self.redis {
             if let Ok(value) = serde_json::to_string(&grant) {
                 let key = format!("{KEY_PREFIX}{token}");
-                if redis
-                    .set_ex(&key, &value, ttl_secs.max(1))
-                    .await
-                    .is_ok()
-                {
+                if redis.set_ex(&key, &value, ttl_secs.max(1)).await.is_ok() {
                     return token;
                 }
             }
@@ -105,7 +103,8 @@ impl DownloadTickets {
         let mut mem = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         mem.retain(|_, (_, exp)| *exp > now);
-        mem.get(token).map(|(grant, _)| (grant.file_id, grant.user_id))
+        mem.get(token)
+            .map(|(grant, _)| (grant.file_id, grant.user_id))
     }
 }
 

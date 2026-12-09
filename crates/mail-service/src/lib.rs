@@ -2,11 +2,17 @@
 //!
 //! 职责：员工端邮件页面数据源（文件夹/列表/阅读/发送/删除）与未读计数。
 //!
+//! 浏览器不直连邮件服务器：用户把自己的上游邮箱账号绑定到 imchat，
+//! 服务端加密保存凭据，作为 IMAP/SMTP 代理真实收发；不存储邮件正文/附件。
+//!
 //! 桥接抽象（`store::MailProvider` trait）：
-//! - `demo::DemoProvider`：演示邮箱（未配置企业邮箱服务器时；内存 + 种子数据）
-//! - 规划：`ImapSmtpProvider`（IMAP 收 / SMTP 发；config/mail.toml [mail] 驱动）
+//! - `imap_smtp::ImapSmtpProvider`：按 `user_id` 使用各自绑定的邮箱（生产）
+//! - `demo::DemoProvider`：演示邮箱（未配置数据库 / 显式 demo 模式；内存 + 种子数据）
 
+pub mod account;
+pub mod crypto;
 pub mod demo;
+pub mod imap_smtp;
 pub mod routes;
 pub mod store;
 
@@ -17,4 +23,6 @@ use std::sync::Arc;
 pub struct AppState {
     pub provider: Arc<dyn store::MailProvider>,
     pub settings: Arc<MailSettings>,
+    /// 邮箱账号库（演示模式为 None）
+    pub accounts: Option<Arc<account::MailAccountService>>,
 }

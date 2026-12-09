@@ -2,11 +2,16 @@
 //!
 //! 启动：cargo run -p mail-service
 //! 配置：EIM_MAIL_CONFIG 环境变量指定 TOML 路径（默认 config/mail.toml）
-//! 模式：[mail] imap_host/smtp_host 配置齐全 = 企业邮箱桥接（规划中）；
-//!       留空 = 演示邮箱（内存 + 种子数据，仅限开发联调）
+//! 存储：`EIM_DATABASE_URL`（或 [database].url）配置 PostgreSQL 时，启用“每人绑定
+//!       自己的上游邮箱”的真实 IMAP/SMTP 代理；留空则使用演示邮箱（仅限本地联调）。
+//! 密钥：`EIM_MAIL_KEY` 用于加密邮箱密码/授权码；生产模式缺失将拒绝启动。
 
+use anyhow::Context;
 use common::config::MailSettings;
+use mail_service::account::MailAccountService;
+use mail_service::crypto::MailCipher;
 use mail_service::demo::DemoProvider;
+use mail_service::imap_smtp::ImapSmtpProvider;
 use mail_service::routes;
 use mail_service::store::MailProvider;
 use mail_service::AppState;
@@ -22,28 +27,60 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = v;
     }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.database.url = v;
+    }
     common::security::secure_startup(
         "mail-service",
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
 
-    let provider: Arc<dyn MailProvider> = if settings.mail.is_configured() {
-        // TODO(M2-W11-12 后续): ImapSmtpProvider（IMAP 收 / SMTP 发）接入真实企业邮箱。
-        // 当前回退演示模式并在启动日志显式告警，避免误认为真实桥接已生效。
-        tracing::warn!(
-            imap = %settings.mail.imap_host,
-            smtp = %settings.mail.smtp_host,
-            "已配置邮箱服务器但 IMAP/SMTP 桥接尚未实现，回退演示邮箱（仅限联调）"
+    let demo_requested = matches!(
+        std::env::var("EIM_MAIL_DEMO")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "1" | "true" | "yes"
+    );
+    if settings.database.url.is_empty() && common::security::strict_security() {
+        anyhow::bail!(
+            "[安全] 生产模式必须配置 EIM_DATABASE_URL（邮箱账号库），拒绝启动；\
+             本地联调可显式设置 EIM_MAIL_DEMO=1 使用演示邮箱"
         );
-        Arc::new(DemoProvider::new())
-    } else {
-        tracing::info!("未配置 [mail] 邮箱服务器，使用演示邮箱（内存 + 种子数据）");
-        Arc::new(DemoProvider::new())
-    };
+    }
+
+    let (provider, accounts): (Arc<dyn MailProvider>, Option<Arc<MailAccountService>>) =
+        if settings.database.url.is_empty() {
+            tracing::warn!(
+                explicit = demo_requested,
+                "未配置 EIM_DATABASE_URL，使用演示邮箱（内存种子数据，仅限本地联调）"
+            );
+            (Arc::new(DemoProvider::new()), None)
+        } else {
+            tracing::info!(
+                "连接 PostgreSQL: {}",
+                common::config::redact_url(&settings.database.url)
+            );
+            let cipher = MailCipher::from_env()?;
+            let accounts = Arc::new(
+                MailAccountService::connect(
+                    &settings.database.url,
+                    settings.database.max_connections,
+                    cipher,
+                )
+                .await
+                .context("连接邮箱账号库失败（请检查 EIM_DATABASE_URL）")?,
+            );
+            let provider = Arc::new(ImapSmtpProvider::new(accounts.clone()));
+            tracing::info!("已启用按用户绑定的 IMAP/SMTP 邮箱代理（不存储邮件正文）");
+            (provider, Some(accounts))
+        };
 
     let state = AppState {
         provider,
         settings: Arc::new(settings.clone()),
+        accounts,
     };
 
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));

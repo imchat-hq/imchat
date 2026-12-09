@@ -32,6 +32,31 @@ export function isDesktopShell(): boolean {
   return tauriCore() !== null;
 }
 
+/** 自定义标题栏：最小化主窗口 */
+export function windowMinimize(): void {
+  void tauriCore()?.invoke('window_minimize').catch(() => {});
+}
+
+/** 自定义标题栏：最大化 / 还原主窗口 */
+export function windowToggleMaximize(): void {
+  void tauriCore()?.invoke('window_toggle_maximize').catch(() => {});
+}
+
+/** 自定义标题栏：关闭主窗口 */
+export function windowClose(): void {
+  void tauriCore()?.invoke('window_close').catch(() => {});
+}
+
+/** 自定义标题栏：开始拖动窗口（页面头部/侧栏拖拽区） */
+export function windowStartDrag(): void {
+  void tauriCore()?.invoke('window_start_drag').catch(() => {});
+}
+
+/** 登录页 / 主界面窗口尺寸切换（login=true 为微信式小登录窗） */
+export function setAuthWindowMode(login: boolean): void {
+  void tauriCore()?.invoke('window_set_auth_mode', { login }).catch(() => {});
+}
+
 const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';
 
 /** 后台登录态属于高权限能力：首次使用需用户确认一次（审计 S-04），之后记住选择 */
@@ -86,9 +111,17 @@ export async function cancelDownloadNative(fileId: string): Promise<void> {
   await tauriCore()?.invoke('download_cancel', { fileId });
 }
 
-/** 独立截图覆盖窗口 */
-export async function openShotOverlay(convId?: string, token?: string): Promise<void> {
-  await tauriCore()?.invoke('open_shot_overlay', { convId: convId ?? null, token: token ?? null });
+/** 独立截图覆盖窗口（整屏抓取后在应用内框选） */
+export async function openShotOverlay(
+  convId?: string,
+  token?: string,
+  hideMain = true,
+): Promise<void> {
+  await tauriCore()?.invoke('open_shot_overlay', {
+    convId: convId ?? null,
+    token: token ?? null,
+    hideMain,
+  });
 }
 
 export async function getShotToken(): Promise<string | null> {
@@ -224,11 +257,8 @@ export function clearDesktopSession(): void {
 }
 
 /**
- * 桌面壳内原生截图（macOS）：系统级框选后返回 data:image/png;base64。
- *
- * `hideWindow` 为 true 时原生层先隐藏主窗口再框选（截图里不会出现聊天窗口）。
- * 纯浏览器环境返回 null（调用方回退到 getDisplayMedia）；
- * 用户取消时原生层抛出「截图已取消」，由调用方静默处理。
+ * 桌面壳内原生整屏抓取：返回 data:image/png;base64。
+ * 框选与编辑由独立截图覆盖窗口完成（与 Windows 一致）。
  */
 export async function captureScreenNative(hideWindow = false): Promise<string | null> {
   const core = tauriCore();

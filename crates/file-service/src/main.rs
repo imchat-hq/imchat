@@ -29,13 +29,13 @@ async fn main() -> anyhow::Result<()> {
         &settings.storage.dir,
         settings.storage.max_size_mb,
         settings.storage.blocked_exts.clone(),
+        settings.storage.allow_any_file_type,
     )?);
     tracing::info!(dir = %settings.storage.dir, max_size_mb = settings.storage.max_size_mb, "文件存储就绪");
 
     // M7：文件策略快照（当前读配置文件；后续可换成配置服务实现）
-    let policy: Arc<dyn file_service::policy::FilePolicyProvider> = Arc::new(
-        file_service::policy::ConfigFilePolicyProvider::from_settings(&settings),
-    );
+    let policy: Arc<dyn file_service::policy::FilePolicyProvider> =
+        Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings));
 
     // M6：过期分片会话清理（启动即跑一次，之后每小时，TTL 取自策略）
     file_service::upload::spawn_cleanup_task(store.clone(), policy.clone());

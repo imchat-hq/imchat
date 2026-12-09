@@ -340,6 +340,8 @@ export default function ScreenshotEditor({
   };
 
   const onPointerDown = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    // 捕获指针：拖动经过工具条或画布边缘时不会触发 pointerleave 中断框选
+    e.currentTarget.setPointerCapture(e.pointerId);
     const p = point(e);
     if (!selection) {
       drawing.current = { kind: 'select', start: p };
@@ -414,7 +416,10 @@ export default function ScreenshotEditor({
     setTextEdit(null);
   };
 
-  const onPointerUp = () => {
+  const onPointerUp = (e: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     const d = drawing.current;
     drawing.current = null;
     if (!d) return;
@@ -514,7 +519,7 @@ export default function ScreenshotEditor({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerLeave={onPointerUp}
+        onPointerCancel={onPointerUp}
       />
       {textEdit && (
         <textarea

@@ -95,6 +95,19 @@
   cursor: pointer;
 }
 
+/* ---------- 桌面壳独立会议窗口：自定义无边框圆角窗口 ---------- */
+.room.room-desktop {
+  position: relative;
+  border-radius: 12px;
+}
+.room.room-desktop.has-titlebar { padding-top: 36px; }
+.room.room-desktop > .rail-titlebar {
+  position: absolute; top: 19px; left: 14px; z-index: 40;
+  width: auto; height: 20px; margin: 0; justify-content: flex-start;
+}
+/* macOS 红绿灯占用左上角，标题区右移避让 */
+.room.room-desktop.room-mac .room-head { padding-left: 104px; }
+
 /* ---------- 顶部信息 ---------- */
 .room-head {
   display: flex;

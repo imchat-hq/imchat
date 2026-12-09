@@ -161,4 +161,7 @@ pub trait ImStore: Send + Sync {
 
     /// 更新已读位点（只前进不后退）
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError>;
+
+    /// 退出群聊：将用户从群成员中移除（非群/非成员报错）
+    async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError>;
 }

@@ -279,10 +279,7 @@ impl ImStore for FileStore {
         creator: Uuid,
         member_ids: Vec<Uuid>,
     ) -> Result<Conversation, StoreError> {
-        let conv = self
-            .inner
-            .create_group(title, creator, member_ids)
-            .await?;
+        let conv = self.inner.create_group(title, creator, member_ids).await?;
         self.persist_request("create_group").await;
         Ok(conv)
     }
@@ -344,6 +341,13 @@ impl ImStore for FileStore {
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError> {
         self.inner.catch_up_batch(user, after, limit).await
+    }
+
+    async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
+        self.inner.remove_member(conv_id, user).await?;
+        // 成员变化需要落盘（会话元数据快照）
+        self.persist_request("remove_member").await;
+        Ok(())
     }
 
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {

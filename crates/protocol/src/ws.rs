@@ -154,7 +154,11 @@ mod tests {
     #[test]
     fn sender_id_serializes_when_set() {
         let sender = Uuid::new_v4();
-        let mut frame = WsFrame::chat(Uuid::new_v4(), Uuid::new_v4(), serde_json::json!({"text": "hi"}));
+        let mut frame = WsFrame::chat(
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            serde_json::json!({"text": "hi"}),
+        );
         frame.sender_id = Some(sender);
         let json = serde_json::to_string(&frame).unwrap();
         assert!(json.contains("sender_id"), "盖章后应序列化 sender_id");
@@ -165,7 +169,8 @@ mod tests {
     #[test]
     fn system_notice_frame() {
         let conv = Uuid::new_v4();
-        let frame = WsFrame::system_notice(conv, serde_json::json!({"event": "conversation_created"}));
+        let frame =
+            WsFrame::system_notice(conv, serde_json::json!({"event": "conversation_created"}));
         assert_eq!(frame.msg_type, WsMessageType::SystemNotice);
         assert_eq!(frame.conv_id, Some(conv));
         let json = serde_json::to_string(&frame).unwrap();

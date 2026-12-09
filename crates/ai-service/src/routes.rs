@@ -47,10 +47,7 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(max_body))
                 .get(list_documents),
         )
-        .route(
-            "/api/v1/ai/kb/documents/{id}",
-            delete(delete_document),
-        )
+        .route("/api/v1/ai/kb/documents/{id}", delete(delete_document))
         .route("/api/v1/ai/chat", post(chat))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
@@ -113,8 +110,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status =
-            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
+        let status = StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
         let body = match self.1 {
             Some(m) => ApiErrorBody::new(self.0, m),
             None => ApiErrorBody::with_code(self.0),
@@ -170,7 +166,7 @@ async fn system_stats(
             "external".into()
         },
     );
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "ai-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
@@ -200,7 +196,11 @@ async fn ingest_document(
     let mut visible_depts = String::new();
 
     let mut mp = multipart;
-    while let Some(field) = mp.next_field().await.map_err(|_| ApiError::new(ErrorCode::BadRequest))? {
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::BadRequest))?
+    {
         let mut field = field;
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
@@ -231,7 +231,8 @@ async fn ingest_document(
         }
     }
 
-    let (fname, bytes) = file_bytes.ok_or_else(|| ApiError::msg(ErrorCode::BadRequest, "缺少 file 字段"))?;
+    let (fname, bytes) =
+        file_bytes.ok_or_else(|| ApiError::msg(ErrorCode::BadRequest, "缺少 file 字段"))?;
     if bytes.is_empty() {
         return Err(ApiError::msg(ErrorCode::BadRequest, "文件内容为空"));
     }
@@ -337,7 +338,10 @@ async fn chat(
 ) -> Result<Response, ApiError> {
     let question = req.question.trim().to_string();
     if question.is_empty() || question.chars().count() > 2000 {
-        return Err(ApiError::msg(ErrorCode::BadRequest, "问题为空或超过 2000 字"));
+        return Err(ApiError::msg(
+            ErrorCode::BadRequest,
+            "问题为空或超过 2000 字",
+        ));
     }
     let dept = claims.dept.clone();
     let roles = claims.roles.clone();
@@ -345,7 +349,11 @@ async fn chat(
     // 检索（权限过滤在检索层，FR-AI-04）
     let top_k = req.top_k.unwrap_or(state.settings.kb.top_k);
     let hits = state.kb.search(&question, &dept, &roles, top_k).await;
-    let citations: Vec<Citation> = hits.iter().enumerate().map(|(i, h)| citation_from(h, i + 1)).collect();
+    let citations: Vec<Citation> = hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| citation_from(h, i + 1))
+        .collect();
     let confidence = confidence_of(&hits);
     let citations_json = serde_json::to_value(&citations).unwrap_or_else(|_| serde_json::json!([]));
 
@@ -353,8 +361,14 @@ async fn chat(
     if hits.is_empty() {
         let answer = "抱歉，知识库中未找到与该问题相关的内容。";
         let body = events_body(vec![
-            sse_event("citations", serde_json::json!({ "items": citations_json, "confidence": confidence })),
-            sse_event("answer", serde_json::json!({ "text": answer, "mode": "no_basis" })),
+            sse_event(
+                "citations",
+                serde_json::json!({ "items": citations_json, "confidence": confidence }),
+            ),
+            sse_event(
+                "answer",
+                serde_json::json!({ "text": answer, "mode": "no_basis" }),
+            ),
             sse_event("done", serde_json::json!({})),
         ]);
         return Ok(sse_response_from(body));
@@ -397,8 +411,14 @@ async fn chat(
     answer.push_str("\n\n（以上为摘录式回答。在配置中启用 [llm] 后端可切换为生成式回答。）");
     let body = events_body(vec![
         sse_event("delta", serde_json::json!({ "text": answer })),
-        sse_event("citations", serde_json::json!({ "items": citations_json, "confidence": confidence })),
-        sse_event("answer", serde_json::json!({ "text": answer, "mode": "extractive" })),
+        sse_event(
+            "citations",
+            serde_json::json!({ "items": citations_json, "confidence": confidence }),
+        ),
+        sse_event(
+            "answer",
+            serde_json::json!({ "text": answer, "mode": "extractive" }),
+        ),
         sse_event("done", serde_json::json!({})),
     ]);
     Ok(sse_response_from(body))
@@ -454,7 +474,11 @@ fn build_llm_stream(
 
 /// 一组 SSE 事件字符串 → 响应体
 fn events_body(events: Vec<String>) -> axum::body::Body {
-    let stream = futures_util::stream::iter(events.into_iter().map(Ok::<String, std::convert::Infallible>));
+    let stream = futures_util::stream::iter(
+        events
+            .into_iter()
+            .map(Ok::<String, std::convert::Infallible>),
+    );
     let mapped = stream.map(|r| r.map(axum::body::Bytes::from));
     axum::body::Body::from_stream(mapped)
 }

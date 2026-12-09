@@ -6,7 +6,7 @@
 //! - zhangming / pass123（产品部）
 //! - wangfang / pass123 （人事部）
 
-use crate::auth::{AuthProvider, AuthError, UserProfile};
+use crate::auth::{AuthError, AuthProvider, UserProfile};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -63,7 +63,8 @@ impl MockLdapProvider {
 
     /// 测试注入用户
     pub fn with_user(&mut self, username: &str, password: &str, profile: UserProfile) {
-        self.users.insert(username.into(), (profile, password.into()));
+        self.users
+            .insert(username.into(), (profile, password.into()));
     }
 }
 
@@ -73,7 +74,11 @@ impl AuthProvider for MockLdapProvider {
         "mock_ldap"
     }
 
-    async fn verify(&self, username: &str, password: &str) -> Result<Option<UserProfile>, AuthError> {
+    async fn verify(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<UserProfile>, AuthError> {
         // 真实实现：ldap3 bind dn=uid/{username},password；此处模拟
         match self.users.get(username) {
             Some((profile, stored)) if stored == password => Ok(Some(profile.clone())),

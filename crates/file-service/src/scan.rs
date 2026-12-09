@@ -76,9 +76,7 @@ pub fn check_magic(ext: &str, head: &[u8]) -> Result<(), ErrorCode> {
         "png" => head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
         "jpg" | "jpeg" => head.len() >= 3 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF,
         "gif" => head.starts_with(b"GIF8"),
-        "webp" => {
-            head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP"
-        }
+        "webp" => head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP",
         "bmp" => head.starts_with(b"BM"),
         _ => true, // 非图片扩展名不强制
     };

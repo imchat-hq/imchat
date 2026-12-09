@@ -293,10 +293,7 @@ fn build(app_state: AdminState) -> axum::Router {
 
 /// 监控总览重试封装：本机高负载时 3s 探测超时可能瞬态失败（mock 本身确定性），
 /// 有界重试吸收调度噪声，避免测试在拥挤机器上 flaky。
-async fn overview_all_up(
-    app: &axum::Router,
-    admin: &str,
-) -> (u16, serde_json::Value) {
+async fn overview_all_up(app: &axum::Router, admin: &str) -> (u16, serde_json::Value) {
     let mut last = (0u16, serde_json::Value::Null);
     for attempt in 0..4 {
         last = api_req(
@@ -334,8 +331,14 @@ async fn healthz_and_stats_public() {
     assert_eq!(status, 200);
     assert_eq!(v["service"], "admin-service");
 
-    let (status, v) =
-        api_req(&app, axum::http::Method::GET, "/api/v1/system/stats", None, None).await;
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/system/stats",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(v["service"], "admin-service");
     assert!(v["host"]["cpu_count"].as_u64().unwrap_or(0) > 0);
@@ -461,7 +464,14 @@ async fn module_admin_flow() {
     assert_eq!(status, 403);
 
     // 无 token → 401
-    let (status, _) = api_req(&app, axum::http::Method::GET, "/api/v1/admin/modules", None, None).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/modules",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 401);
 
     // admin 列表（含停用项）
@@ -476,7 +486,10 @@ async fn module_admin_flow() {
     assert_eq!(status, 200);
     let modules = v["modules"].as_array().unwrap();
     assert!(!modules.is_empty());
-    let im = modules.iter().find(|m| m["id"] == "chat").expect("默认注册表含 chat");
+    let im = modules
+        .iter()
+        .find(|m| m["id"] == "chat")
+        .expect("默认注册表含 chat");
     assert_eq!(im["enabled"], true);
 
     // 停用 chat
@@ -521,13 +534,27 @@ async fn module_admin_flow() {
 
     // 员工端 /api/v1/modules：it 角色可见 ai，普通用户不可见
     let it = token_for("ituser", &["it"]);
-    let (_, v) = api_req(&app, axum::http::Method::GET, "/api/v1/modules", Some(&it), None).await;
+    let (_, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/modules",
+        Some(&it),
+        None,
+    )
+    .await;
     assert!(v["modules"]
         .as_array()
         .unwrap()
         .iter()
         .any(|m| m["id"] == "ai"));
-    let (_, v) = api_req(&app, axum::http::Method::GET, "/api/v1/modules", Some(&zhang), None).await;
+    let (_, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/modules",
+        Some(&zhang),
+        None,
+    )
+    .await;
     assert!(!v["modules"]
         .as_array()
         .unwrap()
@@ -684,7 +711,9 @@ async fn users_proxy_to_auth() {
     assert_eq!(status, 200);
     let arr = v.as_array().unwrap();
     assert_eq!(arr.len(), 2);
-    assert!(arr.iter().any(|u| u["username"] == "newbie" && u["source"] == "local"));
+    assert!(arr
+        .iter()
+        .any(|u| u["username"] == "newbie" && u["source"] == "local"));
 
     // 带路径透传（PATCH /{id}）
     let (status, _) = api_req(
@@ -709,7 +738,14 @@ async fn users_proxy_to_auth() {
     assert_eq!(status, 403);
 
     // 无 token → 401
-    let (status, _) = api_req(&app, axum::http::Method::GET, "/api/v1/admin/users", None, None).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/users",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 401);
 }
 
@@ -733,8 +769,7 @@ async fn spa_fallback_and_api_404() {
     assert_eq!(resp.status(), 200);
 
     // /api/* 未匹配 → 404 JSON（不回落 SPA）
-    let (status, v) =
-        api_req(&app, axum::http::Method::GET, "/api/v1/nope", None, None).await;
+    let (status, v) = api_req(&app, axum::http::Method::GET, "/api/v1/nope", None, None).await;
     assert_eq!(status, 404);
     assert!(v["message"].as_str().unwrap().contains("接口不存在"));
 }
@@ -807,8 +842,14 @@ async fn service_registry_crud_and_internal_endpoint() {
     assert_eq!(v["code"], 5001);
 
     // 内部注册表端点（网关轮询用，无 JWT）：仅启用实例
-    let (status, v) =
-        api_req(&app, axum::http::Method::GET, "/api/v1/internal/registry", None, None).await;
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/internal/registry",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(v["instances"].as_array().unwrap().len(), 7);
 
@@ -824,7 +865,9 @@ async fn service_registry_crud_and_internal_endpoint() {
     assert_eq!(file_nodes.len(), 2, "扩容后 file-service 应有两个节点");
     assert!(file_nodes.iter().all(|s| s["up"] == true));
     // 每条状态携带节点宿主指标
-    assert!(services.iter().all(|s| s["host"]["cpu_count"].as_u64().unwrap_or(0) > 0));
+    assert!(services
+        .iter()
+        .all(|s| s["host"]["cpu_count"].as_u64().unwrap_or(0) > 0));
 
     // 删除实例
     let (status, v) = api_req(
@@ -1039,14 +1082,7 @@ async fn menu_crud_reorder_and_role_cleanup() {
     let zhang = token_for("zhangming", &[]);
 
     let url = "/api/v1/admin/modules";
-    let (status, v) = api_req(
-        &app,
-        axum::http::Method::GET,
-        url,
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (status, v) = api_req(&app, axum::http::Method::GET, url, Some(&admin), None).await;
     assert_eq!(status, 200);
     let n0 = v["modules"].as_array().unwrap().len();
     assert!(n0 >= 8, "内置菜单种子应至少 8 个");
@@ -1134,7 +1170,9 @@ async fn menu_crud_reorder_and_role_cleanup() {
         axum::http::Method::POST,
         "/api/v1/admin/roles",
         Some(&admin),
-        Some(serde_json::json!({"id": "crm-role", "name": "CRM 角色", "menu_ids": ["crm", "chat"]})),
+        Some(
+            serde_json::json!({"id": "crm-role", "name": "CRM 角色", "menu_ids": ["crm", "chat"]}),
+        ),
     )
     .await;
     let (status, _) = api_req(
@@ -1169,14 +1207,7 @@ async fn menu_crud_reorder_and_role_cleanup() {
     );
 
     // 排序：反转 → 生效；缺项 → 400
-    let (status, v) = api_req(
-        &app,
-        axum::http::Method::GET,
-        url,
-        Some(&admin),
-        None,
-    )
-    .await;
+    let (status, v) = api_req(&app, axum::http::Method::GET, url, Some(&admin), None).await;
     assert_eq!(status, 200);
     let ids: Vec<String> = v["modules"]
         .as_array()
@@ -1446,13 +1477,8 @@ async fn capability_config_internal_and_admin_flow() {
     let etag = etag.expect("应返回 ETag");
 
     // ETag 命中 → 304
-    let (status, _, _) = internal_capability_req(
-        &app,
-        "deployment",
-        Some("test-internal-token"),
-        Some(&etag),
-    )
-    .await;
+    let (status, _, _) =
+        internal_capability_req(&app, "deployment", Some("test-internal-token"), Some(&etag)).await;
     assert_eq!(status, 304);
 
     // 管理端切换到 cluster（重启生效）
@@ -1461,7 +1487,9 @@ async fn capability_config_internal_and_admin_flow() {
         axum::http::Method::PUT,
         "/api/v1/admin/capabilities/deployment",
         Some(&admin),
-        Some(serde_json::json!({"enabled": true, "params": {"mode": "cluster", "site_id": "dc-a"}})),
+        Some(
+            serde_json::json!({"enabled": true, "params": {"mode": "cluster", "site_id": "dc-a"}}),
+        ),
     )
     .await;
     assert_eq!(status, 200, "{v}");
@@ -1490,10 +1518,10 @@ async fn capability_config_internal_and_admin_flow() {
     )
     .await;
     assert_eq!(status, 200, "{v}");
-    assert!(v["params"]["redis_url"]
-        .as_str()
-        .unwrap()
-        .contains("***"), "管理端视图必须掩码密码");
+    assert!(
+        v["params"]["redis_url"].as_str().unwrap().contains("***"),
+        "管理端视图必须掩码密码"
+    );
     assert!(!v.to_string().contains("top-secret"));
 
     let (status, _, internal) =

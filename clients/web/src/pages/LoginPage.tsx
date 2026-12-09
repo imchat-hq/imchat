@@ -9,12 +9,14 @@
  * 说明：动码令绑定不再在登录页完成——管理员要求但用户未绑定时，登录会先放行并
  * 在登录后提示绑定（绑定提醒次数用尽后登录被拒，需管理员下发绑定信息）。
  */
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useEffect, useState, type ChangeEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
 import { register } from '../api/auth';
 import Icon from '../components/Icons';
+import TitleBar, { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
+import { isDesktopShell, setAuthWindowMode, windowStartDrag } from '../api/tauriBridge';
 import { useBrand } from '../config/brand';
 import { ErrCode } from '../types';
 
@@ -55,6 +57,15 @@ export default function LoginPage() {
   const brand = useBrand();
   const { me, login } = useAuth();
   const navigate = useNavigate();
+  const desktop = isDesktopShell();
+  const macShell = isMacDesktopShell();
+  // 桌面壳无边框窗口：html/body 透明，圆角与底色交给 .login 容器；
+  // 登录页切换为微信式小窗
+  useEffect(() => {
+    document.documentElement.classList.toggle('tauri-shell', desktop);
+    if (desktop) setAuthWindowMode(true);
+    return () => document.documentElement.classList.remove('tauri-shell');
+  }, [desktop]);
   const [mode, setMode] = useState<Mode>('password');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -139,9 +150,30 @@ export default function LoginPage() {
   const onCodeChange = (e: ChangeEvent<HTMLInputElement>) =>
     setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
 
+  // 桌面壳：窗口顶部 60px 为拖动区域（交互控件除外），与主壳保持一致
+  function onLoginMouseDown(event: ReactMouseEvent<HTMLDivElement>) {
+    if (!desktop || event.button !== 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.clientY - rect.top > 60) return;
+    if (
+      (event.target as HTMLElement).closest(
+        'a, button, input, select, textarea, label, [role="button"]',
+      )
+    ) {
+      return;
+    }
+    windowStartDrag();
+  }
+
   return (
-    <div className="login">
-      <div className="loginbox">
+    <>
+      <TitleBar title={brand.app_name || '企业通讯助手'} />
+      <div
+        className={`login${desktop ? ' login-rounded' : ''}${desktop && !macShell ? ' has-titlebar' : ''}`}
+        onMouseDown={onLoginMouseDown}
+      >
+        {macShell && <MacTrafficLights />}
+        <div className="loginbox">
         <div className="llogo">
           {brand.logo ? (
             <img className="llogo-brand-img" src={brand.logo} alt={brand.app_name} />
@@ -313,7 +345,8 @@ export default function LoginPage() {
             </div>
           </form>
         )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }

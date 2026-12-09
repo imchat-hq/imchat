@@ -37,8 +37,7 @@ pub struct HealthResponse {
 
 pub fn router(state: AppState) -> Router {
     // 上传路由放开默认 2MB 限制：单文件上限 + multipart 帧开销余量
-    let max_body = usize::try_from(state.store.max_size() + 16 * 1024 * 1024)
-        .unwrap_or(usize::MAX);
+    let max_body = usize::try_from(state.store.max_size() + 16 * 1024 * 1024).unwrap_or(usize::MAX);
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
@@ -178,8 +177,8 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = match self.1 {
             Some(m) => ApiErrorBody::new(self.0, m),
             None => ApiErrorBody::with_code(self.0),
@@ -213,7 +212,7 @@ async fn system_stats(
         "max_size_mb".into(),
         state.settings.storage.max_size_mb.to_string(),
     );
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "file-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
@@ -227,8 +226,8 @@ async fn upload_file(
     Extension(claims): Extension<SessionClaims>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<crate::store::FileMeta>), ApiError> {
-    let uploader = Uuid::parse_str(&claims.sub)
-        .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
 
     let tmp = state.store.tmp_path();
     let mut file = tokio::fs::File::create(&tmp)
@@ -250,10 +249,7 @@ async fn upload_file(
                 tracing::warn!(err = %e, "multipart 解析失败");
                 drop(file);
                 let _ = tokio::fs::remove_file(&tmp).await;
-                return Err(ApiError::msg(
-                    ErrorCode::BadRequest,
-                    "multipart 解析失败",
-                ));
+                return Err(ApiError::msg(ErrorCode::BadRequest, "multipart 解析失败"));
             }
         };
         let field_name = field.name().map(str::to_string);
@@ -436,9 +432,7 @@ async fn upload_chunk(
 ) -> Result<StatusCode, ApiError> {
     let uploader =
         Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
-    let sha = headers
-        .get("x-chunk-sha256")
-        .and_then(|v| v.to_str().ok());
+    let sha = headers.get("x-chunk-sha256").and_then(|v| v.to_str().ok());
 
     crate::upload::write_chunk(&state.store, upload_id, uploader, index, &body, sha)
         .await
@@ -752,13 +746,14 @@ async fn list_files(
         .user_id()
         .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
     let limit = q.limit.unwrap_or(50).min(200);
-    let query = q
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let (files, total) = state.store.list_metas(me, query.as_deref(), limit, q.offset.unwrap_or(0));
+    let query =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    let (files, total) = state
+        .store
+        .list_metas(me, query.as_deref(), limit, q.offset.unwrap_or(0));
     Ok(Json(FileListView { files, total }))
 }
 
@@ -925,7 +920,10 @@ mod tests {
 
     #[test]
     fn range_parsing() {
-        assert_eq!(parse_range("bytes=0-99", 1000), RangeSpec::Satisfiable(0, 99));
+        assert_eq!(
+            parse_range("bytes=0-99", 1000),
+            RangeSpec::Satisfiable(0, 99)
+        );
         assert_eq!(
             parse_range("bytes=500-", 1000),
             RangeSpec::Satisfiable(500, 999)

@@ -62,10 +62,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/totp/status", get(totp_status))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/users", get(list_users))
-        .route(
-            "/api/v1/users/{id}/card",
-            get(get_user_card),
-        )
+        .route("/api/v1/users/{id}/card", get(get_user_card))
         .route(
             "/api/v1/users/{id}/profile",
             get(get_profile).put(update_profile),
@@ -81,10 +78,7 @@ pub fn router(state: AppState) -> Router {
             post(admin_reset_password),
         )
         // 动码令：管理员下发绑定信息 / 重置（清除种子与提醒计数）
-        .route(
-            "/api/v1/admin/users/{id}/totp/bind",
-            post(admin_totp_bind),
-        )
+        .route("/api/v1/admin/users/{id}/totp/bind", post(admin_totp_bind))
         .route(
             "/api/v1/admin/users/{id}/totp/reset",
             post(admin_totp_reset),
@@ -99,11 +93,7 @@ pub fn router(state: AppState) -> Router {
 
 // ==================== 中间件 ====================
 
-async fn require_auth(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+async fn require_auth(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     if PUBLIC_PATHS.iter().any(|p| path.starts_with(p)) {
         return next.run(req).await;
@@ -166,7 +156,7 @@ async fn system_stats(
 
     let mut details = state.details.clone();
     details.insert("listen".into(), state.listen.clone());
-    Ok(    Json(metrics::snapshot(
+    Ok(Json(metrics::snapshot(
         "auth-service",
         &state.version,
         &state.listen,
@@ -453,8 +443,8 @@ pub struct ApiError(AuthError);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.0.error_code();
-        let status = StatusCode::from_u16(code.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         tracing::warn!(code = code.code(), err = %self.0, "认证请求失败");
         (status, Json(ApiErrorBody::with_code(code))).into_response()
     }
@@ -488,8 +478,8 @@ fn unknown_role(roles: &[String]) -> Option<String> {
 
 impl IntoResponse for CodeError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.http_status())
-            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let body = match self.1 {
             Some(msg) => ApiErrorBody::new(self.0, msg),
             None => ApiErrorBody::with_code(self.0),
@@ -527,16 +517,23 @@ pub struct UpdateProfileRequest {
 }
 
 /// 校验并构造 ProfilePatch；非法字段返回 BadRequest（带具体原因）
-fn build_profile_patch(req: UpdateProfileRequest) -> Result<crate::auth::store::ProfilePatch, CodeError> {
+fn build_profile_patch(
+    req: UpdateProfileRequest,
+) -> Result<crate::auth::store::ProfilePatch, CodeError> {
     use crate::auth::store::ProfilePatch;
     let mut p = ProfilePatch::default();
 
     // 昵称：1~32 字符、去首尾空白、禁换行控制符
     if let Some(v) = req.display_name {
         let name = v.trim();
-        if name.is_empty() || name.chars().count() > 32 || name.contains('\n') || name.contains('\r')
+        if name.is_empty()
+            || name.chars().count() > 32
+            || name.contains('\n')
+            || name.contains('\r')
         {
-            return Err(CodeError::bad_request("昵称需为 1~32 个字符，且不能包含换行"));
+            return Err(CodeError::bad_request(
+                "昵称需为 1~32 个字符，且不能包含换行",
+            ));
         }
         p.display_name = Some(name.to_string());
     }
@@ -635,9 +632,9 @@ fn build_profile_patch(req: UpdateProfileRequest) -> Result<crate::auth::store::
         let ok = a.is_empty()
             || (a.starts_with("data:image/") && a.chars().count() <= 400_000)
             || (a.starts_with("/avatars/")
-                && a.chars().skip(9).all(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.'
-                })
+                && a.chars()
+                    .skip(9)
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
                 && a.ends_with(".png"));
         if !ok {
             return Err(CodeError::bad_request("头像格式非法或超出大小限制"));
@@ -700,7 +697,9 @@ async fn get_profile(
     Path(id): Path<String>,
 ) -> Result<Json<ProfileView>, CodeError> {
     let target = Uuid::parse_str(&id).map_err(|_| CodeError(ErrorCode::BadRequest, None))?;
-    let me = claims.user_id().map_err(|_| CodeError(ErrorCode::Unauthorized, None))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| CodeError(ErrorCode::Unauthorized, None))?;
     let is_admin = claims.roles.iter().any(|r| r == "admin");
     if target != me && !is_admin {
         return Err(CodeError(ErrorCode::Forbidden, None));
@@ -726,7 +725,9 @@ async fn update_profile(
     Json(req): Json<UpdateProfileRequest>,
 ) -> Result<Json<ProfileView>, CodeError> {
     let target = Uuid::parse_str(&id).map_err(|_| CodeError(ErrorCode::BadRequest, None))?;
-    let me = claims.user_id().map_err(|_| CodeError(ErrorCode::Unauthorized, None))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| CodeError(ErrorCode::Unauthorized, None))?;
     let is_admin = claims.roles.iter().any(|r| r == "admin");
     if target != me && !is_admin {
         return Err(CodeError(ErrorCode::Forbidden, None));
@@ -769,15 +770,10 @@ async fn admin_list_users(
     Extension(claims): Extension<SessionClaims>,
 ) -> Result<Json<Vec<AdminUserView>>, CodeError> {
     require_admin(&claims)?;
-    let users = state
-        .service
-        .user_store()
-        .list_all()
-        .await
-        .map_err(|e| {
-            tracing::warn!(err = %e, "用户目录查询失败");
-            CodeError(ErrorCode::Internal, None)
-        })?;
+    let users = state.service.user_store().list_all().await.map_err(|e| {
+        tracing::warn!(err = %e, "用户目录查询失败");
+        CodeError(ErrorCode::Internal, None)
+    })?;
     Ok(Json(users.iter().map(admin_view).collect()))
 }
 
@@ -794,7 +790,10 @@ async fn admin_patch_user(
     // 昵称校验（与个人信息修改同规则）
     if let Some(name) = &patch.display_name {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > 32 || name.contains('\n') || name.contains('\r')
+        if name.is_empty()
+            || name.chars().count() > 32
+            || name.contains('\n')
+            || name.contains('\r')
         {
             return Err(CodeError(ErrorCode::BadRequest, None));
         }
@@ -822,7 +821,9 @@ async fn admin_patch_user(
 
     let clean = AdminUserPatch {
         status: patch.status,
-        roles: patch.roles.map(|rs| rs.into_iter().map(|r| r.trim().to_string()).collect()),
+        roles: patch
+            .roles
+            .map(|rs| rs.into_iter().map(|r| r.trim().to_string()).collect()),
         display_name: patch.display_name.map(|n| n.trim().to_string()),
         mfa_required: patch.mfa_required,
     };
@@ -910,8 +911,13 @@ async fn admin_create_user(
         tracing::warn!(err = %e, "密码哈希失败");
         CodeError(ErrorCode::Internal, None)
     })?;
-    let mut user =
-        crate::auth::store::StoredUser::new_local(Uuid::new_v4(), username, display_name, department, hash);
+    let mut user = crate::auth::store::StoredUser::new_local(
+        Uuid::new_v4(),
+        username,
+        display_name,
+        department,
+        hash,
+    );
     // 管理端创建的账号直接启用（区别于自助注册的待审核）
     user.status = protocol::api::UserStatus::Active;
     user.roles = roles;

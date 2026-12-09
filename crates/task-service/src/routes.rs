@@ -5,9 +5,7 @@
 //!
 //! 权限：任务仅负责人/创建者可见与操作（403）；任何人可创建待办并可指派他人。
 
-use crate::store::{
-    Task, TaskFilter, TaskPatch, TaskPriority, TaskScope, TaskStatus,
-};
+use crate::store::{Task, TaskFilter, TaskPatch, TaskPriority, TaskScope, TaskStatus};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -33,7 +31,10 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/tasks", get(list_tasks).post(create_task))
-        .route("/api/v1/tasks/{id}", get(get_task).patch(patch_task).delete(delete_task))
+        .route(
+            "/api/v1/tasks/{id}",
+            get(get_task).patch(patch_task).delete(delete_task),
+        )
         .route("/api/v1/tasks/{id}/comments", post(add_comment))
         .route("/api/v1/tasks/{id}/comments/{cid}", delete(delete_comment))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
@@ -93,7 +94,9 @@ fn bad_request(msg: impl Into<String>) -> Response {
 }
 
 fn me_of(claims: &SessionClaims) -> Result<Uuid, Response> {
-    claims.user_id().map_err(|_| err_response(ErrorCode::Unauthorized))
+    claims
+        .user_id()
+        .map_err(|_| err_response(ErrorCode::Unauthorized))
 }
 
 // ==================== DTO ====================
@@ -165,9 +168,11 @@ pub struct PatchTaskRequest {
 }
 
 /// 从兜底 Map 解析 due_at 补丁语义
-fn parse_due_patch(rest: &std::collections::HashMap<String, serde_json::Value>) -> Result<Option<Option<i64>>, Response> {
+fn parse_due_patch(
+    rest: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<Option<Option<i64>>, Response> {
     match rest.get("due_at") {
-        None => Ok(None), // 字段未出现
+        None => Ok(None),                                // 字段未出现
         Some(serde_json::Value::Null) => Ok(Some(None)), // 清除
         Some(v) => {
             let ms = v
@@ -180,12 +185,16 @@ fn parse_due_patch(rest: &std::collections::HashMap<String, serde_json::Value>) 
 }
 
 /// 从兜底 Map 解析 project 补丁语义（缺失=不修改；null/空串=清除；字符串=设置）
-fn parse_project_patch(rest: &std::collections::HashMap<String, serde_json::Value>) -> Result<Option<Option<String>>, Response> {
+fn parse_project_patch(
+    rest: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<Option<Option<String>>, Response> {
     match rest.get("project") {
         None => Ok(None),
         Some(serde_json::Value::Null) => Ok(Some(None)),
         Some(v) => {
-            let s = v.as_str().ok_or_else(|| bad_request("project 需为字符串或 null"))?;
+            let s = v
+                .as_str()
+                .ok_or_else(|| bad_request("project 需为字符串或 null"))?;
             match validate_project(&Some(Some(s.to_string())))? {
                 Some(inner) => Ok(Some(inner)),
                 None => Ok(Some(None)),
@@ -308,7 +317,9 @@ fn validate_project(p: &Option<Option<String>>) -> Result<Option<Option<String>>
     }
 }
 
-fn validate_subtasks(subs: &Option<Vec<crate::store::Subtask>>) -> Result<Option<Vec<crate::store::Subtask>>, Response> {
+fn validate_subtasks(
+    subs: &Option<Vec<crate::store::Subtask>>,
+) -> Result<Option<Vec<crate::store::Subtask>>, Response> {
     match subs {
         None => Ok(None),
         Some(v) => {
@@ -321,7 +332,9 @@ fn validate_subtasks(subs: &Option<Vec<crate::store::Subtask>>) -> Result<Option
                     return Err(bad_request("子任务标题不能为空"));
                 }
                 if t.chars().count() > SUBTASK_TITLE_MAX {
-                    return Err(bad_request(format!("子任务标题不能超过 {SUBTASK_TITLE_MAX} 字")));
+                    return Err(bad_request(format!(
+                        "子任务标题不能超过 {SUBTASK_TITLE_MAX} 字"
+                    )));
                 }
             }
             Ok(Some(v.clone()))
@@ -357,7 +370,7 @@ async fn system_stats(
             "postgres".into()
         },
     );
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "task-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
@@ -374,13 +387,21 @@ async fn list_tasks(
     let me = me_of(&claims)?;
     let scope = match &q.scope {
         None => TaskScope::Assigned,
-        Some(s) => TaskScope::parse(s).ok_or_else(|| bad_request("scope 无效（assigned/created/all）"))?,
+        Some(s) => {
+            TaskScope::parse(s).ok_or_else(|| bad_request("scope 无效（assigned/created/all）"))?
+        }
     };
     let status = match &q.status {
         None => None,
-        Some(s) => Some(TaskStatus::parse(s).ok_or_else(|| bad_request("status 无效（todo/doing/done）"))?),
+        Some(s) => Some(
+            TaskStatus::parse(s).ok_or_else(|| bad_request("status 无效（todo/doing/done）"))?,
+        ),
     };
-    let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let query =
+        q.q.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
     let filter = TaskFilter {
         scope,
@@ -492,8 +513,13 @@ async fn patch_task(
 
     // status 便捷入口：todo / doing / done（open 为旧版别名）
     let final_task = if let Some(s) = &body.status {
-        let status = TaskStatus::parse(s).ok_or_else(|| bad_request("status 无效（todo/doing/done）"))?;
-        state.store.set_status(id, status).await.map_err(store_err)?
+        let status =
+            TaskStatus::parse(s).ok_or_else(|| bad_request("status 无效（todo/doing/done）"))?;
+        state
+            .store
+            .set_status(id, status)
+            .await
+            .map_err(store_err)?
     } else {
         state
             .store
@@ -565,7 +591,11 @@ async fn add_comment(
         text: text.to_string(),
         ts: chrono::Utc::now().timestamp_millis(),
     };
-    let updated = state.store.add_comment(id, comment).await.map_err(store_err)?;
+    let updated = state
+        .store
+        .add_comment(id, comment)
+        .await
+        .map_err(store_err)?;
     Ok(Json(updated))
 }
 
@@ -585,7 +615,11 @@ async fn delete_comment(
     if !existing.accessible_by(me) {
         return Err(err_response(ErrorCode::Forbidden));
     }
-    let updated = state.store.remove_comment(id, cid).await.map_err(store_err)?;
+    let updated = state
+        .store
+        .remove_comment(id, cid)
+        .await
+        .map_err(store_err)?;
     Ok(Json(updated))
 }
 

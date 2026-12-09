@@ -18,10 +18,7 @@ use std::sync::OnceLock;
 /// 真实客户端 IP 注入（审计 S-02）：
 /// 仅当 TCP 对端属于 `EIM_TRUSTED_PROXIES` 时才解析 XFF，并覆盖写入
 /// `x-eim-client-ip` 供 auth-service 使用，客户端自带的同名头一律被覆盖。
-pub async fn client_ip(
-    mut req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
+pub async fn client_ip(mut req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     static TRUSTED: OnceLock<Vec<common::client_ip::IpNet>> = OnceLock::new();
     let trusted = TRUSTED.get_or_init(common::client_ip::trusted_proxies_from_env);
     if let Some(peer) = req

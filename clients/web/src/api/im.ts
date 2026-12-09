@@ -55,3 +55,8 @@ export function markRead(convId: string, seq: number): Promise<void> {
     keepalive: true,
   });
 }
+
+/** 退出群聊（从群成员中移除自己） */
+export function leaveGroup(convId: string): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}/leave`, { method: 'POST' });
+}

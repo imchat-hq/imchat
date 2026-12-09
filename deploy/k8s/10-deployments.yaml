@@ -16,6 +16,13 @@ spec:
   template:
     metadata: { labels: { app: auth-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -67,6 +74,13 @@ spec:
   template:
     metadata: { labels: { app: im-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -122,6 +136,13 @@ spec:
   template:
     metadata: { labels: { app: file-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -171,6 +192,13 @@ spec:
   template:
     metadata: { labels: { app: ai-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -215,6 +243,13 @@ spec:
   template:
     metadata: { labels: { app: task-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -265,6 +300,13 @@ spec:
   template:
     metadata: { labels: { app: mail-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -309,6 +351,13 @@ spec:
   template:
     metadata: { labels: { app: meet-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -359,6 +408,13 @@ spec:
   template:
     metadata: { labels: { app: admin-service } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:
@@ -415,6 +471,13 @@ spec:
   template:
     metadata: { labels: { app: gateway } }
     spec:
+      # 非 root 运行；共享数据卷由 fsGroup 授权（NFS 需确保挂载端支持）
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       affinity:
         podAntiAffinity:

@@ -372,20 +372,17 @@ impl UserStore for PgUserStore {
         self.fetch_one(&sql, id).await
     }
 
-    async fn set_password_hash(
-        &self,
-        id: Uuid,
-        hash: &str,
-    ) -> Result<(), UserStoreError> {
+    async fn set_password_hash(&self, id: Uuid, hash: &str) -> Result<(), UserStoreError> {
         let now = chrono::Utc::now().timestamp_millis();
-        let affected = sqlx::query("UPDATE users SET password_hash = $2, updated_at = $3 WHERE id = $1")
-            .bind(id)
-            .bind(hash)
-            .bind(now)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| backend_err(e))?
-            .rows_affected();
+        let affected =
+            sqlx::query("UPDATE users SET password_hash = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(hash)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| backend_err(e))?
+                .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
         }
@@ -416,16 +413,15 @@ impl UserStore for PgUserStore {
             .encrypt(id, secret)
             .map_err(|e| UserStoreError::Backend(e.to_string()))?;
         let now = chrono::Utc::now().timestamp_millis();
-        let affected = sqlx::query(
-            "UPDATE users SET totp_secret_enc = $2, updated_at = $3 WHERE id = $1",
-        )
-        .bind(id)
-        .bind(&enc)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| backend_err(e))?
-        .rows_affected();
+        let affected =
+            sqlx::query("UPDATE users SET totp_secret_enc = $2, updated_at = $3 WHERE id = $1")
+                .bind(id)
+                .bind(&enc)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| backend_err(e))?
+                .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
         }
@@ -441,9 +437,9 @@ impl UserStore for PgUserStore {
         .bind(id)
         .bind(now)
         .execute(&self.pool)
-            .await
-            .map_err(|e| backend_err(e))?
-            .rows_affected();
+        .await
+        .map_err(|e| backend_err(e))?
+        .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
         }
@@ -467,15 +463,14 @@ impl UserStore for PgUserStore {
 
     async fn reset_bind_prompts(&self, id: Uuid) -> Result<(), UserStoreError> {
         let now = chrono::Utc::now().timestamp_millis();
-        let affected = sqlx::query(
-            "UPDATE users SET mfa_bind_prompts = 0, updated_at = $2 WHERE id = $1",
-        )
-        .bind(id)
-        .bind(now)
-        .execute(&self.pool)
-        .await
-        .map_err(backend_err)?
-        .rows_affected();
+        let affected =
+            sqlx::query("UPDATE users SET mfa_bind_prompts = 0, updated_at = $2 WHERE id = $1")
+                .bind(id)
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(backend_err)?
+                .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
         }
@@ -549,7 +544,9 @@ mod tests {
         let uid = Uuid::new_v4();
         let secret = "JBSWY3DPEHPK3PXP";
         {
-            let s = PgUserStore::connect(&url, 2, SeedCipher::random()).await.unwrap();
+            let s = PgUserStore::connect(&url, 2, SeedCipher::random())
+                .await
+                .unwrap();
             s.reset().await.unwrap();
             s.upsert_profile(&demo_profile(uid)).await.unwrap();
             s.put_totp_secret(uid, secret).await.unwrap();
@@ -563,9 +560,9 @@ mod tests {
             assert_ne!(enc.unwrap(), secret, "种子不得明文落库");
         }
         // 模拟重启：新实例 + 固定密钥重写并验证（random 密钥不同无法跨实例解密）
-        let cipher = SeedCipher::from_base64(&base64::engine::general_purpose::STANDARD
-            .encode([42u8; 32]))
-        .unwrap();
+        let cipher =
+            SeedCipher::from_base64(&base64::engine::general_purpose::STANDARD.encode([42u8; 32]))
+                .unwrap();
         let s2 = PgUserStore::connect(&url, 2, cipher.clone()).await.unwrap();
         s2.put_totp_secret(uid, secret).await.unwrap(); // 用同密钥重写
         assert_eq!(s2.get_totp_secret(uid).await.unwrap().unwrap(), secret);

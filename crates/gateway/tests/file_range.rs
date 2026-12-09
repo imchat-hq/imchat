@@ -25,7 +25,10 @@ async fn upstream(headers: HeaderMap) -> Response {
     h.insert("content-range", HeaderValue::from_static("bytes 0-9/100"));
     h.insert("accept-ranges", HeaderValue::from_static("bytes"));
     h.insert("etag", HeaderValue::from_static("\"abc123\""));
-    h.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert(
         "content-security-policy",
         HeaderValue::from_static("sandbox"),
@@ -76,10 +79,7 @@ async fn stream_proxy_relays_range_and_custom_headers() {
     assert_eq!(get("etag"), "\"abc123\"");
     assert_eq!(get("x-content-type-options"), "nosniff");
     assert_eq!(get("content-security-policy"), "sandbox");
-    assert_eq!(
-        get("content-disposition"),
-        "attachment; filename=\"a.bin\""
-    );
+    assert_eq!(get("content-disposition"), "attachment; filename=\"a.bin\"");
     // 请求头确实到达上游
     assert_eq!(get("x-seen-range"), "bytes=0-9");
     assert_eq!(get("x-seen-chunk"), "deadbeef");

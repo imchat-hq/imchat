@@ -83,9 +83,10 @@ pub async fn register_login(
         .or_default()
         .push(access_jti.to_string());
     if let Some(rj) = refresh_jti {
-        state
-            .refresh
-            .insert(rj.to_string(), (user.to_string(), now + refresh_ttl_secs as i64));
+        state.refresh.insert(
+            rj.to_string(),
+            (user.to_string(), now + refresh_ttl_secs as i64),
+        );
     }
 }
 
@@ -128,9 +129,7 @@ pub async fn revoke_access_jti(user: Option<Uuid>, jti: &Uuid, exp: i64) {
         }
     }
     let mut state = local().lock().await;
-    state
-        .revoked
-        .insert(jti.to_string(), now + ttl as i64);
+    state.revoked.insert(jti.to_string(), now + ttl as i64);
     if let Some(user) = user {
         if let Some(list) = state.user_jtis.get_mut(&user.to_string()) {
             list.retain(|j| j != &jti.to_string());

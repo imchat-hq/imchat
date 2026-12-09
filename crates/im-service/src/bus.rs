@@ -14,13 +14,12 @@ use common::capability::{
     interpolate_env, BusMode, BusParams, CapabilityConfig, DeploymentMode, DeploymentParams,
     Topology,
 };
+use common::redis::{RedisConn, Resp};
 use protocol::ws::WsFrame;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -148,179 +147,18 @@ impl EventBus for MemoryBus {
 
 // ==================== Redis Pub/Sub 总线 ====================
 
-#[derive(Debug, Clone)]
-struct RedisTarget {
-    host: String,
-    port: u16,
-    username: Option<String>,
-    password: Option<String>,
-    db: u32,
-}
-
-impl RedisTarget {
-    /// 解析 redis://[user:pass@]host[:port][/db]
-    fn parse(url: &str) -> anyhow::Result<Self> {
-        let u = url.trim();
-        let rest = u.strip_prefix("redis://").ok_or_else(|| {
-            anyhow::anyhow!("仅支持 redis:// 连接串（rediss 需 TLS，本期未启用）")
-        })?;
-        let (authority, db) = match rest.split_once('/') {
-            Some((a, d)) => (a, d.trim().parse::<u32>().unwrap_or(0)),
-            None => (rest, 0),
-        };
-        if authority.is_empty() {
-            anyhow::bail!("Redis 地址缺少主机");
-        }
-        let (userinfo, hostport) = match authority.rsplit_once('@') {
-            Some((ui, hp)) => (Some(ui), hp),
-            None => (None, authority),
-        };
-        let (username, password) = match userinfo {
-            Some(ui) => match ui.split_once(':') {
-                Some((u, p)) => (
-                    if u.is_empty() {
-                        None
-                    } else {
-                        Some(u.to_string())
-                    },
-                    Some(p.to_string()),
-                ),
-                None => (Some(ui.to_string()), None),
-            },
-            None => (None, None),
-        };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_string(),
-                p.parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("Redis 端口非法：{p}"))?,
-            ),
-            None => (hostport.to_string(), 6379),
-        };
-        if host.is_empty() {
-            anyhow::bail!("Redis 地址缺少主机");
-        }
-        Ok(Self {
-            host,
-            port,
-            username,
-            password,
-            db,
-        })
-    }
-}
-
-const CRLF: &[u8] = b"\r\n";
-
-async fn write_command(conn: &mut BufReader<TcpStream>, parts: &[&[u8]]) -> anyhow::Result<()> {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
-    for p in parts {
-        buf.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
-        buf.extend_from_slice(p);
-        buf.extend_from_slice(CRLF);
-    }
-    conn.write_all(&buf).await?;
-    conn.flush().await?;
-    Ok(())
-}
-
-#[derive(Debug)]
-enum Resp {
-    Simple(String),
-    Error(String),
-    Int(i64),
-    Bulk(Option<Vec<u8>>),
-    Array(Option<Vec<Resp>>),
-}
-
-async fn read_line(conn: &mut BufReader<TcpStream>) -> anyhow::Result<String> {
-    let mut line = Vec::new();
-    conn.read_until(b'\n', &mut line).await?;
-    if line.is_empty() {
-        anyhow::bail!("Redis 连接已关闭");
-    }
-    while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-        line.pop();
-    }
-    Ok(String::from_utf8_lossy(&line).into_owned())
-}
-
-async fn read_resp(conn: &mut BufReader<TcpStream>) -> anyhow::Result<Resp> {
-    let line = read_line(conn).await?;
-    let (tag, rest) = line.split_at(1);
-    Ok(match tag {
-        "+" => Resp::Simple(rest.to_string()),
-        "-" => Resp::Error(rest.to_string()),
-        ":" => Resp::Int(rest.parse().unwrap_or(0)),
-        "$" => {
-            let n: i64 = rest.parse().unwrap_or(-1);
-            if n < 0 {
-                Resp::Bulk(None)
-            } else {
-                let mut data = vec![0u8; n as usize + 2];
-                conn.read_exact(&mut data).await?;
-                data.truncate(n as usize);
-                Resp::Bulk(Some(data))
-            }
-        }
-        "*" => {
-            let n: i64 = rest.parse().unwrap_or(-1);
-            if n < 0 {
-                Resp::Array(None)
-            } else {
-                let mut items = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    items.push(Box::pin(read_resp(conn)).await?);
-                }
-                Resp::Array(Some(items))
-            }
-        }
-        other => anyhow::bail!("无法识别的 Redis 响应：{other}{rest}"),
-    })
-}
-
-async fn connect_redis(target: &RedisTarget) -> anyhow::Result<BufReader<TcpStream>> {
-    let stream = TcpStream::connect((target.host.as_str(), target.port)).await?;
-    stream.set_nodelay(true).ok();
-    let mut conn = BufReader::new(stream);
-    if let Some(pass) = &target.password {
-        let cmd: Vec<&[u8]> = match &target.username {
-            Some(user) => vec![b"AUTH", user.as_bytes(), pass.as_bytes()],
-            None => vec![b"AUTH", pass.as_bytes()],
-        };
-        write_command(&mut conn, &cmd).await?;
-        match read_resp(&mut conn).await? {
-            Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-            Resp::Error(e) => anyhow::bail!("Redis AUTH 失败：{e}"),
-            other => anyhow::bail!("Redis AUTH 响应异常：{other:?}"),
-        }
-    }
-    if target.db > 0 {
-        let db = target.db.to_string();
-        write_command(&mut conn, &[b"SELECT", db.as_bytes()]).await?;
-        match read_resp(&mut conn).await? {
-            Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-            Resp::Error(e) => anyhow::bail!("Redis SELECT 失败：{e}"),
-            other => anyhow::bail!("Redis SELECT 响应异常：{other:?}"),
-        }
-    }
-    Ok(conn)
-}
-
 pub struct RedisPubSubBus {
-    target: RedisTarget,
+    url: String,
     channel: String,
-    publisher: tokio::sync::Mutex<Option<BufReader<TcpStream>>>,
+    publisher: tokio::sync::Mutex<Option<RedisConn>>,
 }
 
 impl RedisPubSubBus {
     /// 建立并验证连接（认证/选库），成功后才进入热切换
     pub async fn connect(url: &str, channel: &str) -> anyhow::Result<Self> {
-        let target = RedisTarget::parse(url)?;
-        let conn = connect_redis(&target).await?;
+        let conn = RedisConn::connect(url).await?;
         let bus = Self {
-            target,
+            url: url.trim().to_string(),
             channel: channel.to_string(),
             publisher: tokio::sync::Mutex::new(Some(conn)),
         };
@@ -328,12 +166,14 @@ impl RedisPubSubBus {
     }
 
     async fn publish_once(
-        conn: &mut BufReader<TcpStream>,
+        conn: &mut RedisConn,
         channel: &str,
         payload: &[u8],
     ) -> anyhow::Result<()> {
-        write_command(conn, &[b"PUBLISH", channel.as_bytes(), payload]).await?;
-        match read_resp(conn).await? {
+        match conn
+            .command(&[b"PUBLISH", channel.as_bytes(), payload])
+            .await?
+        {
             Resp::Int(n) => {
                 if n == 0 {
                     tracing::debug!(channel = %channel, "Redis 频道当前无其他订阅者");
@@ -346,11 +186,12 @@ impl RedisPubSubBus {
     }
 
     async fn subscribe_loop(&self, handler: &EventHandler) -> anyhow::Result<()> {
-        let mut conn = connect_redis(&self.target).await?;
-        write_command(&mut conn, &[b"SUBSCRIBE", self.channel.as_bytes()]).await?;
-        tracing::info!(channel = %self.channel, addr = %format!("{}:{}", self.target.host, self.target.port), "Redis 总线已订阅");
+        let mut conn = RedisConn::connect(&self.url).await?;
+        conn.command(&[b"SUBSCRIBE", self.channel.as_bytes()])
+            .await?;
+        tracing::info!(channel = %self.channel, addr = %conn.endpoint(), "Redis 总线已订阅");
         loop {
-            match read_resp(&mut conn).await? {
+            match conn.read().await? {
                 Resp::Array(Some(items)) if items.len() >= 3 => {
                     let is_message = matches!(&items[0], Resp::Bulk(Some(k)) if k == b"message");
                     if is_message {
@@ -381,7 +222,7 @@ impl EventBus for RedisPubSubBus {
         let mut last_err: Option<anyhow::Error> = None;
         for _ in 0..2 {
             if guard.is_none() {
-                match connect_redis(&self.target).await {
+                match RedisConn::connect(&self.url).await {
                     Ok(c) => *guard = Some(c),
                     Err(e) => return Err(e),
                 }
@@ -747,29 +588,6 @@ mod tests {
         let st = sup.status();
         assert_eq!(st.bus, "memory");
         assert_eq!(st.mode, DeploymentMode::Standalone);
-    }
-
-    #[test]
-    fn redis_url_parsing() {
-        let t = RedisTarget::parse("redis://:pass@10.0.0.2:6380/2").unwrap();
-        assert_eq!(t.host, "10.0.0.2");
-        assert_eq!(t.port, 6380);
-        assert_eq!(t.username, None);
-        assert_eq!(t.password.as_deref(), Some("pass"));
-        assert_eq!(t.db, 2);
-
-        let t = RedisTarget::parse("redis://user:pwd@redis.internal/0").unwrap();
-        assert_eq!(t.host, "redis.internal");
-        assert_eq!(t.port, 6379);
-        assert_eq!(t.username.as_deref(), Some("user"));
-        assert_eq!(t.password.as_deref(), Some("pwd"));
-
-        let t = RedisTarget::parse("redis://127.0.0.1").unwrap();
-        assert_eq!(t.port, 6379);
-        assert!(t.password.is_none());
-
-        assert!(RedisTarget::parse("rediss://127.0.0.1").is_err());
-        assert!(RedisTarget::parse("http://x").is_err());
     }
 
     /// Redis 集成测试（门控：EIM_TEST_REDIS_URL，如 redis://127.0.0.1:6379/0）

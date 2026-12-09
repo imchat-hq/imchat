@@ -141,7 +141,7 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
               </div>
               <p className="ucm-note">
                 {isSelf
-                  ? '这是你自己的资料，可在个人中心修改。'
+                  ? '这是你自己的资料，可在系统设置中修改。'
                   : '手机号与生日已掩码；座机、邮箱对同事可见，便于工作协同。'}
               </p>
             </>

@@ -1,9 +1,26 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { deleteMessage, getMessage, listFolders, listMessages, sendMessage, type MailMessage, type MailSummary } from '../api/mail';
+import {
+  deleteMessage,
+  getMailAccount,
+  getMessage,
+  isMailNotConfigured,
+  listFolders,
+  listMessages,
+  saveMailAccount,
+  sendMessage,
+  testMailAccount,
+  MAIL_ACCOUNT_UPDATED_EVENT,
+  MAIL_TEST_KIND_LABEL,
+  type MailAccount,
+  type MailAccountInput,
+  type MailMessage,
+  type MailSummary,
+} from '../api/mail';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
+import { useOpenSettings } from '../components/SettingsModal';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
 
@@ -28,6 +45,39 @@ const filters = [['all', '全部'], ['unread', '未读'], ['starred', '星标']]
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const fullDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const monthDay = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+
+function unconfiguredAccount(): MailAccount {
+  return {
+    configured: false,
+    email: '',
+    imap_host: '',
+    imap_port: 993,
+    smtp_host: '',
+    smtp_port: 465,
+    username: '',
+    password_set: false,
+  };
+}
+
+/** 常见邮箱服务商预设（QQ 需使用授权码） */
+function serverPreset(email: string): { imap: string; smtp: string } | null {
+  const domain = email.split('@')[1]?.trim().toLowerCase();
+  switch (domain) {
+    case 'qq.com':
+      return { imap: 'imap.qq.com', smtp: 'smtp.qq.com' };
+    case '163.com':
+      return { imap: 'imap.163.com', smtp: 'smtp.163.com' };
+    case '126.com':
+      return { imap: 'imap.126.com', smtp: 'smtp.126.com' };
+    case 'gmail.com':
+      return { imap: 'imap.gmail.com', smtp: 'smtp.gmail.com' };
+    case 'outlook.com':
+    case 'hotmail.com':
+      return { imap: 'outlook.office365.com', smtp: 'smtp.office365.com' };
+    default:
+      return null;
+  }
+}
 
 async function fetchMailbox(folder: 'inbox' | 'sent', q?: string) {
   const messages = new Map<string, MailSummary>();
@@ -61,12 +111,15 @@ export default function MailPage() {
 
 function MailDesk({ userId, username, displayName }: { userId: string; username: string; displayName: string }) {
   const key = `eim.maildesk.${userId}`;
+  const { open: openSettings } = useOpenSettings();
   const [preferences, setPreferences] = useState<MailPreferences>(() => {
     try { return { ...empty, ...JSON.parse(localStorage.getItem(key) ?? '{}') }; }
     catch { return empty; }
   });
   const [messages, setMessages] = useState<MailSummary[]>([]);
   const [domain, setDomain] = useState('eim.demo');
+  const [mode, setMode] = useState<'demo' | 'bridge'>('demo');
+  const [account, setAccount] = useState<MailAccount | null>(null);
   const [view, setView] = useState('inbox');
   const [filter, setFilter] = useState('all');
   const [query, setQuery] = useState('');
@@ -87,6 +140,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const root = useRef<HTMLDivElement>(null);
   const readerRequest = useRef(0);
   const term = query.trim().toLowerCase();
+  const mailboxReady = mode === 'demo' || !!account?.configured;
+  const address = account?.configured ? account.email : `${username}@${domain}`;
+  const headerAddress = mode === 'bridge' && !mailboxReady ? '未绑定邮箱' : address;
+  const mailDomain = address.includes('@') ? address.split('@')[1] : domain;
 
   useEffect(() => {
     try { localStorage.setItem(key, JSON.stringify(preferences)); }
@@ -96,16 +153,49 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   useEffect(() => {
     let active = true;
     setLoading(true);
-    void Promise.all([fetchMailbox('inbox'), fetchMailbox('sent'), listFolders()])
-      .then(([inbox, sent, data]) => {
+    void (async () => {
+      try {
+        const folders = await listFolders();
+        if (!active) return;
+        setDomain(folders.demo_domain);
+        if (folders.mode === 'bridge') {
+          const acct = await getMailAccount();
+          if (!active) return;
+          setAccount(acct);
+          setMode('bridge');
+          if (!acct.configured) {
+            setMessages([]);
+            return;
+          }
+        } else {
+          setAccount(null);
+          setMode('demo');
+        }
+        const [inbox, sent] = await Promise.all([fetchMailbox('inbox'), fetchMailbox('sent')]);
         if (!active) return;
         setMessages([...inbox, ...sent].sort((a, b) => b.ts - a.ts));
-        setDomain(data.demo_domain);
-      })
-      .catch((error: Error) => { if (active) setNotice(error.message); })
-      .finally(() => { if (active) setLoading(false); });
+      } catch (error) {
+        if (!active) return;
+        if (isMailNotConfigured(error)) {
+          setMode('bridge');
+          setAccount((current) => current ?? unconfiguredAccount());
+          setMessages([]);
+        } else {
+          setNotice(error instanceof Error ? error.message : '邮件加载失败');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
     return () => { active = false; };
   }, [revision]);
+
+  // 系统设置中保存/解绑邮箱后，回到邮件页自动刷新
+  useEffect(() => {
+    const handler = () => refresh(value => value + 1);
+    window.addEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
+    return () => window.removeEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
+  }, []);
 
   useEffect(() => {
     if (!term || view === 'drafts') return;
@@ -124,6 +214,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
+      if (!mailboxReady) return;
       if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || compose) return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || (target !== document.body && !root.current?.contains(target)) ||
@@ -139,7 +230,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     }
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
-  }, [compose]);
+  }, [compose, mailboxReady]);
 
   const inFolder = (mail: MailSummary, folder: string) => {
     const moved = preferences.moved[mail.id];
@@ -188,7 +279,14 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       setMessages(current => current.map(item => item.id === message.id ? { ...item, read: message.read } : item));
       if (request === readerRequest.current) setSelected(message);
     } catch (err) {
-      if (request === readerRequest.current) setNotice(err instanceof Error ? err.message : '无法打开邮件');
+      if (request !== readerRequest.current) return;
+      if (isMailNotConfigured(err)) {
+        setMode('bridge');
+        setAccount((current) => current ?? unconfiguredAccount());
+        setMessages([]);
+      } else {
+        setNotice(err instanceof Error ? err.message : '无法打开邮件');
+      }
     } finally {
       if (request === readerRequest.current) setOpening('');
     }
@@ -306,8 +404,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       title="邮箱工作台"
       subtitle={
         <>
-          <span className="maildesk-address" title={`${username}@${domain}`}>{username}@{domain}</span>
-          <span className="maildesk-environment">演示邮箱</span>
+          <span className="maildesk-address" title={headerAddress}>{headerAddress}</span>
+          <span className="maildesk-environment">
+            {mode === 'demo' ? '演示邮箱' : mailboxReady ? '已绑定邮箱' : '请登录'}
+          </span>
         </>
       }
       actions={
@@ -315,15 +415,21 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           <label className="maildesk-search">
             <Icon name="search" />
             <input ref={searchRef} aria-label="搜索邮件" placeholder="搜索发件人、主题或正文" value={query}
+              disabled={!mailboxReady}
               onChange={event => { setQuery(event.target.value); setChecked([]); }}
               onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} />
             {query ? <MailAction icon="close" label="清除搜索" onClick={() => setQuery('')} /> : <kbd>/</kbd>}
           </label>
-          <button className="maildesk-primary maildesk-write" onClick={() => newMail()}><Icon name="edit" size="sm" /> 写邮件 <kbd>C</kbd></button>
+          <button className="maildesk-primary maildesk-write" disabled={!mailboxReady} onClick={() => newMail()}><Icon name="edit" size="sm" /> 写邮件 <kbd>C</kbd></button>
         </>
       }
     />
 
+    {mode === 'bridge' && !mailboxReady ? (
+      account === null
+        ? <p className="maildesk-empty" role="status">正在加载邮箱…</p>
+        : <MailLoginCard onBound={() => refresh(value => value + 1)} onOpenSettings={() => openSettings('mail')} />
+    ) : (
     <div className="maildesk-workspace">
       <aside className="maildesk-rail">
         <div className="maildesk-nav-label">邮箱</div>
@@ -331,7 +437,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           {folders.map(([id, name, icon]) => {
             const count = id === 'inbox' ? unread : id === 'drafts' ? preferences.drafts.length
               : id === 'starred' ? messages.filter(mail => inFolder(mail, id)).length : 0;
-            return <button key={id} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
+            return <button key={id} title={name} aria-label={name} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
               <span className={`maildesk-folder-ico ${id}`}><Icon name={icon} size="sm" /></span>
               <span>{name}</span>{count > 0 && <small className={id === 'inbox' ? 'hot' : ''}>{count}</small>}
             </button>;
@@ -344,14 +450,14 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         {addingLabel && labelForm}
         <nav className="maildesk-folders" aria-label="邮件标签">
           {preferences.labels.length === 0 && !addingLabel && <button disabled><span>暂无标签</span></button>}
-          {preferences.labels.map(label => <button key={label} aria-current={view === `label:${label}` ? 'page' : undefined}
+          {preferences.labels.map(label => <button key={label} title={label} aria-label={label} aria-current={view === `label:${label}` ? 'page' : undefined}
             onClick={() => changeView(`label:${label}`)}>
             <span className="maildesk-swatch" style={{ ['--sw' as string]: tones.find(([tone]) => tone === toneOf(label))?.[1] ?? '#B4683F' }} />
             <span>{label}</span>
           </button>)}
         </nav>
         <div className="maildesk-overview">
-          <div className="maildesk-overview-ring" style={{ ['--p' as string]: unreadPercent }}>
+          <div className="maildesk-overview-ring" title={`收件箱未读 ${unread} / ${inboxMessages.length}`} style={{ ['--p' as string]: unreadPercent }}>
             <span>{unread}</span>
           </div>
           <div className="maildesk-overview-body">
@@ -495,7 +601,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           {selected.folder === 'inbox' && !preferences.moved[selected.id] && <QuickReply key={selected.id} message={selected}
             onSent={message => {
               setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
-              setNotice('回复已写入演示邮箱的已发送文件夹');
+              setNotice(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
             }} />}
         </div> : <div className="maildesk-reader-empty">
           <div className="maildesk-empty-art" aria-hidden="true">
@@ -515,10 +621,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         </div>}
       </section>
     </div>
+    )}
 
     {notice && <div className="maildesk-notice" role="status">{notice}<button className="maildesk-action" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size="sm" /></button></div>}
-    {compose && <MailComposer key={compose.id} draft={compose} domain={domain}
-      signature={{ name: displayName, addr: `${username}@${domain}` }}
+    {compose && <MailComposer key={compose.id} draft={compose} domain={mailDomain}
+      signature={{ name: displayName, addr: address }}
       onDiscard={() => discardDraft(compose.id)}
       onSave={draft => {
         if (draft.subject.trim() || draft.body.trim() || draft.to.length) {
@@ -533,7 +640,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         const sent = await sendMessage({ to: draft.to, subject: draft.subject, body: draft.body });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
         discardDraft(draft.id);
-        setNotice('已写入演示邮箱的已发送文件夹');
+        setNotice(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
       }} />}
   </div>;
 }
@@ -547,6 +654,153 @@ function MailAction({ icon, label, onClick, disabled, pressed }: {
 }) {
   return <button type="button" className="maildesk-action" title={label} aria-label={label}
     aria-pressed={pressed} disabled={disabled} onClick={onClick}><Icon name={icon} size="sm" /></button>;
+}
+
+interface LoginFormState {
+  email: string;
+  password: string;
+  username: string;
+  imap_host: string;
+  imap_port: string;
+  smtp_host: string;
+  smtp_port: string;
+}
+
+const EMPTY_LOGIN_FORM: LoginFormState = {
+  email: '',
+  password: '',
+  username: '',
+  imap_host: '',
+  imap_port: '993',
+  smtp_host: '',
+  smtp_port: '465',
+};
+
+/** 未绑定邮箱时的居中登录卡片：邮箱 + 密码/授权码 + 可展开的服务器设置 */
+function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpenSettings: () => void }) {
+  const [form, setForm] = useState<LoginFormState>(EMPTY_LOGIN_FORM);
+  const [advanced, setAdvanced] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const set = <K extends keyof LoginFormState>(key: K, value: LoginFormState[K]) =>
+    setForm((current) => ({ ...current, [key]: value }));
+
+  function changeEmail(email: string) {
+    setForm((current) => {
+      const previous = serverPreset(current.email);
+      const preset = serverPreset(email);
+      return {
+        ...current,
+        email,
+        imap_host: preset && (!current.imap_host || current.imap_host === previous?.imap) ? preset.imap : current.imap_host,
+        smtp_host: preset && (!current.smtp_host || current.smtp_host === previous?.smtp) ? preset.smtp : current.smtp_host,
+      };
+    });
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    const payload: MailAccountInput = {
+      email: form.email.trim(),
+      password: form.password,
+      username: form.username.trim(),
+      imap_host: form.imap_host.trim(),
+      imap_port: Number(form.imap_port) || 993,
+      smtp_host: form.smtp_host.trim(),
+      smtp_port: Number(form.smtp_port) || 465,
+    };
+    if (!payload.email || !payload.password) {
+      setError('请填写邮箱地址与密码/授权码');
+      return;
+    }
+    if (!payload.imap_host || !payload.smtp_host) {
+      setAdvanced(true);
+      setError('请展开“服务器设置”，填写 IMAP / SMTP 服务器地址');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const result = await testMailAccount(payload);
+      if (!result.ok) {
+        const kind = result.kind ?? 'other';
+        setError(`${MAIL_TEST_KIND_LABEL[kind]}${result.error ? `：${result.error}` : ''}`);
+        return;
+      }
+      await saveMailAccount(payload);
+      onBound();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '邮箱登录失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="maildesk-login-wrap">
+    <form className="maildesk-login-card" onSubmit={(event) => void submit(event)}>
+      <div className="maildesk-login-icon"><Icon name="mail" size="lg" /></div>
+      <h2>登录你的邮箱</h2>
+      <p>imchat 仅代理 IMAP/SMTP，不部署邮件服务器。账号凭据加密保存，邮件正文与附件不落库。</p>
+
+      <label className="maildesk-login-field">
+        <span>邮箱地址</span>
+        <input type="email" autoFocus autoComplete="off" value={form.email}
+          placeholder="you@example.com" disabled={busy}
+          onChange={(event) => changeEmail(event.target.value)} required />
+      </label>
+      <label className="maildesk-login-field">
+        <span>密码 / 授权码</span>
+        <input type="password" autoComplete="current-password" value={form.password}
+          placeholder="QQ 邮箱请填写授权码" disabled={busy}
+          onChange={(event) => set('password', event.target.value)} required />
+      </label>
+
+      <button type="button" className="maildesk-login-advanced"
+        onClick={() => setAdvanced((value) => !value)}>
+        {advanced ? '收起服务器设置' : '服务器设置（IMAP / SMTP）'}
+        <Icon name="chevron-down" size="xs" />
+      </button>
+
+      {advanced && <div className="maildesk-login-grid">
+        <label className="maildesk-login-field">
+          <span>登录账号（选填）</span>
+          <input value={form.username} autoComplete="off" placeholder="默认同邮箱地址" disabled={busy}
+            onChange={(event) => set('username', event.target.value)} />
+        </label>
+        <label className="maildesk-login-field">
+          <span>IMAP 端口</span>
+          <input type="number" min={1} max={65535} value={form.imap_port} disabled={busy}
+            onChange={(event) => set('imap_port', event.target.value)} />
+        </label>
+        <label className="maildesk-login-field">
+          <span>IMAP 服务器</span>
+          <input value={form.imap_host} autoComplete="off" placeholder="imap.qq.com" disabled={busy}
+            onChange={(event) => set('imap_host', event.target.value)} />
+        </label>
+        <label className="maildesk-login-field">
+          <span>SMTP 端口（465 / 587）</span>
+          <input type="number" min={1} max={65535} value={form.smtp_port} disabled={busy}
+            onChange={(event) => set('smtp_port', event.target.value)} />
+        </label>
+        <label className="maildesk-login-field">
+          <span>SMTP 服务器</span>
+          <input value={form.smtp_host} autoComplete="off" placeholder="smtp.qq.com" disabled={busy}
+            onChange={(event) => set('smtp_host', event.target.value)} />
+        </label>
+      </div>}
+
+      {error && <p className="maildesk-login-error" role="alert">{error}</p>}
+
+      <button className="maildesk-primary maildesk-login-submit" disabled={busy}>
+        <Icon name="mail" size="sm" />{busy ? '正在连接…' : '登录邮箱'}
+      </button>
+      <button type="button" className="maildesk-login-link" onClick={onOpenSettings}>
+        去绑定（在系统设置中配置）
+      </button>
+    </form>
+  </div>;
 }
 
 function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: MailMessage) => void }) {

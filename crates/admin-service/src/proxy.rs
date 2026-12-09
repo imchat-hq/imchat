@@ -16,7 +16,12 @@ pub async fn proxy_to_auth(
     axum::extract::State(state): axum::extract::State<AdminState>,
     req: Request,
 ) -> Response {
-    let upstream = state.settings.upstream.auth_url.trim_end_matches('/').to_string();
+    let upstream = state
+        .settings
+        .upstream
+        .auth_url
+        .trim_end_matches('/')
+        .to_string();
     let (parts, body) = req.into_parts();
     let query = parts
         .uri

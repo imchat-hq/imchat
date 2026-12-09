@@ -40,10 +40,11 @@ async fn main() -> anyhow::Result<()> {
         );
         Arc::new(FileStore::load(path))
     } else {
-        tracing::info!("连接 PostgreSQL: {}", common::config::redact_url(&settings.database.url));
-        Arc::new(
-            PgStore::connect(&settings.database.url, settings.database.max_connections).await?,
-        )
+        tracing::info!(
+            "连接 PostgreSQL: {}",
+            common::config::redact_url(&settings.database.url)
+        );
+        Arc::new(PgStore::connect(&settings.database.url, settings.database.max_connections).await?)
     };
 
     let state = AppState::new(store, settings.clone());
@@ -67,7 +68,9 @@ async fn main() -> anyhow::Result<()> {
     match (&admin_url, &internal_token) {
         (url, Some(_)) if !url.trim().is_empty() => {
             tracing::info!(admin = %url, "启用能力配置轮询（部署模式 / 消息总线）");
-            state.bus.spawn_config_watcher(admin_url.clone(), internal_token.clone().unwrap());
+            state
+                .bus
+                .spawn_config_watcher(admin_url.clone(), internal_token.clone().unwrap());
         }
         _ => {
             tracing::info!("未配置 admin_url / internal_token，使用本地默认配置（单机内存总线）");

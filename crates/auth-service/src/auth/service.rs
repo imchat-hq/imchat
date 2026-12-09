@@ -148,7 +148,10 @@ impl AuthService {
         if let Some(p) = self.provider.verify(username, password).await? {
             return Ok(Some((p, true)));
         }
-        Ok(self.verify_local(username, password).await?.map(|p| (p, false)))
+        Ok(self
+            .verify_local(username, password)
+            .await?
+            .map(|p| (p, false)))
     }
 
     /// 本地账号认证：仅处理 source=local 且已设密码哈希的账号
@@ -224,13 +227,7 @@ impl AuthService {
 
         let hash = password::hash_password(&req.password)
             .map_err(|e| AuthError::Internal(e.to_string()))?;
-        let user = StoredUser::new_local(
-            Uuid::new_v4(),
-            username,
-            display_name,
-            department,
-            hash,
-        );
+        let user = StoredUser::new_local(Uuid::new_v4(), username, display_name, department, hash);
         match self.users.create_local(&user).await {
             Ok(()) => {}
             Err(UserStoreError::UsernameTaken(_)) => return Err(AuthError::UsernameTaken),
@@ -265,18 +262,21 @@ impl AuthService {
         // 1. 锁定检查（FR-AUTH-05）
         if let Err(retry_after) = self.lockouts.check(&key).await {
             tracing::warn!(user = %req.username, retry_after, "登录被拒：账号锁定中");
-            return Err(AuthError::AccountLocked { retry_after_secs: retry_after });
+            return Err(AuthError::AccountLocked {
+                retry_after_secs: retry_after,
+            });
         }
 
         // 2. 主认证（LDAP/OIDC/mock；未命中回退本地注册账号）
-        let (profile, from_provider) = match self.verify_hybrid(&req.username, &req.password).await? {
-            Some(pair) => pair,
-            None => {
-                self.lockouts.record_failure(&key).await;
-                tracing::info!(user = %req.username, "主认证失败");
-                return Err(AuthError::InvalidCredentials);
-            }
-        };
+        let (profile, from_provider) =
+            match self.verify_hybrid(&req.username, &req.password).await? {
+                Some(pair) => pair,
+                None => {
+                    self.lockouts.record_failure(&key).await;
+                    tracing::info!(user = %req.username, "主认证失败");
+                    return Err(AuthError::InvalidCredentials);
+                }
+            };
 
         // 3. 目录记录：状态门控（停用/待审核）+ 角色以目录为准（管理员可改）
         let stored = self
@@ -330,10 +330,7 @@ impl AuthService {
         if mfa_needed {
             if !self.totp.has_seed(&profile.id).await? {
                 let limit = policy.totp.bind_prompt_limit;
-                let used = stored
-                    .as_ref()
-                    .map(|u| u.mfa_bind_prompts)
-                    .unwrap_or(0);
+                let used = stored.as_ref().map(|u| u.mfa_bind_prompts).unwrap_or(0);
                 if used >= limit {
                     tracing::warn!(
                         user = %profile.username,
@@ -368,7 +365,11 @@ impl AuthService {
             self.ip_limiter.clear(ip).await;
         }
         if from_provider {
-            if let Err(e) = self.users.upsert_profile(&StoredUser::from_profile(&profile)).await {
+            if let Err(e) = self
+                .users
+                .upsert_profile(&StoredUser::from_profile(&profile))
+                .await
+            {
                 tracing::warn!("用户目录同步失败（不影响登录）: {e}");
             }
         }
@@ -456,7 +457,9 @@ impl AuthService {
         if !claims.is_refresh() {
             return Err(AuthError::InvalidCredentials);
         }
-        let uid = claims.user_id().map_err(|_| AuthError::InvalidCredentials)?;
+        let uid = claims
+            .user_id()
+            .map_err(|_| AuthError::InvalidCredentials)?;
         // 先消费：旧 refresh 立即失效（重放/并发只能成功一次）
         if common::session::take_refresh(claims.jti).await != Some(uid) {
             tracing::warn!(user = %claims.username, "refresh token 已失效或已被轮换");
@@ -560,11 +563,7 @@ impl AuthService {
     }
 
     /// 确认绑定：校验一次验证码（证明手机 App 已正确录入），成功后清零提醒计数
-    pub async fn totp_confirm(
-        &self,
-        user_id: &uuid::Uuid,
-        code: &str,
-    ) -> Result<(), AuthError> {
+    pub async fn totp_confirm(&self, user_id: &uuid::Uuid, code: &str) -> Result<(), AuthError> {
         if !self.totp.has_seed(user_id).await? {
             return Err(AuthError::MfaRequired);
         }
@@ -599,7 +598,9 @@ impl AuthService {
     pub async fn totp_setup(&self, req: &TotpSetupRequest) -> Result<TotpSetupResponse, AuthError> {
         let key = format!("user:{}", req.username);
         if let Err(retry_after) = self.lockouts.check(&key).await {
-            return Err(AuthError::AccountLocked { retry_after_secs: retry_after });
+            return Err(AuthError::AccountLocked {
+                retry_after_secs: retry_after,
+            });
         }
         let (profile, from_provider) =
             match self.verify_hybrid(&req.username, &req.password).await? {
@@ -616,7 +617,10 @@ impl AuthService {
                 .await
                 .map_err(|e| AuthError::Internal(e.to_string()))?;
         }
-        let (secret, uri) = self.totp.generate_setup(profile.id, &profile.username).await?;
+        let (secret, uri) = self
+            .totp
+            .generate_setup(profile.id, &profile.username)
+            .await?;
         tracing::info!(user = %profile.username, "动码令绑定成功");
         Ok(TotpSetupResponse {
             secret,
@@ -763,7 +767,10 @@ mod tests {
     #[tokio::test]
     async fn login_success_without_mfa() {
         let svc = service(false);
-        let resp = svc.login(&login_req("admin", "admin123", None)).await.unwrap();
+        let resp = svc
+            .login(&login_req("admin", "admin123", None))
+            .await
+            .unwrap();
         assert!(!resp.token.is_empty());
         assert_eq!(resp.user.username, "admin");
         assert!(resp.expires_at > chrono::Utc::now().timestamp());
@@ -809,12 +816,7 @@ mod tests {
         ));
 
         // 管理员下发绑定信息 → 用户生成验证码 → 可正常登录，提醒计数清零
-        let uid = store
-            .get_by_username("admin")
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
+        let uid = store.get_by_username("admin").await.unwrap().unwrap().id;
         let setup = svc.totp_bind_for(uid, "admin").await.unwrap();
         let totp = otpauth::TOTP::from_base32(&setup.secret).unwrap();
         let now = chrono::Utc::now().timestamp().max(0) as u64;
@@ -989,7 +991,10 @@ mod tests {
             .unwrap();
 
         // 审核后可登录（混合认证本地兜底）
-        let lr = svc.login(&login_req("newbie", "passw0rd!", None)).await.unwrap();
+        let lr = svc
+            .login(&login_req("newbie", "passw0rd!", None))
+            .await
+            .unwrap();
         assert_eq!(lr.user.username, "newbie");
         assert!(lr.user.roles.is_empty(), "未分配角色时为空");
     }
@@ -1076,11 +1081,22 @@ mod tests {
         let svc = service_with_store(false, store.clone());
 
         // 首次登录：目录同步建立记录（LDAP 来源、默认启用、provider 角色为空）
-        let lr = svc.login(&login_req("zhangming", "pass123", None)).await.unwrap();
-        assert!(lr.user.roles.is_empty(), "mock_ldap 演示用户 zhangming 无角色");
+        let lr = svc
+            .login(&login_req("zhangming", "pass123", None))
+            .await
+            .unwrap();
+        assert!(
+            lr.user.roles.is_empty(),
+            "mock_ldap 演示用户 zhangming 无角色"
+        );
 
         // 管理员改角色 → 下次登录 JWT 以目录为准
-        let uid = store.get_by_username("zhangming").await.unwrap().unwrap().id;
+        let uid = store
+            .get_by_username("zhangming")
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
         store
             .apply_admin_patch(
                 uid,
@@ -1091,7 +1107,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let lr2 = svc.login(&login_req("zhangming", "pass123", None)).await.unwrap();
+        let lr2 = svc
+            .login(&login_req("zhangming", "pass123", None))
+            .await
+            .unwrap();
         assert_eq!(lr2.user.roles, vec!["it".to_string(), "user".to_string()]);
 
         // 管理员停用 LDAP 账号 → 登录被拒（即使 LDAP 密码正确）
@@ -1121,12 +1140,7 @@ mod tests {
             .login(&login_req("admin", "admin123", None))
             .await
             .unwrap();
-        let uid = store
-            .get_by_username("admin")
-            .await
-            .unwrap()
-            .unwrap()
-            .id;
+        let uid = store.get_by_username("admin").await.unwrap().unwrap().id;
 
         // 个人强制（全局关）→ 未绑定：放行登录并提示绑定
         store
@@ -1183,7 +1197,13 @@ mod tests {
     }
 
     /// 构造指定角色的演示画像（测试用）
-    fn demo_profile(id: Uuid, username: &str, display_name: &str, dept: &str, roles: Vec<String>) -> UserProfile {
+    fn demo_profile(
+        id: Uuid,
+        username: &str,
+        display_name: &str,
+        dept: &str,
+        roles: Vec<String>,
+    ) -> UserProfile {
         UserProfile {
             id,
             username: username.into(),

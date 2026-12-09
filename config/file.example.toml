@@ -10,6 +10,8 @@ idle_ttl_secs = 1800
 [storage]
 dir = "data/files"
 max_size_mb = 2048
+# 内部 IM 允许任意文件类型；对公网开放建议改为 false 并配置 blocked_exts
+allow_any_file_type = true
 
 # 分片上传策略（M7）：后续可改由配置服务下发，此处为默认实现
 chunk_size_mb = 5          # 分片大小，1-16

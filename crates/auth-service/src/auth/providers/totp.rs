@@ -76,7 +76,11 @@ impl TotpManager {
 
     /// 生成新种子并加密存储（重复调用会覆盖旧种子）。
     /// 注意：M1 为"下发即绑定"；生产应要求用户回传首个验证码确认后激活（FR-AUTH-06）。
-    pub async fn generate_setup(&self, user_id: Uuid, account: &str) -> Result<(String, String), crate::auth::AuthError> {
+    pub async fn generate_setup(
+        &self,
+        user_id: Uuid,
+        account: &str,
+    ) -> Result<(String, String), crate::auth::AuthError> {
         let secret = random_base32_secret();
         self.store
             .put_totp_secret(user_id, &secret)

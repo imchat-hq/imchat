@@ -1,19 +1,29 @@
 //! 极简 Redis 客户端（审计 S-01 / S-02 跨副本共享状态）
 //!
 //! 生产多副本需要共享登录限流、账号锁定、JWT 吊销与刷新令牌状态。
-//! 这里实现一个只依赖 tokio TCP 的 RESP 客户端（与 im-service 总线一致），
-//! 避免为少量命令引入完整 redis crate。
+//! 这里实现一个只依赖 tokio 的 RESP 客户端，同时供 im-service 消息总线复用，
+//! 避免两套协议实现各自漂移。
+//!
+//! - 支持 `redis://` 与 `rediss://`（TLS，证书按系统根证书校验）；
+//! - 普通命令使用固定大小的连接池，避免单连接互斥造成排队；
+//! - 订阅（Pub/Sub）由调用方独占一条 [`RedisConn`]。
 //!
 //! 约定：`EIM_REDIS_URL` 未配置或连接失败时，调用方必须降级为进程内实现，
 //! 并在日志中告警（多副本语义不保证，仅保证单副本可用）。
 
 use anyhow::anyhow;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 const CRLF: &[u8] = b"\r\n";
+/// 普通命令连接池大小（登录/限流/登出等低频操作，4 条足够）
+const POOL_SIZE: usize = 4;
+/// TCP 连接与 TLS 握手超时
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 struct RedisTarget {
@@ -22,15 +32,21 @@ struct RedisTarget {
     username: Option<String>,
     password: Option<String>,
     db: u32,
+    /// `rediss://` 为 true：TCP 建立后执行 TLS 握手
+    tls: bool,
 }
 
 impl RedisTarget {
-    /// 解析 redis://[user:pass@]host[:port][/db]
+    /// 解析 `redis://[user:pass@]host[:port][/db]` 或 `rediss://...`
     fn parse(url: &str) -> anyhow::Result<Self> {
         let u = url.trim();
-        let rest = u.strip_prefix("redis://").ok_or_else(|| {
-            anyhow!("仅支持 redis:// 连接串（rediss 需 TLS，本期未启用）")
-        })?;
+        let (tls, rest) = if let Some(rest) = u.strip_prefix("rediss://") {
+            (true, rest)
+        } else if let Some(rest) = u.strip_prefix("redis://") {
+            (false, rest)
+        } else {
+            anyhow::bail!("仅支持 redis:// 或 rediss:// 连接串");
+        };
         let (authority, db) = match rest.split_once('/') {
             Some((a, d)) => (a, d.trim().parse::<u32>().unwrap_or(0)),
             None => (rest, 0),
@@ -73,6 +89,7 @@ impl RedisTarget {
             username,
             password,
             db,
+            tls,
         })
     }
 }
@@ -90,8 +107,8 @@ fn percent_decode(s: &str) -> anyhow::Result<String> {
             let hex = bytes
                 .get(i + 1..i + 3)
                 .ok_or_else(|| anyhow!("Redis URL 百分号编码不完整：{s}"))?;
-            let hex = std::str::from_utf8(hex)
-                .map_err(|_| anyhow!("Redis URL 百分号编码非法：{s}"))?;
+            let hex =
+                std::str::from_utf8(hex).map_err(|_| anyhow!("Redis URL 百分号编码非法：{s}"))?;
             let byte = u8::from_str_radix(hex, 16)
                 .map_err(|_| anyhow!("Redis URL 百分号编码非法：{s}"))?;
             out.push(byte);
@@ -114,109 +131,144 @@ pub enum Resp {
     Array(Option<Vec<Resp>>),
 }
 
-async fn write_command(
-    conn: &mut BufReader<TcpStream>,
-    parts: &[&[u8]],
-) -> anyhow::Result<()> {
-    let mut buf = Vec::with_capacity(64);
-    buf.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
-    for p in parts {
-        buf.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
-        buf.extend_from_slice(p);
-        buf.extend_from_slice(CRLF);
-    }
-    conn.write_all(&buf).await?;
-    conn.flush().await?;
-    Ok(())
+/// 明文 / TLS 连接的统一抽象
+trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// 一条 Redis 连接（含认证与选库），供普通命令与 Pub/Sub 订阅共用。
+pub struct RedisConn {
+    reader: BufReader<Box<dyn AsyncStream>>,
+    endpoint: String,
 }
 
-async fn read_line(conn: &mut BufReader<TcpStream>) -> anyhow::Result<String> {
-    let mut line = Vec::new();
-    conn.read_until(b'\n', &mut line).await?;
-    if line.is_empty() {
-        anyhow::bail!("Redis 连接已关闭");
-    }
-    while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-        line.pop();
-    }
-    Ok(String::from_utf8_lossy(&line).into_owned())
-}
+impl RedisConn {
+    /// 按连接串建立连接：TCP -> 可选 TLS -> AUTH -> SELECT。
+    pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        let target = RedisTarget::parse(url)?;
+        let tcp = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TcpStream::connect((target.host.as_str(), target.port)),
+        )
+        .await
+        .map_err(|_| anyhow!("Redis 连接超时"))??;
+        tcp.set_nodelay(true).ok();
 
-async fn read_resp(conn: &mut BufReader<TcpStream>) -> anyhow::Result<Resp> {
-    let line = read_line(conn).await?;
-    let (tag, rest) = line.split_at(1);
-    Ok(match tag {
-        "+" => Resp::Simple(rest.to_string()),
-        "-" => Resp::Error(rest.to_string()),
-        ":" => Resp::Int(rest.parse().unwrap_or(0)),
-        "$" => {
-            let n: i64 = rest.parse().unwrap_or(-1);
-            if n < 0 {
-                Resp::Bulk(None)
-            } else {
-                let mut data = vec![0u8; n as usize + 2];
-                conn.read_exact(&mut data).await?;
-                data.truncate(n as usize);
-                Resp::Bulk(Some(data))
-            }
-        }
-        "*" => {
-            let n: i64 = rest.parse().unwrap_or(-1);
-            if n < 0 {
-                Resp::Array(None)
-            } else {
-                let mut items = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    items.push(Box::pin(read_resp(conn)).await?);
-                }
-                Resp::Array(Some(items))
-            }
-        }
-        other => anyhow::bail!("无法识别的 Redis 响应：{other}{rest}"),
-    })
-}
-
-async fn connect_redis(target: &RedisTarget) -> anyhow::Result<BufReader<TcpStream>> {
-    let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| anyhow!("Redis 连接超时"))??;
-    stream.set_nodelay(true).ok();
-    let mut conn = BufReader::new(stream);
-    if let Some(pass) = &target.password {
-        let cmd: Vec<&[u8]> = match &target.username {
-            Some(user) => vec![b"AUTH", user.as_bytes(), pass.as_bytes()],
-            None => vec![b"AUTH", pass.as_bytes()],
+        let stream: Box<dyn AsyncStream> = if target.tls {
+            // 默认使用系统根证书并校验主机名；证书不匹配会直接握手失败
+            let connector = tokio_native_tls::TlsConnector::from(
+                tokio_native_tls::native_tls::TlsConnector::builder().build()?,
+            );
+            let tls = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(&target.host, tcp))
+                .await
+                .map_err(|_| anyhow!("Redis TLS 握手超时"))??;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
         };
-        write_command(&mut conn, &cmd).await?;
-        match read_resp(&mut conn).await? {
-            Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-            Resp::Error(e) => anyhow::bail!("Redis AUTH 失败：{e}"),
-            other => anyhow::bail!("Redis AUTH 响应异常：{other:?}"),
+
+        let mut conn = Self {
+            reader: BufReader::new(stream),
+            endpoint: format!(
+                "{}://{}:{}",
+                if target.tls { "rediss" } else { "redis" },
+                target.host,
+                target.port
+            ),
+        };
+        if let Some(pass) = &target.password {
+            let cmd: Vec<&[u8]> = match &target.username {
+                Some(user) => vec![b"AUTH", user.as_bytes(), pass.as_bytes()],
+                None => vec![b"AUTH", pass.as_bytes()],
+            };
+            match conn.command(&cmd).await? {
+                Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
+                Resp::Error(e) => anyhow::bail!("Redis AUTH 失败：{e}"),
+                other => anyhow::bail!("Redis AUTH 响应异常：{other:?}"),
+            }
         }
-    }
-    if target.db > 0 {
-        let db = target.db.to_string();
-        write_command(&mut conn, &[b"SELECT", db.as_bytes()]).await?;
-        match read_resp(&mut conn).await? {
-            Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-            Resp::Error(e) => anyhow::bail!("Redis SELECT 失败：{e}"),
-            other => anyhow::bail!("Redis SELECT 响应异常：{other:?}"),
+        if target.db > 0 {
+            let db = target.db.to_string();
+            match conn.command(&[b"SELECT", db.as_bytes()]).await? {
+                Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
+                Resp::Error(e) => anyhow::bail!("Redis SELECT 失败：{e}"),
+                other => anyhow::bail!("Redis SELECT 响应异常：{other:?}"),
+            }
         }
+        Ok(conn)
     }
-    Ok(conn)
+
+    /// 连接串去掉用户信息后的展示形式（日志用）
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// 发送一条命令并读取一个响应。
+    pub async fn command(&mut self, parts: &[&[u8]]) -> anyhow::Result<Resp> {
+        let mut buf = Vec::with_capacity(64);
+        buf.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
+        for p in parts {
+            buf.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+            buf.extend_from_slice(p);
+            buf.extend_from_slice(CRLF);
+        }
+        self.reader.write_all(&buf).await?;
+        self.reader.flush().await?;
+        self.read().await
+    }
+
+    /// 读取一个响应（订阅模式下用于持续接收推送消息）。
+    pub async fn read(&mut self) -> anyhow::Result<Resp> {
+        let mut line = Vec::new();
+        self.reader.read_until(b'\n', &mut line).await?;
+        if line.is_empty() {
+            anyhow::bail!("Redis 连接已关闭");
+        }
+        while line.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+            line.pop();
+        }
+        let line = String::from_utf8_lossy(&line).into_owned();
+        let (tag, rest) = line.split_at(1);
+        Ok(match tag {
+            "+" => Resp::Simple(rest.to_string()),
+            "-" => Resp::Error(rest.to_string()),
+            ":" => Resp::Int(rest.parse().unwrap_or(0)),
+            "$" => {
+                let n: i64 = rest.parse().unwrap_or(-1);
+                if n < 0 {
+                    Resp::Bulk(None)
+                } else {
+                    let mut data = vec![0u8; n as usize + 2];
+                    self.reader.read_exact(&mut data).await?;
+                    data.truncate(n as usize);
+                    Resp::Bulk(Some(data))
+                }
+            }
+            "*" => {
+                let n: i64 = rest.parse().unwrap_or(-1);
+                if n < 0 {
+                    Resp::Array(None)
+                } else {
+                    let mut items = Vec::with_capacity(n as usize);
+                    for _ in 0..n {
+                        items.push(Box::pin(self.read()).await?);
+                    }
+                    Resp::Array(Some(items))
+                }
+            }
+            other => anyhow::bail!("无法识别的 Redis 响应：{other}{rest}"),
+        })
+    }
 }
 
 /// 共享 Redis 客户端。
 ///
-/// 单连接 + 互斥：登录/登出频率远低于连接上限；连接断开后自动重连一次。
+/// 普通命令走 [`POOL_SIZE`] 条连接的小连接池；单条连接断开后自动重连一次，
+/// 连续失败进入 30s 冷却，避免 Redis 故障时每个请求都等超时。
 pub struct RedisClient {
-    target: RedisTarget,
-    conn: Mutex<Option<BufReader<TcpStream>>>,
-    /// 连接失败后的冷却截止时间（unix 秒）：避免 Redis 故障时每个请求都等 2s 超时
-    disabled_until: std::sync::atomic::AtomicI64,
+    url: String,
+    pool: Vec<Mutex<Option<RedisConn>>>,
+    next: AtomicUsize,
+    disabled_until: AtomicI64,
 }
 
 impl RedisClient {
@@ -226,11 +278,17 @@ impl RedisClient {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())?;
-        match RedisTarget::parse(&url) {
-            Ok(target) => Some(Arc::new(Self {
-                target,
-                conn: Mutex::new(None),
-                disabled_until: std::sync::atomic::AtomicI64::new(0),
+        Self::from_url(&url)
+    }
+
+    /// 从显式连接串构造（配置热更新 / 测试使用）。
+    pub fn from_url(url: &str) -> Option<Arc<Self>> {
+        match RedisTarget::parse(url) {
+            Ok(_) => Some(Arc::new(Self {
+                url: url.trim().to_string(),
+                pool: (0..POOL_SIZE).map(|_| Mutex::new(None)).collect(),
+                next: AtomicUsize::new(0),
+                disabled_until: AtomicI64::new(0),
             })),
             Err(e) => {
                 tracing::warn!(err = %e, "EIM_REDIS_URL 解析失败：跨副本共享状态降级为进程内实现");
@@ -240,36 +298,28 @@ impl RedisClient {
     }
 
     async fn send(&self, parts: &[&[u8]]) -> anyhow::Result<Resp> {
-        use std::sync::atomic::Ordering;
         let now = chrono::Utc::now().timestamp();
         if self.disabled_until.load(Ordering::Relaxed) > now {
             anyhow::bail!("Redis 暂不可用（冷却中），调用方走降级路径");
         }
-        let mut guard = self.conn.lock().await;
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % POOL_SIZE;
+        let mut guard = self.pool[slot].lock().await;
         let mut last_err: Option<anyhow::Error> = None;
-        for attempt in 0..2 {
+        for _ in 0..2 {
             if guard.is_none() {
-                match connect_redis(&self.target).await {
+                match RedisConn::connect(&self.url).await {
                     Ok(c) => *guard = Some(c),
+                    // 建连失败直接进入冷却：重复尝试只会放大故障时的请求延迟
                     Err(e) => {
                         last_err = Some(e);
-                        if attempt == 1 {
-                            break;
-                        }
-                        continue;
+                        break;
                     }
                 }
             }
             let conn = guard.as_mut().expect("连接已建立");
-            if let Err(e) = write_command(conn, parts).await {
-                *guard = None;
-                last_err = Some(e);
-                continue;
-            }
-            match read_resp(conn).await {
+            match conn.command(parts).await {
                 Ok(r) => {
-                    self.disabled_until
-                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                    self.disabled_until.store(0, Ordering::Relaxed);
                     return Ok(r);
                 }
                 Err(e) => {
@@ -279,8 +329,7 @@ impl RedisClient {
             }
         }
         // 连续失败：进入 30s 冷却，期间直接返回错误让调用方降级
-        self.disabled_until
-            .store(now + 30, std::sync::atomic::Ordering::Relaxed);
+        self.disabled_until.store(now + 30, Ordering::Relaxed);
         Err(last_err.unwrap_or_else(|| anyhow!("Redis 命令执行失败")))
     }
 
@@ -298,7 +347,13 @@ impl RedisClient {
     pub async fn set_ex(&self, key: &str, value: &str, secs: u64) -> anyhow::Result<()> {
         let secs = secs.max(1).to_string();
         match self
-            .send(&[b"SET", key.as_bytes(), value.as_bytes(), b"EX", secs.as_bytes()])
+            .send(&[
+                b"SET",
+                key.as_bytes(),
+                value.as_bytes(),
+                b"EX",
+                secs.as_bytes(),
+            ])
             .await?
         {
             Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => Ok(()),
@@ -429,6 +484,7 @@ mod tests {
         assert_eq!(t.username.as_deref(), Some("user"));
         assert_eq!(t.password.as_deref(), Some("pass"));
         assert_eq!(t.db, 2);
+        assert!(!t.tls);
 
         let t = RedisTarget::parse("redis://redis:6379").unwrap();
         assert_eq!(t.host, "redis");
@@ -439,14 +495,15 @@ mod tests {
     #[test]
     fn parse_url_decodes_percent_encoded_password() {
         // 密码含 @ 必须编码为 %40，客户端解码后才能 AUTH 成功
-        let t = RedisTarget::parse("redis://:Zxh%4019900710@10.10.8.19:16379/0").unwrap();
-        assert_eq!(t.host, "10.10.8.19");
-        assert_eq!(t.port, 16379);
+        let t = RedisTarget::parse("rediss://:p%40ss@redis.example.com:6380/0").unwrap();
+        assert_eq!(t.host, "redis.example.com");
+        assert_eq!(t.port, 6380);
         assert_eq!(t.username, None);
-        assert_eq!(t.password.as_deref(), Some("Zxh@19900710"));
+        assert_eq!(t.password.as_deref(), Some("p@ss"));
+        assert!(t.tls);
         // 未编码的 @ 由 rsplit_once('@') 保留在密码中，同样可用
-        let t = RedisTarget::parse("redis://:Zxh@19900710@10.10.8.19:16379/0").unwrap();
-        assert_eq!(t.password.as_deref(), Some("Zxh@19900710"));
+        let t = RedisTarget::parse("redis://:p@ss@redis.example.com:6379/0").unwrap();
+        assert_eq!(t.password.as_deref(), Some("p@ss"));
         // 非法编码应报错而非发出错误密码
         assert!(RedisTarget::parse("redis://:bad%ZZ@host:6379").is_err());
     }

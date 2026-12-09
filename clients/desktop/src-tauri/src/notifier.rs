@@ -9,6 +9,7 @@
 //! 断线自动重连（3s 退避）。
 
 use crate::settings::{DesktopSettings, SettingsStore};
+use futures_util::{SinkExt, StreamExt};
 use protocol::ws::{WsFrame, WsMessageType};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +18,6 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
-use futures_util::{SinkExt, StreamExt};
 use uuid::Uuid;
 
 /// 通知正文最大长度
@@ -220,7 +220,6 @@ impl Notifier {
     }
 }
 
-
 /// Windows 使用自定义 AppUserModelID 的 Toast，避免系统把通知归属为
 /// 「Windows PowerShell」；AUMID 在启动时已注册显示名与图标。
 #[cfg(windows)]
@@ -256,7 +255,10 @@ fn extract_body(frame: &WsFrame) -> String {
         .unwrap_or("")
         .trim();
     if !text.is_empty() {
-        let one_line: String = text.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
+        let one_line: String = text
+            .chars()
+            .map(|c| if c == '\n' { ' ' } else { c })
+            .collect();
         if one_line.chars().count() > BODY_MAX {
             let cut: String = one_line.chars().take(BODY_MAX).collect();
             return format!("{cut}…");

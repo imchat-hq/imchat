@@ -6,13 +6,13 @@
 //!   （`[gateway].web_dist` 指向构建产物目录，默认 clients/web/dist；
 //!   未构建时返回引导页）
 
+use crate::PRESENCE_TTL;
 use crate::{middleware::require_auth, GatewayState};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use crate::PRESENCE_TTL;
 use common::config::GatewaySettings;
 use protocol::api::{HealthResponse, MeResponse};
 use protocol::claims::SessionClaims;
@@ -35,35 +35,56 @@ pub fn router(state: GatewayState) -> Router {
     // 反向代理：Web 端单源访问，网关转发到上游服务（JWT 在网关先校验一次）
     // 注意：axum 0.8 的 `{*rest}` 通配符不匹配空路径，裸路径需单独注册
     let upstream_proxy = Router::new()
-        .route("/api/v1/auth/{*rest}", axum::routing::any(crate::proxy::proxy_auth))
-        .route("/api/v1/users", axum::routing::any(crate::proxy::proxy_auth))
+        .route(
+            "/api/v1/auth/{*rest}",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
+        .route(
+            "/api/v1/users",
+            axum::routing::any(crate::proxy::proxy_auth),
+        )
         // 个人信息修改（PUT /api/v1/users/{id}/profile）
         .route(
             "/api/v1/users/{*rest}",
             axum::routing::any(crate::proxy::proxy_auth),
         )
         // 模块注册表（服务端驱动导航/功能开关）→ admin-service（管理面独立部署）
-        .route("/api/v1/modules", axum::routing::any(crate::proxy::proxy_admin))
+        .route(
+            "/api/v1/modules",
+            axum::routing::any(crate::proxy::proxy_admin),
+        )
         // 品牌配置（员工端登录页渲染；admin-service 公开端点，登录前可读）
-        .route("/api/v1/brand", axum::routing::any(crate::proxy::proxy_admin))
+        .route(
+            "/api/v1/brand",
+            axum::routing::any(crate::proxy::proxy_admin),
+        )
         .route(
             "/api/v1/ws-ticket",
             axum::routing::any(crate::proxy::proxy_im),
         )
-        .route("/api/v1/conversations", axum::routing::any(crate::proxy::proxy_im))
+        .route(
+            "/api/v1/conversations",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
         .route(
             "/api/v1/conversations/{*rest}",
             axum::routing::any(crate::proxy::proxy_im),
         )
         // 文件列表裸路径（{*rest} 不匹配空路径，需单独注册）
-        .route("/api/v1/files", axum::routing::any(crate::proxy::proxy_file))
+        .route(
+            "/api/v1/files",
+            axum::routing::any(crate::proxy::proxy_file),
+        )
         .route(
             "/api/v1/files/{*rest}",
             axum::routing::any(crate::proxy::proxy_file),
         )
         // AI 服务：请求含 multipart 文档摄取（大 body）与 SSE 流式响应，统一走流式代理
         // 任务/邮件：裸路径（列表/创建）同样需单独注册
-        .route("/api/v1/tasks", axum::routing::any(crate::proxy::proxy_task))
+        .route(
+            "/api/v1/tasks",
+            axum::routing::any(crate::proxy::proxy_task),
+        )
         .route(
             "/api/v1/tasks/{*rest}",
             axum::routing::any(crate::proxy::proxy_task),
@@ -125,7 +146,7 @@ async fn system_stats(
 
     let mut details = std::collections::BTreeMap::new();
     details.insert("web_dist".into(), state.settings.web_dist.clone());
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "gateway",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
@@ -253,7 +274,10 @@ h1{font-size:1.3rem;margin-top:0}</style></head>
 </div></body></html>"#;
 
 /// fallback：/api/* → 501 占位；其余 → Web 端 SPA（管理后台由 admin-service 独立托管）
-async fn spa_or_placeholder(State(state): State<GatewayState>, req: axum::extract::Request) -> Response {
+async fn spa_or_placeholder(
+    State(state): State<GatewayState>,
+    req: axum::extract::Request,
+) -> Response {
     let path = req.uri().path();
     if path.starts_with("/api") {
         return not_implemented().await;

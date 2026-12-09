@@ -108,7 +108,11 @@ pub struct KbStore {
 
 impl KbStore {
     /// 加载存储目录（不存在则创建）；sidecar 损坏的文档跳过并告警
-    pub async fn new(dir: impl AsRef<Path>, embedder: std::sync::Arc<dyn Embedder>, cfg: KbConfig) -> anyhow::Result<Self> {
+    pub async fn new(
+        dir: impl AsRef<Path>,
+        embedder: std::sync::Arc<dyn Embedder>,
+        cfg: KbConfig,
+    ) -> anyhow::Result<Self> {
         let dir = dir.as_ref().to_path_buf();
         tokio::fs::create_dir_all(dir.join("docs")).await?;
         tokio::fs::create_dir_all(dir.join("chunks")).await?;
@@ -131,12 +135,17 @@ impl KbStore {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(bytes) = tokio::fs::read(&path).await else { continue };
+            let Ok(bytes) = tokio::fs::read(&path).await else {
+                continue;
+            };
             let Ok(meta) = serde_json::from_slice::<DocMeta>(&bytes) else {
                 tracing::warn!(path = %path.display(), "文档元数据损坏，跳过");
                 continue;
             };
-            let chunk_path = self.dir.join("chunks").join(format!("{}.json", meta.doc_id));
+            let chunk_path = self
+                .dir
+                .join("chunks")
+                .join(format!("{}.json", meta.doc_id));
             let chunks: Vec<ChunkRec> = match tokio::fs::read(&chunk_path).await {
                 Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
                 Err(_) => Vec::new(),
@@ -328,10 +337,7 @@ impl KbStore {
             e.2 = true;
         }
         let sim_map: HashMap<usize, f64> = vec_rank.into_iter().collect();
-        let mut hits: Vec<(usize, f64)> = fused
-            .into_iter()
-            .map(|(i, (s, _, _))| (i, s))
-            .collect();
+        let mut hits: Vec<(usize, f64)> = fused.into_iter().map(|(i, (s, _, _))| (i, s)).collect();
         hits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         hits.truncate(top_k);
 
@@ -355,7 +361,10 @@ impl KbStore {
                     text: c.text.clone(),
                     score,
                     similarity: sim_map.get(&i).copied().unwrap_or(0.0),
-                    source: match (sim_map.contains_key(&i), bm_rank.iter().any(|(bi, _)| *bi == i)) {
+                    source: match (
+                        sim_map.contains_key(&i),
+                        bm_rank.iter().any(|(bi, _)| *bi == i),
+                    ) {
                         (true, true) => "hybrid",
                         (true, false) => "vector",
                         (false, _) => "bm25",
@@ -369,10 +378,7 @@ impl KbStore {
 /// 文档名清洗（与 file-service 同语义：去路径、去控制字符）
 pub(crate) fn scan_name(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let cleaned: String = base
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
     if cleaned.trim().is_empty() {
         "document".into()
     } else {

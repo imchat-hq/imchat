@@ -29,15 +29,9 @@ fn app() -> axum::Router {
 }
 
 fn token_for(user: Uuid, username: &str) -> String {
-    common::jwt::issue(
-        &TaskSettings::default().jwt,
-        username,
-        "测试部",
-        &[],
-        user,
-    )
-    .map(|(t, _)| t)
-    .unwrap()
+    common::jwt::issue(&TaskSettings::default().jwt, username, "测试部", &[], user)
+        .map(|(t, _)| t)
+        .unwrap()
 }
 
 async fn call(
@@ -58,10 +52,7 @@ async fn call(
     if has_body {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
-    let resp = app()
-        .oneshot(builder.body(payload).unwrap())
-        .await
-        .unwrap();
+    let resp = app().oneshot(builder.body(payload).unwrap()).await.unwrap();
     let status = resp.status();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
@@ -118,13 +109,7 @@ async fn create_and_list_flow() {
     assert_eq!(list["tasks"][0]["id"], task_id);
 
     // A 用 scope=created 可见
-    let (_, list_a) = call(
-        "GET",
-        "/api/v1/tasks?scope=created",
-        Some(&ta),
-        None,
-    )
-    .await;
+    let (_, list_a) = call("GET", "/api/v1/tasks?scope=created", Some(&ta), None).await;
     assert_eq!(list_a["total"], 1);
 
     // 无关人 C 不可见（all 范围也为 0）
@@ -154,7 +139,13 @@ async fn create_and_list_flow() {
 async fn complete_and_reopen() {
     let a = Uuid::new_v4();
     let t = token_for(a, "alice");
-    let (_, created) = call("POST", "/api/v1/tasks", Some(&t), json!({"title": "完成测试"})).await;
+    let (_, created) = call(
+        "POST",
+        "/api/v1/tasks",
+        Some(&t),
+        json!({"title": "完成测试"}),
+    )
+    .await;
     let id = created["id"].as_str().unwrap().to_string();
 
     // 标记完成

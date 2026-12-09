@@ -5,18 +5,20 @@
 //!
 //! 邮箱按登录用户隔离；演示模式懒加载种子邮件。
 
+use crate::account::{AccountInput, MailAccountService, MailAccountView, MailTestResult};
 use crate::demo::{demo_addr, DEMO_DOMAIN};
 use crate::store::{Folder, MailAddr, MailMessage, MailSummary};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
 
 const PUBLIC_PATHS: &[&str] = &["/healthz", "/metrics", "/api/v1/system/stats"];
@@ -26,6 +28,8 @@ const MAX_LIMIT: u32 = 200;
 const SUBJECT_MAX: usize = 200;
 const BODY_MAX: usize = 20_000;
 const TO_MAX: usize = 10;
+/// 前端据此展示“登录邮箱”引导（未绑定账号）
+const MAIL_NOT_CONFIGURED_CODE: u16 = 5005;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -41,6 +45,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/mail/messages/{id}",
             get(get_message).delete(delete_message),
         )
+        .route(
+            "/api/v1/mail/account",
+            get(get_account).put(save_account).delete(delete_account),
+        )
+        .route("/api/v1/mail/account/test", post(test_account))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -98,7 +107,9 @@ fn bad_request(msg: impl Into<String>) -> Response {
 }
 
 fn me_of(claims: &SessionClaims) -> Result<Uuid, Response> {
-    claims.user_id().map_err(|_| err_response(ErrorCode::Unauthorized))
+    claims
+        .user_id()
+        .map_err(|_| err_response(ErrorCode::Unauthorized))
 }
 
 // ==================== DTO ====================
@@ -174,13 +185,13 @@ async fn system_stats(
     let mut details = std::collections::BTreeMap::new();
     details.insert(
         "mode".into(),
-        if state.settings.mail.is_configured() {
+        if state.accounts.is_some() {
             "bridge".into()
         } else {
             "demo".into()
         },
     );
-    Ok(    Json(common::metrics::snapshot(
+    Ok(Json(common::metrics::snapshot(
         "mail-service",
         &env!("CARGO_PKG_VERSION").to_string(),
         &state.settings.server.addr,
@@ -221,15 +232,11 @@ async fn list_folders(
         folders.push(FolderView {
             id: f.as_str().to_string(),
             label: f.label().to_string(),
-            unread: state
-                .provider
-                .unread_count(me, f)
-                .await
-                .map_err(mail_err)?,
+            unread: state.provider.unread_count(me, f).await.map_err(mail_err)?,
         });
     }
     Ok(Json(FoldersView {
-        mode: if state.settings.mail.is_configured() {
+        mode: if state.accounts.is_some() {
             "bridge"
         } else {
             "demo"
@@ -314,7 +321,11 @@ async fn send_message(
             return Err(bad_request("收件人显示名不能超过 50 字"));
         }
         to_addrs.push(MailAddr {
-            name: if name.is_empty() { addr.to_string() } else { name.to_string() },
+            name: if name.is_empty() {
+                addr.to_string()
+            } else {
+                name.to_string()
+            },
             addr: addr.to_string(),
         });
     }
@@ -358,10 +369,76 @@ async fn delete_message(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// ==================== 邮箱账号绑定 ====================
+
+fn accounts_of(state: &AppState) -> Result<Arc<MailAccountService>, Response> {
+    state
+        .accounts
+        .clone()
+        .ok_or_else(|| bad_request("当前为演示邮箱模式，未启用邮箱账号绑定（请配置数据库后重试）"))
+}
+
+/// GET /api/v1/mail/account — 当前用户绑定的邮箱配置（无密码）
+async fn get_account(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<MailAccountView>, Response> {
+    let me = me_of(&claims)?;
+    let accounts = accounts_of(&state)?;
+    let view = accounts.view(me).await.map_err(mail_err)?;
+    Ok(Json(view))
+}
+
+/// PUT /api/v1/mail/account — 保存绑定（password 留空 = 沿用旧密码）
+async fn save_account(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(input): Json<AccountInput>,
+) -> Result<Json<MailAccountView>, Response> {
+    let me = me_of(&claims)?;
+    let accounts = accounts_of(&state)?;
+    let view = accounts.save(me, input).await.map_err(mail_err)?;
+    Ok(Json(view))
+}
+
+/// DELETE /api/v1/mail/account — 解绑
+async fn delete_account(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<StatusCode, Response> {
+    let me = me_of(&claims)?;
+    let accounts = accounts_of(&state)?;
+    accounts.delete(me).await.map_err(mail_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/v1/mail/account/test — 实际尝试 IMAP 登录 + SMTP 连接（8s 超时）
+async fn test_account(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(input): Json<AccountInput>,
+) -> Result<Json<MailTestResult>, Response> {
+    let me = me_of(&claims)?;
+    let accounts = accounts_of(&state)?;
+    let result = accounts.test(me, input).await.map_err(mail_err)?;
+    Ok(Json(result))
+}
+
 fn mail_err(e: crate::store::MailError) -> Response {
+    use crate::store::MailError;
     match e {
-        crate::store::MailError::NotFound => err_response(ErrorCode::NotFound),
-        crate::store::MailError::Backend(m) => {
+        MailError::NotFound => err_response(ErrorCode::NotFound),
+        MailError::NotConfigured => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody {
+                code: MAIL_NOT_CONFIGURED_CODE,
+                message: "尚未绑定邮箱账号，请先登录邮箱".into(),
+                trace_id: None,
+            }),
+        )
+            .into_response(),
+        MailError::Invalid(msg) => bad_request(msg),
+        MailError::Backend(m) => {
             tracing::error!(error = %m, "邮箱后端错误");
             err_response(ErrorCode::Internal)
         }

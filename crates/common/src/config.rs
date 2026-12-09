@@ -497,7 +497,10 @@ pub struct FileStorageConfig {
     pub dir: String,
     /// 单文件大小上限（MB），默认 2GB（FR-FILE-05）
     pub max_size_mb: u64,
-    /// 禁止上传的扩展名（可执行/脚本类；不区分大小写）
+    /// 允许任意文件类型：true 时跳过扩展名黑名单与魔数校验（内部可信环境）
+    /// 需要恢复安全校验时设为 false，并配合 blocked_exts 使用
+    pub allow_any_file_type: bool,
+    /// 禁止上传的扩展名（仅在 allow_any_file_type = false 时生效）
     pub blocked_exts: Vec<String>,
     /// 分片大小（MB），1-16，默认 5
     pub chunk_size_mb: u64,
@@ -516,12 +519,29 @@ impl Default for FileStorageConfig {
         Self {
             dir: "data/files".into(),
             max_size_mb: 2048,
+            // 内部 IM 场景默认不限制文件类型；对公网开放时建议改为 false
+            allow_any_file_type: true,
             blocked_exts: vec![
-                "exe".into(), "dll".into(), "so".into(), "dylib".into(),
-                "bat".into(), "cmd".into(), "com".into(), "scr".into(),
-                "msi".into(), "msp".into(), "vbs".into(), "vbe".into(),
-                "wsf".into(), "wsh".into(), "jse".into(), "ps1".into(),
-                "psm1".into(), "lnk".into(), "jar".into(), "apk".into(),
+                "exe".into(),
+                "dll".into(),
+                "so".into(),
+                "dylib".into(),
+                "bat".into(),
+                "cmd".into(),
+                "com".into(),
+                "scr".into(),
+                "msi".into(),
+                "msp".into(),
+                "vbs".into(),
+                "vbe".into(),
+                "wsf".into(),
+                "wsh".into(),
+                "jse".into(),
+                "ps1".into(),
+                "psm1".into(),
+                "lnk".into(),
+                "jar".into(),
+                "apk".into(),
             ],
             chunk_size_mb: 5,
             chunk_threshold_mb: 8,
@@ -649,6 +669,9 @@ impl MailServerConfig {
 pub struct MailSettings {
     pub server: ServerConfig,
     pub jwt: JwtConfig,
+    /// 邮箱账号凭据库；留空 = 演示邮箱（仅限本地联调）
+    pub database: DatabaseConfig,
+    /// 旧版全局企业邮箱配置（已废弃，仅为向后兼容保留）
     pub mail: MailServerConfig,
 }
 
@@ -659,6 +682,7 @@ impl Default for MailSettings {
                 addr: "0.0.0.0:8086".into(),
             },
             jwt: JwtConfig::default(),
+            database: DatabaseConfig::default(),
             mail: MailServerConfig::default(),
         }
     }

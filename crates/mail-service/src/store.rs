@@ -97,6 +97,12 @@ impl MailMessage {
 pub enum MailError {
     #[error("邮件不存在")]
     NotFound,
+    /// 当前用户尚未绑定邮箱账号（前端据此展示登录引导）
+    #[error("尚未绑定邮箱账号")]
+    NotConfigured,
+    /// 请求参数不合法（账号配置校验等）
+    #[error("{0}")]
+    Invalid(String),
     #[error("邮箱后端错误: {0}")]
     Backend(String),
 }

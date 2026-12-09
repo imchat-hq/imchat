@@ -4,12 +4,13 @@
  * 线上会议通过 LiveKit 接入真实音视频（M2）；后端/LiveKit 不可用时降级为本地演示。
  * 提供会议信息、参会人宫格、麦克风/摄像头/设备切换、成员列表、会中聊天、录制与离开会议。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { ConnectionQuality, type Track } from 'livekit-client';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
+import TitleBar, { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import { usePresence } from '../components/PresenceProvider';
 import {
   inviteParticipants,
@@ -22,7 +23,7 @@ import {
 import { listRecords, type MeetingRecord } from '../api/meetingRecords';
 import { sendMeetingInvites } from '../api/meetingInvites';
 import { setMyPresence } from '../api/presence';
-import { closeMeetingWindow } from '../api/tauriBridge';
+import { closeMeetingWindow, isDesktopShell, windowStartDrag } from '../api/tauriBridge';
 import { listUsers } from '../api/users';
 import type { UserSummary } from '../types';
 import { useMeetingRecording } from '../meeting/useMeetingRecording';
@@ -121,6 +122,33 @@ export default function MeetingRoomPage() {
   const noticeTimer = useRef<number | undefined>(undefined);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const chatInputRef = useRef<HTMLInputElement>(null);
+
+  // 桌面壳独立会议窗口：透明无边框，由页面自绘圆角与红绿灯
+  const desktop = isDesktopShell();
+  const macShell = isMacDesktopShell();
+  useEffect(() => {
+    if (!desktop) return;
+    document.documentElement.classList.add('tauri-shell');
+    return () => document.documentElement.classList.remove('tauri-shell');
+  }, [desktop]);
+
+  /** 桌面壳：窗口顶部 60px 可拖动（交互控件除外） */
+  function onRoomMouseDown(event: ReactMouseEvent<HTMLDivElement>) {
+    if (!desktop || event.button !== 0) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (event.clientY - rect.top > 60) return;
+    if (
+      (event.target as HTMLElement).closest(
+        'a, button, input, select, textarea, label, [role="button"], .rail-titlebar',
+      )
+    ) {
+      return;
+    }
+    windowStartDrag();
+  }
+  const desktopClass = desktop
+    ? ` room-desktop${macShell ? ' room-mac' : ' has-titlebar'}`
+    : '';
 
   useEffect(() => {
     let active = true;
@@ -414,14 +442,18 @@ export default function MeetingRoomPage() {
 
   if (loading) {
     return (
-      <div className="room room-center">
+      <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
+        <TitleBar title="会议" />
+        {macShell && <MacTrafficLights />}
         <p>正在进入会议…</p>
       </div>
     );
   }
   if (error || !meeting) {
     return (
-      <div className="room room-center">
+      <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
+        <TitleBar title="会议" />
+        {macShell && <MacTrafficLights />}
         <Icon name="video" size="lg" />
         <p>{error || '会议不存在'}</p>
         <button type="button" className="room-back" onClick={() => navigate('/meetings')}>
@@ -434,7 +466,9 @@ export default function MeetingRoomPage() {
   const phase = meetingPhase(meeting);
 
   return (
-    <div className="room">
+    <div className={`room${desktopClass}`} onMouseDown={onRoomMouseDown}>
+      <TitleBar title={meeting.title || '会议'} />
+      {macShell && <MacTrafficLights />}
       <header className="room-head">
         <div className="room-head-main">
           <h1>{meeting.title}</h1>

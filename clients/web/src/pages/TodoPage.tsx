@@ -294,13 +294,13 @@ export default function TodoPage() {
         }
       />
       <aside className="taskdesk-rail taskdesk-panel" aria-label="待办导航">
-        <button className="taskdesk-primary" disabled={loading || !!loadError || busy} onClick={() => quick.current?.focus()}>
+        <button className="taskdesk-primary" title="新建待办" aria-label="新建待办" disabled={loading || !!loadError || busy} onClick={() => quick.current?.focus()}>
           <Icon name="plus" /><span>新建待办</span><kbd>N</kbd>
         </button>
         <div className="taskdesk-nav-label" style={{ paddingTop: 22 }}>视图</div>
         <nav className="taskdesk-nav">
           {navigation.filter(([key]) => !key.startsWith('project:')).map(([key, label, icon]) => (
-            <button key={key} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
+            <button key={key} title={label} aria-label={label} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
               <Icon name={icon} /><span>{label}</span>
               <small className={`taskdesk-nav-badge${key === 'today' ? ' hot' : ''}`}>{countFor(key)}</small>
             </button>
@@ -310,21 +310,26 @@ export default function TodoPage() {
         <nav className="taskdesk-nav" style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
           {projects.length === 0 && <button disabled><span>暂无清单</span></button>}
           {navigation.filter(([key]) => key.startsWith('project:')).map(([key, label, , project]) => (
-            <button key={key} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
+            <button key={key} title={label} aria-label={label} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
               <span className="taskdesk-dot" style={{ background: projectColor(project) }} />
               <span>{label}</span>
               <small className="taskdesk-nav-badge">{countFor(key)}</small>
             </button>
           ))}
         </nav>
-        <div className="taskdesk-week">
-          <div className="taskdesk-week-top">
-            <span className="taskdesk-week-title">本周完成</span>
-            <span className="taskdesk-week-num">{weekDone} / {weekPool.length}</span>
+        <div className="taskdesk-week" title={`本周完成 ${weekDone} / ${weekPool.length}`}>
+          <div className="taskdesk-week-ring" style={{ ['--p' as string]: weekPercent }} aria-hidden="true">
+            <span>{weekPercent}%</span>
           </div>
-          <div className="taskdesk-bar"><div className="taskdesk-bar-fill" style={{ width: `${weekPercent}%` }} /></div>
-          <div className="taskdesk-week-note">
-            {weekPool.length - weekDone > 0 ? `还有 ${weekPool.length - weekDone} 项待推进，保持节奏。` : '本周事项全部完成，收工。'}
+          <div className="taskdesk-week-body">
+            <div className="taskdesk-week-top">
+              <span className="taskdesk-week-title">本周完成</span>
+              <span className="taskdesk-week-num">{weekDone} / {weekPool.length}</span>
+            </div>
+            <div className="taskdesk-bar"><div className="taskdesk-bar-fill" style={{ width: `${weekPercent}%` }} /></div>
+            <div className="taskdesk-week-note">
+              {weekPool.length - weekDone > 0 ? `还有 ${weekPool.length - weekDone} 项待推进，保持节奏。` : '本周事项全部完成，收工。'}
+            </div>
           </div>
         </div>
       </aside>

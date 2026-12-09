@@ -28,6 +28,9 @@ x-common-env: &common-env
 
 x-service: &service
   restart: unless-stopped
+  # 与镜像内 UID 对齐；Linux 下若 ../../data 属主不是 10001，
+  # 可用 EIM_UID=$(id -u) EIM_GID=$(id -g) docker compose ... 启动
+  user: "${EIM_UID:-10001}:${EIM_GID:-10001}"
   networks: [eim]
   depends_on:
     postgres:

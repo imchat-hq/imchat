@@ -33,14 +33,7 @@ fn jwt_cfg() -> JwtConfig {
 }
 
 fn issue_token(user_id: Uuid, username: &str) -> String {
-    let (token, _) = common::jwt::issue(
-        &jwt_cfg(),
-        username,
-        "测试部",
-        &[],
-        user_id,
-    )
-    .unwrap();
+    let (token, _) = common::jwt::issue(&jwt_cfg(), username, "测试部", &[], user_id).unwrap();
     token
 }
 
@@ -102,9 +95,8 @@ async fn rest(
     (status, value)
 }
 
-type WsClient = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn ws_connect(addr: SocketAddr, token: &str) -> WsClient {
     let url = format!("ws://{addr}/ws?token={token}");
@@ -217,7 +209,11 @@ async fn run_full_flow(state: AppState) {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(hist["messages"].as_array().unwrap().len(), 1, "重发应被幂等去重");
+    assert_eq!(
+        hist["messages"].as_array().unwrap().len(),
+        1,
+        "重发应被幂等去重"
+    );
 
     // ---- 5. 离线补发（TC-IM-02）----
     drop(ws_b); // B 掉线
@@ -336,7 +332,11 @@ async fn run_group_flow(state: AppState) {
     // 三名成员都应收到 conversation_created 系统通知
     for ws in [&mut ws_a, &mut ws_b, &mut ws_c] {
         let f = ws_recv(ws).await;
-        assert_eq!(f.msg_type, WsMessageType::SystemNotice, "在线成员应收到新会话通知");
+        assert_eq!(
+            f.msg_type,
+            WsMessageType::SystemNotice,
+            "在线成员应收到新会话通知"
+        );
         assert_eq!(f.conv_id, Some(conv_id));
         assert_eq!(f.payload["event"], "conversation_created");
         assert_eq!(f.payload["conversation"]["kind"], "group");
@@ -381,8 +381,14 @@ async fn run_group_flow(state: AppState) {
     assert_eq!(status, 200);
     let msgs = hist["messages"].as_array().unwrap();
     assert_eq!(msgs.len(), 2);
-    assert_eq!(Uuid::parse_str(msgs[0]["sender_id"].as_str().unwrap()).unwrap(), bob);
-    assert_eq!(Uuid::parse_str(msgs[1]["sender_id"].as_str().unwrap()).unwrap(), carol);
+    assert_eq!(
+        Uuid::parse_str(msgs[0]["sender_id"].as_str().unwrap()).unwrap(),
+        bob
+    );
+    assert_eq!(
+        Uuid::parse_str(msgs[1]["sender_id"].as_str().unwrap()).unwrap(),
+        carol
+    );
 
     // ---- 5. 越权：非群成员（dave）不能读历史/发言 ----
     let token_d = issue_token(Uuid::from_u128(404), "dave");
@@ -551,7 +557,9 @@ async fn rest_endpoints_and_errors() {
         "payload": {"text": "x"},
         "ts": 0,
     });
-    ws_a.send(Message::Text(bad_frame.to_string().into())).await.unwrap();
+    ws_a.send(Message::Text(bad_frame.to_string().into()))
+        .await
+        .unwrap();
     let f = ws_recv(&mut ws_a).await;
     assert_eq!(f.msg_type, WsMessageType::Error);
 }

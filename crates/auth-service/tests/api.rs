@@ -22,7 +22,10 @@ fn tmp_policy(tag: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("eim-auth-test-{tag}-{}-{nanos}.json", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "eim-auth-test-{tag}-{}-{nanos}.json",
+        std::process::id()
+    ))
 }
 
 async fn app(mfa: bool) -> axum::Router {
@@ -42,12 +45,7 @@ async fn app(mfa: bool) -> axum::Router {
     let provider = build_provider("mock_ldap").unwrap();
     // 与 main 一致：启动预填充用户目录（联系人选择器依赖完整目录）
     seed_directory(&users, provider.as_ref()).await;
-    let service = Arc::new(AuthService::new(
-        &settings.auth,
-        provider,
-        users,
-        security,
-    ));
+    let service = Arc::new(AuthService::new(&settings.auth, provider, users, security));
     let mut details = BTreeMap::new();
     details.insert("primary".into(), "mock_ldap".into());
     routes::router(AppState {
@@ -129,7 +127,14 @@ async fn healthz_ok() {
 
 #[tokio::test]
 async fn system_stats_public() {
-    let (status, v) = api_req(&(app(false).await), axum::http::Method::GET, "/api/v1/system/stats", None, None).await;
+    let (status, v) = api_req(
+        &(app(false).await),
+        axum::http::Method::GET,
+        "/api/v1/system/stats",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     assert_eq!(v["service"], "auth-service");
     assert!(v["host"]["cpu_count"].as_u64().unwrap_or(0) > 0);
@@ -182,7 +187,14 @@ async fn totp_bind_endpoint_requires_session() {
     let app = app(false).await;
 
     // 未登录：拒绝
-    let (status, _) = api_req(&app, axum::http::Method::POST, "/api/v1/auth/totp/bind", None, None).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/auth/totp/bind",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 401);
 
     // 登录后（已认证会话）生成绑定种子
@@ -213,7 +225,14 @@ async fn totp_bind_endpoint_requires_session() {
 
 #[tokio::test]
 async fn users_endpoint_requires_token() {
-    let (status, _) = api_req(&(app(false).await), axum::http::Method::GET, "/api/v1/users", None, None).await;
+    let (status, _) = api_req(
+        &(app(false).await),
+        axum::http::Method::GET,
+        "/api/v1/users",
+        None,
+        None,
+    )
+    .await;
     assert_eq!(status, 401);
 }
 
@@ -221,7 +240,14 @@ async fn users_endpoint_requires_token() {
 async fn users_endpoint_lists_directory_after_login() {
     let app = app(false).await;
     let token = login_token(&app, "zhangming", "pass123").await;
-    let (status, v) = api_req(&app, axum::http::Method::GET, "/api/v1/users", Some(&token), None).await;
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&token),
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     let arr = v.as_array().unwrap();
     // 预填充目录：mock_ldap 演示用户全部可见（联系人选择器依赖）
@@ -274,7 +300,14 @@ async fn register_and_admin_review_flow() {
     assert_eq!(v["code"], 1011);
 
     // 管理列表可见（source=local, status=pending）
-    let (status, v) = api_req(&app, axum::http::Method::GET, "/api/v1/admin/users", Some(&admin), None).await;
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/users",
+        Some(&admin),
+        None,
+    )
+    .await;
     assert_eq!(status, 200);
     let newbie = v
         .as_array()
@@ -288,7 +321,14 @@ async fn register_and_admin_review_flow() {
 
     // 非 admin 访问管理 API → 403
     let zhang = login_token(&app, "zhangming", "pass123").await;
-    let (status, _) = api_req(&app, axum::http::Method::GET, "/api/v1/admin/users", Some(&zhang), None).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/users",
+        Some(&zhang),
+        None,
+    )
+    .await;
     assert_eq!(status, 403);
 
     // 审核通过 → active；登录成功
@@ -472,7 +512,14 @@ async fn admin_create_user_flow() {
 
 /// 从管理列表取指定用户的 id
 async fn v_parent_id(app: &axum::Router, token: &str, username: &str) -> String {
-    let (_, v) = api_req(app, axum::http::Method::GET, "/api/v1/admin/users", Some(token), None).await;
+    let (_, v) = api_req(
+        app,
+        axum::http::Method::GET,
+        "/api/v1/admin/users",
+        Some(token),
+        None,
+    )
+    .await;
     v.as_array()
         .unwrap()
         .iter()
@@ -501,17 +548,11 @@ async fn profile_update_flow() {
     )
     .await;
     let arr = v.as_array().unwrap();
-    let zhang_id = arr
-        .iter()
-        .find(|u| u["username"] == "zhangming")
-        .unwrap()["id"]
+    let zhang_id = arr.iter().find(|u| u["username"] == "zhangming").unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let admin_id = arr
-        .iter()
-        .find(|u| u["username"] == "admin")
-        .unwrap()["id"]
+    let admin_id = arr.iter().find(|u| u["username"] == "admin").unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -567,7 +608,10 @@ async fn profile_update_flow() {
     assert_eq!(v["display_name"], "张明");
 
     // 非法输入 → 400
-    for bad in [serde_json::json!({"display_name": ""}), serde_json::json!({"display_name": "a".repeat(33)})] {
+    for bad in [
+        serde_json::json!({"display_name": ""}),
+        serde_json::json!({"display_name": "a".repeat(33)}),
+    ] {
         let (status, _) = api_req(
             &app,
             axum::http::Method::PUT,
@@ -607,10 +651,7 @@ async fn profile_extended_fields_flow() {
     )
     .await;
     let arr = v.as_array().unwrap();
-    let zhang_id = arr
-        .iter()
-        .find(|u| u["username"] == "zhangming")
-        .unwrap()["id"]
+    let zhang_id = arr.iter().find(|u| u["username"] == "zhangming").unwrap()["id"]
         .as_str()
         .unwrap()
         .to_string();

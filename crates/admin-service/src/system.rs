@@ -117,10 +117,7 @@ async fn fetch_service(
     label: Option<String>,
     url: String,
 ) -> ServiceStatusView {
-    let stats_url = format!(
-        "{}/api/v1/system/stats",
-        base_url.trim_end_matches('/')
-    );
+    let stats_url = format!("{}/api/v1/system/stats", base_url.trim_end_matches('/'));
     let fut = {
         let mut req = client.get(&stats_url);
         if let Some(token) = common::security::internal_token() {

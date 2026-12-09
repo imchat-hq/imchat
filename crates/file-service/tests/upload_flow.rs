@@ -63,15 +63,22 @@ fn app(dir: &TempDir, max_size_mb: u64) -> axum::Router {
         storage: common::config::FileStorageConfig {
             dir: dir.path.to_string_lossy().into(),
             max_size_mb,
+            allow_any_file_type: false, // 本测试验证黑名单与魔数拦截
             blocked_exts: vec!["exe".into(), "ps1".into()],
             ..Default::default()
         },
     };
-    let policy = Arc::new(
-        file_service::policy::ConfigFilePolicyProvider::from_settings(&settings),
-    );
+    let policy = Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings));
     let state = AppState {
-        store: Arc::new(DiskStore::new(&settings.storage.dir, max_size_mb, settings.storage.blocked_exts.clone()).unwrap()),
+        store: Arc::new(
+            DiskStore::new(
+                &settings.storage.dir,
+                max_size_mb,
+                settings.storage.blocked_exts.clone(),
+                settings.storage.allow_any_file_type,
+            )
+            .unwrap(),
+        ),
         scanner: Arc::new(NoopScanner),
         settings: Arc::new(settings),
         tickets: Arc::new(file_service::ticket::DownloadTickets::in_memory()),
@@ -95,15 +102,16 @@ fn multipart_body(boundary: &str, file_name: &str, content: &[u8]) -> Vec<u8> {
 
 fn upload_req(token: Option<&str>, file_name: &str, content: &[u8]) -> Request<Body> {
     let boundary = "----eimtestboundary42";
-    let mut builder = Request::post("/api/v1/files/upload")
-        .header(
-            "content-type",
-            format!("multipart/form-data; boundary={boundary}"),
-        );
+    let mut builder = Request::post("/api/v1/files/upload").header(
+        "content-type",
+        format!("multipart/form-data; boundary={boundary}"),
+    );
     if let Some(t) = token {
         builder = builder.header("authorization", format!("Bearer {t}"));
     }
-    builder.body(Body::from(multipart_body(boundary, file_name, content))).unwrap()
+    builder
+        .body(Body::from(multipart_body(boundary, file_name, content)))
+        .unwrap()
 }
 
 async fn send(app: axum::Router, req: Request<Body>) -> (StatusCode, serde_json::Value, Vec<u8>) {

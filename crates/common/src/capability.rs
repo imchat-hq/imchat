@@ -393,7 +393,10 @@ mod tests {
         let t = Topology::from_mode(DeploymentMode::EdgeCore);
         assert!(t.multi_node && t.edge_relay);
 
-        assert_eq!(DeploymentMode::parse("ha-pair"), Some(DeploymentMode::HaPair));
+        assert_eq!(
+            DeploymentMode::parse("ha-pair"),
+            Some(DeploymentMode::HaPair)
+        );
         assert_eq!(DeploymentMode::parse("未知"), None);
     }
 
@@ -415,12 +418,18 @@ mod tests {
     #[test]
     fn bus_validation_rules() {
         let mut p = BusParams::default();
-        assert!(validate_bus(&p, DeploymentMode::Standalone).is_ok(), "memory 模式合法");
+        assert!(
+            validate_bus(&p, DeploymentMode::Standalone).is_ok(),
+            "memory 模式合法"
+        );
 
         p.mode = BusMode::Pubsub;
         p.redis_url = "redis://127.0.0.1:6379/0".into();
         assert!(validate_bus(&p, DeploymentMode::Cluster).is_ok());
-        assert!(validate_bus(&p, DeploymentMode::Standalone).is_err(), "standalone 不允许 pubsub");
+        assert!(
+            validate_bus(&p, DeploymentMode::Standalone).is_err(),
+            "standalone 不允许 pubsub"
+        );
 
         p.redis_url = "http://x".into();
         assert!(validate_bus(&p, DeploymentMode::Cluster).is_err());
@@ -431,7 +440,10 @@ mod tests {
 
         p.channel = "im:events".into();
         p.mode = BusMode::Stream;
-        assert!(validate_bus(&p, DeploymentMode::Cluster).is_err(), "stream 未实现");
+        assert!(
+            validate_bus(&p, DeploymentMode::Cluster).is_err(),
+            "stream 未实现"
+        );
     }
 
     #[test]

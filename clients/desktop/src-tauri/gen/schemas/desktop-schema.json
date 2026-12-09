@@ -315,6 +315,36 @@
           "markdownDescription": "Enables the take_shot_result command without any pre-configured scope."
         },
         {
+          "description": "Enables the window_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-close",
+          "markdownDescription": "Enables the window_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the window_minimize command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-minimize",
+          "markdownDescription": "Enables the window_minimize command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the window_set_auth_mode command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-set-auth-mode",
+          "markdownDescription": "Enables the window_set_auth_mode command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the window_start_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-start-drag",
+          "markdownDescription": "Enables the window_start_drag command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the window_toggle_maximize command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-window-toggle-maximize",
+          "markdownDescription": "Enables the window_toggle_maximize command without any pre-configured scope."
+        },
+        {
           "description": "Denies the capture_screen command without any pre-configured scope.",
           "type": "string",
           "const": "deny-capture-screen",
@@ -403,6 +433,36 @@
           "type": "string",
           "const": "deny-set-session",
           "markdownDescription": "Denies the set_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-close",
+          "markdownDescription": "Denies the window_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_minimize command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-minimize",
+          "markdownDescription": "Denies the window_minimize command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_set_auth_mode command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-set-auth-mode",
+          "markdownDescription": "Denies the window_set_auth_mode command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_start_drag command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-start-drag",
+          "markdownDescription": "Denies the window_start_drag command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the window_toggle_maximize command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-window-toggle-maximize",
+          "markdownDescription": "Denies the window_toggle_maximize command without any pre-configured scope."
         },
         {
           "description": "This permission set configures if your\napplication can enable or disable auto\nstarting the application on boot.\n\n#### Granted Permissions\n\nIt allows all to check, enable and\ndisable the automatic start on boot.\n\n\n#### This default permission set includes:\n\n- `allow-enable`\n- `allow-disable`\n- `allow-is-enabled`",

@@ -78,16 +78,14 @@ impl LockoutRegistry {
             match redis.incr(&Self::fail_key(key)).await {
                 Ok(count) => {
                     if count == 1 {
-                        let _ = redis.expire(&Self::fail_key(key), self.cfg.window_secs).await;
+                        let _ = redis
+                            .expire(&Self::fail_key(key), self.cfg.window_secs)
+                            .await;
                     }
                     if count >= self.cfg.max_failures as i64 {
                         let until = now + self.cfg.lock_secs as i64;
                         let _ = redis
-                            .set_ex(
-                                &Self::lock_key(key),
-                                &until.to_string(),
-                                self.cfg.lock_secs,
-                            )
+                            .set_ex(&Self::lock_key(key), &until.to_string(), self.cfg.lock_secs)
                             .await;
                         let _ = redis.del(&Self::fail_key(key)).await;
                         tracing::warn!(key, "登录失败次数达到阈值：已锁定（Redis 共享）");
@@ -168,7 +166,10 @@ mod tests {
         assert!(r.check(key).await.is_ok(), "2 次失败未达阈值");
         r.record_failure(key).await; // 第 3 次 → 锁定
         let err = r.check(key).await.unwrap_err();
-        assert!(err > 0 && err <= 60, "retry_after 应在锁定时长内，实际 {err}");
+        assert!(
+            err > 0 && err <= 60,
+            "retry_after 应在锁定时长内，实际 {err}"
+        );
     }
 
     #[tokio::test]

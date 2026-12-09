@@ -72,7 +72,11 @@ fn chars_split(s: &str, size: usize) -> Vec<&str> {
     while i < marks.len() {
         let end = (i + size).min(marks.len());
         // 切片边界：第 end 个字符的起点（若 end == len 则到末尾）
-        let stop = if end < marks.len() { marks[end] } else { s.len() };
+        let stop = if end < marks.len() {
+            marks[end]
+        } else {
+            s.len()
+        };
         out.push(&s[marks[i]..stop]);
         i = end;
     }
@@ -101,13 +105,22 @@ mod tests {
     fn long_text_splits_and_preserves_content() {
         // 20 个段落，每段 40 字
         let text: String = (0..20)
-            .map(|i| format!("这是第{}个段落，内容足够长以便触发切块逻辑，确实足够长。", i))
+            .map(|i| {
+                format!(
+                    "这是第{}个段落，内容足够长以便触发切块逻辑，确实足够长。",
+                    i
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let chunks = chunk_text(&text, 100, 20);
         assert!(chunks.len() >= 3, "应切成多块，实际 {}", chunks.len());
         for c in &chunks {
-            assert!(c.chars().count() <= 100 + 20 + 1, "块超限: {} 字", c.chars().count());
+            assert!(
+                c.chars().count() <= 100 + 20 + 1,
+                "块超限: {} 字",
+                c.chars().count()
+            );
         }
         // 内容不丢：每个段落至少出现在某一块中
         for i in 0..20 {
@@ -121,11 +134,21 @@ mod tests {
 
     #[test]
     fn overlap_present_between_chunks() {
-        let text = (0..30).map(|i| format!("段落内容编号{i}，重复填充字符填充。")).collect::<Vec<_>>().join("\n");
+        let text = (0..30)
+            .map(|i| format!("段落内容编号{i}，重复填充字符填充。"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let chunks = chunk_text(&text, 80, 30);
         assert!(chunks.len() >= 2);
         // 第二块应以第一块尾部字符开头（重叠）
-        let tail: String = chunks[0].chars().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+        let tail: String = chunks[0]
+            .chars()
+            .rev()
+            .take(30)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
         assert!(chunks[1].starts_with(&tail), "重叠缺失");
     }
 
@@ -134,6 +157,8 @@ mod tests {
         let long: String = "密".repeat(300);
         let chunks = chunk_text(&long, 100, 0);
         assert_eq!(chunks.len(), 3);
-        assert!(chunks.iter().all(|c| c.chars().count() == 100 || c.chars().count() <= 100));
+        assert!(chunks
+            .iter()
+            .all(|c| c.chars().count() == 100 || c.chars().count() <= 100));
     }
 }

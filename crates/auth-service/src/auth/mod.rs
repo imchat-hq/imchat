@@ -80,7 +80,11 @@ pub trait AuthProvider: Send + Sync {
     fn name(&self) -> &str;
 
     /// 校验主凭据。用户不存在或密码错误统一返回 Ok(None)（不泄露用户是否存在）
-    async fn verify(&self, username: &str, password: &str) -> Result<Option<UserProfile>, AuthError>;
+    async fn verify(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<Option<UserProfile>, AuthError>;
 
     /// 目录枚举：启动时预填充用户目录用（Web 端联系人选择器依赖完整目录）。
     /// 默认空实现——无法枚举的 provider（如 OIDC）无需覆盖；
@@ -97,9 +101,15 @@ mod tests {
     #[test]
     fn error_code_mapping_covers_all_variants() {
         use protocol::error::ErrorCode as E;
-        assert_eq!(AuthError::InvalidCredentials.error_code(), E::InvalidCredentials);
         assert_eq!(
-            AuthError::AccountLocked { retry_after_secs: 5 }.error_code(),
+            AuthError::InvalidCredentials.error_code(),
+            E::InvalidCredentials
+        );
+        assert_eq!(
+            AuthError::AccountLocked {
+                retry_after_secs: 5
+            }
+            .error_code(),
             E::AccountLocked
         );
         assert_eq!(AuthError::MfaRequired.error_code(), E::MfaRequired);
@@ -108,7 +118,10 @@ mod tests {
         assert_eq!(AuthError::AccountDisabled.error_code(), E::AccountDisabled);
         assert_eq!(AuthError::AccountPending.error_code(), E::AccountPending);
         assert_eq!(AuthError::UsernameTaken.error_code(), E::UsernameTaken);
-        assert_eq!(AuthError::BadRequest("x".into()).error_code(), E::BadRequest);
+        assert_eq!(
+            AuthError::BadRequest("x".into()).error_code(),
+            E::BadRequest
+        );
         assert_eq!(AuthError::Internal("boom".into()).error_code(), E::Internal);
     }
 }

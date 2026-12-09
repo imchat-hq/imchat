@@ -18,7 +18,11 @@ const DEFAULT_ORIGINS: [&str; 3] = [
 ];
 
 pub fn cors_layer() -> CorsLayer {
-    cors_layer_from(std::env::var("EIM_CORS_ORIGINS").unwrap_or_default().as_str())
+    cors_layer_from(
+        std::env::var("EIM_CORS_ORIGINS")
+            .unwrap_or_default()
+            .as_str(),
+    )
 }
 
 fn cors_layer_from(raw: &str) -> CorsLayer {
@@ -53,7 +57,10 @@ fn parse_origins<'a>(origins: impl Iterator<Item = &'a str>) -> Vec<HeaderValue>
 
 /// 请求 ID 中间件（审计 D1）：透传客户端 x-request-id，缺失则生成；
 /// 注入请求扩展（日志/错误可关联）并回写响应头。
-pub async fn request_id(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+pub async fn request_id(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
     use axum::http::HeaderValue;
     let id = req
         .headers()

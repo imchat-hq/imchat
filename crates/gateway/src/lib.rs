@@ -198,9 +198,7 @@ impl PresenceTracker {
         let value = format!("{}|{}", status.as_str(), now_millis());
         let key = format!("{PRESENCE_KEY_PREFIX}{user_id}");
         let res = async {
-            redis
-                .set_ex(&key, &value, PRESENCE_TTL.as_secs())
-                .await?;
+            redis.set_ex(&key, &value, PRESENCE_TTL.as_secs()).await?;
             redis.sadd(PRESENCE_INDEX_KEY, user_id).await
         }
         .await;
@@ -292,9 +290,7 @@ mod presence_tests {
         p.touch("u2").await;
         let snap = p.snapshot(PRESENCE_TTL).await;
         assert_eq!(
-            snap.iter()
-                .find(|(id, _)| id == "u2")
-                .map(|(_, s)| *s),
+            snap.iter().find(|(id, _)| id == "u2").map(|(_, s)| *s),
             Some(PresenceStatus::Meeting)
         );
     }

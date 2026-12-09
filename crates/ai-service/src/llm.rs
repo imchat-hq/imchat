@@ -8,8 +8,7 @@ use futures_util::{Stream, StreamExt};
 use protocol::error::ErrorCode;
 use std::pin::Pin;
 
-pub type DeltaStream =
-    Pin<Box<dyn Stream<Item = Result<String, ErrorCode>> + Send + 'static>>;
+pub type DeltaStream = Pin<Box<dyn Stream<Item = Result<String, ErrorCode>> + Send + 'static>>;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ChatMsg {
@@ -19,13 +18,22 @@ pub struct ChatMsg {
 
 impl ChatMsg {
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system".into(), content: content.into() }
+        Self {
+            role: "system".into(),
+            content: content.into(),
+        }
     }
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".into(), content: content.into() }
+        Self {
+            role: "user".into(),
+            content: content.into(),
+        }
     }
     pub fn assistant(content: impl Into<String>) -> Self {
-        Self { role: "assistant".into(), content: content.into() }
+        Self {
+            role: "assistant".into(),
+            content: content.into(),
+        }
     }
 }
 
@@ -60,7 +68,10 @@ impl LlmGateway {
             "stream": true,
             "temperature": 0.2,
         });
-        let url = format!("{}/chat/completions", self.cfg.base_url.trim_end_matches('/'));
+        let url = format!(
+            "{}/chat/completions",
+            self.cfg.base_url.trim_end_matches('/')
+        );
         let mut req = self.http.post(&url).json(&body);
         if !self.cfg.api_key.is_empty() {
             req = req.bearer_auth(&self.cfg.api_key);
@@ -126,7 +137,9 @@ enum SseEvent {
 /// 解析单个 SSE 事件块：提取 choices[0].delta.content
 fn parse_sse_event(event: &str) -> Option<SseEvent> {
     for line in event.lines() {
-        let Some(data) = line.strip_prefix("data:") else { continue };
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
         let data = data.trim();
         if data == "[DONE]" {
             return Some(SseEvent::Done);
@@ -157,7 +170,10 @@ mod tests {
 
     #[test]
     fn sse_done_and_noise() {
-        assert!(matches!(parse_sse_event("data: [DONE]\n\n"), Some(SseEvent::Done)));
+        assert!(matches!(
+            parse_sse_event("data: [DONE]\n\n"),
+            Some(SseEvent::Done)
+        ));
         assert!(parse_sse_event(": heartbeat\n\n").is_none());
         assert!(parse_sse_event("data: {\"choices\":[{\"delta\":{}}]}\n\n").is_none());
         assert!(parse_sse_event("event: ping\ndata: not-json\n\n").is_none());

@@ -3,7 +3,7 @@
 //! - 公共路径：/healthz、/ws（WS 在升级前自行校验 token）
 //! - 其余 /api/* 要求 Bearer JWT，Claims 注入请求扩展
 
-use crate::store::{Conversation, StoredMessage};
+use crate::store::{Conversation, ConversationKind, StoredMessage};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -45,6 +45,7 @@ pub fn router(state: AppState) -> Router {
             get(history).post(send_message),
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
+        .route("/api/v1/conversations/{id}/leave", post(leave_group))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -370,6 +371,31 @@ async fn mark_read(
     state
         .store
         .mark_read(conv_id, me, req.seq)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 退出群聊：将当前用户从群成员中移除（仅群聊可用）
+async fn leave_group(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let conv = state
+        .store
+        .get_conversation(id)
+        .await
+        .ok_or(ApiError(ErrorCode::ConversationNotFound))?;
+    if conv.kind != ConversationKind::Group {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    state
+        .store
+        .remove_member(id, me)
         .await
         .map_err(ApiError::from_store)?;
     Ok(StatusCode::NO_CONTENT)

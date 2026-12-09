@@ -202,11 +202,7 @@ pub trait UserStore: Send + Sync {
     ) -> Result<Option<StoredUser>, UserStoreError>;
 
     /// 设置本地账号密码哈希（管理员重置密码用）
-    async fn set_password_hash(
-        &self,
-        id: Uuid,
-        hash: &str,
-    ) -> Result<(), UserStoreError>;
+    async fn set_password_hash(&self, id: Uuid, hash: &str) -> Result<(), UserStoreError>;
 
     /// 读取 TOTP 种子（明文；实现内部负责加解密）
     async fn get_totp_secret(&self, id: Uuid) -> Result<Option<String>, UserStoreError>;
@@ -380,11 +376,7 @@ impl UserStore for MemoryUserStore {
         Ok(Some(e.clone()))
     }
 
-    async fn set_password_hash(
-        &self,
-        id: Uuid,
-        hash: &str,
-    ) -> Result<(), UserStoreError> {
+    async fn set_password_hash(&self, id: Uuid, hash: &str) -> Result<(), UserStoreError> {
         let mut users = self.users.lock().unwrap();
         match users.get_mut(&id) {
             Some(e) => {
@@ -615,13 +607,17 @@ mod tests {
     }
 
     fn base64_check(s: &str) -> bool {
-        s.chars().all(|c| c.is_alphanumeric() || c == '+' || c == '/' || c == '=')
+        s.chars()
+            .all(|c| c.is_alphanumeric() || c == '+' || c == '/' || c == '=')
     }
 
     #[tokio::test]
     async fn put_secret_requires_existing_user() {
         let s = store();
-        let err = s.put_totp_secret(Uuid::new_v4(), "secret").await.unwrap_err();
+        let err = s
+            .put_totp_secret(Uuid::new_v4(), "secret")
+            .await
+            .unwrap_err();
         assert!(matches!(err, UserStoreError::NotFound(_)));
     }
 
@@ -671,7 +667,10 @@ mod mfa_patch_tests {
         )
         .await
         .unwrap();
-        assert_eq!(s.get_by_id(uid).await.unwrap().unwrap().mfa_required, Some(true));
+        assert_eq!(
+            s.get_by_id(uid).await.unwrap().unwrap().mfa_required,
+            Some(true)
+        );
         // 豁免
         s.apply_admin_patch(
             uid,
@@ -682,7 +681,10 @@ mod mfa_patch_tests {
         )
         .await
         .unwrap();
-        assert_eq!(s.get_by_id(uid).await.unwrap().unwrap().mfa_required, Some(false));
+        assert_eq!(
+            s.get_by_id(uid).await.unwrap().unwrap().mfa_required,
+            Some(false)
+        );
         // 恢复跟随全局
         s.apply_admin_patch(
             uid,
@@ -707,6 +709,9 @@ mod mfa_patch_tests {
         s.apply_admin_patch(uid, &protocol::api::AdminUserPatch::default())
             .await
             .unwrap();
-        assert_eq!(s.get_by_id(uid).await.unwrap().unwrap().mfa_required, Some(true));
+        assert_eq!(
+            s.get_by_id(uid).await.unwrap().unwrap().mfa_required,
+            Some(true)
+        );
     }
 }

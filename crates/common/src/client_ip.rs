@@ -108,7 +108,8 @@ pub fn is_internal_peer(ip: IpAddr) -> bool {
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1])) // CGNAT 100.64/10
+                || (v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]))
+            // CGNAT 100.64/10
         }
         IpAddr::V6(v6) => {
             v6.is_loopback()

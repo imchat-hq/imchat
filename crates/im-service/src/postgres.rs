@@ -9,7 +9,7 @@
 //! `cargo test -p im-service`，未设置时 PG 用例自动跳过。
 
 use crate::store::{
-    CatchUpCursor, Conversation, ConversationKind, ImStore, StoredMessage, StoreError,
+    CatchUpCursor, Conversation, ConversationKind, ImStore, StoreError, StoredMessage,
 };
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -150,8 +150,7 @@ impl PgStore {
             title: row.title,
             members,
             created_at: row.created_at,
-            last_seq: u64::try_from(row.last_seq)
-                .map_err(|e| StoreError::Backend(Box::new(e)))?,
+            last_seq: u64::try_from(row.last_seq).map_err(|e| StoreError::Backend(Box::new(e)))?,
             last_msg_ts: row.last_msg_ts,
             unread: 0,
         }))
@@ -182,13 +181,14 @@ impl PgStore {
         if exists.is_none() {
             return Err(StoreError::ConversationNotFound);
         }
-        let is_member: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)")
-                .bind(conv_id)
-                .bind(user)
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(PgStore::err)?;
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)",
+        )
+        .bind(conv_id)
+        .bind(user)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(PgStore::err)?;
         if !is_member {
             return Err(StoreError::NotMember);
         }
@@ -197,7 +197,13 @@ impl PgStore {
 
     /// 清空所有表（测试/演练用：每个用例独立数据）
     pub async fn reset(&self) -> Result<(), StoreError> {
-        for table in ["messages", "read_positions", "dm_index", "conversation_members", "conversations"] {
+        for table in [
+            "messages",
+            "read_positions",
+            "dm_index",
+            "conversation_members",
+            "conversations",
+        ] {
             sqlx::query(&format!("DELETE FROM {table}"))
                 .execute(&self.pool)
                 .await
@@ -464,7 +470,9 @@ impl ImStore for PgStore {
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.assert_member_tx(&mut tx, conv_id, user).await?;
-        tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Backend(Box::new(e)))?;
 
         let limit_i = i64::try_from(limit).map_err(|e| StoreError::Backend(Box::new(e)))?;
         let (rows, reverse) = if let Some(a) = after_seq {
@@ -508,7 +516,10 @@ impl ImStore for PgStore {
         let rows = rows.map_err(PgStore::err)?;
 
         if reverse {
-            rows.into_iter().rev().map(StoredMessage::try_from).collect()
+            rows.into_iter()
+                .rev()
+                .map(StoredMessage::try_from)
+                .collect()
         } else {
             rows.into_iter().map(StoredMessage::try_from).collect()
         }
@@ -531,7 +542,9 @@ impl ImStore for PgStore {
         .fetch_one(&mut *tx)
         .await
         .map_err(PgStore::err)?;
-        tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Backend(Box::new(e)))?;
 
         let last_u = u64::try_from(last).map_err(|e| StoreError::Backend(Box::new(e)))?;
         let rows = sqlx::query_as::<_, MsgRow>(
@@ -606,7 +619,32 @@ impl ImStore for PgStore {
         .await
         .map_err(PgStore::err)?;
 
-        tx.commit().await.map_err(|e| StoreError::Backend(Box::new(e)))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Backend(Box::new(e)))?;
+        Ok(())
+    }
+
+    async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
+        // 先确认会话存在：否则 DELETE 影响 0 行无法区分「会话不存在」与「非成员」
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT kind FROM conversations WHERE id = $1")
+                .bind(conv_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(PgStore::err)?;
+        if exists.is_none() {
+            return Err(StoreError::ConversationNotFound);
+        }
+        let res = sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
+            .bind(conv_id)
+            .bind(user)
+            .execute(&self.pool)
+            .await
+            .map_err(PgStore::err)?;
+        if res.rows_affected() == 0 {
+            return Err(StoreError::NotMember);
+        }
         Ok(())
     }
 }
@@ -690,12 +728,21 @@ mod tests {
         let conv = s.open_dm(a, b).await.unwrap();
         let cmid = Uuid::new_v4();
         let m1 = s.append(conv.id, a, cmid, payload("1")).await.unwrap();
-        let m2 = s.append(conv.id, b, Uuid::new_v4(), payload("2")).await.unwrap();
+        let m2 = s
+            .append(conv.id, b, Uuid::new_v4(), payload("2"))
+            .await
+            .unwrap();
         assert_eq!((m1.seq, m2.seq), (1, 2));
         // 幂等重发
-        let m1b = s.append(conv.id, a, cmid, payload("1-retry")).await.unwrap();
+        let m1b = s
+            .append(conv.id, a, cmid, payload("1-retry"))
+            .await
+            .unwrap();
         assert_eq!(m1.msg_id, m1b.msg_id);
-        assert_eq!(s.history(conv.id, a, None, None, 10).await.unwrap().len(), 2);
+        assert_eq!(
+            s.history(conv.id, a, None, None, 10).await.unwrap().len(),
+            2
+        );
     }
 
     #[tokio::test]

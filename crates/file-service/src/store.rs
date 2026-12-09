@@ -7,7 +7,7 @@
 //! finalize 改为「秒传判定 → 登记 PG 元数据 → 异步扫描/缩略图」。
 //! blob 按 sha256 内容寻址且不可变，秒传 = blob 已存在则跳过写入。
 
-use crate::scan::{check_extension, check_magic, mime_of, sanitize_name};
+use crate::scan::{check_extension, check_magic, extension_of, mime_of, sanitize_name};
 use protocol::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ pub struct DiskStore {
     root: PathBuf,
     max_size: u64,
     blocked_exts: Vec<String>,
+    allow_any_file_type: bool,
 }
 
 impl DiskStore {
@@ -46,6 +47,7 @@ impl DiskStore {
         dir: impl AsRef<Path>,
         max_size_mb: u64,
         blocked_exts: Vec<String>,
+        allow_any_file_type: bool,
     ) -> anyhow::Result<Self> {
         let root = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(root.join("blobs"))?;
@@ -55,6 +57,7 @@ impl DiskStore {
             root,
             max_size: max_size_mb.saturating_mul(1024 * 1024),
             blocked_exts,
+            allow_any_file_type,
         })
     }
 
@@ -70,6 +73,11 @@ impl DiskStore {
     /// 扩展名黑名单（分片上传创建会话时复用同一口径）
     pub fn blocked_exts(&self) -> &[String] {
         &self.blocked_exts
+    }
+
+    /// 是否跳过扩展名与魔数校验（允许任意文件类型）
+    pub fn allow_any_file_type(&self) -> bool {
+        self.allow_any_file_type
     }
 
     /// 暂存文件路径（调用方流式写入；finalize 时转正或删除）
@@ -129,8 +137,14 @@ impl DiskStore {
             return Err(ErrorCode::FileTooLarge);
         }
         let name = sanitize_name(raw_name);
-        let ext = check_extension(&name, &self.blocked_exts)?;
-        check_magic(&ext, head)?;
+        let ext = if self.allow_any_file_type {
+            extension_of(&name)
+        } else {
+            check_extension(&name, &self.blocked_exts)?
+        };
+        if !self.allow_any_file_type {
+            check_magic(&ext, head)?;
+        }
 
         let blob_rel = format!("blobs/{}/{}", &sha[..2], sha);
         let blob_path = self.root.join(&blob_rel);
@@ -227,7 +241,9 @@ impl DiskStore {
 
     /// blob 实际路径（元数据存在但 blob 丢失时返回 None）
     pub fn blob_path(&self, meta: &FileMeta) -> Option<PathBuf> {
-        let p = self.root.join(format!("blobs/{}/{}", &meta.sha256[..2], meta.sha256));
+        let p = self
+            .root
+            .join(format!("blobs/{}/{}", &meta.sha256[..2], meta.sha256));
         p.exists().then_some(p)
     }
 }
@@ -241,6 +257,7 @@ mod tests {
             dir.path(),
             1, // 1MB 上限
             vec!["exe".into()],
+            false,
         )
         .unwrap()
     }
@@ -277,6 +294,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn allow_any_file_type_accepts_executable() {
+        let dir = tempdir_helper::TempDir::new("any-type");
+        let store = DiskStore::new(dir.path(), 1, vec!["exe".into()], true).unwrap();
+        let tmp = store.tmp_path();
+        let body = b"MZ\x90\x00fake";
+        tokio::fs::write(&tmp, body).await.unwrap();
+        let meta = store
+            .finalize_upload(
+                &tmp,
+                "tool.exe",
+                Uuid::new_v4(),
+                body,
+                &"b".repeat(64),
+                body.len() as u64,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(meta.name, "tool.exe");
+        assert_eq!(meta.mime, "application/octet-stream");
+    }
+
+    #[tokio::test]
     async fn upload_finalize_dedup_and_meta() {
         let dir = tempdir_helper::TempDir::new("dedup");
         let store = store(&dir);
@@ -287,7 +328,16 @@ mod tests {
         tokio::fs::write(&tmp, b"fake-image-bytes").await.unwrap();
         let sha = "a".repeat(64);
         let m1 = store
-            .finalize_upload(&tmp, "../../报告.png", uploader, &png_head(), &sha, 16, None, None)
+            .finalize_upload(
+                &tmp,
+                "../../报告.png",
+                uploader,
+                &png_head(),
+                &sha,
+                16,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(m1.name, "报告.png"); // 路径被清洗
@@ -298,7 +348,16 @@ mod tests {
         let tmp2 = store.tmp_path();
         tokio::fs::write(&tmp2, b"fake-image-bytes").await.unwrap();
         let m2 = store
-            .finalize_upload(&tmp2, "copy.png", uploader, &png_head(), &sha, 16, None, None)
+            .finalize_upload(
+                &tmp2,
+                "copy.png",
+                uploader,
+                &png_head(),
+                &sha,
+                16,
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert_ne!(m1.file_id, m2.file_id);
@@ -322,7 +381,16 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"MZ\x90\x00").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "a.exe", uploader, b"MZ\x90\x00\x00", &"b".repeat(64), 4, None, None)
+            .finalize_upload(
+                &tmp,
+                "a.exe",
+                uploader,
+                b"MZ\x90\x00\x00",
+                &"b".repeat(64),
+                4,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTypeRejected);
@@ -332,7 +400,16 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"x").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "big.bin", uploader, b"whatever", &"c".repeat(64), 2 * 1024 * 1024, None, None)
+            .finalize_upload(
+                &tmp,
+                "big.bin",
+                uploader,
+                b"whatever",
+                &"c".repeat(64),
+                2 * 1024 * 1024,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTooLarge);
@@ -342,7 +419,16 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "empty.txt", uploader, b"", &"d".repeat(64), 0, None, None)
+            .finalize_upload(
+                &tmp,
+                "empty.txt",
+                uploader,
+                b"",
+                &"d".repeat(64),
+                0,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::BadRequest);
@@ -351,7 +437,16 @@ mod tests {
         let tmp = store.tmp_path();
         tokio::fs::write(&tmp, b"not an image").await.unwrap();
         let err = store
-            .finalize_upload(&tmp, "fake.png", uploader, b"not an image!!!!", &"e".repeat(64), 12, None, None)
+            .finalize_upload(
+                &tmp,
+                "fake.png",
+                uploader,
+                b"not an image!!!!",
+                &"e".repeat(64),
+                12,
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(err, ErrorCode::FileTypeRejected);

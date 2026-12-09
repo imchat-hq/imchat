@@ -23,6 +23,7 @@ fn app() -> axum::Router {
     let state = AppState {
         provider: PROVIDER.with(|v| v.clone()),
         settings: Arc::new(MailSettings::default()),
+        accounts: None,
     };
     routes::router(state)
 }

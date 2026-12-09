@@ -123,6 +123,10 @@ kubectl apply -k deploy/k8s
 生产前检查：
 
 - [ ] `eim-data` PVC 为 `ReadWriteMany`（多个 admin/gateway 副本共享 JSON 配置）；否则先单副本
+- [ ] 数据卷属主：服务镜像以 UID 10001 运行，`eim-data` 需允许该 UID 写入
+      （清单已配置 `fsGroup: 10001`；NFS 不支持 fsGroup 时需在存储侧预置属主或一次性 chown）
+- [ ] Compose 使用 bind mount `../../data`，Linux 宿主需 `chown -R 10001:10001 data`，
+      或使用 `EIM_UID=$(id -u) EIM_GID=$(id -g) docker compose ...` 启动
 - [ ] `eim-secrets` 已替换：`EIM_JWT_SECRET`（32+ 位随机）、`EIM_TOTP_SEED_KEY`
       （`openssl rand -base64 32`）、`EIM_LIVEKIT_API_SECRET`、`EIM_DATABASE_URL`
 - [ ] `eim-postgres` 的密码与 `EIM_DATABASE_URL` 一致；`eim-internal` 的令牌全局限一致
