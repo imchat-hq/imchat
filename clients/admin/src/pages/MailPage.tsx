@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  AutoComplete,
   Button,
   Card,
   Col,
@@ -8,7 +9,6 @@ import {
   Input,
   InputNumber,
   Row,
-  Select,
   Space,
   Switch,
   Table,
@@ -198,7 +198,9 @@ export default function MailPage() {
     if (!editing) return;
     setDrawerBusy(true);
     setDrawerError('');
-    setDrawerNotice('');
+    // 恢复自动会连服务器重新解析一次文件夹，通常要几秒（QQ 约 10s），
+    // 先给出进度提示，否则用户会以为按钮没反应
+    setDrawerNotice(`正在重新探测服务器文件夹…`);
     try {
       const v = await clearMailFolder(editing.user_id, role);
       setView(v);
@@ -530,14 +532,16 @@ export default function MailPage() {
                   {
                     title: '文件夹',
                     render: (_, r) => (
-                      <Select
+                      // 用 AutoComplete 而不是 Select：有的服务商（如 QQ）`LIST` 返回空，
+                      // 探测不到的自定义文件夹必须能手工输入，否则手动覆盖形同虚设
+                      <AutoComplete
                         style={{ width: '100%' }}
-                        placeholder="服务器上没有该文件夹"
+                        placeholder="服务器上没有该文件夹，可直接输入名称"
                         allowClear
-                        value={draft[r.role as MailRole] ?? r.mailbox ?? undefined}
-                        options={roleOptions.map((m) => ({ value: m, label: m }))}
+                        value={draft[r.role as MailRole] ?? r.mailbox ?? ''}
+                        options={roleOptions.map((m) => ({ value: m }))}
                         onChange={(v) =>
-                          setDraft((d) => ({ ...d, [r.role as MailRole]: v as string | undefined }))
+                          setDraft((d) => ({ ...d, [r.role as MailRole]: v }))
                         }
                       />
                     ),
