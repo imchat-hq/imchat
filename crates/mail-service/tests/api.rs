@@ -209,6 +209,182 @@ async fn delete_and_isolation() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// 星标：走 `\Flagged`，列表摘要与详情都要反映（刷新后仍一致）
+#[tokio::test]
+async fn flag_marks_and_unmarks() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (_, list) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let id = list["messages"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(list["messages"][0]["flagged"], false);
+
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/flag"),
+        Some(&t),
+        Some(json!({"flagged": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["flagged"], true);
+
+    // 列表与详情都能读到星标（不依赖前端本地状态）
+    let (_, list2) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let row = list2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(row["flagged"], true);
+    let (_, msg) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t), None).await;
+    assert_eq!(msg["flagged"], true);
+
+    // 取消星标
+    let (status, _) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/flag"),
+        Some(&t),
+        Some(json!({"flagged": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list3) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let row = list3["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == id.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(row["flagged"], false);
+}
+
+/// 回收站：移入后收件箱消失、回收站可见；还原回收件箱
+#[tokio::test]
+async fn move_to_trash_and_restore() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (_, list) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let id = list["messages"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t),
+        Some(json!({"folder": "trash"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["folder"], "trash");
+    assert_eq!(body["mode"], "server");
+
+    let (_, inbox) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    assert_eq!(inbox["total"], 2);
+    let (_, trash) = call(
+        "GET",
+        "/api/v1/mail/messages?folder=trash",
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(trash["total"], 1);
+    assert_eq!(trash["messages"][0]["id"], id.as_str());
+
+    // 还原：回收站清空，收件箱恢复 3 封
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t),
+        Some(json!({"folder": "inbox"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["folder"], "inbox");
+    let (_, inbox2) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    assert_eq!(inbox2["total"], 3);
+    let (_, trash2) = call(
+        "GET",
+        "/api/v1/mail/messages?folder=trash",
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(trash2["total"], 0);
+}
+
+/// 归档：演示邮箱无归档文件夹，但内存实现可以承载；文件夹 id 校验要严格
+#[tokio::test]
+async fn move_to_archive_and_validate_folder() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (_, list) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
+    let id = list["messages"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, body) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t),
+        Some(json!({"folder": "archive"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["folder"], "archive");
+
+    let (_, archived) = call(
+        "GET",
+        "/api/v1/mail/messages?folder=archive",
+        Some(&t),
+        None,
+    )
+    .await;
+    assert_eq!(archived["total"], 1);
+
+    // 非法目标文件夹 → 400
+    let (status, _) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t),
+        Some(json!({"folder": "nope"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// 星标/移动都不能跨用户操作（id 属于别人 → 404）
+#[tokio::test]
+async fn flag_and_move_are_user_scoped() {
+    let u1 = Uuid::new_v4();
+    let u2 = Uuid::new_v4();
+    let t1 = token_for(u1, "zhangming");
+    let t2 = token_for(u2, "wangfang");
+
+    let (_, l1) = call("GET", "/api/v1/mail/messages", Some(&t1), None).await;
+    let id = l1["messages"][0]["id"].as_str().unwrap().to_string();
+
+    let (status, _) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/flag"),
+        Some(&t2),
+        Some(json!({"flagged": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = call(
+        "POST",
+        &format!("/api/v1/mail/messages/{id}/move"),
+        Some(&t2),
+        Some(json!({"folder": "trash"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 /// 能力接口：演示邮箱有回收站文件夹、没有归档文件夹，据此决定功能归属
 #[tokio::test]
 async fn capabilities_reflect_folder_roles() {

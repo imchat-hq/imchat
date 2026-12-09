@@ -8,7 +8,9 @@
 use crate::account::{AccountInput, MailAccountService, MailAccountView, MailTestResult};
 use crate::demo::{demo_addr, DEMO_DOMAIN};
 use crate::folders::{FolderConfigView, FolderOverride};
-use crate::store::{Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary};
+use crate::store::{
+    Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary, MoveOutcome,
+};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -35,6 +37,8 @@ const MAIL_NOT_CONFIGURED_CODE: u16 = 5005;
 const MAIL_STALE_ID_CODE: u16 = 5006;
 /// 演示模式没有数据库，管理端能力不可用
 const MAIL_STORE_UNAVAILABLE_CODE: u16 = 5007;
+/// 邮件服务器没有该角色文件夹（归档/回收站），需在管理后台配置映射
+const MAIL_FOLDER_UNAVAILABLE_CODE: u16 = 5008;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -51,6 +55,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/mail/messages/{id}",
             get(get_message).delete(delete_message),
         )
+        // 星标（IMAP \Flagged）
+        .route("/api/v1/mail/messages/{id}/flag", post(set_flag))
+        // 移动（回收站 / 归档 / 还原）
+        .route("/api/v1/mail/messages/{id}/move", post(move_message))
         .route(
             "/api/v1/mail/account",
             get(get_account).put(save_account).delete(delete_account),
@@ -168,6 +176,18 @@ pub struct DraftRequest {
     pub body: String,
 }
 
+/// 星标请求：`flagged=true` 加星，`false` 取消
+#[derive(Debug, Deserialize)]
+pub struct FlagRequest {
+    pub flagged: bool,
+}
+
+/// 移动请求：目标文件夹 id（archive / trash / inbox / sent / drafts）
+#[derive(Debug, Deserialize)]
+pub struct MoveRequest {
+    pub folder: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SendAddr {
     #[serde(default)]
@@ -188,6 +208,13 @@ pub struct FoldersView {
     pub mode: &'static str,
     pub demo_domain: &'static str,
     pub folders: Vec<FolderView>,
+}
+
+/// 星标响应
+#[derive(Debug, Serialize)]
+pub struct FlagView {
+    pub id: Uuid,
+    pub flagged: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -283,7 +310,13 @@ async fn list_folders(
         .await
         .map_err(mail_err)?;
     let mut folders = Vec::new();
-    for f in [Folder::Inbox, Folder::Sent, Folder::Drafts] {
+    for f in [
+        Folder::Inbox,
+        Folder::Sent,
+        Folder::Drafts,
+        Folder::Archive,
+        Folder::Trash,
+    ] {
         folders.push(FolderView {
             id: f.as_str().to_string(),
             label: f.label().to_string(),
@@ -494,7 +527,8 @@ async fn list_messages(
         .map_err(mail_err)?;
     let folder = match &q.folder {
         None => Folder::Inbox,
-        Some(s) => Folder::parse(s).ok_or_else(|| bad_request("folder 无效（inbox/sent/drafts）"))?,
+        Some(s) => Folder::parse(s)
+            .ok_or_else(|| bad_request("folder 无效（inbox/sent/drafts/archive/trash）"))?,
     };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
@@ -636,6 +670,60 @@ async fn save_draft(
     Ok(Json(msg))
 }
 
+// ==================== 星标 / 移动 ====================
+
+/// POST /api/v1/mail/messages/{id}/flag — 设置星标（IMAP `\Flagged`）
+///
+/// 星标走邮件服务器标准 flag，飞书/Outlook 等第三方客户端同样可见。
+async fn set_flag(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<FlagRequest>,
+) -> Result<Json<FlagView>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    state
+        .provider
+        .mark_flagged(me, id, body.flagged)
+        .await
+        .map_err(mail_err)?;
+    Ok(Json(FlagView {
+        id,
+        flagged: body.flagged,
+    }))
+}
+
+/// POST /api/v1/mail/messages/{id}/move — 移动到回收站 / 归档 / 还原
+///
+/// 返回 `mode` 说明落地方式：`server` 真移动、`flag` 仅 `\Deleted` 标记（服务器无回收站文件夹）、
+/// `noop` 已在目标文件夹。
+async fn move_message(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<MoveRequest>,
+) -> Result<Json<MoveOutcome>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let to = Folder::parse(body.folder.trim())
+        .ok_or_else(|| bad_request("folder 无效（inbox/sent/drafts/archive/trash）"))?;
+    let outcome = state
+        .provider
+        .move_message(me, id, to)
+        .await
+        .map_err(mail_err)?;
+    Ok(Json(outcome))
+}
+
 /// DELETE /api/v1/mail/messages/{id}
 async fn delete_message(
     State(state): State<AppState>,
@@ -733,6 +821,17 @@ fn mail_err(e: crate::store::MailError) -> Response {
         )
             .into_response(),
         MailError::Invalid(msg) => bad_request(msg),
+        MailError::FolderUnavailable(role) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody {
+                code: MAIL_FOLDER_UNAVAILABLE_CODE,
+                message: format!(
+                    "邮件服务器没有可用的「{role}」文件夹，请在管理后台为该用户配置文件夹映射"
+                ),
+                trace_id: None,
+            }),
+        )
+            .into_response(),
         MailError::Backend(m) => {
             tracing::error!(error = %m, "邮箱后端错误");
             err_response(ErrorCode::Internal)

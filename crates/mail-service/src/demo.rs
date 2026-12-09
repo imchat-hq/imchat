@@ -7,6 +7,7 @@
 
 use crate::store::{
     Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    MoveOutcome,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -59,6 +60,7 @@ impl DemoProvider {
                 ),
                 ts: now - 2 * h,
                 read: false,
+                flagged: false,
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -78,6 +80,7 @@ impl DemoProvider {
                 ),
                 ts: now - 26 * h,
                 read: false,
+                flagged: false,
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -92,6 +95,7 @@ impl DemoProvider {
                     .to_string(),
                 ts: now - 72 * h,
                 read: true,
+                flagged: true,
             },
         ]
     }
@@ -195,6 +199,7 @@ impl MailProvider for DemoProvider {
             body,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
+            flagged: false,
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -223,6 +228,7 @@ impl MailProvider for DemoProvider {
             body,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
+            flagged: false,
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -244,6 +250,35 @@ impl MailProvider for DemoProvider {
             return Ok(0);
         };
         Ok(mb.messages.iter().filter(|m| m.folder == folder && !m.read).count() as u64)
+    }
+
+    async fn mark_flagged(&self, user: Uuid, id: Uuid, flagged: bool) -> MailResult<()> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let Some(mb) = map.get_mut(&user) else {
+            return Err(MailError::NotFound);
+        };
+        let Some(m) = mb.messages.iter_mut().find(|m| m.id == id) else {
+            return Err(MailError::NotFound);
+        };
+        m.flagged = flagged;
+        Ok(())
+    }
+
+    /// 演示邮箱：文件夹全部存在，移动一律成功（`mode = server`）
+    async fn move_message(&self, user: Uuid, id: Uuid, to: Folder) -> MailResult<MoveOutcome> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let Some(mb) = map.get_mut(&user) else {
+            return Err(MailError::NotFound);
+        };
+        let Some(m) = mb.messages.iter_mut().find(|m| m.id == id) else {
+            return Err(MailError::NotFound);
+        };
+        m.folder = to;
+        m.read = true;
+        Ok(MoveOutcome {
+            folder: to,
+            mode: "server",
+        })
     }
 }
 
