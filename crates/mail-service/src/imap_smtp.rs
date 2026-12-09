@@ -13,7 +13,8 @@
 
 use crate::account::{MailAccountService, MailCredentials};
 use crate::store::{
-    Folder, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult,
+    MailSummary,
 };
 use async_imap::types::{Flag, NameAttribute};
 use async_imap::Session;
@@ -36,6 +37,28 @@ type ImapSession = Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>;
 enum Special {
     Sent,
     Drafts,
+    Trash,
+    Archive,
+}
+
+impl Special {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "已发送",
+            Self::Drafts => "草稿箱",
+            Self::Trash => "回收站",
+            Self::Archive => "归档",
+        }
+    }
+
+    fn has_attr(self, attr: &NameAttribute<'_>) -> bool {
+        match self {
+            Self::Sent => matches!(attr, NameAttribute::Sent),
+            Self::Drafts => matches!(attr, NameAttribute::Drafts),
+            Self::Trash => matches!(attr, NameAttribute::Trash),
+            Self::Archive => matches!(attr, NameAttribute::Archive),
+        }
+    }
 }
 
 /// 单次最多拉取的最近邮件数（MVP 上限；更早邮件后续按需分页）
@@ -73,89 +96,56 @@ impl ImapSmtpProvider {
         }
     }
 
-    /// 临时诊断：列出服务器文件夹与关键字支持情况（联调后移除）。
-    pub async fn probe_folders(&self, user: Uuid) -> MailResult<serde_json::Value> {
+    /// 探测服务器文件夹能力（只读：CAPABILITY + LIST + SELECT，不写任何邮件）。
+    ///
+    /// 结果决定「星标 / 回收站 / 归档 / 标签」落到服务器还是数据库。
+    async fn discover(&self, user: Uuid) -> MailResult<FolderDiscovery> {
         let c = self.credentials(user).await?;
         let mut session = self.connect(&c).await?;
-        let mut folders: Vec<serde_json::Value> = Vec::new();
-        {
-            let mut list = session
-                .list(Some("\"\""), Some("\"*\""))
-                .await
-                .map_err(imap_err)?;
-            while let Some(name) = list.try_next().await.map_err(imap_err)? {
-                folders.push(serde_json::json!({
-                    "name": name.name(),
-                    "attrs": format!("{:?}", name.attributes()),
-                }));
+
+        // 读不到能力时不阻塞：按最保守处理（不用 MOVE，不用 UID EXPUNGE）
+        let (can_move, can_uidplus) = match session.capabilities().await {
+            Ok(caps) => (caps.has_str("MOVE"), caps.has_str("UIDPLUS")),
+            Err(e) => {
+                tracing::warn!(error = %e, "读取 CAPABILITY 失败，按保守能力处理");
+                (false, false)
             }
-        }
-        let candidates = [
-            "INBOX",
-            "Sent",
-            "Drafts",
-            "Trash",
-            "Deleted Messages",
-            "Archive",
-            "Archives",
-            "All Mail",
-            "Junk",
-            "&XfJT0ZAB-",
-            "&g0l6P3ux-",
-            "&XfJSIJZk-",
-            "&XfJSIJZkkK5O9g-",
-            "&XfJSIJZkkK5O9g-",
-        ];
-        let mut selects = serde_json::Map::new();
-        for name in candidates {
-            let ok = session.select(name).await.is_ok();
-            selects.insert(name.to_string(), serde_json::Value::Bool(ok));
-        }
-        // 关键字支持：在收件箱最后一封上试打 $EimArchived
-        let mut keyword = serde_json::Value::Null;
-        if session.select("INBOX").await.is_ok() {
-            let uids: Vec<u32> = session
-                .uid_search("ALL")
-                .await
-                .map_err(imap_err)?
-                .into_iter()
-                .collect();
-            if let Some(uid) = uids.iter().max().copied() {
-                let mut flag_ok = false;
-                if let Ok(mut s) = session.uid_store(uid.to_string(), "+FLAGS ($EimArchived)").await {
-                    while matches!(s.try_next().await, Ok(Some(_))) {}
-                    flag_ok = true;
+        };
+
+        let mut listed = Vec::new();
+        match session.list(Some("\"\""), Some("\"*\"")).await {
+            Ok(mut list) => {
+                while let Ok(Some(name)) = list.try_next().await {
+                    listed.push(name.name().to_string());
                 }
-                let mut back = Vec::new();
-                if let Ok(mut f) = session
-                    .uid_fetch(uid.to_string(), "(FLAGS)")
-                    .await
-                {
-                    while let Ok(Some(item)) = f.try_next().await {
-                        for flag in item.flags() {
-                            back.push(format!("{flag:?}"));
-                        }
-                    }
-                }
-                let mut clean_ok = false;
-                if let Ok(mut s) = session.uid_store(uid.to_string(), "-FLAGS ($EimArchived)").await {
-                    while matches!(s.try_next().await, Ok(Some(_))) {}
-                    clean_ok = true;
-                }
-                keyword = serde_json::json!({
-                    "uid": uid,
-                    "store_ok": flag_ok,
-                    "flags_after": back,
-                    "cleanup_ok": clean_ok,
-                });
             }
+            Err(e) => tracing::warn!(error = %e, "LIST 文件夹失败，仅靠 SELECT 探测"),
         }
+
+        let sent = self.special_mailbox(&mut session, Special::Sent).await?;
+        let drafts = self.special_mailbox(&mut session, Special::Drafts).await?;
+        let trash = self.special_mailbox(&mut session, Special::Trash).await?;
+        let archive = self.special_mailbox(&mut session, Special::Archive).await?;
+
         let _ = session.logout().await;
-        Ok(serde_json::json!({
-            "list": folders,
-            "select": selects,
-            "keyword": keyword,
-        }))
+        tracing::info!(
+            sent = ?sent,
+            drafts = ?drafts,
+            trash = ?trash,
+            archive = ?archive,
+            can_move,
+            can_uidplus,
+            "邮箱文件夹能力探测完成"
+        );
+        Ok(FolderDiscovery {
+            sent,
+            drafts,
+            trash,
+            archive,
+            can_move,
+            can_uidplus,
+            listed,
+        })
     }
 
     async fn credentials(&self, user: Uuid) -> MailResult<MailCredentials> {
@@ -179,9 +169,8 @@ impl ImapSmtpProvider {
         session: &mut ImapSession,
         kind: Special,
     ) -> MailResult<Option<String>> {
-        let (label, fallback, probes): (&str, &[&str], &[&str]) = match kind {
+        let (fallback, probes): (&[&str], &[&str]) = match kind {
             Special::Sent => (
-                "已发送",
                 &["sent", "sent messages", "sent items", "已发送", "已发送邮件"],
                 &[
                     "Sent",
@@ -192,7 +181,6 @@ impl ImapSmtpProvider {
                 ],
             ),
             Special::Drafts => (
-                "草稿箱",
                 &["drafts", "draft", "草稿", "草稿箱"],
                 &[
                     "Drafts",
@@ -201,7 +189,31 @@ impl ImapSmtpProvider {
                     "&g0l6P3ux-",  // 草稿箱
                 ],
             ),
+            Special::Trash => (
+                &[
+                    "trash",
+                    "deleted messages",
+                    "deleted items",
+                    "deleted",
+                    "已删除",
+                    "已删除邮件",
+                ],
+                &[
+                    "Trash",
+                    "Deleted Messages",
+                    "Deleted Items",
+                    "Deleted",
+                    "&XfJSIJZk-",          // 已删除
+                    "&XfJSIJZkkK5O9g-",    // 已删除邮件
+                ],
+            ),
+            // 注意：All Mail 语义是“全部邮件”，不等于归档，不能自动采用
+            Special::Archive => (
+                &["archive", "archives", "归档"],
+                &["Archive", "Archives"],
+            ),
         };
+        let label = kind.label();
 
         let mut names: Vec<(bool, String)> = Vec::new();
         {
@@ -210,10 +222,7 @@ impl ImapSmtpProvider {
                 .await
                 .map_err(imap_err)?;
             while let Some(name) = list.try_next().await.map_err(imap_err)? {
-                let special = name.attributes().iter().any(|a| match kind {
-                    Special::Sent => matches!(a, NameAttribute::Sent),
-                    Special::Drafts => matches!(a, NameAttribute::Drafts),
-                });
+                let special = name.attributes().iter().any(|a| kind.has_attr(a));
                 tracing::debug!(folder = %name.name(), attrs = ?name.attributes(), "IMAP LIST 文件夹");
                 names.push((special, name.name().to_string()));
             }
@@ -330,6 +339,10 @@ impl MailProvider for ImapSmtpProvider {
     async fn ensure_mailbox(&self, user: Uuid, _username: &str) -> MailResult<()> {
         let _ = self.credentials(user).await?;
         Ok(())
+    }
+
+    async fn discover_folders(&self, user: Uuid) -> MailResult<FolderDiscovery> {
+        self.discover(user).await
     }
 
     async fn list(

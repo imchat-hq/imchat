@@ -195,3 +195,25 @@ async fn delete_and_isolation() {
     let (status, _) = call("DELETE", &format!("/api/v1/mail/messages/{id}"), Some(&t2), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+/// 能力接口：演示邮箱有回收站文件夹、没有归档文件夹，据此决定功能归属
+#[tokio::test]
+async fn capabilities_reflect_folder_roles() {
+    let u = Uuid::new_v4();
+    let t = token_for(u, "zhangming");
+
+    let (status, body) = call("GET", "/api/v1/mail/capabilities", Some(&t), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["flagged"], true);
+    assert_eq!(body["trash"], "server");
+    // 没有归档文件夹时不能声称落服务器
+    assert_eq!(body["archive"], "database");
+    assert_eq!(body["labels"], "imchat");
+    assert_eq!(body["can_move"], true);
+    assert_eq!(body["folders"]["drafts"], "Drafts");
+    assert_eq!(body["folders"]["trash"], "Trash");
+    assert!(body["folders"]["archive"].is_null());
+    assert!(body["listed"]
+        .as_array()
+        .is_some_and(|v| v.iter().any(|x| x == "INBOX")));
+}

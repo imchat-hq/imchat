@@ -47,6 +47,25 @@ impl Folder {
     }
 }
 
+/// 服务器文件夹能力探测结果（只读探测，不写任何邮件）。
+///
+/// 特殊文件夹是 RFC 6154 的可选属性，不同服务商差异极大（QQ 实测：
+/// 有 Sent/Drafts/Trash，没有 Archive），因此功能必须按这个结果降级。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct FolderDiscovery {
+    pub sent: Option<String>,
+    pub drafts: Option<String>,
+    pub trash: Option<String>,
+    /// 归档文件夹；多数消费级邮箱没有
+    pub archive: Option<String>,
+    /// 服务器支持 MOVE（否则退化为 COPY + 删源）
+    pub can_move: bool,
+    /// 服务器支持 UIDPLUS（可只清理单个 UID）
+    pub can_uidplus: bool,
+    /// LIST 返回的全部文件夹名，供管理端选择手动映射
+    pub listed: Vec<String>,
+}
+
 /// 邮件地址（显示名 + 地址）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailAddr {
@@ -160,6 +179,9 @@ pub trait MailProvider: Send + Sync {
 
     /// 确保用户邮箱已初始化（演示模式懒加载种子数据）
     async fn ensure_mailbox(&self, user: Uuid, username: &str) -> MailResult<()>;
+
+    /// 探测服务器文件夹能力（只读）。用于「星标/回收站/归档/标签」的降级决策。
+    async fn discover_folders(&self, user: Uuid) -> MailResult<FolderDiscovery>;
 }
 
 #[cfg(test)]

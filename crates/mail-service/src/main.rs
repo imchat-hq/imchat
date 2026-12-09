@@ -73,18 +73,6 @@ async fn main() -> anyhow::Result<()> {
                 .context("连接邮箱账号库失败（请检查 EIM_DATABASE_URL）")?,
             );
             let provider = Arc::new(ImapSmtpProvider::new(accounts.clone()));
-            // 临时诊断入口（联调后移除）：EIM_MAIL_PROBE_USER=<user uuid> 打印文件夹/关键字能力后退出
-            if let Ok(raw) = std::env::var("EIM_MAIL_PROBE_USER") {
-                if let Ok(uid) = uuid::Uuid::parse_str(raw.trim()) {
-                    match provider.probe_folders(uid).await {
-                        Ok(out) => {
-                            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default())
-                        }
-                        Err(e) => println!("probe failed: {e}"),
-                    }
-                    return Ok(());
-                }
-            }
             tracing::info!("已启用按用户绑定的 IMAP/SMTP 邮箱代理（不存储邮件正文）");
             (provider as Arc<dyn MailProvider>, Some(accounts))
         };

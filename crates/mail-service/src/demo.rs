@@ -6,7 +6,7 @@
 //! 生产环境请配置 [mail] 接入真实 IMAP/SMTP 桥接（同 trait 替换实现）。
 
 use crate::store::{
-    Folder, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -105,6 +105,24 @@ impl MailProvider for DemoProvider {
             messages: Self::seed_messages(username),
         });
         Ok(())
+    }
+
+    /// 演示邮箱：固定四个文件夹，能力按“标准服务器”给出，便于本地验证三种路径。
+    async fn discover_folders(&self, _user: Uuid) -> MailResult<FolderDiscovery> {
+        Ok(FolderDiscovery {
+            sent: Some("Sent".into()),
+            drafts: Some("Drafts".into()),
+            trash: Some("Trash".into()),
+            archive: None,
+            can_move: true,
+            can_uidplus: true,
+            listed: vec![
+                "INBOX".into(),
+                "Sent".into(),
+                "Drafts".into(),
+                "Trash".into(),
+            ],
+        })
     }
 
     async fn list(

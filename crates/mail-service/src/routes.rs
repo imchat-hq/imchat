@@ -39,6 +39,7 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/mail/folders", get(list_folders))
+        .route("/api/v1/mail/capabilities", get(mail_capabilities))
         .route(
             "/api/v1/mail/messages",
             get(list_messages).post(send_message),
@@ -179,6 +180,28 @@ pub struct MessageListView {
     pub total: u64,
 }
 
+/// 能力响应：`server` = 落邮件服务器；`flag` = 仅 \Deleted 标记；
+/// `database` = 落 IMChat 数据库；`imchat` = 仅本应用内可见
+#[derive(Debug, Serialize)]
+pub struct CapabilityView {
+    pub flagged: bool,
+    pub trash: &'static str,
+    pub archive: &'static str,
+    pub labels: &'static str,
+    pub can_move: bool,
+    pub can_uidplus: bool,
+    pub folders: FolderMap,
+    pub listed: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct FolderMap {
+    pub sent: Option<String>,
+    pub drafts: Option<String>,
+    pub trash: Option<String>,
+    pub archive: Option<String>,
+}
+
 // ==================== 处理器 ====================
 
 async fn health() -> Json<HealthResponse> {
@@ -259,6 +282,48 @@ async fn list_folders(
         },
         demo_domain: DEMO_DOMAIN,
         folders,
+    }))
+}
+
+/// GET /api/v1/mail/capabilities — 本账号的文件夹能力与功能归属
+///
+/// 前端据此决定「回收站/归档/标签」的展示形态，不做本地猜测。
+async fn mail_capabilities(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<CapabilityView>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let d = state.provider.discover_folders(me).await.map_err(mail_err)?;
+    tracing::debug!(
+        sent = ?d.sent,
+        trash = ?d.trash,
+        archive = ?d.archive,
+        can_move = d.can_move,
+        "能力查询"
+    );
+    Ok(Json(CapabilityView {
+        flagged: true,
+        trash: if d.trash.is_some() { "server" } else { "flag" },
+        archive: if d.archive.is_some() {
+            "server"
+        } else {
+            "database"
+        },
+        labels: "imchat",
+        can_move: d.can_move,
+        can_uidplus: d.can_uidplus,
+        folders: FolderMap {
+            sent: d.sent,
+            drafts: d.drafts,
+            trash: d.trash,
+            archive: d.archive,
+        },
+        listed: d.listed,
     }))
 }
 
