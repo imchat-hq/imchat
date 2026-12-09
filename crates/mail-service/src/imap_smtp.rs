@@ -542,6 +542,50 @@ impl MailProvider for ImapSmtpProvider {
         Ok(Some(msg))
     }
 
+    /// 只读邮件：与 `get` 相同但不写 `\Seen`（打标签、取稳定 key 时用）
+    async fn peek(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
+            return Ok(None);
+        };
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let mailbox = match self.resolve_or_deleted(&mut session, user, folder).await? {
+            Some(r) => r.name,
+            None => {
+                let _ = session.logout().await;
+                return Ok(None);
+            }
+        };
+        let mailbox_info = session
+            .select(&mailbox)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(uidvalidity) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
+        let mut found = None;
+        {
+            let mut fetches = session
+                .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[])")
+                .await
+                .map_err(imap_err)?;
+            while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
+                if let Some(raw) = fetch.body() {
+                    let seen = fetch.flags().any(|f| matches!(f, Flag::Seen));
+                    let flagged = fetch.flags().any(|f| matches!(f, Flag::Flagged));
+                    found = Some(parse_message(raw, folder, uidvalidity, uid, seen, flagged));
+                    break;
+                }
+            }
+        }
+        let _ = session.logout().await;
+        Ok(found)
+    }
+
     async fn send(
         &self,
         user: Uuid,
@@ -602,6 +646,7 @@ impl MailProvider for ImapSmtpProvider {
             flagged: false,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         })
     }
 
@@ -695,6 +740,7 @@ impl MailProvider for ImapSmtpProvider {
             flagged: false,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         })
     }
 
@@ -1233,6 +1279,7 @@ fn parse_message(
             flagged,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         };
     };
 
@@ -1281,6 +1328,7 @@ fn parse_message(
         flagged,
         message_id,
         archived: false,
+        labels: Vec::new(),
     }
 }
 

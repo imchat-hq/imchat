@@ -1,23 +1,29 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import {
+  createLabel,
   deleteMessage,
+  deleteLabel,
   getCapabilities,
   getMailAccount,
   getMessage,
   isMailNotConfigured,
   listFolders,
+  listLabels,
   listMessages,
   moveMessage,
   saveMailAccount,
   saveDraft,
   sendMessage,
   setFlagged,
+  setMessageLabel,
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
   MAIL_TEST_KIND_LABEL,
+  type LabelTone,
   type MailAccount,
   type MailAccountInput,
   type MailCapabilities,
+  type MailLabel,
   type MailFolder,
   type MailMessage,
   type MailSummary,
@@ -30,14 +36,6 @@ import { useOpenSettings } from '../components/SettingsModal';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
 
-type LabelTone = 'clay' | 'olive' | 'slate' | 'plum';
-interface MailPreferences {
-  labels: string[];
-  labelColors: Record<string, LabelTone>;
-  tagged: Record<string, string[]>;
-}
-
-const empty: MailPreferences = { labels: [], labelColors: {}, tagged: {} };
 const tones: [LabelTone, string][] = [['clay', '#6366F1'], ['olive', '#10B981'], ['slate', '#0EA5E9'], ['plum', '#8B5CF6']];
 const folders = [
   ['inbox', '收件箱', 'inbox'], ['starred', '星标邮件', 'star'], ['sent', '已发送', 'send'],
@@ -124,10 +122,7 @@ export default function MailPage() {
 function MailDesk({ userId, username, displayName }: { userId: string; username: string; displayName: string }) {
   const key = `eim.maildesk.${userId}`;
   const { open: openSettings } = useOpenSettings();
-  const [preferences, setPreferences] = useState<MailPreferences>(() => {
-    try { return { ...empty, ...JSON.parse(localStorage.getItem(key) ?? '{}') }; }
-    catch { return empty; }
-  });
+  const [labels, setLabels] = useState<MailLabel[]>([]);
   const [messages, setMessages] = useState<MailSummary[]>([]);
   const [domain, setDomain] = useState('eim.demo');
   const [mode, setMode] = useState<'demo' | 'bridge'>('demo');
@@ -162,10 +157,14 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const headerAddress = mode === 'bridge' && !mailboxReady ? '未绑定邮箱' : address;
   const mailDomain = address.includes('@') ? address.split('@')[1] : domain;
 
+  // 标签来自服务端（不再写本地存储），换浏览器/换设备同一账号看到的是同一套
   useEffect(() => {
-    try { localStorage.setItem(key, JSON.stringify(preferences)); }
-    catch { setNotice('本地存储不可用，本次更改仅在当前页面保留'); }
-  }, [key, preferences]);
+    let active = true;
+    void listLabels()
+      .then(items => { if (active) setLabels(items); })
+      .catch(() => { if (active) setLabels([]); });
+    return () => { active = false; };
+  }, [key, revision]);
 
   useEffect(() => {
     let active = true;
@@ -271,7 +270,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   // 文件夹归属直接来自服务端：星标是 \Flagged，回收站/归档是服务器文件夹，前端不再本地记账
   const inFolder = (mail: MailSummary, folder: string) => {
     if (folder === 'starred') return mail.flagged && mail.folder !== 'trash';
-    if (folder.startsWith('label:')) return mail.folder !== 'trash' && preferences.tagged[mail.id]?.includes(folder.slice(6));
+    if (folder.startsWith('label:')) return mail.folder !== 'trash' && (mail.labels ?? []).includes(folder.slice(6));
     // 归档：服务器无 Archive 文件夹时服务端用数据库标记合成，邮件的 folder 仍是收件箱
     if (folder === 'archive') return mail.archived === true || mail.folder === 'archive';
     if (folder === 'inbox') return mail.folder === 'inbox' && mail.archived !== true;
@@ -299,8 +298,8 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const title = folders.find(([id]) => id === view)?.[1] ?? view.slice(6);
   const selectedIndex = visible.findIndex(mail => mail.id === selected?.id);
   const unreadPercent = inboxMessages.length ? Math.round(unread * 100 / inboxMessages.length) : 0;
-  const toneOf = (label: string) => preferences.labelColors[label]
-    ?? tones[Math.max(0, preferences.labels.indexOf(label)) % tones.length][0];
+  const toneOf = (label: string) => (labels.find(item => item.name === label)?.tone as LabelTone | undefined)
+    ?? tones[Math.max(0, labels.findIndex(item => item.name === label)) % tones.length][0];
 
   function closeReader() {
     readerRequest.current += 1;
@@ -353,29 +352,72 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     }
   }
 
-  function addLabel(event: FormEvent<HTMLFormElement>) {
+  /** 新建标签：写服务端（重名由后端拒绝） */
+  async function addLabel(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = labelInput.trim();
     if (!name) return;
-    if (preferences.labels.includes(name)) {
+    if (labels.some(item => item.name === name)) {
       setNotice('同名标签已存在');
       return;
     }
-    setPreferences(current => ({
-      ...current,
-      labels: [...current.labels, name],
-      labelColors: { ...current.labelColors, [name]: labelTone },
-    }));
-    setLabelInput('');
-    setLabelTone('clay');
-    setAddingLabel(false);
+    try {
+      const created = await createLabel(name, labelTone);
+      setLabels(current => [...current, created]);
+      setLabelInput('');
+      setLabelTone('clay');
+      setAddingLabel(false);
+      setNotice(`已创建标签「${name}」`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '创建标签失败');
+    }
   }
 
-  function toggleLabel(id: string, label: string) {
-    setPreferences(current => {
-      const labels = current.tagged[id] ?? [];
-      return { ...current, tagged: { ...current.tagged, [id]: labels.includes(label) ? labels.filter(item => item !== label) : [...labels, label] } };
+  /** 打标签 / 取消：写服务端，成功后同步列表与阅读区 */
+  async function toggleLabel(id: string, label: string) {
+    const mail = messages.find(item => item.id === id) ?? (selected?.id === id ? selected : undefined);
+    const on = !(mail?.labels ?? []).includes(label);
+    const apply = (next: string[]) => {
+      setMessages(current => current.map(item => item.id === id ? { ...item, labels: next } : item));
+      setSelected(current => current && current.id === id ? { ...current, labels: next } : current);
+    };
+    const before = mail?.labels ?? [];
+    apply(on ? [...before, label] : before.filter(item => item !== label));
+    try {
+      const result = await setMessageLabel(id, label, on);
+      apply(result.labels);
+      setLabels(current => current.map(item => item.name === label
+        ? { ...item, count: Math.max(0, item.count + (on ? 1 : -1)) } : item));
+    } catch (error) {
+      apply(before);
+      setNotice(error instanceof Error ? error.message : '标签操作失败');
+    }
+  }
+
+  /** 删除标签：只删标签与关联，邮件本身不受影响 */
+  function askRemoveLabel(name: string) {
+    setConfirmAsk({
+      title: '删除标签',
+      message: `「${name}」删除后，带有该标签的邮件本身不受影响，只是不再显示这个标签。`,
+      confirmText: '删除标签',
+      confirmLabel: `确认删除标签 ${name}`,
+      action: () => void doRemoveLabel(name),
     });
+  }
+
+  async function doRemoveLabel(name: string) {
+    setConfirmAsk(null);
+    try {
+      await deleteLabel(name);
+      setLabels(current => current.filter(item => item.name !== name));
+      setMessages(current => current.map(item => ({
+        ...item, labels: (item.labels ?? []).filter(label => label !== name),
+      })));
+      if (view === `label:${name}`) changeView('inbox');
+      setNotice(`已删除标签「${name}」`);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '删除标签失败');
+    }
   }
 
   /**
@@ -432,11 +474,6 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const results = await Promise.allSettled(ids.map(deleteMessage));
     const removed = ids.filter((_, index) => results[index].status === 'fulfilled');
     setMessages(current => current.filter(mail => !removed.includes(mail.id)));
-    setPreferences(current => {
-      const tagged = { ...current.tagged };
-      for (const id of removed) delete tagged[id];
-      return { ...current, tagged };
-    });
     if (removed.includes(selected?.id ?? '') || removed.includes(opening)) closeReader();
     setChecked(current => current.filter(id => !removed.includes(id)));
     setNotice(`已永久删除 ${removed.length} / ${ids.length} 封`);
@@ -502,7 +539,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     }
   }
 
-  const renderLabels = (mail: MailSummary) => (preferences.tagged[mail.id] ?? [])
+  const renderLabels = (mail: MailSummary) => (mail.labels ?? [])
     .map(label => <span className={`maildesk-tag ${toneOf(label)}`} key={label}>{label}</span>);
 
   const actionButtons = (ids: string[]) => view === 'trash' ? <>
@@ -578,13 +615,12 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           <div className="maildesk-nav-label" style={{ paddingBottom: 4 }}>标签</div>
           <MailAction icon="plus" label="新建标签" onClick={() => setAddingLabel(value => !value)} />
         </div>
-        {addingLabel && labelForm}
         <nav className="maildesk-folders" aria-label="邮件标签">
-          {preferences.labels.length === 0 && !addingLabel && <button disabled><span>暂无标签</span></button>}
-          {preferences.labels.map(label => <button key={label} title={label} aria-label={label} aria-current={view === `label:${label}` ? 'page' : undefined}
-            onClick={() => changeView(`label:${label}`)}>
-            <span className="maildesk-swatch" style={{ ['--sw' as string]: tones.find(([tone]) => tone === toneOf(label))?.[1] ?? '#B4683F' }} />
-            <span>{label}</span>
+          {labels.length === 0 && !addingLabel && <button disabled><span>暂无标签</span></button>}
+          {labels.map(item => <button key={item.name} title={`${item.name}（${item.count} 封）`} aria-label={item.name} aria-current={view === `label:${item.name}` ? 'page' : undefined}
+            onClick={() => changeView(`label:${item.name}`)}>
+            <span className="maildesk-swatch" style={{ ['--sw' as string]: tones.find(([tone]) => tone === toneOf(item.name))?.[1] ?? '#B4683F' }} />
+            <span>{item.name}</span>
           </button>)}
         </nav>
         <div className="maildesk-overview">
@@ -597,7 +633,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               <span className="maildesk-overview-num">{unread} / {inboxMessages.length}</span>
             </div>
             <div className="maildesk-bar"><div className="maildesk-bar-fill" style={{ width: `${unreadPercent}%` }} /></div>
-            <div className="maildesk-overview-note">已发送 {sentCount} 封 · 草稿 {draftCount} 封 · 标签 {preferences.labels.length} 个</div>
+            <div className="maildesk-overview-note">已发送 {sentCount} 封 · 草稿 {draftCount} 封 · 标签 {labels.length} 个</div>
           </div>
         </div>
       </aside>
@@ -610,7 +646,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               <label className="maildesk-folder-switch">
                 <select aria-label="选择文件夹" value={view} onChange={event => changeView(event.target.value)}>
                   {folders.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-                  {preferences.labels.map(label => <option key={label} value={`label:${label}`}>{label}</option>)}
+                  {labels.map(item => <option key={item.name} value={`label:${item.name}`}>{item.name}</option>)}
                 </select>
                 <Icon name="chevron-down" size="xs" />
               </label>
@@ -620,12 +656,12 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
                 view === 'inbox' ? `${unread} 封未读 · 共 ${inboxMessages.length} 封` :
                 `${visible.length} 封`}
             </span>
-            <span className="maildesk-compact-label">
-              <MailAction icon="tag" label="新建标签" onClick={() => setAddingLabel(value => !value)} />
-            </span>
+            <MailAction icon="tag" label="新建标签" onClick={() => setAddingLabel(value => !value)} />
+            {view.startsWith('label:') && <MailAction icon="trash" label="删除标签"
+              onClick={() => askRemoveLabel(view.slice(6))} />}
             <MailAction icon="refresh" label="刷新邮件" disabled={loading} onClick={() => refresh(value => value + 1)} />
           </div>
-          {addingLabel && <div className="maildesk-compact-label">{labelForm}</div>}
+          {addingLabel && <div className="maildesk-list-label-form">{labelForm}</div>}
           {view !== 'drafts' && <div className="maildesk-list-controls">
             <label className="maildesk-select-all" title="全选">
               <input type="checkbox" aria-label="全选" disabled={!visible.length} checked={!!visible.length && selectedIds.length === visible.length}
@@ -702,7 +738,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           {selected && !opening && <div className="maildesk-message-actions">
             {selected.folder === 'inbox' && <MailAction icon="reply" label="回复" onClick={() => respond(selected, true)} />}
             <MailAction icon="forward" label="转发" onClick={() => respond(selected, false)} />
-            {!!preferences.labels.length && <MailAction icon="tag" label="管理标签" pressed={addingTag}
+            {!!labels.length && <MailAction icon="tag" label="管理标签" pressed={addingTag}
               onClick={() => setAddingTag(value => !value)} />}
             <span className="maildesk-tool-divider" />
             {actionButtons([selected.id])}
@@ -710,12 +746,12 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         </header>}
         {opening ? <p className="maildesk-empty" role="status">正在打开邮件…</p> : selected ? <div className="maildesk-reader-scroll">
           <article className="maildesk-letter">
-            {(!!preferences.tagged[selected.id]?.length || !selected.read) && <div className="maildesk-letter-labels">
+            {(!!selected.labels?.length || !selected.read) && <div className="maildesk-letter-labels">
               {renderLabels(selected)}{!selected.read && <span className="maildesk-tag clay">未读</span>}
             </div>}
             {addingTag && <div className="maildesk-tag-chooser">
-              {preferences.labels.map(label => <label key={label}><input type="checkbox"
-                checked={preferences.tagged[selected.id]?.includes(label) ?? false} onChange={() => toggleLabel(selected.id, label)} />{label}</label>)}
+              {labels.map(item => <label key={item.name}><input type="checkbox"
+                checked={selected.labels?.includes(item.name) ?? false} onChange={() => void toggleLabel(selected.id, item.name)} />{item.name}</label>)}
             </div>}
             <div className="maildesk-subject-line">
               <h1 className="maildesk-reader-subject">{selected.subject || '（无主题）'}</h1>

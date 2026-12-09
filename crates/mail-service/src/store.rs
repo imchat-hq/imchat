@@ -138,6 +138,9 @@ pub struct MailMessage {
     /// 是否已归档（服务器没有归档文件夹时由数据库标记合成）
     #[serde(default)]
     pub archived: bool,
+    /// 标签名（详情页用；列表由 `summary()` 另填）
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 impl MailMessage {
@@ -171,6 +174,9 @@ pub struct MailSummary {
     /// 是否已归档（归档视图里为真）
     #[serde(default)]
     pub archived: bool,
+    /// 标签名（仅本应用可见，落服务端数据库）
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// 移动结果（前端据此刷新源/目标文件夹列表）
@@ -200,6 +206,7 @@ impl MailMessage {
             flagged: self.flagged,
             key: self.key(),
             archived: self.archived,
+            labels: Vec::new(),
         }
     }
 }
@@ -220,6 +227,9 @@ pub enum MailError {
     /// 邮件服务器没有该角色对应的文件夹（需在管理后台配置文件夹映射）
     #[error("邮件服务器没有可用的「{0}」文件夹")]
     FolderUnavailable(String),
+    /// 资源冲突（如标签重名）
+    #[error("{0}")]
+    Conflict(String),
     #[error("邮箱后端错误: {0}")]
     Backend(String),
 }
@@ -240,6 +250,11 @@ pub trait MailProvider: Send + Sync {
 
     /// 读取邮件（自动标记已读）
     async fn get(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>>;
+
+    /// 只读邮件（不改变已读状态）。用于打标签等需要稳定 key 的场景。
+    async fn peek(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
+        self.get(user, id).await
+    }
 
     /// 发送邮件（写入发件箱）
     async fn send(
@@ -313,6 +328,7 @@ mod tests {
             flagged: true,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         };
         let s = m.summary();
         assert_eq!(s.preview.chars().count(), 80);

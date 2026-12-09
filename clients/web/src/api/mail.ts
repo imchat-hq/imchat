@@ -28,6 +28,8 @@ export interface MailSummary {
   key: string;
   /** 是否已归档（服务器没有归档文件夹时由服务端数据库标记合成） */
   archived?: boolean;
+  /** 标签名（服务端存储，仅本应用可见） */
+  labels?: string[];
 }
 
 export interface MailMessage extends MailSummary {
@@ -163,6 +165,46 @@ export interface MailCapabilities {
 
 export function getCapabilities(): Promise<MailCapabilities> {
   return api<MailCapabilities>('/api/v1/mail/capabilities');
+}
+
+// ==================== 标签（服务端，仅本应用可见）====================
+
+/** 标签配色 */
+export type LabelTone = 'clay' | 'olive' | 'slate' | 'plum';
+
+export interface MailLabel {
+  name: string;
+  tone: string;
+  /** 关联邮件数 */
+  count: number;
+}
+
+/** 标签重名（HTTP 409 + 5009） */
+export const MAIL_LABEL_CONFLICT_CODE = 5009;
+
+export function listLabels(): Promise<MailLabel[]> {
+  return api<{ labels: MailLabel[] }>('/api/v1/mail/labels').then(result => result.labels);
+}
+
+export function createLabel(name: string, tone: LabelTone): Promise<MailLabel> {
+  return api<MailLabel>('/api/v1/mail/labels', {
+    method: 'POST',
+    body: JSON.stringify({ name, tone }),
+  });
+}
+
+export function deleteLabel(name: string): Promise<void> {
+  return api<void>(`/api/v1/mail/labels/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+/** 给邮件打标签 / 取消标签（on=false） */
+export function setMessageLabel(
+  id: string, label: string, on: boolean,
+): Promise<{ key: string; labels: string[] }> {
+  return api<{ key: string; labels: string[] }>(`/api/v1/mail/messages/${id}/labels`, {
+    method: 'POST',
+    body: JSON.stringify({ label, on }),
+  });
 }
 
 // ==================== 邮箱账号绑定 ====================

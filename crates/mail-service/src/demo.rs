@@ -63,6 +63,7 @@ impl DemoProvider {
                 flagged: false,
                 message_id: None,
                 archived: false,
+                labels: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -85,6 +86,7 @@ impl DemoProvider {
                 flagged: false,
                 message_id: None,
                 archived: false,
+                labels: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -102,6 +104,7 @@ impl DemoProvider {
                 flagged: true,
                 message_id: None,
                 archived: false,
+                labels: Vec::new(),
             },
         ]
     }
@@ -209,6 +212,7 @@ impl MailProvider for DemoProvider {
             flagged: false,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -240,6 +244,7 @@ impl MailProvider for DemoProvider {
             flagged: false,
             message_id: None,
             archived: false,
+            labels: Vec::new(),
         };
         mb.messages.push(msg.clone());
         Ok(msg)

@@ -78,6 +78,18 @@ CREATE INDEX IF NOT EXISTS mail_folder_role_audit_user_at
 "#;
 
 const MAX_MAILBOX_LEN: usize = 255;
+const MAX_LABEL_LEN: usize = 10;
+
+/// 标签配色（前端只认这四个值，避免任意字符串进库）
+pub const LABEL_TONES: [&str; 4] = ["clay", "olive", "slate", "plum"];
+
+/// 标签视图（带关联邮件数）
+#[derive(Debug, Clone, Serialize)]
+pub struct LabelView {
+    pub name: String,
+    pub tone: String,
+    pub count: i64,
+}
 
 /// 单个角色的当前归属
 #[derive(Debug, Clone, Serialize)]
@@ -415,6 +427,169 @@ impl FolderRoleStore {
         Ok(())
     }
 
+    // ==================== 标签 ====================
+
+    /// 标签列表（带关联邮件数）
+    pub async fn list_labels(&self, user: Uuid) -> MailResult<Vec<LabelView>> {
+        let rows: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT l.name, l.tone, COUNT(k.message_key)::bigint \
+             FROM mail_labels l \
+             LEFT JOIN mail_label_links k \
+               ON k.user_id = l.user_id AND k.label = l.name \
+             WHERE l.user_id = $1 \
+             GROUP BY l.name, l.tone, l.created_at \
+             ORDER BY l.created_at",
+        )
+        .bind(user)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, tone, count)| LabelView { name, tone, count })
+            .collect())
+    }
+
+    /// 新建标签（重名 → Conflict）
+    pub async fn create_label(&self, user: Uuid, name: &str, tone: &str) -> MailResult<LabelView> {
+        let name = validate_label(name)?;
+        let tone = if LABEL_TONES.contains(&tone) {
+            tone.to_string()
+        } else {
+            return Err(MailError::Invalid(format!(
+                "配色无效（可选：{}）",
+                LABEL_TONES.join(" / ")
+            )));
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO mail_labels (user_id, name, tone, created_at) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id, name) DO NOTHING",
+        )
+        .bind(user)
+        .bind(&name)
+        .bind(&tone)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+        if inserted == 0 {
+            return Err(MailError::Conflict(format!("标签「{name}」已存在")));
+        }
+        Ok(LabelView {
+            name,
+            tone,
+            count: 0,
+        })
+    }
+
+    /// 删除标签（级联删除关联，邮件本身不受影响）
+    pub async fn delete_label(&self, user: Uuid, name: &str) -> MailResult<bool> {
+        let name = name.trim();
+        let deleted = sqlx::query("DELETE FROM mail_labels WHERE user_id = $1 AND name = $2")
+            .bind(user)
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?
+            .rows_affected();
+        if deleted == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM mail_label_links WHERE user_id = $1 AND label = $2")
+            .bind(user)
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// 给邮件打/取消标签（标签不存在 → Invalid，提示先创建）
+    pub async fn set_label_link(
+        &self,
+        user: Uuid,
+        key: &str,
+        label: &str,
+        on: bool,
+    ) -> MailResult<()> {
+        let exists: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM mail_labels WHERE user_id = $1 AND name = $2",
+        )
+        .bind(user)
+        .bind(label)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_err)?;
+        if exists.is_none() {
+            return Err(MailError::Invalid(format!("标签「{label}」不存在，请先创建")));
+        }
+        if on {
+            sqlx::query(
+                "INSERT INTO mail_label_links (user_id, message_key, label, created_at) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, message_key, label) DO NOTHING",
+            )
+            .bind(user)
+            .bind(key)
+            .bind(label)
+            .bind(chrono::Utc::now().timestamp_millis())
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        } else {
+            sqlx::query(
+                "DELETE FROM mail_label_links \
+                 WHERE user_id = $1 AND message_key = $2 AND label = $3",
+            )
+            .bind(user)
+            .bind(key)
+            .bind(label)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
+        }
+        Ok(())
+    }
+
+    /// 批量取多封邮件的标签（一次查询，避免列表 N+1）
+    pub async fn labels_for_keys(
+        &self,
+        user: Uuid,
+        keys: &[String],
+    ) -> MailResult<std::collections::HashMap<String, Vec<String>>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT message_key, label FROM mail_label_links \
+             WHERE user_id = $1 AND message_key = ANY($2) ORDER BY label",
+        )
+        .bind(user)
+        .bind(keys)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for (key, label) in rows {
+            out.entry(key).or_default().push(label);
+        }
+        Ok(out)
+    }
+
+    /// 单封邮件的标签
+    pub async fn labels_of(&self, user: Uuid, key: &str) -> MailResult<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT label FROM mail_label_links WHERE user_id = $1 AND message_key = $2 \
+             ORDER BY label",
+        )
+        .bind(user)
+        .bind(key)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
     async fn current_mailbox(&self, user: Uuid, role: &str) -> MailResult<Option<String>> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT mailbox FROM mail_folder_roles WHERE user_id = $1 AND role = $2",
@@ -475,6 +650,23 @@ fn validate_mailbox(mailbox: &str) -> MailResult<()> {
         return Err(MailError::Invalid("文件夹名包含非法字符".into()));
     }
     Ok(())
+}
+
+fn validate_label(name: &str) -> MailResult<String> {
+    let name = name.trim();
+    let len = name.chars().count();
+    if len == 0 {
+        return Err(MailError::Invalid("标签名不能为空".into()));
+    }
+    if len > MAX_LABEL_LEN {
+        return Err(MailError::Invalid(format!(
+            "标签名不能超过 {MAX_LABEL_LEN} 个字"
+        )));
+    }
+    if name.contains('\r') || name.contains('\n') || name.contains('\0') {
+        return Err(MailError::Invalid("标签名包含非法字符".into()));
+    }
+    Ok(name.to_string())
 }
 
 fn db_err(e: sqlx::Error) -> MailError {

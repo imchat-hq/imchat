@@ -491,3 +491,27 @@ async fn admin_folder_api_requires_admin_and_database() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], 5007);
 }
+
+/// 标签：存储依赖数据库（管理员配置库），演示模式必须返回 503 而非 500
+#[tokio::test]
+async fn label_api_requires_database() {
+    let t = token_for(Uuid::new_v4(), "zhangming");
+
+    let (status, body) = call("GET", "/api/v1/mail/labels", Some(&t), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], 5007);
+
+    let (status, body) = call(
+        "POST",
+        "/api/v1/mail/labels",
+        Some(&t),
+        Some(json!({ "name": "待办", "tone": "olive" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], 5007);
+
+    let (status, body) = call("DELETE", "/api/v1/mail/labels/%E5%BE%85%E5%8A%9E", Some(&t), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], 5007);
+}

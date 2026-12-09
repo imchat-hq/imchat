@@ -40,6 +40,9 @@ const MAIL_STORE_UNAVAILABLE_CODE: u16 = 5007;
 /// 邮件服务器没有该角色文件夹（归档/回收站），需在管理后台配置映射
 const MAIL_FOLDER_UNAVAILABLE_CODE: u16 = 5008;
 
+/// 标签重名（HTTP 409）
+const MAIL_LABEL_CONFLICT_CODE: u16 = 5009;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
@@ -57,6 +60,9 @@ pub fn router(state: AppState) -> Router {
         )
         // 星标（IMAP \Flagged）
         .route("/api/v1/mail/messages/{id}/flag", post(set_flag))
+        .route("/api/v1/mail/messages/{id}/labels", post(set_label))
+        .route("/api/v1/mail/labels", get(list_labels).post(create_label))
+        .route("/api/v1/mail/labels/{name}", delete(delete_label))
         // 移动（回收站 / 归档 / 还原）
         .route("/api/v1/mail/messages/{id}/move", post(move_message))
         .route(
@@ -221,6 +227,36 @@ pub struct FlagView {
 pub struct MessageListView {
     pub messages: Vec<MailSummary>,
     pub total: u64,
+}
+
+/// 打标签请求（on=false 取消）
+#[derive(Debug, Deserialize)]
+pub struct SetLabelRequest {
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub on: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateLabelRequest {
+    pub name: String,
+    #[serde(default)]
+    pub tone: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LabelListView {
+    pub labels: Vec<crate::folders::LabelView>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MessageLabelsView {
+    pub key: String,
+    pub labels: Vec<String>,
 }
 
 /// 能力响应：`server` = 落邮件服务器；`flag` = 仅 \Deleted 标记；
@@ -532,7 +568,7 @@ async fn list_messages(
     };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-    let (messages, total) = list_folder(
+    let (mut messages, total) = list_folder(
         &state,
         me,
         folder,
@@ -542,6 +578,17 @@ async fn list_messages(
     )
     .await
     .map_err(mail_err)?;
+    // 标签一次批量查，避免每封一条 SQL
+    if let Some(store) = &state.folders {
+        let keys: Vec<String> = messages.iter().map(|m| m.key.clone()).collect();
+        if let Ok(map) = store.labels_for_keys(me, &keys).await {
+            for m in &mut messages {
+                if let Some(labels) = map.get(&m.key) {
+                    m.labels = labels.clone();
+                }
+            }
+        }
+    }
     Ok(Json(MessageListView { messages, total }))
 }
 
@@ -592,6 +639,11 @@ async fn archive_target(state: &AppState, user: Uuid) -> ArchiveTarget {
             ArchiveTarget::Database
         }
     }
+}
+
+/// 把库里的标签写回详情响应
+fn msg_labels_into(msg: &mut crate::store::MailMessage, labels: Vec<String>) {
+    msg.labels = labels;
 }
 
 /// 归档视图里的条目统一带上 `archived` 标记（前端据此显示还原按钮）
@@ -699,6 +751,11 @@ async fn get_message(
     } else if let Some(store) = &state.folders {
         if let Ok(true) = store.is_archived(me, &msg.key()).await {
             msg.archived = true;
+        }
+    }
+    if let Some(store) = &state.folders {
+        if let Ok(labels) = store.labels_of(me, &msg.key()).await {
+            msg_labels_into(&mut msg, labels);
         }
     }
     Ok(Json(msg))
@@ -815,8 +872,87 @@ async fn save_draft(
 
 // ==================== 星标 / 移动 ====================
 
-/// POST /api/v1/mail/messages/{id}/flag — 设置星标（IMAP `\Flagged`）
+// ==================== 标签（服务端，仅本应用可见）====================
+
+fn mail_store_required(state: &AppState) -> Result<&std::sync::Arc<crate::folders::FolderRoleStore>, Response> {
+    mail_store(state)
+}
+
+/// GET /api/v1/mail/labels — 标签列表（含关联邮件数）
+async fn list_labels(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<LabelListView>, Response> {
+    let me = me_of(&claims)?;
+    let store = mail_store_required(&state)?;
+    let labels = store.list_labels(me).await.map_err(mail_err)?;
+    Ok(Json(LabelListView { labels }))
+}
+
+/// POST /api/v1/mail/labels — 新建标签（重名 409 + 5009）
+async fn create_label(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<CreateLabelRequest>,
+) -> Result<(StatusCode, Json<crate::folders::LabelView>), Response> {
+    let me = me_of(&claims)?;
+    let store = mail_store_required(&state)?;
+    let tone = body.tone.unwrap_or_else(|| "clay".to_string());
+    let label = store
+        .create_label(me, &body.name, &tone)
+        .await
+        .map_err(mail_err)?;
+    Ok((StatusCode::CREATED, Json(label)))
+}
+
+/// DELETE /api/v1/mail/labels/{name} — 删除标签（关联一并清空，邮件不受影响）
+async fn delete_label(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, Response> {
+    let me = me_of(&claims)?;
+    let store = mail_store_required(&state)?;
+    let ok = store.delete_label(me, &name).await.map_err(mail_err)?;
+    if !ok {
+        return Err(err_response(ErrorCode::NotFound));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/v1/mail/messages/{id}/labels — 打标签 / 取消标签
 ///
+/// 标签挂在与位置无关的稳定 `key` 上：邮件后来被移动、甚至换到别的文件夹，
+/// 标签仍然跟着它。取 key 用 `peek`，不改变已读状态。
+async fn set_label(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<SetLabelRequest>,
+) -> Result<Json<MessageLabelsView>, Response> {
+    let me = me_of(&claims)?;
+    let store = mail_store_required(&state)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let msg = state
+        .provider
+        .peek(me, id)
+        .await
+        .map_err(mail_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    let key = msg.key();
+    store
+        .set_label_link(me, &key, body.label.trim(), body.on)
+        .await
+        .map_err(mail_err)?;
+    let labels = store.labels_of(me, &key).await.map_err(mail_err)?;
+    Ok(Json(MessageLabelsView { key, labels }))
+}
+
+/// POST /api/v1/mail/messages/{id}/flag — 设置星标（IMAP `\Flagged`）///
 /// 星标走邮件服务器标准 flag，飞书/Outlook 等第三方客户端同样可见。
 async fn set_flag(
     State(state): State<AppState>,
@@ -1032,6 +1168,15 @@ fn mail_err(e: crate::store::MailError) -> Response {
                 message: format!(
                     "邮件服务器没有可用的「{role}」文件夹，请在管理后台为该用户配置文件夹映射"
                 ),
+                trace_id: None,
+            }),
+        )
+            .into_response(),
+        MailError::Conflict(msg) => (
+            StatusCode::CONFLICT,
+            Json(ApiErrorBody {
+                code: MAIL_LABEL_CONFLICT_CODE,
+                message: msg,
                 trace_id: None,
             }),
         )
