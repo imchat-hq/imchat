@@ -11,12 +11,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// 邮箱文件夹（M2：收件箱/发件箱；草稿/星标后续扩展）
+/// 邮箱文件夹（收件箱 / 发件箱 / 草稿箱）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Folder {
     Inbox,
     Sent,
+    Drafts,
 }
 
 impl Folder {
@@ -24,6 +25,7 @@ impl Folder {
         match self {
             Self::Inbox => "inbox",
             Self::Sent => "sent",
+            Self::Drafts => "drafts",
         }
     }
 
@@ -31,6 +33,7 @@ impl Folder {
         match self {
             Self::Inbox => "收件箱",
             Self::Sent => "发件箱",
+            Self::Drafts => "草稿箱",
         }
     }
 
@@ -38,6 +41,7 @@ impl Folder {
         match s {
             "inbox" => Some(Self::Inbox),
             "sent" => Some(Self::Sent),
+            "drafts" => Some(Self::Drafts),
             _ => None,
         }
     }
@@ -134,6 +138,17 @@ pub trait MailProvider: Send + Sync {
         body: String,
     ) -> MailResult<MailMessage>;
 
+    /// 保存草稿到服务器草稿箱（`draft_id` 非空 = 覆盖旧草稿）
+    async fn save_draft(
+        &self,
+        user: Uuid,
+        draft_id: Option<Uuid>,
+        from: MailAddr,
+        to: Vec<MailAddr>,
+        subject: String,
+        body: String,
+    ) -> MailResult<MailMessage>;
+
     /// 删除邮件
     async fn delete(&self, user: Uuid, id: Uuid) -> MailResult<bool>;
 
@@ -152,7 +167,8 @@ mod tests {
     fn folder_parse_roundtrip() {
         assert_eq!(Folder::parse("inbox"), Some(Folder::Inbox));
         assert_eq!(Folder::parse("sent"), Some(Folder::Sent));
-        assert_eq!(Folder::parse("drafts"), None);
+        assert_eq!(Folder::parse("drafts"), Some(Folder::Drafts));
+        assert_eq!(Folder::parse("trash"), None);
         assert_eq!(Folder::Inbox.label(), "收件箱");
     }
 

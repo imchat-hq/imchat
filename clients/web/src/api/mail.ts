@@ -5,7 +5,7 @@
  */
 import { api, ApiError } from './client';
 
-export type MailFolder = 'inbox' | 'sent';
+export type MailFolder = 'inbox' | 'sent' | 'drafts';
 
 export interface MailAddr {
   name: string;
@@ -80,6 +80,22 @@ export interface SendMailInput {
 
 export function sendMessage(input: SendMailInput): Promise<MailMessage> {
   return api<MailMessage>('/api/v1/mail/messages', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export interface SaveDraftInput {
+  /** 已有服务器草稿 id：传入则覆盖旧草稿 */
+  id?: string;
+  to: { name?: string; addr: string }[];
+  subject: string;
+  body: string;
+}
+
+/** 保存草稿到邮箱服务器的草稿箱（IMAP Drafts） */
+export function saveDraft(input: SaveDraftInput): Promise<MailMessage> {
+  return api<MailMessage>('/api/v1/mail/drafts', {
     method: 'POST',
     body: JSON.stringify(input),
   });

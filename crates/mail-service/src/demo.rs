@@ -182,6 +182,34 @@ impl MailProvider for DemoProvider {
         Ok(msg)
     }
 
+    async fn save_draft(
+        &self,
+        user: Uuid,
+        draft_id: Option<Uuid>,
+        from: MailAddr,
+        to: Vec<MailAddr>,
+        subject: String,
+        body: String,
+    ) -> MailResult<MailMessage> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let mb = map.get_mut(&user).ok_or(MailError::NotFound)?;
+        if let Some(id) = draft_id {
+            mb.messages.retain(|m| m.id != id);
+        }
+        let msg = MailMessage {
+            id: Uuid::new_v4(),
+            folder: Folder::Drafts,
+            from,
+            to,
+            subject,
+            body,
+            ts: chrono::Utc::now().timestamp_millis(),
+            read: true,
+        };
+        mb.messages.push(msg.clone());
+        Ok(msg)
+    }
+
     async fn delete(&self, user: Uuid, id: Uuid) -> MailResult<bool> {
         let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
         let Some(mb) = map.get_mut(&user) else {

@@ -7,6 +7,7 @@ import {
   listFolders,
   listMessages,
   saveMailAccount,
+  saveDraft,
   sendMessage,
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
@@ -32,10 +33,9 @@ interface MailPreferences {
   labelColors: Record<string, LabelTone>;
   tagged: Record<string, string[]>;
   moved: Record<string, Location>;
-  drafts: Draft[];
 }
 
-const empty: MailPreferences = { starred: [], labels: [], labelColors: {}, tagged: {}, moved: {}, drafts: [] };
+const empty: MailPreferences = { starred: [], labels: [], labelColors: {}, tagged: {}, moved: {} };
 const tones: [LabelTone, string][] = [['clay', '#6366F1'], ['olive', '#10B981'], ['slate', '#0EA5E9'], ['plum', '#8B5CF6']];
 const folders = [
   ['inbox', '收件箱', 'inbox'], ['starred', '星标邮件', 'star'], ['sent', '已发送', 'send'],
@@ -79,7 +79,7 @@ function serverPreset(email: string): { imap: string; smtp: string } | null {
   }
 }
 
-async function fetchMailbox(folder: 'inbox' | 'sent', q?: string) {
+async function fetchMailbox(folder: 'inbox' | 'sent' | 'drafts', q?: string) {
   const messages = new Map<string, MailSummary>();
   const limit = 200;
   for (let offset = 0; ; offset += limit) {
@@ -135,10 +135,14 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [confirmAsk, setConfirmAsk] = useState<{
+    title: string; message: string; confirmText: string; confirmLabel: string; action: () => void;
+  } | null>(null);
   const [revision, refresh] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const readerRequest = useRef(0);
+  const savingDraft = useRef(false);
   const term = query.trim().toLowerCase();
   const mailboxReady = mode === 'demo' || !!account?.configured;
   const address = account?.configured ? account.email : `${username}@${domain}`;
@@ -147,7 +151,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
 
   useEffect(() => {
     try { localStorage.setItem(key, JSON.stringify(preferences)); }
-    catch { setNotice('浏览器存储不可用，本次更改仅在当前页面保留'); }
+    catch { setNotice('本地存储不可用，本次更改仅在当前页面保留'); }
   }, [key, preferences]);
 
   useEffect(() => {
@@ -171,9 +175,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           setAccount(null);
           setMode('demo');
         }
-        const [inbox, sent] = await Promise.all([fetchMailbox('inbox'), fetchMailbox('sent')]);
+        const [inbox, sent, drafts] = await Promise.all([fetchMailbox('inbox'), fetchMailbox('sent'), fetchMailbox('drafts')]);
         if (!active) return;
-        setMessages([...inbox, ...sent].sort((a, b) => b.ts - a.ts));
+        setMessages([...inbox, ...sent, ...drafts].sort((a, b) => b.ts - a.ts));
       } catch (error) {
         if (!active) return;
         if (isMailNotConfigured(error)) {
@@ -244,8 +248,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       [mail.subject, mail.preview, mail.from.name, mail.from.addr, ...mail.to.flatMap(person => [person.name, person.addr])]
         .some(text => text.toLowerCase().includes(term))));
   const visible = matches.filter(mail => filter === 'all' || (filter === 'unread' ? !mail.read : preferences.starred.includes(mail.id)));
-  const drafts = preferences.drafts.filter(draft => [draft.subject, draft.body, ...draft.to.map(person => person.addr)]
-    .some(text => text.toLowerCase().includes(term))).sort((a, b) => b.updated - a.updated);
+  const drafts = messages.filter(mail => inFolder(mail, 'drafts') &&
+    [mail.subject, mail.preview, ...mail.to.flatMap(person => [person.name, person.addr])]
+      .some(text => text.toLowerCase().includes(term))).sort((a, b) => b.ts - a.ts);
+  const draftCount = messages.filter(mail => inFolder(mail, 'drafts')).length;
   const selectedIds = checked.filter(id => visible.some(mail => mail.id === id));
   const inboxMessages = messages.filter(mail => inFolder(mail, 'inbox'));
   const unread = inboxMessages.filter(mail => !mail.read).length;
@@ -339,7 +345,20 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   }
 
   async function permanentlyDelete(ids: string[]) {
-    if (busy || !window.confirm(`永久删除 ${ids.length} 封邮件？`)) return;
+    if (busy || !ids.length) return;
+    setConfirmAsk({
+      title: '永久删除邮件',
+      message: ids.length > 1
+        ? `将永久删除 ${ids.length} 封邮件，删除后无法恢复。`
+        : '该邮件将被永久删除，删除后无法恢复。',
+      confirmText: '永久删除',
+      confirmLabel: '确认永久删除',
+      action: () => void doPermanentlyDelete(ids),
+    });
+  }
+
+  async function doPermanentlyDelete(ids: string[]) {
+    setConfirmAsk(null);
     setBusy(true);
     const results = await Promise.allSettled(ids.map(deleteMessage));
     const removed = ids.filter((_, index) => results[index].status === 'fulfilled');
@@ -368,9 +387,54 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     });
   }
 
-  function discardDraft(id: string) {
-    setPreferences(current => ({ ...current, drafts: current.drafts.filter(draft => draft.id !== id) }));
+  async function reloadDrafts() {
+    const list = await fetchMailbox('drafts');
+    setMessages(current => [...current.filter(mail => mail.folder !== 'drafts'), ...list].sort((a, b) => b.ts - a.ts));
+  }
+
+  async function editDraft(id: string) {
+    setOpening(id);
+    try {
+      const message = await getMessage(id);
+      setCompose({ id: message.id, to: message.to, subject: message.subject, body: message.body, updated: message.ts });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '无法打开草稿');
+    } finally {
+      setOpening('');
+    }
+  }
+
+  async function discardDraft(id: string) {
     setCompose(undefined);
+    if (!drafts.some(draft => draft.id === id)) return;
+    try {
+      await deleteMessage(id);
+      await reloadDrafts();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '草稿清理失败');
+    }
+  }
+
+  function removeDraft(draft: MailSummary) {
+    setConfirmAsk({
+      title: '删除草稿',
+      message: `「${draft.subject || '（无主题）'}」删除后无法恢复。`,
+      confirmText: '删除草稿',
+      confirmLabel: `确认删除草稿 ${draft.subject || '（无主题）'}`,
+      action: () => void doRemoveDraft(draft),
+    });
+  }
+
+  async function doRemoveDraft(draft: MailSummary) {
+    setConfirmAsk(null);
+    try {
+      await deleteMessage(draft.id);
+      setMessages(current => current.filter(mail => mail.id !== draft.id));
+      if (compose?.id === draft.id) setCompose(undefined);
+      setNotice('草稿已删除');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '删除草稿失败');
+    }
   }
 
   const renderLabels = (mail: MailSummary) => (preferences.tagged[mail.id] ?? [])
@@ -435,7 +499,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         <div className="maildesk-nav-label">邮箱</div>
         <nav className="maildesk-folders" aria-label="邮件文件夹">
           {folders.map(([id, name, icon]) => {
-            const count = id === 'inbox' ? unread : id === 'drafts' ? preferences.drafts.length
+            const count = id === 'inbox' ? unread : id === 'drafts' ? draftCount
               : id === 'starred' ? messages.filter(mail => inFolder(mail, id)).length : 0;
             return <button key={id} title={name} aria-label={name} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
               <span className={`maildesk-folder-ico ${id}`}><Icon name={icon} size="sm" /></span>
@@ -466,7 +530,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               <span className="maildesk-overview-num">{unread} / {inboxMessages.length}</span>
             </div>
             <div className="maildesk-bar"><div className="maildesk-bar-fill" style={{ width: `${unreadPercent}%` }} /></div>
-            <div className="maildesk-overview-note">已发送 {sentCount} 封 · 草稿 {preferences.drafts.length} 封 · 标签 {preferences.labels.length} 个</div>
+            <div className="maildesk-overview-note">已发送 {sentCount} 封 · 草稿 {draftCount} 封 · 标签 {preferences.labels.length} 个</div>
           </div>
         </div>
       </aside>
@@ -509,11 +573,15 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           </div>}
         </header>
         <div className="maildesk-list-body">
-          {loading && view !== 'drafts' && !messages.length ? <p className="maildesk-empty" role="status">正在加载邮件…</p> :
-            view === 'drafts' ? drafts.length ? drafts.map(draft => <button key={draft.id} className="maildesk-draft" onClick={() => setCompose(draft)}>
-              <Icon name="edit" /><span><strong>{draft.subject || '（无主题）'}</strong><small>{draft.body || draft.to.map(person => person.addr).join('，')}</small></span>
-              <time>{monthDay.format(draft.updated)}</time>
-            </button>) : <div className="maildesk-empty"><b>暂无草稿</b><span>写邮件时可保存草稿。</span></div> :
+          {loading && !messages.length ? <p className="maildesk-empty" role="status">正在加载邮件…</p> :
+            view === 'drafts' ? drafts.length ? drafts.map(draft => <div className="maildesk-draft-item" key={draft.id}>
+              <button className="maildesk-draft" onClick={() => void editDraft(draft.id)}>
+                <Icon name="edit" /><span><strong>{draft.subject || '（无主题）'}</strong><small>{draft.preview || draft.to.map(person => person.addr).join('，')}</small></span>
+                <time>{monthDay.format(draft.ts)}</time>
+              </button>
+              <button className="maildesk-draft-delete" title="删除草稿" aria-label={`删除草稿 ${draft.subject || '（无主题）'}`}
+                onClick={() => removeDraft(draft)}><Icon name="trash" size="sm" /></button>
+            </div>) : <div className="maildesk-empty"><b>暂无草稿</b><span>写邮件时可保存草稿，草稿会同步到邮箱服务器。</span></div> :
             visible.length === 0 ? <div className="maildesk-empty"><b>{query ? '没有匹配的邮件' : '这里暂时没有邮件'}</b><span>{query ? '换个关键词再试试。' : '切换左侧文件夹，或按 C 写一封新邮件。'}</span></div> :
             ['今天', '昨天', '更早'].map(group => {
               const rows = visible.filter(mail => dayLabel(mail.ts) === group);
@@ -624,22 +692,53 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     )}
 
     {notice && <div className="maildesk-notice" role="status">{notice}<button className="maildesk-action" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size="sm" /></button></div>}
+    {confirmAsk && <div className="maildesk-confirm-mask" onClick={() => setConfirmAsk(null)}>
+      <div className="maildesk-confirm" role="alertdialog" aria-modal="true" aria-label={confirmAsk.title}
+        onClick={event => event.stopPropagation()}
+        onKeyDown={event => { if (event.key === 'Escape') setConfirmAsk(null); }}>
+        <span className="maildesk-confirm-icon" aria-hidden="true"><Icon name="trash" /></span>
+        <h2 className="maildesk-confirm-title">{confirmAsk.title}</h2>
+        <p className="maildesk-confirm-text">{confirmAsk.message}</p>
+        <div className="maildesk-confirm-actions">
+          <button type="button" className="maildesk-confirm-btn" onClick={() => setConfirmAsk(null)}>取消</button>
+          <button type="button" className="maildesk-confirm-btn danger" aria-label={confirmAsk.confirmLabel}
+            autoFocus onClick={() => confirmAsk.action()}>{confirmAsk.confirmText}</button>
+        </div>
+      </div>
+    </div>}
     {compose && <MailComposer key={compose.id} draft={compose} domain={mailDomain}
       signature={{ name: displayName, addr: address }}
-      onDiscard={() => discardDraft(compose.id)}
+      onDiscard={() => void discardDraft(compose.id)}
       onSave={draft => {
-        if (draft.subject.trim() || draft.body.trim() || draft.to.length) {
-          setPreferences(current => ({ ...current, drafts: [draft, ...current.drafts.filter(item => item.id !== draft.id)] }));
-          setNotice('草稿已保存到此浏览器');
-        } else {
-          discardDraft(draft.id);
-        }
-        setCompose(undefined);
+        if (savingDraft.current) return;
+        savingDraft.current = true;
+        void (async () => {
+          const hasContent = draft.subject.trim() || draft.body.trim() || draft.to.length;
+          try {
+            if (!hasContent) {
+              await discardDraft(draft.id);
+              return;
+            }
+            await saveDraft({
+              id: drafts.some(item => item.id === draft.id) ? draft.id : undefined,
+              to: draft.to.map(person => ({ name: person.name, addr: person.addr })),
+              subject: draft.subject,
+              body: draft.body,
+            });
+            setCompose(undefined);
+            await reloadDrafts();
+            setNotice('草稿已保存到邮箱服务器，可在任意设备继续编辑');
+          } catch (err) {
+            setNotice(err instanceof Error ? err.message : '草稿保存失败');
+          } finally {
+            savingDraft.current = false;
+          }
+        })();
       }}
       onSend={async draft => {
         const sent = await sendMessage({ to: draft.to, subject: draft.subject, body: draft.body });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
-        discardDraft(draft.id);
+        await discardDraft(draft.id);
         setNotice(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
       }} />}
   </div>;

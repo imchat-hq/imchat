@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
             get(get_account).put(save_account).delete(delete_account),
         )
         .route("/api/v1/mail/account/test", post(test_account))
+        .route("/api/v1/mail/drafts", post(save_draft))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -132,6 +133,19 @@ pub struct SendRequest {
     /// 收件人（1-10 个）
     pub to: Vec<SendAddr>,
     pub subject: String,
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DraftRequest {
+    /// 已存在的草稿 id（重新保存时覆盖旧草稿）
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    #[serde(default)]
+    pub to: Vec<SendAddr>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
     pub body: String,
 }
 
@@ -228,7 +242,7 @@ async fn list_folders(
         .await
         .map_err(mail_err)?;
     let mut folders = Vec::new();
-    for f in [Folder::Inbox, Folder::Sent] {
+    for f in [Folder::Inbox, Folder::Sent, Folder::Drafts] {
         folders.push(FolderView {
             id: f.as_str().to_string(),
             label: f.label().to_string(),
@@ -260,7 +274,7 @@ async fn list_messages(
         .map_err(mail_err)?;
     let folder = match &q.folder {
         None => Folder::Inbox,
-        Some(s) => Folder::parse(s).ok_or_else(|| bad_request("folder 无效（inbox/sent）"))?,
+        Some(s) => Folder::parse(s).ok_or_else(|| bad_request("folder 无效（inbox/sent/drafts）"))?,
     };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
@@ -345,6 +359,58 @@ async fn send_message(
     let msg = state
         .provider
         .send(me, from, to_addrs, subject.to_string(), body.body.clone())
+        .await
+        .map_err(mail_err)?;
+    Ok(Json(msg))
+}
+
+/// POST /api/v1/mail/drafts — 保存草稿到服务器草稿箱（id 非空 = 覆盖旧草稿）
+async fn save_draft(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<DraftRequest>,
+) -> Result<Json<MailMessage>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+
+    if body.to.len() > TO_MAX {
+        return Err(bad_request(format!("收件人不能超过 {TO_MAX} 个")));
+    }
+    let mut to_addrs = Vec::with_capacity(body.to.len());
+    for t in &body.to {
+        let addr = t.addr.trim();
+        if addr.is_empty() || !addr.contains('@') || !addr.contains('.') {
+            return Err(bad_request(format!("邮箱地址无效: {}", t.addr)));
+        }
+        let name = t.name.as_deref().map(str::trim).unwrap_or("");
+        if name.chars().count() > 50 {
+            return Err(bad_request("收件人显示名不能超过 50 字"));
+        }
+        to_addrs.push(MailAddr {
+            name: if name.is_empty() {
+                addr.to_string()
+            } else {
+                name.to_string()
+            },
+            addr: addr.to_string(),
+        });
+    }
+    let subject = body.subject.trim();
+    if subject.chars().count() > SUBJECT_MAX {
+        return Err(bad_request(format!("主题不能超过 {SUBJECT_MAX} 字")));
+    }
+    if body.body.chars().count() > BODY_MAX {
+        return Err(bad_request(format!("正文不能超过 {BODY_MAX} 字")));
+    }
+
+    let from = from_addr(&state, &claims.username);
+    let msg = state
+        .provider
+        .save_draft(me, body.id, from, to_addrs, subject.to_string(), body.body.clone())
         .await
         .map_err(mail_err)?;
     Ok(Json(msg))
