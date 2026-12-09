@@ -30,6 +30,8 @@ const BODY_MAX: usize = 20_000;
 const TO_MAX: usize = 10;
 /// 前端据此展示“登录邮箱”引导（未绑定账号）
 const MAIL_NOT_CONFIGURED_CODE: u16 = 5005;
+/// 邮件 id 的 UIDVALIDITY 已过期（邮箱重建/邮件已移动），前端应刷新列表
+const MAIL_STALE_ID_CODE: u16 = 5006;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -494,6 +496,15 @@ fn mail_err(e: crate::store::MailError) -> Response {
     use crate::store::MailError;
     match e {
         MailError::NotFound => err_response(ErrorCode::NotFound),
+        MailError::Stale => (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                code: MAIL_STALE_ID_CODE,
+                message: "邮件位置已失效（邮箱已重建或邮件已被移动），请刷新列表".into(),
+                trace_id: None,
+            }),
+        )
+            .into_response(),
         MailError::NotConfigured => (
             StatusCode::CONFLICT,
             Json(ApiErrorBody {

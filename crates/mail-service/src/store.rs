@@ -101,6 +101,9 @@ impl MailMessage {
 pub enum MailError {
     #[error("邮件不存在")]
     NotFound,
+    /// 邮件 id 里的 UIDVALIDITY 与当前邮箱不一致（邮箱重建/迁移），不能让前端继续用它
+    #[error("邮件位置已失效（邮箱已重建），请刷新列表")]
+    Stale,
     /// 当前用户尚未绑定邮箱账号（前端据此展示登录引导）
     #[error("尚未绑定邮箱账号")]
     NotConfigured,

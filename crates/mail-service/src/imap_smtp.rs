@@ -272,10 +272,11 @@ impl ImapSmtpProvider {
                 return Ok(Vec::new());
             }
         };
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
 
         let mut uids: Vec<u32> = session
             .uid_search("ALL")
@@ -305,7 +306,7 @@ impl ImapSmtpProvider {
                     let Some(uid) = fetch.uid else { continue };
                     let seen = fetch.flags().any(|f| matches!(f, Flag::Seen));
                     if let Some(raw) = fetch.body() {
-                        let msg = parse_message(raw, folder, uid, seen);
+                        let msg = parse_message(raw, folder, uidvalidity, uid, seen);
                         items.push(msg.summary());
                     }
                 }
@@ -389,7 +390,7 @@ impl MailProvider for ImapSmtpProvider {
     }
 
     async fn get(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
-        let Some((folder, uid)) = decode_uid(id) else {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
             return Ok(None);
         };
         let creds = self.credentials(user).await?;
@@ -401,10 +402,18 @@ impl MailProvider for ImapSmtpProvider {
                 return Ok(None);
             }
         };
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        // UID 只在同一 UIDVALIDITY 周期内有效：邮箱重建/迁移后旧 id 会指向别的邮件
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(uidvalidity) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
 
         let mut found = None;
         {
@@ -414,7 +423,7 @@ impl MailProvider for ImapSmtpProvider {
                 .map_err(imap_err)?;
             while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
                 if let Some(raw) = fetch.body() {
-                    found = Some(parse_message(raw, folder, uid, true));
+                    found = Some(parse_message(raw, folder, uidvalidity, uid, true));
                     break;
                 }
             }
@@ -476,9 +485,9 @@ impl MailProvider for ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("SMTP 发送失败: {e}")))?;
 
         // 发送成功后尽力 APPEND 到 Sent；失败（服务器不支持/无权限）不影响发信结果。
-        let sent_uid = self.append_to_sent(&creds, &raw).await;
-        let id = sent_uid
-            .map(|uid| encode_uid(Folder::Sent, uid))
+        let sent = self.append_to_sent(&creds, &raw).await;
+        let id = sent
+            .map(|(uidvalidity, uid)| encode_uid(Folder::Sent, uidvalidity, uid))
             .unwrap_or_else(Uuid::new_v4);
         self.invalidate(user, Folder::Sent).await;
 
@@ -543,10 +552,11 @@ impl MailProvider for ImapSmtpProvider {
             return Err(Self::backend(format!("保存草稿到 {mailbox} 失败: {e}")));
         }
 
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
         let newest = session
             .uid_search("ALL")
             .await
@@ -557,8 +567,8 @@ impl MailProvider for ImapSmtpProvider {
         // 覆盖旧草稿：新草稿写入成功后再删旧 UID，避免中途失败丢内容
         let old_uid = draft_id
             .and_then(decode_uid)
-            .filter(|(folder, _)| *folder == Folder::Drafts)
-            .map(|(_, uid)| uid);
+            .filter(|(folder, _, _)| *folder == Folder::Drafts)
+            .map(|(_, _, uid)| uid);
         if let (Some(old), Some(new)) = (old_uid, newest) {
             if old != new {
                 if let Err(e) = mark_deleted(&mut session, old).await {
@@ -571,7 +581,7 @@ impl MailProvider for ImapSmtpProvider {
 
         Ok(MailMessage {
             id: newest
-                .map(|uid| encode_uid(Folder::Drafts, uid))
+                .map(|uid| encode_uid(Folder::Drafts, uidvalidity, uid))
                 .unwrap_or_else(Uuid::new_v4),
             folder: Folder::Drafts,
             from: MailAddr {
@@ -587,7 +597,7 @@ impl MailProvider for ImapSmtpProvider {
     }
 
     async fn delete(&self, user: Uuid, id: Uuid) -> MailResult<bool> {
-        let Some((folder, uid)) = decode_uid(id) else {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
             return Ok(false);
         };
         let creds = self.credentials(user).await?;
@@ -596,10 +606,16 @@ impl MailProvider for ImapSmtpProvider {
             Some(name) => name,
             None => return Ok(false),
         };
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
         let exists = {
             let mut fetches = session
                 .uid_fetch(uid.to_string(), "(UID)")
@@ -689,8 +705,8 @@ impl ImapSmtpProvider {
             .build())
     }
 
-    /// 尽力把已发送邮件写入 Sent（APPEND）；返回新邮件 UID（若服务器支持检索）。
-    async fn append_to_sent(&self, c: &MailCredentials, raw: &[u8]) -> Option<u32> {
+    /// 尽力把已发送邮件写入 Sent（APPEND）；返回 `(uidvalidity, uid)`（若服务器支持检索）。
+    async fn append_to_sent(&self, c: &MailCredentials, raw: &[u8]) -> Option<(u32, u32)> {
         let mut session = match self.connect(c).await {
             Ok(s) => s,
             Err(e) => {
@@ -718,10 +734,13 @@ impl ImapSmtpProvider {
         }
         // APPEND 的响应不含 UID（除非服务器支持 APPENDUID）；尽量取当前最大 UID 作为返回 id
         let uid = match session.select(&mailbox).await {
-            Ok(_) => match session.uid_search("ALL").await {
-                Ok(uids) => uids.into_iter().max(),
-                Err(_) => None,
-            },
+            Ok(mb) => {
+                let uidvalidity = mb.uid_validity.unwrap_or(0);
+                match session.uid_search("ALL").await {
+                    Ok(uids) => uids.into_iter().max().map(|uid| (uidvalidity, uid)),
+                    Err(_) => None,
+                }
+            }
             Err(_) => None,
         };
         let _ = session.logout().await;
@@ -850,18 +869,37 @@ fn classify(msg: &str) -> &'static str {
 ///
 /// `MailMessage.id` 是对外契约里的 UUID（路由 `Path<Uuid>`），但 IMAP 只能按 UID
 /// 定位邮件；该编码可逆且稳定，保证阅读/标记已读/删除能回到同一条邮件。
-pub fn encode_uid(folder: Folder, uid: u32) -> Uuid {
+/// `UIDVALIDITY` 归一：协议未禁止 0，但 0 会和 v1 布局的“全 0 尾部”撞车，
+/// 编码与比对前统一映射成 1。
+fn norm_uidvalidity(v: u32) -> u32 {
+    if v == 0 {
+        1
+    } else {
+        v
+    }
+}
+
+/// 邮件 id 布局（v2）：
+/// `[0]=folder  [1..5]=uidvalidity  [5..9]=uid  [9..16]=0`
+///
+/// v1（历史数据）只有 `[0]=folder  [1..5]=uid`，其余全 0。
+pub fn encode_uid(folder: Folder, uidvalidity: u32, uid: u32) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes[0] = match folder {
         Folder::Inbox => 1,
         Folder::Sent => 2,
         Folder::Drafts => 3,
     };
-    bytes[1..5].copy_from_slice(&uid.to_be_bytes());
+    bytes[1..5].copy_from_slice(&norm_uidvalidity(uidvalidity).to_be_bytes());
+    bytes[5..9].copy_from_slice(&uid.to_be_bytes());
     Uuid::from_bytes(bytes)
 }
 
-pub fn decode_uid(id: Uuid) -> Option<(Folder, u32)> {
+/// 解出 `(folder, uidvalidity, uid)`；`uidvalidity = None` 表示这是 v1 旧 id。
+///
+/// 判定必须看 `[5..16]` 全 0，不能只看 `[5..9]`：v2 的 uidvalidity 若为 0
+/// 会和 v1 的 uid 混淆，导致把 uidvalidity 当成 uid 解、打开错误的邮件。
+pub fn decode_uid(id: Uuid) -> Option<(Folder, Option<u32>, u32)> {
     let b = id.as_bytes();
     let folder = match b[0] {
         1 => Folder::Inbox,
@@ -869,8 +907,13 @@ pub fn decode_uid(id: Uuid) -> Option<(Folder, u32)> {
         3 => Folder::Drafts,
         _ => return None,
     };
-    let uid = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
-    (uid > 0).then_some((folder, uid))
+    if b[5..16].iter().all(|x| *x == 0) {
+        let uid = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+        return (uid > 0).then_some((folder, None, uid));
+    }
+    let uidvalidity = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+    let uid = u32::from_be_bytes([b[5], b[6], b[7], b[8]]);
+    (uid > 0).then_some((folder, Some(uidvalidity), uid))
 }
 
 fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
@@ -885,12 +928,18 @@ fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
     ))
 }
 
-fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessage {
+fn parse_message(
+    raw: &[u8],
+    folder: Folder,
+    uidvalidity: u32,
+    uid: u32,
+    seen: bool,
+) -> MailMessage {
     let parsed = MessageParser::default().parse(raw);
     let now = chrono::Utc::now().timestamp_millis();
     let Some(parsed) = parsed else {
         return MailMessage {
-            id: encode_uid(folder, uid),
+            id: encode_uid(folder, uidvalidity, uid),
             folder,
             from: MailAddr {
                 name: String::new(),
@@ -937,7 +986,7 @@ fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessag
         .unwrap_or_default();
 
     MailMessage {
-        id: encode_uid(folder, uid),
+        id: encode_uid(folder, uidvalidity, uid),
         folder,
         from,
         to,
@@ -1015,14 +1064,37 @@ mod tests {
     #[test]
     fn uid_encoding_roundtrip() {
         for uid in [1u32, 42, 9999, u32::MAX] {
-            let (folder, back) = decode_uid(encode_uid(Folder::Inbox, uid)).unwrap();
-            assert_eq!(folder, Folder::Inbox);
-            assert_eq!(back, uid);
-            let (folder, back) = decode_uid(encode_uid(Folder::Sent, uid)).unwrap();
-            assert_eq!(folder, Folder::Sent);
-            assert_eq!(back, uid);
+            for uidvalidity in [0u32, 1, 12345] {
+                let (folder, back_uv, back_uid) =
+                    decode_uid(encode_uid(Folder::Inbox, uidvalidity, uid)).unwrap();
+                assert_eq!(folder, Folder::Inbox);
+                assert_eq!(back_uid, uid);
+                // 0 归一成 1，其余原样保留
+                assert_eq!(back_uv, Some(norm_uidvalidity(uidvalidity)));
+            }
         }
         assert!(decode_uid(Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn uid_decoding_accepts_v1_layout() {
+        // v1 历史数据：uid 在 [1..5]，[5..16] 全 0，没有 uidvalidity
+        let mut bytes = [0u8; 16];
+        bytes[0] = 1;
+        bytes[1..5].copy_from_slice(&777u32.to_be_bytes());
+        let (folder, uidvalidity, uid) = decode_uid(Uuid::from_bytes(bytes)).unwrap();
+        assert_eq!(folder, Folder::Inbox);
+        assert_eq!(uidvalidity, None);
+        assert_eq!(uid, 777);
+    }
+
+    #[test]
+    fn uid_decoding_keeps_zero_uidvalidity_as_v2() {
+        // uidvalidity=0 归一成 1，仍必须判成 v2，不能退化成“uid=uidvalidity”的 v1
+        let (folder, uidvalidity, uid) = decode_uid(encode_uid(Folder::Sent, 0, 9)).unwrap();
+        assert_eq!(folder, Folder::Sent);
+        assert_eq!(uidvalidity, Some(1));
+        assert_eq!(uid, 9);
     }
 
     #[test]
