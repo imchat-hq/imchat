@@ -10,8 +10,8 @@ use mail_service::demo::DemoProvider;
 use mail_service::routes;
 use mail_service::AppState;
 use serde_json::{json, Value};
-use tower::ServiceExt;
 use std::sync::Arc;
+use tower::ServiceExt;
 use uuid::Uuid;
 
 thread_local! {
@@ -30,15 +30,9 @@ fn app() -> axum::Router {
 }
 
 fn token_for(user: Uuid, username: &str) -> String {
-    common::jwt::issue(
-        &MailSettings::default().jwt,
-        username,
-        "测试部",
-        &[],
-        user,
-    )
-    .map(|(t, _)| t)
-    .unwrap()
+    common::jwt::issue(&MailSettings::default().jwt, username, "测试部", &[], user)
+        .map(|(t, _)| t)
+        .unwrap()
 }
 
 fn admin_token_for(user: Uuid) -> String {
@@ -104,7 +98,13 @@ async fn folders_and_seed_inbox() {
 
     // 读取 → 未读减一
     let id = list["messages"][0]["id"].as_str().unwrap();
-    let (status, msg) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t), None).await;
+    let (status, msg) = call(
+        "GET",
+        &format!("/api/v1/mail/messages/{id}"),
+        Some(&t),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(msg["read"], true);
     let (_, folders) = call("GET", "/api/v1/mail/folders", Some(&t), None).await;
@@ -197,15 +197,33 @@ async fn delete_and_isolation() {
 
     // u1 删自己的
     let id = l1["messages"][0]["id"].as_str().unwrap().to_string();
-    let (status, _) = call("DELETE", &format!("/api/v1/mail/messages/{id}"), Some(&t1), None).await;
+    let (status, _) = call(
+        "DELETE",
+        &format!("/api/v1/mail/messages/{id}"),
+        Some(&t1),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     let (_, l1b) = call("GET", "/api/v1/mail/messages", Some(&t1), None).await;
     assert_eq!(l1b["total"], 2);
 
     // u2 不能删/读 u1 的邮件（404）
-    let (status, _) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t2), None).await;
+    let (status, _) = call(
+        "GET",
+        &format!("/api/v1/mail/messages/{id}"),
+        Some(&t2),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = call("DELETE", &format!("/api/v1/mail/messages/{id}"), Some(&t2), None).await;
+    let (status, _) = call(
+        "DELETE",
+        &format!("/api/v1/mail/messages/{id}"),
+        Some(&t2),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
@@ -239,7 +257,13 @@ async fn flag_marks_and_unmarks() {
         .cloned()
         .unwrap();
     assert_eq!(row["flagged"], true);
-    let (_, msg) = call("GET", &format!("/api/v1/mail/messages/{id}"), Some(&t), None).await;
+    let (_, msg) = call(
+        "GET",
+        &format!("/api/v1/mail/messages/{id}"),
+        Some(&t),
+        None,
+    )
+    .await;
     assert_eq!(msg["flagged"], true);
 
     // 取消星标
@@ -284,13 +308,7 @@ async fn move_to_trash_and_restore() {
 
     let (_, inbox) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
     assert_eq!(inbox["total"], 2);
-    let (_, trash) = call(
-        "GET",
-        "/api/v1/mail/messages?folder=trash",
-        Some(&t),
-        None,
-    )
-    .await;
+    let (_, trash) = call("GET", "/api/v1/mail/messages?folder=trash", Some(&t), None).await;
     assert_eq!(trash["total"], 1);
     assert_eq!(trash["messages"][0]["id"], id.as_str());
 
@@ -306,13 +324,7 @@ async fn move_to_trash_and_restore() {
     assert_eq!(body["folder"], "inbox");
     let (_, inbox2) = call("GET", "/api/v1/mail/messages", Some(&t), None).await;
     assert_eq!(inbox2["total"], 3);
-    let (_, trash2) = call(
-        "GET",
-        "/api/v1/mail/messages?folder=trash",
-        Some(&t),
-        None,
-    )
-    .await;
+    let (_, trash2) = call("GET", "/api/v1/mail/messages?folder=trash", Some(&t), None).await;
     assert_eq!(trash2["total"], 0);
 }
 
@@ -511,7 +523,13 @@ async fn label_api_requires_database() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], 5007);
 
-    let (status, body) = call("DELETE", "/api/v1/mail/labels/%E5%BE%85%E5%8A%9E", Some(&t), None).await;
+    let (status, body) = call(
+        "DELETE",
+        "/api/v1/mail/labels/%E5%BE%85%E5%8A%9E",
+        Some(&t),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["code"], 5007);
 }

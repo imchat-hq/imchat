@@ -19,7 +19,10 @@ use uuid::Uuid;
 /// - 有 `Message-ID` 就用它（同一封邮件在任何文件夹里都一样）；
 /// - 没有（部分系统通知）就用 `发件人|时间|主题` 的哈希兜底。
 pub fn message_key(message_id: Option<&str>, from_addr: &str, ts: i64, subject: &str) -> String {
-    if let Some(mid) = message_id.map(normalize_message_id).filter(|s| !s.is_empty()) {
+    if let Some(mid) = message_id
+        .map(normalize_message_id)
+        .filter(|s| !s.is_empty())
+    {
         return format!("mid:{mid}");
     }
     let mut hasher = Sha256::new();
@@ -319,7 +322,10 @@ mod tests {
         let m = MailMessage {
             id: Uuid::new_v4(),
             folder: Folder::Inbox,
-            from: MailAddr { name: "a".into(), addr: "a@b.c".into() },
+            from: MailAddr {
+                name: "a".into(),
+                addr: "a@b.c".into(),
+            },
             to: vec![],
             subject: "s".into(),
             body: "x".repeat(200),

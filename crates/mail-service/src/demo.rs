@@ -6,8 +6,8 @@
 //! 生产环境请配置 [mail] 接入真实 IMAP/SMTP 桥接（同 trait 替换实现）。
 
 use crate::store::{
-    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
-    MoveOutcome,
+    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult,
+    MailSummary, MoveOutcome,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -265,7 +265,11 @@ impl MailProvider for DemoProvider {
         let Some(mb) = map.get(&user) else {
             return Ok(0);
         };
-        Ok(mb.messages.iter().filter(|m| m.folder == folder && !m.read).count() as u64)
+        Ok(mb
+            .messages
+            .iter()
+            .filter(|m| m.folder == folder && !m.read)
+            .count() as u64)
     }
 
     async fn mark_flagged(&self, user: Uuid, id: Uuid, flagged: bool) -> MailResult<()> {
@@ -321,10 +325,7 @@ mod tests {
         assert_eq!(p.unread_count(u, Folder::Inbox).await.unwrap(), 1);
 
         // 搜索
-        let (hits, total) = p
-            .list(u, Folder::Inbox, Some("考勤"), 50, 0)
-            .await
-            .unwrap();
+        let (hits, total) = p.list(u, Folder::Inbox, Some("考勤"), 50, 0).await.unwrap();
         assert_eq!(total, 1);
         assert!(hits[0].subject.contains("考勤"));
 

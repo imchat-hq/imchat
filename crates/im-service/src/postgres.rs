@@ -636,12 +636,13 @@ impl ImStore for PgStore {
         if exists.is_none() {
             return Err(StoreError::ConversationNotFound);
         }
-        let res = sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
-            .bind(conv_id)
-            .bind(user)
-            .execute(&self.pool)
-            .await
-            .map_err(PgStore::err)?;
+        let res =
+            sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
+                .bind(conv_id)
+                .bind(user)
+                .execute(&self.pool)
+                .await
+                .map_err(PgStore::err)?;
         if res.rows_affected() == 0 {
             return Err(StoreError::NotMember);
         }

@@ -81,11 +81,14 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .context("连接邮件文件夹角色库失败（请检查 EIM_DATABASE_URL）")?,
         );
-        let provider = Arc::new(
-            ImapSmtpProvider::new(accounts.clone()).with_roles(folders.clone()),
-        );
+        let provider =
+            Arc::new(ImapSmtpProvider::new(accounts.clone()).with_roles(folders.clone()));
         tracing::info!("已启用按用户绑定的 IMAP/SMTP 邮箱代理（不存储邮件正文）");
-        (provider as Arc<dyn MailProvider>, Some(accounts), Some(folders))
+        (
+            provider as Arc<dyn MailProvider>,
+            Some(accounts),
+            Some(folders),
+        )
     };
 
     let state = AppState {

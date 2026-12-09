@@ -216,13 +216,19 @@ impl ImapSmtpProvider {
     ) -> MailResult<Option<String>> {
         let (fallback, probes): (&[&str], &[&str]) = match kind {
             Special::Sent => (
-                &["sent", "sent messages", "sent items", "已发送", "已发送邮件"],
+                &[
+                    "sent",
+                    "sent messages",
+                    "sent items",
+                    "已发送",
+                    "已发送邮件",
+                ],
                 &[
                     "Sent",
                     "Sent Messages",
                     "Sent Items",
-                    "&XfJT0ZAB-",        // 已发送
-                    "&XfJT0ZABkK5O9g-",  // 已发送邮件
+                    "&XfJT0ZAB-",       // 已发送
+                    "&XfJT0ZABkK5O9g-", // 已发送邮件
                 ],
             ),
             Special::Drafts => (
@@ -230,8 +236,8 @@ impl ImapSmtpProvider {
                 &[
                     "Drafts",
                     "Draft",
-                    "&g0l6Pw-",    // 草稿
-                    "&g0l6P3ux-",  // 草稿箱
+                    "&g0l6Pw-",   // 草稿
+                    "&g0l6P3ux-", // 草稿箱
                 ],
             ),
             Special::Trash => (
@@ -248,15 +254,12 @@ impl ImapSmtpProvider {
                     "Deleted Messages",
                     "Deleted Items",
                     "Deleted",
-                    "&XfJSIJZk-",          // 已删除
-                    "&XfJSIJZkkK5O9g-",    // 已删除邮件
+                    "&XfJSIJZk-",       // 已删除
+                    "&XfJSIJZkkK5O9g-", // 已删除邮件
                 ],
             ),
             // 注意：All Mail 语义是“全部邮件”，不等于归档，不能自动采用
-            Special::Archive => (
-                &["archive", "archives", "归档"],
-                &["Archive", "Archives"],
-            ),
+            Special::Archive => (&["archive", "archives", "归档"], &["Archive", "Archives"]),
         };
         let label = kind.label();
 
@@ -369,7 +372,11 @@ impl ImapSmtpProvider {
         let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
 
         let mut uids: Vec<u32> = session
-            .uid_search(if resolved.deleted_only { "DELETED" } else { "ALL" })
+            .uid_search(if resolved.deleted_only {
+                "DELETED"
+            } else {
+                "ALL"
+            })
             .await
             .map_err(imap_err)?
             .into_iter()
@@ -691,7 +698,10 @@ impl MailProvider for ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("构造草稿失败: {e}")))?;
         let raw = email.formatted();
 
-        if let Err(e) = session.append(&mailbox, Some("(\\Draft)"), None, &raw).await {
+        if let Err(e) = session
+            .append(&mailbox, Some("(\\Draft)"), None, &raw)
+            .await
+        {
             let _ = session.logout().await;
             return Err(Self::backend(format!("保存草稿到 {mailbox} 失败: {e}")));
         }
@@ -829,7 +839,10 @@ impl MailProvider for ImapSmtpProvider {
             "-FLAGS (\\Flagged)"
         };
         {
-            let mut stored = session.uid_store(uid.to_string(), op).await.map_err(imap_err)?;
+            let mut stored = session
+                .uid_store(uid.to_string(), op)
+                .await
+                .map_err(imap_err)?;
             while stored.try_next().await.map_err(imap_err)?.is_some() {}
         }
         let _ = session.logout().await;
@@ -918,7 +931,11 @@ impl MailProvider for ImapSmtpProvider {
             self.invalidate(user, to).await;
             return Ok(MoveOutcome {
                 folder: to,
-                mode: if to == Folder::Inbox { "flag" } else { "server" },
+                mode: if to == Folder::Inbox {
+                    "flag"
+                } else {
+                    "server"
+                },
             });
         }
 
@@ -1378,12 +1395,11 @@ fn imap_err(e: async_imap::error::Error) -> MailError {
 }
 
 /// 标记 UID 为删除并清理（单账号场景，EXPUNGE 会影响当前文件夹所有 \Deleted）。
-async fn mark_deleted(
-    session: &mut ImapSession,
-    uid: u32,
-) -> Result<(), async_imap::error::Error> {
+async fn mark_deleted(session: &mut ImapSession, uid: u32) -> Result<(), async_imap::error::Error> {
     {
-        let mut stored = session.uid_store(uid.to_string(), "+FLAGS (\\Deleted)").await?;
+        let mut stored = session
+            .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+            .await?;
         while stored.try_next().await?.is_some() {}
     }
     let expunged = session.expunge().await?;

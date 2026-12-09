@@ -8,9 +8,7 @@
 use crate::account::{AccountInput, MailAccountService, MailAccountView, MailTestResult};
 use crate::demo::{demo_addr, DEMO_DOMAIN};
 use crate::folders::{AdminAccountView, FolderConfigView, FolderOverride};
-use crate::store::{
-    Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary, MoveOutcome,
-};
+use crate::store::{Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary, MoveOutcome};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -72,10 +70,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/mail/account/test", post(test_account))
         .route("/api/v1/mail/drafts", post(save_draft))
         // 管理端：文件夹角色映射（默认自动，允许手动覆盖）
-        .route(
-            "/api/v1/admin/mail/accounts",
-            get(admin_list_accounts),
-        )
+        .route("/api/v1/admin/mail/accounts", get(admin_list_accounts))
         .route(
             "/api/v1/admin/mail/accounts/{user_id}/folders",
             get(admin_get_folders).put(admin_put_folders),
@@ -391,7 +386,11 @@ async fn mail_capabilities(
         .ensure_mailbox(me, &claims.username)
         .await
         .map_err(mail_err)?;
-    let d = state.provider.discover_folders(me).await.map_err(mail_err)?;
+    let d = state
+        .provider
+        .discover_folders(me)
+        .await
+        .map_err(mail_err)?;
 
     // 落库 + 叠加管理端手动映射；数据库异常不阻塞员工端查询
     let mut d = d;
@@ -456,9 +455,10 @@ fn require_admin(claims: &SessionClaims) -> Result<(), Response> {
 }
 
 fn mail_store(state: &AppState) -> Result<&Arc<crate::folders::FolderRoleStore>, Response> {
-    state.folders.as_ref().ok_or_else(|| {
-        service_unavailable("当前为演示模式（未配置数据库），无法管理文件夹映射")
-    })
+    state
+        .folders
+        .as_ref()
+        .ok_or_else(|| service_unavailable("当前为演示模式（未配置数据库），无法管理文件夹映射"))
 }
 
 fn service_unavailable(msg: impl Into<String>) -> Response {
@@ -624,16 +624,10 @@ async fn list_messages(
     };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-    let (mut messages, total) = list_folder(
-        &state,
-        me,
-        folder,
-        query,
-        limit,
-        q.offset.unwrap_or(0),
-    )
-    .await
-    .map_err(mail_err)?;
+    let (mut messages, total) =
+        list_folder(&state, me, folder, query, limit, q.offset.unwrap_or(0))
+            .await
+            .map_err(mail_err)?;
     // 标签一次批量查，避免每封一条 SQL
     if let Some(store) = &state.folders {
         let keys: Vec<String> = messages.iter().map(|m| m.key.clone()).collect();
@@ -727,7 +721,10 @@ async fn list_folder(
     offset: u32,
 ) -> crate::store::MailResult<(Vec<crate::store::MailSummary>, u64)> {
     if folder != Folder::Inbox && folder != Folder::Archive {
-        return state.provider.list(user, folder, query, limit, offset).await;
+        return state
+            .provider
+            .list(user, folder, query, limit, offset)
+            .await;
     }
     let store = state.folders.as_ref();
     // 演示邮箱（无库）与服务器有归档文件夹：直接读服务器文件夹
@@ -736,11 +733,17 @@ async fn list_folder(
         None => false,
     };
     if !database_archive {
-        let (items, total) = state.provider.list(user, folder, query, limit, offset).await?;
+        let (items, total) = state
+            .provider
+            .list(user, folder, query, limit, offset)
+            .await?;
         return Ok((tag_archived(items, folder), total));
     }
     let Some(store) = store else {
-        let (items, total) = state.provider.list(user, folder, query, limit, offset).await?;
+        let (items, total) = state
+            .provider
+            .list(user, folder, query, limit, offset)
+            .await?;
         return Ok((tag_archived(items, folder), total));
     };
 
@@ -920,7 +923,14 @@ async fn save_draft(
     let from = from_addr(&state, &claims.username);
     let msg = state
         .provider
-        .save_draft(me, body.id, from, to_addrs, subject.to_string(), body.body.clone())
+        .save_draft(
+            me,
+            body.id,
+            from,
+            to_addrs,
+            subject.to_string(),
+            body.body.clone(),
+        )
         .await
         .map_err(mail_err)?;
     Ok(Json(msg))
@@ -930,7 +940,9 @@ async fn save_draft(
 
 // ==================== 标签（服务端，仅本应用可见）====================
 
-fn mail_store_required(state: &AppState) -> Result<&std::sync::Arc<crate::folders::FolderRoleStore>, Response> {
+fn mail_store_required(
+    state: &AppState,
+) -> Result<&std::sync::Arc<crate::folders::FolderRoleStore>, Response> {
     mail_store(state)
 }
 
@@ -1072,11 +1084,7 @@ async fn move_message(
         // 从归档还原：先清数据库标记（服务器归档时还要继续走真移动）
         if to == Folder::Inbox {
             if let Some(summary) = find_in_inbox(&state, me, id).await.map_err(mail_err)? {
-                if store
-                    .is_archived(me, &summary.key)
-                    .await
-                    .unwrap_or(false)
-                {
+                if store.is_archived(me, &summary.key).await.unwrap_or(false) {
                     store
                         .set_archived(me, &summary.key, false)
                         .await

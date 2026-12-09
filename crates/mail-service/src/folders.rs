@@ -362,14 +362,12 @@ impl FolderRoleStore {
 
     /// 手动指定失效（SELECT 失败）时打 stale，管理端能看到
     pub async fn mark_stale(&self, user: Uuid, role: &str) -> MailResult<()> {
-        sqlx::query(
-            "UPDATE mail_folder_roles SET stale = TRUE WHERE user_id = $1 AND role = $2",
-        )
-        .bind(user)
-        .bind(role)
-        .execute(&self.pool)
-        .await
-        .map_err(db_err)?;
+        sqlx::query("UPDATE mail_folder_roles SET stale = TRUE WHERE user_id = $1 AND role = $2")
+            .bind(user)
+            .bind(role)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -410,12 +408,11 @@ impl FolderRoleStore {
         .await
         .map_err(db_err)?;
 
-        let roles: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
-            "SELECT user_id, role, mailbox, source, stale FROM mail_folder_roles",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let roles: Vec<(Uuid, String, String, String, bool)> =
+            sqlx::query_as("SELECT user_id, role, mailbox, source, stale FROM mail_folder_roles")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
 
         let caps: Vec<(Uuid, i64)> =
             sqlx::query_as("SELECT user_id, probed_at FROM mail_capabilities")
@@ -428,11 +425,8 @@ impl FolderRoleStore {
             .map(|(user_id, email, bound_at, updated_at)| {
                 let role_views = ROLES
                     .iter()
-                    .map(|role| {
-                        match roles
-                            .iter()
-                            .find(|(u, r, ..)| *u == user_id && r == role)
-                        {
+                    .map(
+                        |role| match roles.iter().find(|(u, r, ..)| *u == user_id && r == role) {
                             Some((_, _, mailbox, source, stale)) => RoleView {
                                 role: (*role).to_string(),
                                 mailbox: Some(mailbox.clone()),
@@ -445,8 +439,8 @@ impl FolderRoleStore {
                                 source: "none".into(),
                                 stale: false,
                             },
-                        }
-                    })
+                        },
+                    )
                     .collect();
                 AdminAccountView {
                     user_id,
@@ -526,14 +520,12 @@ impl FolderRoleStore {
             .await
             .map_err(db_err)?;
         } else {
-            sqlx::query(
-                "DELETE FROM mail_archive_marks WHERE user_id = $1 AND message_key = $2",
-            )
-            .bind(user)
-            .bind(key)
-            .execute(&self.pool)
-            .await
-            .map_err(db_err)?;
+            sqlx::query("DELETE FROM mail_archive_marks WHERE user_id = $1 AND message_key = $2")
+                .bind(user)
+                .bind(key)
+                .execute(&self.pool)
+                .await
+                .map_err(db_err)?;
         }
         Ok(())
     }
@@ -624,16 +616,17 @@ impl FolderRoleStore {
         label: &str,
         on: bool,
     ) -> MailResult<()> {
-        let exists: Option<(String,)> = sqlx::query_as(
-            "SELECT name FROM mail_labels WHERE user_id = $1 AND name = $2",
-        )
-        .bind(user)
-        .bind(label)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(db_err)?;
+        let exists: Option<(String,)> =
+            sqlx::query_as("SELECT name FROM mail_labels WHERE user_id = $1 AND name = $2")
+                .bind(user)
+                .bind(label)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_err)?;
         if exists.is_none() {
-            return Err(MailError::Invalid(format!("标签「{label}」不存在，请先创建")));
+            return Err(MailError::Invalid(format!(
+                "标签「{label}」不存在，请先创建"
+            )));
         }
         if on {
             sqlx::query(
@@ -680,7 +673,8 @@ impl FolderRoleStore {
         .fetch_all(&self.pool)
         .await
         .map_err(db_err)?;
-        let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        let mut out: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         for (key, label) in rows {
             out.entry(key).or_default().push(label);
         }
