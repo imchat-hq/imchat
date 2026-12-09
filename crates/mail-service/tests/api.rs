@@ -24,6 +24,7 @@ fn app() -> axum::Router {
         provider: PROVIDER.with(|v| v.clone()),
         settings: Arc::new(MailSettings::default()),
         accounts: None,
+        folders: None,
     };
     routes::router(state)
 }
@@ -34,6 +35,18 @@ fn token_for(user: Uuid, username: &str) -> String {
         username,
         "测试部",
         &[],
+        user,
+    )
+    .map(|(t, _)| t)
+    .unwrap()
+}
+
+fn admin_token_for(user: Uuid) -> String {
+    common::jwt::issue(
+        &MailSettings::default().jwt,
+        "admin",
+        "管理部",
+        &["admin".to_string()],
         user,
     )
     .map(|(t, _)| t)
@@ -216,4 +229,23 @@ async fn capabilities_reflect_folder_roles() {
     assert!(body["listed"]
         .as_array()
         .is_some_and(|v| v.iter().any(|x| x == "INBOX")));
+}
+
+/// 管理端文件夹映射：必须 admin 角色；演示模式（无库）返回 503 而不是 500
+#[tokio::test]
+async fn admin_folder_api_requires_admin_and_database() {
+    let target = Uuid::new_v4();
+    let uri = format!("/api/v1/admin/mail/accounts/{target}/folders");
+
+    // 普通用户：403
+    let t_user = token_for(Uuid::new_v4(), "zhangming");
+    let (status, body) = call("GET", &uri, Some(&t_user), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], 1007);
+
+    // 管理员但演示模式无数据库：503 + 明确业务码
+    let t_admin = admin_token_for(Uuid::new_v4());
+    let (status, body) = call("GET", &uri, Some(&t_admin), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], 5007);
 }

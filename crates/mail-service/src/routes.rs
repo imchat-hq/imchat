@@ -7,12 +7,13 @@
 
 use crate::account::{AccountInput, MailAccountService, MailAccountView, MailTestResult};
 use crate::demo::{demo_addr, DEMO_DOMAIN};
-use crate::store::{Folder, MailAddr, MailMessage, MailSummary};
+use crate::folders::{FolderConfigView, FolderOverride};
+use crate::store::{Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
@@ -32,6 +33,8 @@ const TO_MAX: usize = 10;
 const MAIL_NOT_CONFIGURED_CODE: u16 = 5005;
 /// 邮件 id 的 UIDVALIDITY 已过期（邮箱重建/邮件已移动），前端应刷新列表
 const MAIL_STALE_ID_CODE: u16 = 5006;
+/// 演示模式没有数据库，管理端能力不可用
+const MAIL_STORE_UNAVAILABLE_CODE: u16 = 5007;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -54,6 +57,19 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/mail/account/test", post(test_account))
         .route("/api/v1/mail/drafts", post(save_draft))
+        // 管理端：文件夹角色映射（默认自动，允许手动覆盖）
+        .route(
+            "/api/v1/admin/mail/accounts/{user_id}/folders",
+            get(admin_get_folders).put(admin_put_folders),
+        )
+        .route(
+            "/api/v1/admin/mail/accounts/{user_id}/folders/probe",
+            post(admin_probe_folders),
+        )
+        .route(
+            "/api/v1/admin/mail/accounts/{user_id}/folders/{role}",
+            delete(admin_clear_folder),
+        )
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -299,6 +315,18 @@ async fn mail_capabilities(
         .await
         .map_err(mail_err)?;
     let d = state.provider.discover_folders(me).await.map_err(mail_err)?;
+
+    // 落库 + 叠加管理端手动映射；数据库异常不阻塞员工端查询
+    let mut d = d;
+    if let Some(store) = &state.folders {
+        if let Err(e) = store.save_discovery(me, &d).await {
+            tracing::warn!(error = %e, "保存文件夹探测结果失败");
+        }
+        match store.manual_roles(me).await {
+            Ok(manual) => apply_manual(&mut d, &manual),
+            Err(e) => tracing::warn!(error = %e, "读取文件夹手动映射失败"),
+        }
+    }
     tracing::debug!(
         sent = ?d.sent,
         trash = ?d.trash,
@@ -325,6 +353,131 @@ async fn mail_capabilities(
         },
         listed: d.listed,
     }))
+}
+
+/// 管理端手动指定的角色覆盖自动探测结果（manual > auto）
+fn apply_manual(d: &mut FolderDiscovery, manual: &[(String, String)]) {
+    for (role, mailbox) in manual {
+        match role.as_str() {
+            "sent" => d.sent = Some(mailbox.clone()),
+            "drafts" => d.drafts = Some(mailbox.clone()),
+            "trash" => d.trash = Some(mailbox.clone()),
+            "archive" => d.archive = Some(mailbox.clone()),
+            _ => {}
+        }
+    }
+}
+
+// ==================== 管理端：文件夹角色映射 ====================
+
+fn require_admin(claims: &SessionClaims) -> Result<(), Response> {
+    if claims.roles.iter().any(|r| r == "admin") {
+        Ok(())
+    } else {
+        Err(err_response(ErrorCode::Forbidden))
+    }
+}
+
+fn mail_store(state: &AppState) -> Result<&Arc<crate::folders::FolderRoleStore>, Response> {
+    state.folders.as_ref().ok_or_else(|| {
+        service_unavailable("当前为演示模式（未配置数据库），无法管理文件夹映射")
+    })
+}
+
+fn service_unavailable(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(ApiErrorBody {
+            code: MAIL_STORE_UNAVAILABLE_CODE,
+            message: msg.into(),
+            trace_id: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn admin_get_folders(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<FolderConfigView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    Ok(Json(store.config_view(user_id).await.map_err(mail_err)?))
+}
+
+async fn admin_put_folders(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(user_id): Path<Uuid>,
+    Json(body): Json<FolderOverride>,
+) -> Result<Json<FolderConfigView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    let actor = me_of(&claims)?;
+    let entries = body.entries();
+    if entries.is_empty() {
+        return Err(bad_request("至少指定一个角色（sent/drafts/trash/archive）"));
+    }
+    for (role, mailbox) in entries {
+        store
+            .set_manual(user_id, role, mailbox, actor)
+            .await
+            .map_err(mail_err)?;
+    }
+    tracing::info!(%user_id, actor = %actor, "管理端更新文件夹映射");
+    Ok(Json(store.config_view(user_id).await.map_err(mail_err)?))
+}
+
+async fn admin_clear_folder(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((user_id, role)): Path<(Uuid, String)>,
+) -> Result<Json<FolderConfigView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    let actor = me_of(&claims)?;
+    let removed = store
+        .clear_manual(user_id, &role, actor)
+        .await
+        .map_err(mail_err)?;
+    if !removed {
+        tracing::info!(%user_id, role, "该角色没有手动映射，已是自动");
+    } else {
+        // 恢复自动 = 回到探测结果。manual 行删掉后该角色会是空的，
+        // 立刻重探并写回 auto，避免员工端短暂看到“无回收站”而误降级。
+        match state.provider.discover_folders(user_id).await {
+            Ok(d) => {
+                if let Err(e) = store.save_discovery(user_id, &d).await {
+                    tracing::warn!(error = %e, "恢复自动后写回探测结果失败");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "恢复自动后重新探测失败，等待下次探测刷新");
+            }
+        }
+    }
+    Ok(Json(store.config_view(user_id).await.map_err(mail_err)?))
+}
+
+/// 强制重新探测（会覆盖该用户全部 auto 记录，manual 不受影响）
+async fn admin_probe_folders(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<FolderConfigView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    let d = state
+        .provider
+        .discover_folders(user_id)
+        .await
+        .map_err(mail_err)?;
+    store.save_discovery(user_id, &d).await.map_err(mail_err)?;
+    let mut view = store.config_view(user_id).await.map_err(mail_err)?;
+    view.listed = d.listed;
+    tracing::info!(%user_id, "管理端强制重新探测文件夹");
+    Ok(Json(view))
 }
 
 /// GET /api/v1/mail/messages — 邮件列表

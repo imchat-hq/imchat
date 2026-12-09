@@ -127,6 +127,17 @@ impl ImapSmtpProvider {
         let trash = self.special_mailbox(&mut session, Special::Trash).await?;
         let archive = self.special_mailbox(&mut session, Special::Archive).await?;
 
+        // QQ 等服务器的 LIST "" "*" 返回空，靠 SELECT 才探到文件夹；
+        // 这里把探测成功的一并补进候选，否则管理端下拉是空的。
+        if listed.is_empty() {
+            listed.push("INBOX".to_string());
+        }
+        for name in [&sent, &drafts, &trash, &archive].into_iter().flatten() {
+            if !listed.iter().any(|x| x == name) {
+                listed.push(name.clone());
+            }
+        }
+
         let _ = session.logout().await;
         tracing::info!(
             sent = ?sent,
