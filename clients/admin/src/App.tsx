@@ -6,6 +6,7 @@ import { IconSprite } from './components/Icons';
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import UsersPage from './pages/UsersPage';
+import OrganizationPage from './pages/OrganizationPage';
 import RolesPage from './pages/RolesPage';
 import ModulesPage from './pages/ModulesPage';
 import ServicesPage from './pages/ServicesPage';
@@ -73,6 +74,7 @@ export default function App() {
         >
           <Route index element={<DashboardPage />} />
           <Route path="users" element={<UsersPage />} />
+          <Route path="organization" element={<OrganizationPage />} />
           <Route path="roles" element={<RolesPage />} />
           <Route path="modules" element={<ModulesPage />} />
           <Route path="services" element={<ServicesPage />} />

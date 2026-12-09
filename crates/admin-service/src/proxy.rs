@@ -26,7 +26,12 @@ async fn forward(
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let url = format!("{}{}{}", upstream.trim_end_matches('/'), parts.uri.path(), query);
+    let url = format!(
+        "{}{}{}",
+        upstream.trim_end_matches('/'),
+        parts.uri.path(),
+        query
+    );
 
     let mut builder = state.http.request(parts.method.clone(), &url);
     // 透传认证与内容头（上游独立校验）

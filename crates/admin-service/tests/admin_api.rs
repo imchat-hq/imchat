@@ -70,6 +70,7 @@ fn test_state(auth_url: &str) -> AdminState {
         file_url: auth_url.into(),
         ai_url: auth_url.into(),
         meet_url: auth_url.into(),
+        mail_url: auth_url.into(),
     };
     let overrides = tmp_path("modules-overrides");
     let modules = Arc::new(ModuleRegistry::load(

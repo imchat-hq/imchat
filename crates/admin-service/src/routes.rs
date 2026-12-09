@@ -135,8 +135,20 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/admin/users/{*rest}",
             any(crate::proxy::proxy_to_auth),
         )
+        // 组织架构（部门树）→ auth-service（写接口，auth 侧再校验 admin）
+        .route(
+            "/api/v1/admin/departments",
+            any(crate::proxy::proxy_to_auth),
+        )
+        .route(
+            "/api/v1/admin/departments/{*rest}",
+            any(crate::proxy::proxy_to_auth),
+        )
         // 邮件账号（绑定状态 + 文件夹角色映射）→ mail-service，用户级数据只存那一侧
-        .route("/api/v1/admin/mail/accounts", any(crate::proxy::proxy_to_mail))
+        .route(
+            "/api/v1/admin/mail/accounts",
+            any(crate::proxy::proxy_to_mail),
+        )
         .route(
             "/api/v1/admin/mail/accounts/{*rest}",
             any(crate::proxy::proxy_to_mail),

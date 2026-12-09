@@ -430,6 +430,10 @@ export interface AdminUser {
   username: string;
   display_name: string;
   department: string;
+  /** 主部门 id（P1 仅主部门） */
+  department_id?: string;
+  /** 主部门完整路径（如「技术部 / 后端组」） */
+  department_path?: string;
   source: 'ldap' | 'local';
   status: 'active' | 'disabled' | 'pending';
   roles: string[];
@@ -449,6 +453,8 @@ export interface AdminUserPatch {
 
 export interface ApiError extends Error {
   code: number;
+  /** 服务端原始响应体（保留 conflicts 等结构化错误详情） */
+  body?: unknown;
 }
 
 /** 统一请求：自动带 token；401 清除凭据并跳登录；非 2xx 抛出服务端 message */
@@ -475,7 +481,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const msg =
       (body as { message?: string } | null)?.message ?? `请求失败（HTTP ${resp.status}）`;
     const code = (body as { code?: number } | null)?.code ?? resp.status;
-    throw Object.assign(new Error(msg), { code });
+    throw Object.assign(new Error(msg), { code, body });
   }
   return body as T;
 }
@@ -520,6 +526,8 @@ export interface CreateAdminUserReq {
   username: string;
   display_name?: string;
   department?: string;
+  /** 主部门 id（推荐；与 department 文本二选一） */
+  department_id?: string;
   password: string;
   roles?: string[];
 }
@@ -529,6 +537,118 @@ export function createAdminUser(req: CreateAdminUserReq): Promise<AdminUser> {
     method: 'POST',
     body: JSON.stringify(req),
   });
+}
+
+// ==================== 组织架构（部门树） ====================
+
+export interface Department {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  sort_order: number;
+  manager_user_id: string | null;
+  /** 直属成员数 */
+  member_count?: number;
+  /** 含子树的成员数（去重） */
+  total_member_count?: number;
+}
+
+export interface DepartmentCreateReq {
+  parent_id?: string | null;
+  name: string;
+  sort_order?: number;
+  manager_user_id?: string | null;
+}
+
+export interface DepartmentPatchReq {
+  name?: string;
+  sort_order?: number;
+  manager_user_id?: string | null;
+}
+
+export interface DepartmentMoveReq {
+  parent_id?: string | null;
+  sort_order?: number;
+}
+
+/** 部门扁平列表（管理端表格/选择器用） */
+export async function listDepartments(): Promise<Department[]> {
+  const resp = await api<{ departments: Department[] }>('/api/v1/admin/departments');
+  return resp.departments;
+}
+
+export function createDepartment(req: DepartmentCreateReq): Promise<Department> {
+  return api<Department>('/api/v1/admin/departments', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+/** 改名、排序、负责人（字段缺省 = 不修改） */
+export function updateDepartment(
+  id: string,
+  patch: DepartmentPatchReq,
+): Promise<Department> {
+  return api<Department>(`/api/v1/admin/departments/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+/** 移动部门（parent_id 缺省/ null = 移到顶层） */
+export function moveDepartment(id: string, req: DepartmentMoveReq): Promise<void> {
+  return api<void>(`/api/v1/admin/departments/${encodeURIComponent(id)}/move`, {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+/** 删除部门（仅空叶子；有子部门/成员时 409） */
+export function deleteDepartment(id: string): Promise<void> {
+  return api<void>(`/api/v1/admin/departments/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/** 合并部门到目标（冲突时 409 merge_conflict，body.conflicts 为冲突列表） */
+export function mergeDepartment(id: string, targetId: string): Promise<void> {
+  return api<void>(`/api/v1/admin/departments/${encodeURIComponent(id)}/merge`, {
+    method: 'POST',
+    body: JSON.stringify({ target_id: targetId }),
+  });
+}
+
+/** 全量替换用户部门（P1 仅提交一个主部门；空数组 = 清空） */
+export function putUserDepartments(
+  userId: string,
+  req: { department_ids: string[]; primary_id?: string },
+): Promise<void> {
+  return api<void>(`/api/v1/admin/users/${encodeURIComponent(userId)}/departments`, {
+    method: 'PUT',
+    body: JSON.stringify(req),
+  });
+}
+
+export interface DepartmentAuditEntry {
+  id: number | string;
+  actor_id: string | null;
+  /** create | rename | move | merge | delete | assign */
+  action: string;
+  target_id: string | null;
+  before?: unknown;
+  after?: unknown;
+  created_at: number;
+}
+
+/** 最近部门操作（时间倒序） */
+export async function listDepartmentAudit(
+  limit = 20,
+  offset = 0,
+): Promise<DepartmentAuditEntry[]> {
+  const resp = await api<{ entries: DepartmentAuditEntry[] }>(
+    `/api/v1/admin/departments/audit?limit=${limit}&offset=${offset}`,
+  );
+  return resp.entries;
 }
 
 // ==================== 菜单管理（数据驱动 CRUD + 排序） ====================

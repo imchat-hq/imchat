@@ -6,6 +6,7 @@ import { logout, type MeInfo } from '../api';
 const NAV_TOP = [
   { to: '/', label: '监控面板', end: true, icon: '◧' },
   { to: '/users', label: '用户管理', end: false, icon: '👥' },
+  { to: '/organization', label: '组织架构', end: false, icon: '🌳' },
   { to: '/roles', label: '角色管理', end: false, icon: '🎭' },
   { to: '/modules', label: '菜单管理', end: false, icon: '▦' },
   { to: '/services', label: '服务管理', end: false, icon: '🖥' },

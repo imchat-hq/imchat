@@ -1,19 +1,23 @@
-import { useEffect, useState } from 'react';
-import { Button, Card, Col, Form, Input, Row, Select, Space, Table, Tag } from 'antd';
+import { useEffect, useMemo, useState } from 'react';
+import { Button, Card, Col, Form, Input, Row, Select, Space, Table, Tag, TreeSelect } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   adminTotpBind,
   adminTotpReset,
   adminUsers,
   createAdminUser,
+  listDepartments,
   listRoles,
   patchAdminUser,
+  putUserDepartments,
   resetAdminUserPassword,
   type AdminUser,
+  type Department,
   type Role,
   type TotpSetupResult,
 } from '../api';
 import Modal from '../components/Modal';
+import { buildDeptTree, deptPathIndex, type DeptNode } from '../components/departments';
 import { fmtTime } from '../components/monitor';
 
 const STATUS_LABEL: Record<AdminUser['status'], string> = {
@@ -28,6 +32,24 @@ type ModalState =
   | { kind: 'reset'; user: AdminUser }
   | { kind: 'totp'; user: AdminUser }
   | null;
+
+interface DeptSelectNode {
+  value: string;
+  title: string;
+  children?: DeptSelectNode[];
+}
+
+/** 部门树 → TreeSelect 数据（title 显示完整路径） */
+function toDeptSelectNodes(nodes: DeptNode[], paths: Map<string, string>): DeptSelectNode[] {
+  return nodes.map((n) => {
+    const children = toDeptSelectNodes(n.children, paths);
+    return {
+      value: n.id,
+      title: paths.get(n.id) ?? n.name,
+      ...(children.length > 0 ? { children } : {}),
+    };
+  });
+}
 
 /** 角色勾选 chips：角色库选项 + 库外残留角色（虚线可移除） */
 function RoleChips({
@@ -75,6 +97,7 @@ function RoleChips({
 export default function UsersPage() {
   const [users, setUsers] = useState<AdminUser[] | null>(null);
   const [roles, setRoles] = useState<Role[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [modal, setModal] = useState<ModalState>(null);
@@ -83,12 +106,16 @@ export default function UsersPage() {
   const [newForm, setNewForm] = useState({
     username: '',
     display_name: '',
-    department: '',
+    department_id: undefined as string | undefined,
     password: '',
     roles: [] as string[],
   });
   // 编辑弹窗草稿
-  const [editDraft, setEditDraft] = useState<{ display_name: string; roles: string[] } | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    display_name: string;
+    roles: string[];
+    department_id?: string;
+  } | null>(null);
   // 重置密码
   const [pw1, setPw1] = useState('');
   const [pw2, setPw2] = useState('');
@@ -105,8 +132,21 @@ export default function UsersPage() {
     listRoles()
       .then((v) => setRoles(v.roles))
       .catch(() => setRoles([]));
+    // 部门树用于选择器；失败时保留空列表，不阻塞用户管理
+    listDepartments()
+      .then(setDepartments)
+      .catch(() => setDepartments([]));
   }
   useEffect(reload, []);
+
+  const deptTreeData = useMemo(() => {
+    const paths = deptPathIndex(departments);
+    return toDeptSelectNodes(buildDeptTree(departments), paths);
+  }, [departments]);
+
+  const deptPlaceholder = departments.length
+    ? '选择所属部门（可选）'
+    : '暂无部门，请先在「组织架构」创建';
 
   async function patch(u: AdminUser, body: Parameters<typeof patchAdminUser>[1], msg: string) {
     setError('');
@@ -128,13 +168,23 @@ export default function UsersPage() {
   // ==================== 弹窗操作 ====================
 
   function openCreate() {
-    setNewForm({ username: '', display_name: '', department: '', password: '', roles: [] });
+    setNewForm({
+      username: '',
+      display_name: '',
+      department_id: undefined,
+      password: '',
+      roles: [],
+    });
     setError('');
     setModal({ kind: 'create' });
   }
 
   function openEdit(u: AdminUser) {
-    setEditDraft({ display_name: u.display_name, roles: [...u.roles] });
+    setEditDraft({
+      display_name: u.display_name,
+      roles: [...u.roles],
+      department_id: u.department_id,
+    });
     setError('');
     setModal({ kind: 'edit', user: u });
   }
@@ -199,7 +249,7 @@ export default function UsersPage() {
       await createAdminUser({
         username,
         display_name: newForm.display_name.trim() || undefined,
-        department: newForm.department.trim() || undefined,
+        department_id: newForm.department_id,
         password: newForm.password,
         roles: newForm.roles,
       });
@@ -219,8 +269,26 @@ export default function UsersPage() {
       setError('昵称不能为空');
       return;
     }
-    await patch(u, { display_name: name, roles: editDraft.roles }, `账号「${u.username}」已更新`);
-    setModal(null);
+    setError('');
+    setNotice('');
+    try {
+      await patchAdminUser(u.id, { display_name: name, roles: editDraft.roles });
+      // P1 仅主部门：department_ids 与 primary_id 同值；清空时提交空集合
+      const nextDept = editDraft.department_id || null;
+      if ((u.department_id ?? null) !== nextDept) {
+        await putUserDepartments(
+          u.id,
+          nextDept
+            ? { department_ids: [nextDept], primary_id: nextDept }
+            : { department_ids: [] },
+        );
+      }
+      setNotice(`账号「${u.username}」已更新`);
+      setModal(null);
+      reload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '保存失败');
+    }
   }
 
   async function submitReset() {
@@ -263,7 +331,14 @@ export default function UsersPage() {
         </>
       ),
     },
-    { title: '部门', width: 100, dataIndex: 'department', render: (v: string) => v || '—' },
+    {
+      title: '部门',
+      width: 180,
+      render: (_, u) => {
+        const path = u.department_path || u.department;
+        return path ? <span title={path}>{path}</span> : '—';
+      },
+    },
     {
       title: '来源',
       width: 80,
@@ -394,7 +469,7 @@ export default function UsersPage() {
           columns={columns}
           pagination={false}
           size="middle"
-          scroll={{ x: 1080 }}
+          scroll={{ x: 1180 }}
         />
       </Card>
 
@@ -435,10 +510,19 @@ export default function UsersPage() {
               </Col>
               <Col span={12}>
                 <Form.Item label="部门">
-                  <Input
-                    placeholder="如：技术部"
-                    value={newForm.department}
-                    onChange={(e) => setNewForm({ ...newForm, department: e.target.value })}
+                  <TreeSelect
+                    allowClear
+                    showSearch
+                    treeNodeFilterProp="title"
+                    treeDefaultExpandAll
+                    treeData={deptTreeData}
+                    placeholder={deptPlaceholder}
+                    notFoundContent={deptPlaceholder}
+                    value={newForm.department_id}
+                    onChange={(v?: string) =>
+                      setNewForm({ ...newForm, department_id: v || undefined })
+                    }
+                    style={{ width: '100%' }}
                   />
                 </Form.Item>
               </Col>
@@ -487,6 +571,22 @@ export default function UsersPage() {
                 onChange={(e) => setEditDraft({ ...editDraft, display_name: e.target.value })}
               />
             </Form.Item>
+            <Form.Item label="主部门">
+              <TreeSelect
+                allowClear
+                showSearch
+                treeNodeFilterProp="title"
+                treeDefaultExpandAll
+                treeData={deptTreeData}
+                placeholder={deptPlaceholder}
+                notFoundContent={deptPlaceholder}
+                value={editDraft.department_id}
+                onChange={(v?: string) =>
+                  setEditDraft({ ...editDraft, department_id: v || undefined })
+                }
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
             <Form.Item label={`角色（已分配 ${editDraft.roles.length} 个）`}>
               <RoleChips
                 library={roles}
@@ -505,7 +605,7 @@ export default function UsersPage() {
             </Form.Item>
           </Form>
           <div className="cell-sub">
-            账号状态与动码令策略在列表中直接切换；来源/部门由主数据决定。
+            账号状态与动码令策略在列表中直接切换；来源由主数据决定，部门可在上方修改（P1 仅设置主部门）。
           </div>
         </Modal>
       )}
