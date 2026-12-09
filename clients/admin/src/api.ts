@@ -138,6 +138,93 @@ export interface MailConfigPatch {
   use_tls?: boolean;
 }
 
+// ==================== 邮件账号（用户级数据，代理 mail-service） ====================
+
+/** 参与映射的四个角色（收件箱固定 INBOX，不需要映射） */
+export type MailRole = 'sent' | 'drafts' | 'trash' | 'archive';
+
+export interface FolderRoleView {
+  role: MailRole | string;
+  /** null = 服务器上没有对应文件夹（归档会降级到数据库） */
+  mailbox: string | null;
+  /** manual = 管理端指定；auto = 自动探测；none = 无 */
+  source: string;
+  /** 手动指定的文件夹已 SELECT 失败，等待重新探测 */
+  stale: boolean;
+}
+
+export interface AdminMailAccount {
+  user_id: string;
+  email: string;
+  /** 绑定时间（unix 毫秒） */
+  bound_at: number;
+  updated_at: number;
+  roles: FolderRoleView[];
+  probed_at: number | null;
+}
+
+export interface FolderConfigView {
+  user_id: string;
+  roles: FolderRoleView[];
+  /** 上次探测 LIST 到的文件夹（下拉候选） */
+  listed: string[];
+  can_move: boolean;
+  can_uidplus: boolean;
+  probed_at: number | null;
+}
+
+export interface MailAuditEntry {
+  role: string;
+  old_value: string | null;
+  new_value: string | null;
+  actor: string | null;
+  at: number;
+}
+
+/** 已绑定邮箱的用户（含四个角色当前归属） */
+export async function listMailAccounts(): Promise<AdminMailAccount[]> {
+  const resp = await api<{ accounts: AdminMailAccount[] }>('/api/v1/admin/mail/accounts');
+  return resp.accounts;
+}
+
+/** 某个用户的文件夹映射详情（含可选项） */
+export function getMailFolders(userId: string): Promise<FolderConfigView> {
+  return api<FolderConfigView>(`/api/v1/admin/mail/accounts/${userId}/folders`);
+}
+
+/** 手动指定角色文件夹（只提交要改的角色） */
+export function putMailFolders(
+  userId: string,
+  body: Partial<Record<MailRole, string>>,
+): Promise<FolderConfigView> {
+  return api<FolderConfigView>(`/api/v1/admin/mail/accounts/${userId}/folders`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  });
+}
+
+/** 恢复自动：删掉手动映射并立即重新探测 */
+export function clearMailFolder(userId: string, role: string): Promise<FolderConfigView> {
+  return api<FolderConfigView>(`/api/v1/admin/mail/accounts/${userId}/folders/${role}`, {
+    method: 'DELETE',
+  });
+}
+
+/** 重新探测（员工端会看到新的文件夹归属） */
+export function probeMailFolders(userId: string): Promise<FolderConfigView> {
+  return api<FolderConfigView>(`/api/v1/admin/mail/accounts/${userId}/folders/probe`, {
+    method: 'POST',
+  });
+}
+
+/** 最近几条映射变更 */
+export async function listMailAudit(userId: string, limit = 5): Promise<MailAuditEntry[]> {
+  const resp = await api<{ entries: MailAuditEntry[] }>(
+    `/api/v1/admin/mail/accounts/${userId}/audit?limit=${limit}`,
+  );
+  return resp.entries;
+}
+
 // ==================== 监控（admin-service 聚合） ====================
 
 export interface DiskInfo {

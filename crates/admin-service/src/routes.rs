@@ -135,6 +135,12 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/admin/users/{*rest}",
             any(crate::proxy::proxy_to_auth),
         )
+        // 邮件账号（绑定状态 + 文件夹角色映射）→ mail-service，用户级数据只存那一侧
+        .route("/api/v1/admin/mail/accounts", any(crate::proxy::proxy_to_mail))
+        .route(
+            "/api/v1/admin/mail/accounts/{*rest}",
+            any(crate::proxy::proxy_to_mail),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin,

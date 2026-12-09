@@ -12,8 +12,10 @@
 //! - 已读：UID STORE +FLAGS (\Seen)；邮件 id 由 IMAP UID 编码为 UUID（见 `encode_uid`）
 
 use crate::account::{MailAccountService, MailCredentials};
+use crate::folders::FolderRoleStore;
 use crate::store::{
-    Folder, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult,
+    MailSummary, MoveOutcome,
 };
 use async_imap::types::{Flag, NameAttribute};
 use async_imap::Session;
@@ -31,6 +33,35 @@ use uuid::Uuid;
 
 type ImapSession = Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>;
 
+/// 需要按服务器实际命名定位的特殊文件夹
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Special {
+    Sent,
+    Drafts,
+    Trash,
+    Archive,
+}
+
+impl Special {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Sent => "已发送",
+            Self::Drafts => "草稿箱",
+            Self::Trash => "回收站",
+            Self::Archive => "归档",
+        }
+    }
+
+    fn has_attr(self, attr: &NameAttribute<'_>) -> bool {
+        match self {
+            Self::Sent => matches!(attr, NameAttribute::Sent),
+            Self::Drafts => matches!(attr, NameAttribute::Drafts),
+            Self::Trash => matches!(attr, NameAttribute::Trash),
+            Self::Archive => matches!(attr, NameAttribute::Archive),
+        }
+    }
+}
+
 /// 单次最多拉取的最近邮件数（MVP 上限；更早邮件后续按需分页）
 const RECENT_LIMIT: usize = 50;
 /// 列表/未读数缓存有效期（避免一次页面加载反复登录 IMAP）
@@ -40,6 +71,12 @@ const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 struct CachedList {
     at: Instant,
     items: Vec<MailSummary>,
+}
+
+/// 已解析的 IMAP 文件夹；`deleted_only` 表示回收站降级到 INBOX 的 `\Deleted` 视图
+struct MailboxRef {
+    name: String,
+    deleted_only: bool,
 }
 
 struct CachedUnread {
@@ -55,6 +92,8 @@ struct Cache {
 
 pub struct ImapSmtpProvider {
     accounts: Arc<MailAccountService>,
+    /// 文件夹角色库：管理端手动映射优先于自动探测（同一套映射必须同时作用于列表与移动）
+    roles: Option<Arc<FolderRoleStore>>,
     cache: Mutex<Cache>,
 }
 
@@ -62,8 +101,96 @@ impl ImapSmtpProvider {
     pub fn new(accounts: Arc<MailAccountService>) -> Self {
         Self {
             accounts,
+            roles: None,
             cache: Mutex::new(Cache::default()),
         }
+    }
+
+    /// 接入文件夹角色库（配置了数据库时启用）
+    pub fn with_roles(mut self, roles: Arc<FolderRoleStore>) -> Self {
+        self.roles = Some(roles);
+        self
+    }
+
+    /// 管理端手动指定的文件夹名（仅 IMAP 真实文件夹角色）
+    async fn manual_mailbox(&self, user: Uuid, folder: Folder) -> Option<String> {
+        let roles = self.roles.as_ref()?;
+        if folder == Folder::Inbox {
+            return None;
+        }
+        match roles.manual_roles(user).await {
+            Ok(list) => list
+                .into_iter()
+                .find(|(role, _)| role == folder.as_str())
+                .map(|(_, mailbox)| mailbox),
+            Err(e) => {
+                tracing::warn!(error = %e, "读取文件夹手动映射失败，回退自动探测");
+                None
+            }
+        }
+    }
+
+    /// 探测服务器文件夹能力（只读：CAPABILITY + LIST + SELECT，不写任何邮件）。
+    ///
+    /// 结果决定「星标 / 回收站 / 归档 / 标签」落到服务器还是数据库。
+    async fn discover(&self, user: Uuid) -> MailResult<FolderDiscovery> {
+        let c = self.credentials(user).await?;
+        let mut session = self.connect(&c).await?;
+
+        // 读不到能力时不阻塞：按最保守处理（不用 MOVE，不用 UID EXPUNGE）
+        let (can_move, can_uidplus) = match session.capabilities().await {
+            Ok(caps) => (caps.has_str("MOVE"), caps.has_str("UIDPLUS")),
+            Err(e) => {
+                tracing::warn!(error = %e, "读取 CAPABILITY 失败，按保守能力处理");
+                (false, false)
+            }
+        };
+
+        let mut listed = Vec::new();
+        match session.list(Some("\"\""), Some("\"*\"")).await {
+            Ok(mut list) => {
+                while let Ok(Some(name)) = list.try_next().await {
+                    listed.push(name.name().to_string());
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "LIST 文件夹失败，仅靠 SELECT 探测"),
+        }
+
+        let sent = self.special_mailbox(&mut session, Special::Sent).await?;
+        let drafts = self.special_mailbox(&mut session, Special::Drafts).await?;
+        let trash = self.special_mailbox(&mut session, Special::Trash).await?;
+        let archive = self.special_mailbox(&mut session, Special::Archive).await?;
+
+        // QQ 等服务器的 LIST "" "*" 返回空，靠 SELECT 才探到文件夹；
+        // 这里把探测成功的一并补进候选，否则管理端下拉是空的。
+        if listed.is_empty() {
+            listed.push("INBOX".to_string());
+        }
+        for name in [&sent, &drafts, &trash, &archive].into_iter().flatten() {
+            if !listed.iter().any(|x| x == name) {
+                listed.push(name.clone());
+            }
+        }
+
+        let _ = session.logout().await;
+        tracing::info!(
+            sent = ?sent,
+            drafts = ?drafts,
+            trash = ?trash,
+            archive = ?archive,
+            can_move,
+            can_uidplus,
+            "邮箱文件夹能力探测完成"
+        );
+        Ok(FolderDiscovery {
+            sent,
+            drafts,
+            trash,
+            archive,
+            can_move,
+            can_uidplus,
+            listed,
+        })
     }
 
     async fn credentials(&self, user: Uuid) -> MailResult<MailCredentials> {
@@ -80,8 +207,59 @@ impl ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("IMAP 连接失败: {e}")))
     }
 
-    /// 通过 LIST 定位已发送文件夹：优先 `\Sent` 特殊属性，其次常见命名。
-    async fn sent_mailbox(&self, session: &mut ImapSession) -> MailResult<Option<String>> {
+    /// 通过 LIST 定位特殊文件夹：优先 IMAP 特殊属性（`\Sent` / `\Drafts`），
+    /// 其次常见命名，最后逐个 SELECT 探测（部分服务器对 LIST 通配符返回空）。
+    async fn special_mailbox(
+        &self,
+        session: &mut ImapSession,
+        kind: Special,
+    ) -> MailResult<Option<String>> {
+        let (fallback, probes): (&[&str], &[&str]) = match kind {
+            Special::Sent => (
+                &["sent", "sent messages", "sent items", "已发送", "已发送邮件"],
+                &[
+                    "Sent",
+                    "Sent Messages",
+                    "Sent Items",
+                    "&XfJT0ZAB-",        // 已发送
+                    "&XfJT0ZABkK5O9g-",  // 已发送邮件
+                ],
+            ),
+            Special::Drafts => (
+                &["drafts", "draft", "草稿", "草稿箱"],
+                &[
+                    "Drafts",
+                    "Draft",
+                    "&g0l6Pw-",    // 草稿
+                    "&g0l6P3ux-",  // 草稿箱
+                ],
+            ),
+            Special::Trash => (
+                &[
+                    "trash",
+                    "deleted messages",
+                    "deleted items",
+                    "deleted",
+                    "已删除",
+                    "已删除邮件",
+                ],
+                &[
+                    "Trash",
+                    "Deleted Messages",
+                    "Deleted Items",
+                    "Deleted",
+                    "&XfJSIJZk-",          // 已删除
+                    "&XfJSIJZkkK5O9g-",    // 已删除邮件
+                ],
+            ),
+            // 注意：All Mail 语义是“全部邮件”，不等于归档，不能自动采用
+            Special::Archive => (
+                &["archive", "archives", "归档"],
+                &["Archive", "Archives"],
+            ),
+        };
+        let label = kind.label();
+
         let mut names: Vec<(bool, String)> = Vec::new();
         {
             let mut list = session
@@ -89,57 +267,109 @@ impl ImapSmtpProvider {
                 .await
                 .map_err(imap_err)?;
             while let Some(name) = list.try_next().await.map_err(imap_err)? {
-                let special = name
-                    .attributes()
-                    .iter()
-                    .any(|a| matches!(a, NameAttribute::Sent));
+                let special = name.attributes().iter().any(|a| kind.has_attr(a));
+                tracing::debug!(folder = %name.name(), attrs = ?name.attributes(), "IMAP LIST 文件夹");
                 names.push((special, name.name().to_string()));
             }
         }
         if let Some((_, name)) = names.iter().find(|(special, _)| *special) {
             return Ok(Some(name.clone()));
         }
-        const FALLBACK: &[&str] = &[
-            "sent",
-            "sent messages",
-            "sent items",
-            "已发送",
-            "已发送邮件",
-        ];
         for (_, name) in &names {
-            if FALLBACK.contains(&name.to_lowercase().as_str()) {
+            if fallback.contains(&name.to_lowercase().as_str()) {
                 return Ok(Some(name.clone()));
+            }
+        }
+        for name in probes {
+            if session.select(name).await.is_ok() {
+                tracing::debug!(mailbox = %name, kind = label, "探测到特殊文件夹");
+                return Ok(Some((*name).to_string()));
             }
         }
         Ok(None)
     }
 
+    /// 解析文件夹对应的 IMAP 名称；特殊文件夹不存在时返回 None。
+    ///
+    /// 顺序：管理端手动映射 > 自动探测（`\Trash`/`\Archive` 属性 > 常见命名 > SELECT 探测）。
+    async fn resolve_mailbox(
+        &self,
+        session: &mut ImapSession,
+        user: Uuid,
+        folder: Folder,
+    ) -> MailResult<Option<String>> {
+        if let Some(manual) = self.manual_mailbox(user, folder).await {
+            return Ok(Some(manual));
+        }
+        Ok(match folder {
+            Folder::Inbox => Some("INBOX".to_string()),
+            Folder::Sent => self.special_mailbox(session, Special::Sent).await?,
+            Folder::Drafts => self.special_mailbox(session, Special::Drafts).await?,
+            Folder::Archive => self.special_mailbox(session, Special::Archive).await?,
+            Folder::Trash => self.special_mailbox(session, Special::Trash).await?,
+        })
+    }
+
+    /// 解析文件夹并处理回收站降级：
+    ///
+    /// 服务器没有回收站文件夹时，`\Deleted` 就是唯一可用的“已删除”标记（设计 §9.1），
+    /// 此时回收站视图改为在 INBOX 上按 `DELETED` 检索，而不是静默返回空列表。
+    async fn resolve_or_deleted(
+        &self,
+        session: &mut ImapSession,
+        user: Uuid,
+        folder: Folder,
+    ) -> MailResult<Option<MailboxRef>> {
+        Ok(match self.resolve_mailbox(session, user, folder).await? {
+            Some(name) => Some(MailboxRef {
+                name,
+                deleted_only: false,
+            }),
+            None if folder == Folder::Trash => {
+                tracing::info!("服务器没有回收站文件夹，回退到 INBOX 的 \\Deleted 标记");
+                Some(MailboxRef {
+                    name: "INBOX".to_string(),
+                    deleted_only: true,
+                })
+            }
+            None => None,
+        })
+    }
+
+    async fn sent_mailbox(&self, session: &mut ImapSession) -> MailResult<Option<String>> {
+        self.special_mailbox(session, Special::Sent).await
+    }
+
+    async fn drafts_mailbox(&self, session: &mut ImapSession) -> MailResult<Option<String>> {
+        self.special_mailbox(session, Special::Drafts).await
+    }
+
     /// 拉取某文件夹最近 50 封摘要（新→旧）。
     async fn fetch_recent(
         &self,
+        user: Uuid,
         c: &MailCredentials,
         folder: Folder,
     ) -> MailResult<Vec<MailSummary>> {
         let mut session = self.connect(c).await?;
-        let mailbox = match folder {
-            Folder::Inbox => "INBOX".to_string(),
-            Folder::Sent => match self.sent_mailbox(&mut session).await? {
-                Some(name) => name,
-                None => {
-                    // 已发送文件夹不可用时不阻塞收件箱：返回空列表
-                    tracing::warn!("未找到已发送文件夹（\\Sent），已发送列表返回空");
-                    let _ = session.logout().await;
-                    return Ok(Vec::new());
-                }
-            },
+        let resolved = match self.resolve_or_deleted(&mut session, user, folder).await? {
+            Some(r) => r,
+            None => {
+                // 特殊文件夹不可用时不阻塞其他文件夹：返回空列表
+                tracing::warn!(folder = folder.as_str(), "未找到对应文件夹，列表返回空");
+                let _ = session.logout().await;
+                return Ok(Vec::new());
+            }
         };
-        session
+        let mailbox = resolved.name.clone();
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
 
         let mut uids: Vec<u32> = session
-            .uid_search("ALL")
+            .uid_search(if resolved.deleted_only { "DELETED" } else { "ALL" })
             .await
             .map_err(imap_err)?
             .into_iter()
@@ -165,8 +395,9 @@ impl ImapSmtpProvider {
                 while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
                     let Some(uid) = fetch.uid else { continue };
                     let seen = fetch.flags().any(|f| matches!(f, Flag::Seen));
+                    let flagged = fetch.flags().any(|f| matches!(f, Flag::Flagged));
                     if let Some(raw) = fetch.body() {
-                        let msg = parse_message(raw, folder, uid, seen);
+                        let msg = parse_message(raw, folder, uidvalidity, uid, seen, flagged);
                         items.push(msg.summary());
                     }
                 }
@@ -192,6 +423,10 @@ impl MailProvider for ImapSmtpProvider {
         Ok(())
     }
 
+    async fn discover_folders(&self, user: Uuid) -> MailResult<FolderDiscovery> {
+        self.discover(user).await
+    }
+
     async fn list(
         &self,
         user: Uuid,
@@ -212,7 +447,7 @@ impl MailProvider for ImapSmtpProvider {
             Some(items) => items,
             None => {
                 let creds = self.credentials(user).await?;
-                let items = self.fetch_recent(&creds, folder).await?;
+                let items = self.fetch_recent(user, &creds, folder).await?;
                 let mut cache = self.cache.lock().await;
                 cache.lists.insert(
                     (user, folder.as_str()),
@@ -250,25 +485,30 @@ impl MailProvider for ImapSmtpProvider {
     }
 
     async fn get(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
-        let Some((folder, uid)) = decode_uid(id) else {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
             return Ok(None);
         };
         let creds = self.credentials(user).await?;
         let mut session = self.connect(&creds).await?;
-        let mailbox = match folder {
-            Folder::Inbox => "INBOX".to_string(),
-            Folder::Sent => match self.sent_mailbox(&mut session).await? {
-                Some(name) => name,
-                None => {
-                    let _ = session.logout().await;
-                    return Ok(None);
-                }
-            },
+        let mailbox = match self.resolve_or_deleted(&mut session, user, folder).await? {
+            Some(r) => r.name,
+            None => {
+                let _ = session.logout().await;
+                return Ok(None);
+            }
         };
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        // UID 只在同一 UIDVALIDITY 周期内有效：邮箱重建/迁移后旧 id 会指向别的邮件
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(uidvalidity) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
 
         let mut found = None;
         {
@@ -278,7 +518,8 @@ impl MailProvider for ImapSmtpProvider {
                 .map_err(imap_err)?;
             while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
                 if let Some(raw) = fetch.body() {
-                    found = Some(parse_message(raw, folder, uid, true));
+                    let flagged = fetch.flags().any(|f| matches!(f, Flag::Flagged));
+                    found = Some(parse_message(raw, folder, uidvalidity, uid, true, flagged));
                     break;
                 }
             }
@@ -299,6 +540,50 @@ impl MailProvider for ImapSmtpProvider {
         msg.read = true;
         self.invalidate(user, folder).await;
         Ok(Some(msg))
+    }
+
+    /// 只读邮件：与 `get` 相同但不写 `\Seen`（打标签、取稳定 key 时用）
+    async fn peek(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
+            return Ok(None);
+        };
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let mailbox = match self.resolve_or_deleted(&mut session, user, folder).await? {
+            Some(r) => r.name,
+            None => {
+                let _ = session.logout().await;
+                return Ok(None);
+            }
+        };
+        let mailbox_info = session
+            .select(&mailbox)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(uidvalidity) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
+        let mut found = None;
+        {
+            let mut fetches = session
+                .uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[])")
+                .await
+                .map_err(imap_err)?;
+            while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
+                if let Some(raw) = fetch.body() {
+                    let seen = fetch.flags().any(|f| matches!(f, Flag::Seen));
+                    let flagged = fetch.flags().any(|f| matches!(f, Flag::Flagged));
+                    found = Some(parse_message(raw, folder, uidvalidity, uid, seen, flagged));
+                    break;
+                }
+            }
+        }
+        let _ = session.logout().await;
+        Ok(found)
     }
 
     async fn send(
@@ -340,9 +625,9 @@ impl MailProvider for ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("SMTP 发送失败: {e}")))?;
 
         // 发送成功后尽力 APPEND 到 Sent；失败（服务器不支持/无权限）不影响发信结果。
-        let sent_uid = self.append_to_sent(&creds, &raw).await;
-        let id = sent_uid
-            .map(|uid| encode_uid(Folder::Sent, uid))
+        let sent = self.append_to_sent(&creds, &raw).await;
+        let id = sent
+            .map(|(uidvalidity, uid)| encode_uid(Folder::Sent, uidvalidity, uid))
             .unwrap_or_else(Uuid::new_v4);
         self.invalidate(user, Folder::Sent).await;
 
@@ -358,26 +643,127 @@ impl MailProvider for ImapSmtpProvider {
             body,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
+            flagged: false,
+            message_id: None,
+            archived: false,
+            labels: Vec::new(),
+        })
+    }
+
+    /// 保存草稿到服务器草稿箱（APPEND `\Draft`）；`draft_id` 非空时删除旧草稿。
+    async fn save_draft(
+        &self,
+        user: Uuid,
+        draft_id: Option<Uuid>,
+        from: MailAddr,
+        to: Vec<MailAddr>,
+        subject: String,
+        body: String,
+    ) -> MailResult<MailMessage> {
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let mailbox = match self.drafts_mailbox(&mut session).await? {
+            Some(name) => name,
+            None => {
+                let _ = session.logout().await;
+                return Err(Self::backend(
+                    "服务器上没有草稿箱文件夹（Drafts），无法保存草稿",
+                ));
+            }
+        };
+
+        let mut builder = Message::builder()
+            .from(mailbox_of(&MailAddr {
+                name: if creds.email.trim().is_empty() {
+                    from.name
+                } else {
+                    creds.email.clone()
+                },
+                addr: creds.email.clone(),
+            })?)
+            .subject(subject.clone())
+            .date_now();
+        for addr in &to {
+            builder = builder.to(mailbox_of(addr)?);
+        }
+        let email = builder
+            .body(body.clone())
+            .map_err(|e| Self::backend(format!("构造草稿失败: {e}")))?;
+        let raw = email.formatted();
+
+        if let Err(e) = session.append(&mailbox, Some("(\\Draft)"), None, &raw).await {
+            let _ = session.logout().await;
+            return Err(Self::backend(format!("保存草稿到 {mailbox} 失败: {e}")));
+        }
+
+        let mailbox_info = session
+            .select(&mailbox)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        let newest = session
+            .uid_search("ALL")
+            .await
+            .map_err(imap_err)?
+            .into_iter()
+            .max();
+
+        // 覆盖旧草稿：新草稿写入成功后再删旧 UID，避免中途失败丢内容
+        let old_uid = draft_id
+            .and_then(decode_uid)
+            .filter(|(folder, _, _)| *folder == Folder::Drafts)
+            .map(|(_, _, uid)| uid);
+        if let (Some(old), Some(new)) = (old_uid, newest) {
+            if old != new {
+                if let Err(e) = mark_deleted(&mut session, old).await {
+                    tracing::warn!(uid = old, error = %e, "删除旧草稿失败（新草稿已保存）");
+                }
+            }
+        }
+        let _ = session.logout().await;
+        self.invalidate(user, Folder::Drafts).await;
+
+        Ok(MailMessage {
+            id: newest
+                .map(|uid| encode_uid(Folder::Drafts, uidvalidity, uid))
+                .unwrap_or_else(Uuid::new_v4),
+            folder: Folder::Drafts,
+            from: MailAddr {
+                name: creds.email.clone(),
+                addr: creds.email.clone(),
+            },
+            to,
+            subject,
+            body,
+            ts: chrono::Utc::now().timestamp_millis(),
+            read: true,
+            flagged: false,
+            message_id: None,
+            archived: false,
+            labels: Vec::new(),
         })
     }
 
     async fn delete(&self, user: Uuid, id: Uuid) -> MailResult<bool> {
-        let Some((folder, uid)) = decode_uid(id) else {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
             return Ok(false);
         };
         let creds = self.credentials(user).await?;
         let mut session = self.connect(&creds).await?;
-        let mailbox = match folder {
-            Folder::Inbox => "INBOX".to_string(),
-            Folder::Sent => match self.sent_mailbox(&mut session).await? {
-                Some(name) => name,
-                None => return Ok(false),
-            },
+        let mailbox = match self.resolve_mailbox(&mut session, user, folder).await? {
+            Some(name) => name,
+            None => return Ok(false),
         };
-        session
+        let mailbox_info = session
             .select(&mailbox)
             .await
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
         let exists = {
             let mut fetches = session
                 .uid_fetch(uid.to_string(), "(UID)")
@@ -411,8 +797,168 @@ impl MailProvider for ImapSmtpProvider {
         Ok(true)
     }
 
+    /// 星标：设置/清除 `\Flagged`（IMAP 标准 flag，所有客户端可见）
+    async fn mark_flagged(&self, user: Uuid, id: Uuid, flagged: bool) -> MailResult<()> {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
+            return Err(MailError::NotFound);
+        };
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let Some(mailbox) = self.resolve_mailbox(&mut session, user, folder).await? else {
+            let _ = session.logout().await;
+            return Err(MailError::NotFound);
+        };
+        let mailbox_info = session
+            .select(&mailbox)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
+        // 服务器对不存在的 UID 也回 OK，先确认邮件还在
+        if !Self::uid_exists(&mut session, uid).await? {
+            let _ = session.logout().await;
+            return Err(MailError::NotFound);
+        }
+        let op = if flagged {
+            "+FLAGS (\\Flagged)"
+        } else {
+            "-FLAGS (\\Flagged)"
+        };
+        {
+            let mut stored = session.uid_store(uid.to_string(), op).await.map_err(imap_err)?;
+            while stored.try_next().await.map_err(imap_err)?.is_some() {}
+        }
+        let _ = session.logout().await;
+        // 列表有 30s 缓存：星标后必须失效，否则前端刷新仍看到旧状态
+        self.invalidate(user, folder).await;
+        Ok(())
+    }
+
+    /// 移动：优先 MOVE 扩展，否则 COPY + `\Deleted` + EXPUNGE。
+    /// 目标文件夹在服务器不存在时——回收站降级为打 `\Deleted`（`mode = flag`），
+    /// 其余文件夹返回错误（由上层决定是否落数据库）。
+    async fn move_message(&self, user: Uuid, id: Uuid, to: Folder) -> MailResult<MoveOutcome> {
+        let Some((from, id_uidvalidity, uid)) = decode_uid(id) else {
+            return Err(MailError::NotFound);
+        };
+        if from == to {
+            return Ok(MoveOutcome {
+                folder: to,
+                mode: "noop",
+            });
+        }
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let Some(src) = self.resolve_or_deleted(&mut session, user, from).await? else {
+            let _ = session.logout().await;
+            return Err(MailError::NotFound);
+        };
+        let src_deleted_only = src.deleted_only;
+        let src_name = src.name.clone();
+        let src = src_name;
+        let dst = self.resolve_mailbox(&mut session, user, to).await?;
+        let mailbox_info = session
+            .select(&src)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {src} 失败: {e}")))?;
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
+        if !Self::uid_exists(&mut session, uid).await? {
+            let _ = session.logout().await;
+            return Err(MailError::NotFound);
+        }
+
+        let Some(dst) = dst else {
+            if to != Folder::Trash {
+                let _ = session.logout().await;
+                return Err(MailError::FolderUnavailable(to.as_str().to_string()));
+            }
+            // 回收站降级：只打 \Deleted，不 EXPUNGE（邮件仍可在服务器找回）
+            {
+                let mut stored = session
+                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+                    .await
+                    .map_err(imap_err)?;
+                while stored.try_next().await.map_err(imap_err)?.is_some() {}
+            }
+            let _ = session.logout().await;
+            self.invalidate(user, from).await;
+            return Ok(MoveOutcome {
+                folder: to,
+                mode: "flag",
+            });
+        };
+
+        // 源邮件只因 \Deleted 才出现在回收站视图（服务器本就无回收站文件夹）：
+        // 还原到收件箱 = 清除标记；移到别的文件夹 = 先复制过去再清标记。
+        if src_deleted_only {
+            if to != Folder::Inbox {
+                session
+                    .uid_copy(uid.to_string(), &dst)
+                    .await
+                    .map_err(imap_err)?;
+            }
+            {
+                let mut stored = session
+                    .uid_store(uid.to_string(), "-FLAGS (\\Deleted)")
+                    .await
+                    .map_err(imap_err)?;
+                while stored.try_next().await.map_err(imap_err)?.is_some() {}
+            }
+            let _ = session.logout().await;
+            self.invalidate(user, from).await;
+            self.invalidate(user, to).await;
+            return Ok(MoveOutcome {
+                folder: to,
+                mode: if to == Folder::Inbox { "flag" } else { "server" },
+            });
+        }
+
+        let can_move = session
+            .capabilities()
+            .await
+            .map_err(imap_err)?
+            .has_str("MOVE");
+        if can_move {
+            session
+                .uid_mv(uid.to_string(), &dst)
+                .await
+                .map_err(imap_err)?;
+        } else {
+            session
+                .uid_copy(uid.to_string(), &dst)
+                .await
+                .map_err(imap_err)?;
+            {
+                let mut stored = session
+                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+                    .await
+                    .map_err(imap_err)?;
+                while stored.try_next().await.map_err(imap_err)?.is_some() {}
+            }
+            let expunged = session.expunge().await.map_err(imap_err)?;
+            futures_util::pin_mut!(expunged);
+            while expunged.try_next().await.map_err(imap_err)?.is_some() {}
+        }
+        let _ = session.logout().await;
+        self.invalidate(user, from).await;
+        self.invalidate(user, to).await;
+        Ok(MoveOutcome {
+            folder: to,
+            mode: "server",
+        })
+    }
+
     async fn unread_count(&self, user: Uuid, folder: Folder) -> MailResult<u64> {
-        if folder == Folder::Sent {
+        if folder != Folder::Inbox {
             return Ok(0);
         }
         {
@@ -448,6 +994,19 @@ impl MailProvider for ImapSmtpProvider {
 }
 
 impl ImapSmtpProvider {
+    /// 确认 UID 在当前已选文件夹中仍存在（服务器对不存在的 UID 也回 OK）
+    async fn uid_exists(session: &mut ImapSession, uid: u32) -> MailResult<bool> {
+        let mut fetches = session
+            .uid_fetch(uid.to_string(), "(UID)")
+            .await
+            .map_err(imap_err)?;
+        let mut exists = false;
+        while fetches.try_next().await.map_err(imap_err)?.is_some() {
+            exists = true;
+        }
+        Ok(exists)
+    }
+
     fn smtp_transport(
         &self,
         c: &MailCredentials,
@@ -467,8 +1026,8 @@ impl ImapSmtpProvider {
             .build())
     }
 
-    /// 尽力把已发送邮件写入 Sent（APPEND）；返回新邮件 UID（若服务器支持检索）。
-    async fn append_to_sent(&self, c: &MailCredentials, raw: &[u8]) -> Option<u32> {
+    /// 尽力把已发送邮件写入 Sent（APPEND）；返回 `(uidvalidity, uid)`（若服务器支持检索）。
+    async fn append_to_sent(&self, c: &MailCredentials, raw: &[u8]) -> Option<(u32, u32)> {
         let mut session = match self.connect(c).await {
             Ok(s) => s,
             Err(e) => {
@@ -496,10 +1055,13 @@ impl ImapSmtpProvider {
         }
         // APPEND 的响应不含 UID（除非服务器支持 APPENDUID）；尽量取当前最大 UID 作为返回 id
         let uid = match session.select(&mailbox).await {
-            Ok(_) => match session.uid_search("ALL").await {
-                Ok(uids) => uids.into_iter().max(),
-                Err(_) => None,
-            },
+            Ok(mb) => {
+                let uidvalidity = mb.uid_validity.unwrap_or(0);
+                match session.uid_search("ALL").await {
+                    Ok(uids) => uids.into_iter().max().map(|uid| (uidvalidity, uid)),
+                    Err(_) => None,
+                }
+            }
             Err(_) => None,
         };
         let _ = session.logout().await;
@@ -628,25 +1190,55 @@ fn classify(msg: &str) -> &'static str {
 ///
 /// `MailMessage.id` 是对外契约里的 UUID（路由 `Path<Uuid>`），但 IMAP 只能按 UID
 /// 定位邮件；该编码可逆且稳定，保证阅读/标记已读/删除能回到同一条邮件。
-pub fn encode_uid(folder: Folder, uid: u32) -> Uuid {
+/// `UIDVALIDITY` 归一：协议未禁止 0，但 0 会和 v1 布局的“全 0 尾部”撞车，
+/// 编码与比对前统一映射成 1。
+fn norm_uidvalidity(v: u32) -> u32 {
+    if v == 0 {
+        1
+    } else {
+        v
+    }
+}
+
+/// 邮件 id 布局（v2）：
+/// `[0]=folder  [1..5]=uidvalidity  [5..9]=uid  [9..16]=0`
+///
+/// v1（历史数据）只有 `[0]=folder  [1..5]=uid`，其余全 0。
+pub fn encode_uid(folder: Folder, uidvalidity: u32, uid: u32) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes[0] = match folder {
         Folder::Inbox => 1,
         Folder::Sent => 2,
+        Folder::Drafts => 3,
+        Folder::Archive => 4,
+        Folder::Trash => 5,
     };
-    bytes[1..5].copy_from_slice(&uid.to_be_bytes());
+    bytes[1..5].copy_from_slice(&norm_uidvalidity(uidvalidity).to_be_bytes());
+    bytes[5..9].copy_from_slice(&uid.to_be_bytes());
     Uuid::from_bytes(bytes)
 }
 
-pub fn decode_uid(id: Uuid) -> Option<(Folder, u32)> {
+/// 解出 `(folder, uidvalidity, uid)`；`uidvalidity = None` 表示这是 v1 旧 id。
+///
+/// 判定必须看 `[5..16]` 全 0，不能只看 `[5..9]`：v2 的 uidvalidity 若为 0
+/// 会和 v1 的 uid 混淆，导致把 uidvalidity 当成 uid 解、打开错误的邮件。
+pub fn decode_uid(id: Uuid) -> Option<(Folder, Option<u32>, u32)> {
     let b = id.as_bytes();
     let folder = match b[0] {
         1 => Folder::Inbox,
         2 => Folder::Sent,
+        3 => Folder::Drafts,
+        4 => Folder::Archive,
+        5 => Folder::Trash,
         _ => return None,
     };
-    let uid = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
-    (uid > 0).then_some((folder, uid))
+    if b[5..16].iter().all(|x| *x == 0) {
+        let uid = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+        return (uid > 0).then_some((folder, None, uid));
+    }
+    let uidvalidity = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
+    let uid = u32::from_be_bytes([b[5], b[6], b[7], b[8]]);
+    (uid > 0).then_some((folder, Some(uidvalidity), uid))
 }
 
 fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
@@ -661,12 +1253,19 @@ fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
     ))
 }
 
-fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessage {
+fn parse_message(
+    raw: &[u8],
+    folder: Folder,
+    uidvalidity: u32,
+    uid: u32,
+    seen: bool,
+    flagged: bool,
+) -> MailMessage {
     let parsed = MessageParser::default().parse(raw);
     let now = chrono::Utc::now().timestamp_millis();
     let Some(parsed) = parsed else {
         return MailMessage {
-            id: encode_uid(folder, uid),
+            id: encode_uid(folder, uidvalidity, uid),
             folder,
             from: MailAddr {
                 name: String::new(),
@@ -677,9 +1276,14 @@ fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessag
             body: String::new(),
             ts: now,
             read: seen,
+            flagged,
+            message_id: None,
+            archived: false,
+            labels: Vec::new(),
         };
     };
 
+    let message_id = parsed.message_id().map(str::to_string);
     let subject = parsed.subject().unwrap_or("（无主题）").to_string();
     let from = parsed
         .from()
@@ -713,7 +1317,7 @@ fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessag
         .unwrap_or_default();
 
     MailMessage {
-        id: encode_uid(folder, uid),
+        id: encode_uid(folder, uidvalidity, uid),
         folder,
         from,
         to,
@@ -721,6 +1325,10 @@ fn parse_message(raw: &[u8], folder: Folder, uid: u32, seen: bool) -> MailMessag
         body,
         ts,
         read: seen,
+        flagged,
+        message_id,
+        archived: false,
+        labels: Vec::new(),
     }
 }
 
@@ -769,6 +1377,21 @@ fn imap_err(e: async_imap::error::Error) -> MailError {
     MailError::Backend(format!("IMAP 错误: {e}"))
 }
 
+/// 标记 UID 为删除并清理（单账号场景，EXPUNGE 会影响当前文件夹所有 \Deleted）。
+async fn mark_deleted(
+    session: &mut ImapSession,
+    uid: u32,
+) -> Result<(), async_imap::error::Error> {
+    {
+        let mut stored = session.uid_store(uid.to_string(), "+FLAGS (\\Deleted)").await?;
+        while stored.try_next().await?.is_some() {}
+    }
+    let expunged = session.expunge().await?;
+    futures_util::pin_mut!(expunged);
+    while expunged.try_next().await?.is_some() {}
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,14 +1399,37 @@ mod tests {
     #[test]
     fn uid_encoding_roundtrip() {
         for uid in [1u32, 42, 9999, u32::MAX] {
-            let (folder, back) = decode_uid(encode_uid(Folder::Inbox, uid)).unwrap();
-            assert_eq!(folder, Folder::Inbox);
-            assert_eq!(back, uid);
-            let (folder, back) = decode_uid(encode_uid(Folder::Sent, uid)).unwrap();
-            assert_eq!(folder, Folder::Sent);
-            assert_eq!(back, uid);
+            for uidvalidity in [0u32, 1, 12345] {
+                let (folder, back_uv, back_uid) =
+                    decode_uid(encode_uid(Folder::Inbox, uidvalidity, uid)).unwrap();
+                assert_eq!(folder, Folder::Inbox);
+                assert_eq!(back_uid, uid);
+                // 0 归一成 1，其余原样保留
+                assert_eq!(back_uv, Some(norm_uidvalidity(uidvalidity)));
+            }
         }
         assert!(decode_uid(Uuid::new_v4()).is_none());
+    }
+
+    #[test]
+    fn uid_decoding_accepts_v1_layout() {
+        // v1 历史数据：uid 在 [1..5]，[5..16] 全 0，没有 uidvalidity
+        let mut bytes = [0u8; 16];
+        bytes[0] = 1;
+        bytes[1..5].copy_from_slice(&777u32.to_be_bytes());
+        let (folder, uidvalidity, uid) = decode_uid(Uuid::from_bytes(bytes)).unwrap();
+        assert_eq!(folder, Folder::Inbox);
+        assert_eq!(uidvalidity, None);
+        assert_eq!(uid, 777);
+    }
+
+    #[test]
+    fn uid_decoding_keeps_zero_uidvalidity_as_v2() {
+        // uidvalidity=0 归一成 1，仍必须判成 v2，不能退化成“uid=uidvalidity”的 v1
+        let (folder, uidvalidity, uid) = decode_uid(encode_uid(Folder::Sent, 0, 9)).unwrap();
+        assert_eq!(folder, Folder::Sent);
+        assert_eq!(uidvalidity, Some(1));
+        assert_eq!(uid, 9);
     }
 
     #[test]

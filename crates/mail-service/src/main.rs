@@ -11,6 +11,7 @@ use common::config::MailSettings;
 use mail_service::account::MailAccountService;
 use mail_service::crypto::MailCipher;
 use mail_service::demo::DemoProvider;
+use mail_service::folders::FolderRoleStore;
 use mail_service::imap_smtp::ImapSmtpProvider;
 use mail_service::routes;
 use mail_service::store::MailProvider;
@@ -50,37 +51,48 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (provider, accounts): (Arc<dyn MailProvider>, Option<Arc<MailAccountService>>) =
-        if settings.database.url.is_empty() {
-            tracing::warn!(
-                explicit = demo_requested,
-                "未配置 EIM_DATABASE_URL，使用演示邮箱（内存种子数据，仅限本地联调）"
-            );
-            (Arc::new(DemoProvider::new()), None)
-        } else {
-            tracing::info!(
-                "连接 PostgreSQL: {}",
-                common::config::redact_url(&settings.database.url)
-            );
-            let cipher = MailCipher::from_env()?;
-            let accounts = Arc::new(
-                MailAccountService::connect(
-                    &settings.database.url,
-                    settings.database.max_connections,
-                    cipher,
-                )
+    let (provider, accounts, folders): (
+        Arc<dyn MailProvider>,
+        Option<Arc<MailAccountService>>,
+        Option<Arc<FolderRoleStore>>,
+    ) = if settings.database.url.is_empty() {
+        tracing::warn!(
+            explicit = demo_requested,
+            "未配置 EIM_DATABASE_URL，使用演示邮箱（内存种子数据，仅限本地联调）"
+        );
+        (Arc::new(DemoProvider::new()), None, None)
+    } else {
+        tracing::info!(
+            "连接 PostgreSQL: {}",
+            common::config::redact_url(&settings.database.url)
+        );
+        let cipher = MailCipher::from_env()?;
+        let accounts = Arc::new(
+            MailAccountService::connect(
+                &settings.database.url,
+                settings.database.max_connections,
+                cipher,
+            )
+            .await
+            .context("连接邮箱账号库失败（请检查 EIM_DATABASE_URL）")?,
+        );
+        let folders = Arc::new(
+            FolderRoleStore::connect(&settings.database.url, settings.database.max_connections)
                 .await
-                .context("连接邮箱账号库失败（请检查 EIM_DATABASE_URL）")?,
-            );
-            let provider = Arc::new(ImapSmtpProvider::new(accounts.clone()));
-            tracing::info!("已启用按用户绑定的 IMAP/SMTP 邮箱代理（不存储邮件正文）");
-            (provider, Some(accounts))
-        };
+                .context("连接邮件文件夹角色库失败（请检查 EIM_DATABASE_URL）")?,
+        );
+        let provider = Arc::new(
+            ImapSmtpProvider::new(accounts.clone()).with_roles(folders.clone()),
+        );
+        tracing::info!("已启用按用户绑定的 IMAP/SMTP 邮箱代理（不存储邮件正文）");
+        (provider as Arc<dyn MailProvider>, Some(accounts), Some(folders))
+    };
 
     let state = AppState {
         provider,
         settings: Arc::new(settings.clone()),
         accounts,
+        folders,
     };
 
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));

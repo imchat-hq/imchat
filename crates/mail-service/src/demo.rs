@@ -6,7 +6,8 @@
 //! 生产环境请配置 [mail] 接入真实 IMAP/SMTP 桥接（同 trait 替换实现）。
 
 use crate::store::{
-    Folder, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult, MailSummary,
+    MoveOutcome,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -59,6 +60,10 @@ impl DemoProvider {
                 ),
                 ts: now - 2 * h,
                 read: false,
+                flagged: false,
+                message_id: None,
+                archived: false,
+                labels: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -78,6 +83,10 @@ impl DemoProvider {
                 ),
                 ts: now - 26 * h,
                 read: false,
+                flagged: false,
+                message_id: None,
+                archived: false,
+                labels: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -92,6 +101,10 @@ impl DemoProvider {
                     .to_string(),
                 ts: now - 72 * h,
                 read: true,
+                flagged: true,
+                message_id: None,
+                archived: false,
+                labels: Vec::new(),
             },
         ]
     }
@@ -105,6 +118,25 @@ impl MailProvider for DemoProvider {
             messages: Self::seed_messages(username),
         });
         Ok(())
+    }
+
+    /// 演示邮箱：固定五个文件夹（含归档），能力按“标准服务器”给出，便于本地验证三种路径。
+    async fn discover_folders(&self, _user: Uuid) -> MailResult<FolderDiscovery> {
+        Ok(FolderDiscovery {
+            sent: Some("Sent".into()),
+            drafts: Some("Drafts".into()),
+            trash: Some("Trash".into()),
+            archive: Some("Archive".into()),
+            can_move: true,
+            can_uidplus: true,
+            listed: vec![
+                "INBOX".into(),
+                "Sent".into(),
+                "Drafts".into(),
+                "Trash".into(),
+                "Archive".into(),
+            ],
+        })
     }
 
     async fn list(
@@ -177,6 +209,42 @@ impl MailProvider for DemoProvider {
             body,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
+            flagged: false,
+            message_id: None,
+            archived: false,
+            labels: Vec::new(),
+        };
+        mb.messages.push(msg.clone());
+        Ok(msg)
+    }
+
+    async fn save_draft(
+        &self,
+        user: Uuid,
+        draft_id: Option<Uuid>,
+        from: MailAddr,
+        to: Vec<MailAddr>,
+        subject: String,
+        body: String,
+    ) -> MailResult<MailMessage> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let mb = map.get_mut(&user).ok_or(MailError::NotFound)?;
+        if let Some(id) = draft_id {
+            mb.messages.retain(|m| m.id != id);
+        }
+        let msg = MailMessage {
+            id: Uuid::new_v4(),
+            folder: Folder::Drafts,
+            from,
+            to,
+            subject,
+            body,
+            ts: chrono::Utc::now().timestamp_millis(),
+            read: true,
+            flagged: false,
+            message_id: None,
+            archived: false,
+            labels: Vec::new(),
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -198,6 +266,35 @@ impl MailProvider for DemoProvider {
             return Ok(0);
         };
         Ok(mb.messages.iter().filter(|m| m.folder == folder && !m.read).count() as u64)
+    }
+
+    async fn mark_flagged(&self, user: Uuid, id: Uuid, flagged: bool) -> MailResult<()> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let Some(mb) = map.get_mut(&user) else {
+            return Err(MailError::NotFound);
+        };
+        let Some(m) = mb.messages.iter_mut().find(|m| m.id == id) else {
+            return Err(MailError::NotFound);
+        };
+        m.flagged = flagged;
+        Ok(())
+    }
+
+    /// 演示邮箱：文件夹全部存在，移动一律成功（`mode = server`）
+    async fn move_message(&self, user: Uuid, id: Uuid, to: Folder) -> MailResult<MoveOutcome> {
+        let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
+        let Some(mb) = map.get_mut(&user) else {
+            return Err(MailError::NotFound);
+        };
+        let Some(m) = mb.messages.iter_mut().find(|m| m.id == id) else {
+            return Err(MailError::NotFound);
+        };
+        m.folder = to;
+        m.read = true;
+        Ok(MoveOutcome {
+            folder: to,
+            mode: "server",
+        })
     }
 }
 

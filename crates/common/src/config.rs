@@ -303,6 +303,9 @@ pub struct AdminUpstreamConfig {
     /// 会议服务（监控采集 + 默认服务注册）
     #[serde(default = "default_meet_url")]
     pub meet_url: String,
+    /// 邮件服务（管理端「邮件账号」页：绑定状态与文件夹角色映射的代理目标）
+    #[serde(default = "default_mail_url")]
+    pub mail_url: String,
 }
 
 impl Default for AdminUpstreamConfig {
@@ -314,6 +317,7 @@ impl Default for AdminUpstreamConfig {
             ai_url: "http://127.0.0.1:8084".into(),
             gateway_url: "http://127.0.0.1:8080".into(),
             meet_url: default_meet_url(),
+            mail_url: default_mail_url(),
         }
     }
 }

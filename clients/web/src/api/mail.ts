@@ -5,7 +5,7 @@
  */
 import { api, ApiError } from './client';
 
-export type MailFolder = 'inbox' | 'sent';
+export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash';
 
 export interface MailAddr {
   name: string;
@@ -22,6 +22,14 @@ export interface MailSummary {
   preview: string;
   ts: number;
   read: boolean;
+  /** 星标（落邮件服务器 \Flagged） */
+  flagged: boolean;
+  /** 稳定标识（跨文件夹不变，归档/标签都用它） */
+  key: string;
+  /** 是否已归档（服务器没有归档文件夹时由服务端数据库标记合成） */
+  archived?: boolean;
+  /** 标签名（服务端存储，仅本应用可见） */
+  labels?: string[];
 }
 
 export interface MailMessage extends MailSummary {
@@ -85,8 +93,118 @@ export function sendMessage(input: SendMailInput): Promise<MailMessage> {
   });
 }
 
+export interface SaveDraftInput {
+  /** 已有服务器草稿 id：传入则覆盖旧草稿 */
+  id?: string;
+  to: { name?: string; addr: string }[];
+  subject: string;
+  body: string;
+}
+
+/** 保存草稿到邮箱服务器的草稿箱（IMAP Drafts） */
+export function saveDraft(input: SaveDraftInput): Promise<MailMessage> {
+  return api<MailMessage>('/api/v1/mail/drafts', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
 export async function deleteMessage(id: string): Promise<void> {
   await api<void>(`/api/v1/mail/messages/${id}`, { method: 'DELETE' });
+}
+
+/** 星标：落邮件服务器 `\Flagged`，第三方客户端同样可见 */
+export function setFlagged(id: string, flagged: boolean): Promise<{ id: string; flagged: boolean }> {
+  return api<{ id: string; flagged: boolean }>(`/api/v1/mail/messages/${id}/flag`, {
+    method: 'POST',
+    body: JSON.stringify({ flagged }),
+  });
+}
+
+export interface MoveOutcome {
+  folder: MailFolder;
+  /**
+   * server = 真移动；flag = 仅 \Deleted 标记；
+   * database = 归档落服务端数据库（服务器无 Archive 文件夹，仅本应用可见）；
+   * noop = 已在目标文件夹
+   */
+  mode: 'server' | 'flag' | 'database' | 'noop';
+}
+
+/**
+ * 移动邮件（回收站 / 归档 / 还原）。
+ *
+ * 移动后邮件在新文件夹里会拿到新 id，调用方需重新拉取列表，不能沿用旧 id。
+ */
+export function moveMessage(id: string, folder: MailFolder): Promise<MoveOutcome> {
+  return api<MoveOutcome>(`/api/v1/mail/messages/${id}/move`, {
+    method: 'POST',
+    body: JSON.stringify({ folder }),
+  });
+}
+
+/** 邮件服务器没有该角色文件夹（HTTP 409 + 5008） */
+export const MAIL_FOLDER_UNAVAILABLE_CODE = 5008;
+
+/** 能力视图：前端据此决定回收站/归档/标签的展示形态，不做本地猜测 */
+export interface MailCapabilities {
+  flagged: boolean;
+  trash: 'server' | 'flag';
+  archive: 'server' | 'database';
+  labels: 'imchat';
+  can_move: boolean;
+  can_uidplus: boolean;
+  folders: {
+    sent: string | null;
+    drafts: string | null;
+    trash: string | null;
+    archive: string | null;
+  };
+  listed: string[];
+}
+
+export function getCapabilities(): Promise<MailCapabilities> {
+  return api<MailCapabilities>('/api/v1/mail/capabilities');
+}
+
+// ==================== 标签（服务端，仅本应用可见）====================
+
+/** 标签配色 */
+export type LabelTone = 'clay' | 'olive' | 'slate' | 'plum';
+
+export interface MailLabel {
+  name: string;
+  tone: string;
+  /** 关联邮件数 */
+  count: number;
+}
+
+/** 标签重名（HTTP 409 + 5009） */
+export const MAIL_LABEL_CONFLICT_CODE = 5009;
+
+export function listLabels(): Promise<MailLabel[]> {
+  return api<{ labels: MailLabel[] }>('/api/v1/mail/labels').then(result => result.labels);
+}
+
+export function createLabel(name: string, tone: LabelTone): Promise<MailLabel> {
+  return api<MailLabel>('/api/v1/mail/labels', {
+    method: 'POST',
+    body: JSON.stringify({ name, tone }),
+  });
+}
+
+export function deleteLabel(name: string): Promise<void> {
+  return api<void>(`/api/v1/mail/labels/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+/** 给邮件打标签 / 取消标签（on=false） */
+export function setMessageLabel(
+  id: string, label: string, on: boolean,
+): Promise<{ key: string; labels: string[] }> {
+  return api<{ key: string; labels: string[] }>(`/api/v1/mail/messages/${id}/labels`, {
+    method: 'POST',
+    body: JSON.stringify({ label, on }),
+  });
 }
 
 // ==================== 邮箱账号绑定 ====================

@@ -219,7 +219,8 @@
   letter-spacing: -.03em; line-height: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .maildesk-count { flex: none; color: #7c8798; font-size: 10px; font-family: var(--md-font-mono); }
-.maildesk-folder-switch, .maildesk-compact-label { display: none; }
+.maildesk-folder-switch { display: none; }
+.maildesk-list-label-form { margin-top: 10px; }
 .maildesk-list-controls { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .maildesk-filters { display: flex; align-items: center; gap: 5px; }
 .maildesk-chip {
@@ -308,6 +309,13 @@
 .maildesk-row[data-starred="true"] .maildesk-star { color: var(--md-star); }
 .maildesk-row[data-starred="true"] .maildesk-star svg { fill: currentColor; }
 
+.maildesk-draft-item { display: flex; align-items: center; gap: 2px; margin-top: 5px; }.maildesk-draft-item .maildesk-draft { flex: 1; min-width: 0; margin-top: 0; }
+.maildesk-draft-delete {
+  flex: none; width: 26px; height: 26px; border-radius: 7px;
+  display: grid; place-items: center; color: var(--md-muted); opacity: .55;
+  transition: opacity .15s, background .15s, color .15s;
+}
+.maildesk-draft-delete:hover, .maildesk-draft-delete:focus-visible { opacity: 1; background: rgba(220, 38, 38, .1); color: #dc2626; }
 .maildesk-draft {
   width: 100%; margin-top: 5px; padding: 10px; border-radius: 8px;
   display: flex; align-items: center; gap: 9px; text-align: left;
@@ -360,8 +368,8 @@
 .maildesk-subject-line { display: flex; align-items: flex-start; gap: 14px; }
 .maildesk-reader-subject {
   flex: 1; margin: 0;
-  font-family: var(--md-font-display); font-size: 34px; font-weight: 700;
-  line-height: 1.24; letter-spacing: -.03em; overflow-wrap: anywhere;
+  font-family: var(--md-font-display); font-size: 22px; font-weight: 600;
+  line-height: 1.35; letter-spacing: -.015em; overflow-wrap: anywhere;
 }
 .maildesk-subject-star { width: 34px; height: 34px; margin-top: 6px; color: #cbd5e1; }
 .maildesk-subject-star .si { width: 19px; height: 19px; fill: none; stroke: currentColor; }
@@ -458,13 +466,19 @@
 
 .maildesk-notice {
   position: fixed; right: 20px; bottom: 22px; z-index: 10;
-  display: flex; align-items: center; gap: 9px; max-width: calc(100vw - 40px);
-  background: var(--md-ink); color: #f8f3e9; border-radius: 10px;
-  padding: 10px 10px 10px 16px; font-size: 12px;
-  box-shadow: 0 20px 40px -18px rgba(0, 0, 0, .7); overflow-wrap: anywhere;
+  display: flex; align-items: center; gap: 10px; max-width: calc(100vw - 40px);
+  background: var(--md-surface); color: var(--md-ink-2); border: 1px solid var(--md-line);
+  border-radius: 12px; padding: 10px 8px 10px 14px; font-size: 12px;
+  box-shadow: 0 18px 38px -20px rgba(15, 23, 42, .45); overflow-wrap: anywhere;
+  animation: maildeskToast .22s cubic-bezier(.2, .8, .3, 1) both;
 }
-.maildesk-notice .maildesk-action { color: rgba(248, 250, 252, .8); }
-.maildesk-notice .maildesk-action:hover { background: rgba(255, 255, 255, .14); color: #fff; }
+@keyframes maildeskToast { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.maildesk-notice::before {
+  content: ''; flex: none; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--md-accent);
+}
+.maildesk-notice .maildesk-action { color: var(--md-muted); }
+.maildesk-notice .maildesk-action:hover { background: var(--md-hover); color: var(--md-ink); }
 
 /* ==================== 写信 ==================== */
 .maildesk-compose {
@@ -631,7 +645,6 @@
   .maildesk-rail .maildesk-folder-ico { width: 30px; height: 30px; }
   .maildesk-rail .maildesk-swatch { width: 15px; height: 15px; }
   .maildesk-rail .maildesk-folders > button[aria-current="page"]::before { left: 0; }
-  .maildesk-compact-label { display: block; }
   .maildesk-folder-switch { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) 12px; min-width: 0; }
   .maildesk-folder-switch select {
     grid-area: 1 / 1 / 2 / 3; appearance: none; width: 100%; min-width: 0;
@@ -646,7 +659,7 @@
   .maildesk-environment { display: none; }
   .maildesk-search { width: 190px; }
   .maildesk-letter { padding: 28px 30px 4px; }
-  .maildesk-reader-subject { font-size: 28px; }
+  .maildesk-reader-subject { font-size: 20px; }
 }
 @container maildesk (max-width: 660px) {
   .maildesk .page-titlebar { flex-wrap: wrap; min-height: 0; padding: 9px 12px; row-gap: 8px; }
@@ -759,7 +772,7 @@
 [data-theme="dark"] .maildesk-quick-reply:focus-within { background: #141b2b; border-color: rgba(129, 140, 248, .4); box-shadow: 0 0 0 4px rgba(99, 102, 241, .14); }
 [data-theme="dark"] .maildesk-recipients span { background: #252c4a; color: #c7d2fe; }
 [data-theme="dark"] .maildesk-bulk,
-[data-theme="dark"] .maildesk-notice { background: #0b1120; }
+[data-theme="dark"] .maildesk-notice { background: #1b2438; border-color: #2a3552; color: #c2cde3; }
 [data-theme="dark"] .maildesk-swatch { box-shadow: 0 0 0 1px rgba(255, 255, 255, .12) inset; }
 [data-theme="dark"] .maildesk-swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--md-surface), 0 0 0 3px var(--sw); }
 [data-theme="dark"] .maildesk-compose header h2 { color: var(--md-ink); }
@@ -851,3 +864,44 @@
   text-decoration: underline; text-underline-offset: 3px;
 }
 .maildesk-login-link:hover { color: var(--md-accent); }
+
+/* ==================== 确认弹窗（替代原生 confirm） ==================== */
+.maildesk-confirm-mask {
+  position: fixed; inset: 0; z-index: 120;
+  display: grid; place-items: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, .3);
+  animation: maildeskConfirmFade .16s ease both;
+}
+@keyframes maildeskConfirmFade { from { opacity: 0; } to { opacity: 1; } }
+.maildesk-confirm {
+  width: 340px; max-width: 100%;
+  padding: 20px 20px 16px; border-radius: 16px;
+  background: var(--md-surface); border: 1px solid var(--md-line);
+  box-shadow: 0 28px 64px -28px rgba(15, 23, 42, .5);
+  animation: maildeskConfirmPop .18s cubic-bezier(.2, .8, .3, 1) both;
+}
+@keyframes maildeskConfirmPop { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
+.maildesk-confirm-icon {
+  width: 36px; height: 36px; margin-bottom: 12px; border-radius: 11px;
+  display: grid; place-items: center;
+  background: #fef2f2; color: #dc2626;
+}
+.maildesk-confirm-icon .si { width: 18px; height: 18px; }
+.maildesk-confirm-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--md-ink); letter-spacing: -.01em; }
+.maildesk-confirm-text { margin: 6px 0 0; font-size: 12px; line-height: 1.65; color: var(--md-muted); overflow-wrap: anywhere; }
+.maildesk-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.maildesk-confirm-btn {
+  min-height: 32px; padding: 0 14px; border-radius: 9px;
+  font-size: 12px; color: var(--md-ink-2); background: #f1f4f9;
+  transition: background .15s, color .15s;
+}
+.maildesk-confirm-btn:hover { background: #e6ebf3; }
+.maildesk-confirm-btn.danger { background: #dc2626; color: #fff; }
+.maildesk-confirm-btn.danger:hover { background: #c11f1f; }
+.maildesk-confirm-btn:focus-visible { outline: 2px solid var(--md-accent); outline-offset: 2px; }
+[data-theme="dark"] .maildesk-confirm-icon { background: rgba(220, 38, 38, .16); }
+[data-theme="dark"] .maildesk-confirm-btn { background: rgba(148, 163, 184, .14); color: var(--md-ink-2); }
+[data-theme="dark"] .maildesk-confirm-btn:hover { background: rgba(148, 163, 184, .22); }
+[data-theme="dark"] .maildesk-confirm-btn.danger { background: #dc2626; color: #fff; }
+[data-theme="dark"] .maildesk-confirm-btn.danger:hover { background: #e23b3b; }

@@ -12,6 +12,7 @@
 pub mod account;
 pub mod crypto;
 pub mod demo;
+pub mod folders;
 pub mod imap_smtp;
 pub mod routes;
 pub mod store;
@@ -25,4 +26,6 @@ pub struct AppState {
     pub settings: Arc<MailSettings>,
     /// 邮箱账号库（演示模式为 None）
     pub accounts: Option<Arc<account::MailAccountService>>,
+    /// 文件夹角色 / 标签库（演示模式为 None）
+    pub folders: Option<Arc<folders::FolderRoleStore>>,
 }
