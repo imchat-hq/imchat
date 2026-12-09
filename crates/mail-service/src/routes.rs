@@ -7,7 +7,7 @@
 
 use crate::account::{AccountInput, MailAccountService, MailAccountView, MailTestResult};
 use crate::demo::{demo_addr, DEMO_DOMAIN};
-use crate::folders::{FolderConfigView, FolderOverride};
+use crate::folders::{AdminAccountView, FolderConfigView, FolderOverride};
 use crate::store::{
     Folder, FolderDiscovery, MailAddr, MailMessage, MailSummary, MoveOutcome,
 };
@@ -73,6 +73,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/mail/drafts", post(save_draft))
         // 管理端：文件夹角色映射（默认自动，允许手动覆盖）
         .route(
+            "/api/v1/admin/mail/accounts",
+            get(admin_list_accounts),
+        )
+        .route(
             "/api/v1/admin/mail/accounts/{user_id}/folders",
             get(admin_get_folders).put(admin_put_folders),
         )
@@ -83,6 +87,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/mail/accounts/{user_id}/folders/{role}",
             delete(admin_clear_folder),
+        )
+        .route(
+            "/api/v1/admin/mail/accounts/{user_id}/audit",
+            get(admin_get_audit),
         )
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
         .layer(common::http::cors_layer())
@@ -473,6 +481,54 @@ async fn admin_get_folders(
     require_admin(&claims)?;
     let store = mail_store(&state)?;
     Ok(Json(store.config_view(user_id).await.map_err(mail_err)?))
+}
+
+/// 文件夹映射变更记录响应
+#[derive(Debug, Serialize)]
+pub struct AuditView {
+    pub entries: Vec<crate::folders::AuditEntryView>,
+}
+
+/// 最近几条映射变更（管理端抽屉底部展示，默认 5 条）
+async fn admin_get_audit(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(user_id): Path<Uuid>,
+    Query(q): Query<AuditQuery>,
+) -> Result<Json<AuditView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    let limit = q.limit.unwrap_or(5);
+    Ok(Json(AuditView {
+        entries: store.audit_log(user_id, limit).await.map_err(mail_err)?,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuditQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// 管理端「邮件账号」列表响应
+#[derive(Debug, Serialize)]
+pub struct AdminAccountsView {
+    pub accounts: Vec<AdminAccountView>,
+}
+
+/// 已绑定邮箱的用户清单（绑定状态 + 四个角色当前归属）
+///
+/// 用户主数据在 auth-service，这里只回 user_id 与邮箱绑定，
+/// 管理端拿到后再与用户列表 join 出姓名/部门，避免两边各存一份用户名。
+async fn admin_list_accounts(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<AdminAccountsView>, Response> {
+    require_admin(&claims)?;
+    let store = mail_store(&state)?;
+    Ok(Json(AdminAccountsView {
+        accounts: store.list_accounts().await.map_err(mail_err)?,
+    }))
 }
 
 async fn admin_put_folders(

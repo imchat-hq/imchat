@@ -115,6 +115,30 @@ pub struct FolderConfigView {
     pub probed_at: Option<i64>,
 }
 
+/// 管理端「邮件账号」列表项：绑定信息 + 四个角色当前归属
+#[derive(Debug, Clone, Serialize)]
+pub struct AdminAccountView {
+    pub user_id: Uuid,
+    pub email: String,
+    /// 绑定时间（毫秒）
+    pub bound_at: i64,
+    pub updated_at: i64,
+    pub roles: Vec<RoleView>,
+    pub probed_at: Option<i64>,
+}
+
+/// 文件夹映射变更记录（管理端抽屉里展示最近几条）
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditEntryView {
+    pub role: String,
+    /// None = 之前是空的（首次配置）
+    pub old_value: Option<String>,
+    /// None = 删除映射（恢复自动）
+    pub new_value: Option<String>,
+    pub actor: Option<Uuid>,
+    pub at: i64,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct FolderOverride {
     #[serde(default)]
@@ -347,6 +371,93 @@ impl FolderRoleStore {
         .await
         .map_err(db_err)?;
         Ok(())
+    }
+
+    /// 最近几条映射变更（管理端抽屉展示；默认 5 条）
+    pub async fn audit_log(&self, user: Uuid, limit: i64) -> MailResult<Vec<AuditEntryView>> {
+        let rows: Vec<(String, Option<String>, Option<String>, Option<Uuid>, i64)> =
+            sqlx::query_as(
+                "SELECT role, old_value, new_value, actor, at FROM mail_folder_role_audit \
+                 WHERE user_id = $1 ORDER BY at DESC LIMIT $2",
+            )
+            .bind(user)
+            .bind(limit.clamp(1, 50))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(role, old_value, new_value, actor, at)| AuditEntryView {
+                role,
+                old_value,
+                new_value,
+                actor,
+                at,
+            })
+            .collect())
+    }
+
+    /// 管理端「邮件账号」列表：已绑定邮箱的用户 + 四个角色归属
+    ///
+    /// 三条查询（账号 / 角色 / 能力）后在内存里按 user_id 归组，
+    /// 避免为每行再查一次角色（账号数量以百计时差别很明显）。
+    pub async fn list_accounts(&self) -> MailResult<Vec<AdminAccountView>> {
+        let accounts: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(
+            "SELECT user_id, email, created_at, updated_at FROM mail_accounts \
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let roles: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
+            "SELECT user_id, role, mailbox, source, stale FROM mail_folder_roles",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+
+        let caps: Vec<(Uuid, i64)> =
+            sqlx::query_as("SELECT user_id, probed_at FROM mail_capabilities")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(db_err)?;
+
+        Ok(accounts
+            .into_iter()
+            .map(|(user_id, email, bound_at, updated_at)| {
+                let role_views = ROLES
+                    .iter()
+                    .map(|role| {
+                        match roles
+                            .iter()
+                            .find(|(u, r, ..)| *u == user_id && r == role)
+                        {
+                            Some((_, _, mailbox, source, stale)) => RoleView {
+                                role: (*role).to_string(),
+                                mailbox: Some(mailbox.clone()),
+                                source: source.clone(),
+                                stale: *stale,
+                            },
+                            None => RoleView {
+                                role: (*role).to_string(),
+                                mailbox: None,
+                                source: "none".into(),
+                                stale: false,
+                            },
+                        }
+                    })
+                    .collect();
+                AdminAccountView {
+                    user_id,
+                    email,
+                    bound_at,
+                    updated_at,
+                    roles: role_views,
+                    probed_at: caps.iter().find(|(u, _)| *u == user_id).map(|(_, p)| *p),
+                }
+            })
+            .collect())
     }
 
     /// 归档角色当前映射到的文件夹（`None` = 服务器没有归档文件夹，功能需降级到数据库）

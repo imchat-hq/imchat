@@ -11,27 +11,25 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use protocol::error::{ApiErrorBody, ErrorCode};
 
-/// 转发 /api/v1/admin/users* → auth-service 同名路径
-pub async fn proxy_to_auth(
-    axum::extract::State(state): axum::extract::State<AdminState>,
+/// 通用管理端转发：保留方法/路径/查询串/请求体与 Authorization 头，
+/// 上游按自己的规则再校验一次（这里不做业务判断）。
+async fn forward(
+    state: &AdminState,
     req: Request,
+    upstream: String,
+    label: &'static str,
+    down_msg: &'static str,
 ) -> Response {
-    let upstream = state
-        .settings
-        .upstream
-        .auth_url
-        .trim_end_matches('/')
-        .to_string();
     let (parts, body) = req.into_parts();
     let query = parts
         .uri
         .query()
         .map(|q| format!("?{q}"))
         .unwrap_or_default();
-    let url = format!("{}{}{}", upstream, parts.uri.path(), query);
+    let url = format!("{}{}{}", upstream.trim_end_matches('/'), parts.uri.path(), query);
 
     let mut builder = state.http.request(parts.method.clone(), &url);
-    // 透传认证与内容头（auth-service 侧独立校验）
+    // 透传认证与内容头（上游独立校验）
     for name in ["authorization", "content-type", "accept"] {
         if let Some(v) = parts.headers.get(name) {
             if let Ok(s) = v.to_str() {
@@ -61,15 +59,33 @@ pub async fn proxy_to_auth(
             out
         }
         Err(e) => {
-            tracing::error!("auth-service 转发失败 {url}: {e}");
+            tracing::error!("{label} 转发失败 {url}: {e}");
             (
                 StatusCode::BAD_GATEWAY,
-                Json(ApiErrorBody::new(
-                    ErrorCode::ServiceUnavailable,
-                    "认证中心不可用",
-                )),
+                Json(ApiErrorBody::new(ErrorCode::ServiceUnavailable, down_msg)),
             )
                 .into_response()
         }
     }
+}
+
+/// 转发 /api/v1/admin/users* → auth-service 同名路径
+pub async fn proxy_to_auth(
+    axum::extract::State(state): axum::extract::State<AdminState>,
+    req: Request,
+) -> Response {
+    let upstream = state.settings.upstream.auth_url.clone();
+    forward(&state, req, upstream, "auth-service", "认证中心不可用").await
+}
+
+/// 转发 /api/v1/admin/mail/accounts* → mail-service 同名路径
+///
+/// 用户级邮件数据（邮箱绑定、文件夹角色、标签）都住在 mail-service 的 PG，
+/// 管理后台不复制一份，改完即刻对员工端生效，无需重启任何服务。
+pub async fn proxy_to_mail(
+    axum::extract::State(state): axum::extract::State<AdminState>,
+    req: Request,
+) -> Response {
+    let upstream = state.settings.upstream.mail_url.clone();
+    forward(&state, req, upstream, "mail-service", "邮件服务不可用").await
 }
