@@ -36,6 +36,10 @@
 
 html, body, #root { height: 100%; }
 
+/* 关闭浏览器/系统级的整页回弹（触摸板滑到边界时整个界面会跟着位移），
+   滚动只发生在各自的内容容器里 */
+html, body { overscroll-behavior: none; }
+
 body {
   background: var(--bg);
   color: var(--text);
@@ -472,7 +476,7 @@ html.tauri-shell body { background: transparent !important; }
   margin: 0; flex: 1; height: 32px; padding: 0 11px; border-radius: 10px;
 }
 .conv-list .head .search input { font-size: 12.5px; }
-.conv-scroll { flex: 1; overflow: auto; padding-top: 4px; scrollbar-gutter: stable; }
+.conv-scroll { flex: 1; overflow: auto; padding-top: 4px; scrollbar-gutter: stable; overscroll-behavior: contain; }
 /* 会话列表与聊天区之间的拖动分隔条 */
 .conv-resizer {
   flex: none; width: 6px; margin: 0 -3px; cursor: col-resize;
@@ -618,7 +622,7 @@ html.tauri-shell body { background: transparent !important; }
 /* 顶栏下方的消息区：群信息抽屉与遮罩以它为定位容器（不遮挡顶栏） */
 .chat-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
-.msgs { flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; overflow: auto; scrollbar-gutter: stable; }
+.msgs { flex: 1; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain; }
 .sysmsg {
   align-self: center; background: var(--panel2); color: var(--muted);
   font-size: 11px; border-radius: 12px; padding: 2px 12px; flex: none;

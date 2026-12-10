@@ -113,6 +113,7 @@
 }
 .maildesk-rail {
   min-width: 0; min-height: 0; overflow: auto;
+  scrollbar-gutter: stable; overscroll-behavior: contain;
   padding: 10px 12px 12px;
   display: flex; flex-direction: column;
   border: 1px solid var(--md-line); border-radius: 16px;
@@ -238,7 +239,7 @@
 .maildesk-select-all { display: grid; place-items: center; width: 18px; height: 28px; }
 .maildesk input[type="checkbox"] { width: 14px; height: 14px; flex: none; accent-color: var(--md-accent); cursor: pointer; }
 
-.maildesk-list-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 2px 10px 96px; }
+.maildesk-list-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 2px 10px 96px; }
 .maildesk-group-label {
   display: flex; align-items: center; gap: 10px; padding: 16px 10px 8px;
   font-family: var(--md-font-mono); font-size: 9px; letter-spacing: .18em;
@@ -362,7 +363,9 @@
 
 /* 阅读区：正文独立滚动，回复框常驻面板底部 */
 .maildesk-reader-scroll { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.maildesk-letter-flow { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 88px; }
+.maildesk-letter-flow { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding-bottom: 26px; }
+/* 收起态右下角有悬浮回复按钮时才留出避让空间，否则不要把本来不需要滚动的正文撑出滚动范围 */
+.maildesk-reader-scroll:has(.maildesk-reply-fab) .maildesk-letter-flow { padding-bottom: 88px; }
 .maildesk-letter { max-width: 760px; margin: 0 auto; padding: 32px 46px 4px; animation: maildeskPaper .5s cubic-bezier(.2, .8, .3, 1) both; }
 @keyframes maildeskPaper { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .maildesk-letter-labels { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
