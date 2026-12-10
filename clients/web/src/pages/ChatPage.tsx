@@ -1594,6 +1594,7 @@ export default function ChatPage() {
           ) : (
             <span className="gm-side-toggle" />
           )}
+          <Icon name="building" size="xs" className="gm-side-ico" />
           <span className="gm-side-name">{node.name}</span>
           <span className="gm-side-count">{node.total_member_count}</span>
         </div>
@@ -2386,7 +2387,7 @@ export default function ChatPage() {
                         }}
                       >
                         <span className="gm-side-toggle" />
-                        <Icon name="users" size="xs" />
+                        <Icon name="users" size="xs" className="gm-side-ico" />
                         <span className="gm-side-name">全部同事</span>
                         <span className="gm-side-count">{Math.max(0, contacts.length - 1)}</span>
                       </div>
@@ -2410,7 +2411,7 @@ export default function ChatPage() {
                           }}
                         >
                           <span className="gm-side-toggle" />
-                          <Icon name="folder" size="xs" />
+                          <Icon name="folder" size="xs" className="gm-side-ico" />
                           <span className="gm-side-name">{g.name}</span>
                           {g.member_count != null && (
                             <span className="gm-side-count">{g.member_count}</span>

@@ -959,6 +959,8 @@ html.tauri-shell body { background: transparent !important; }
   box-shadow: inset 3px 0 0 var(--accent);
 }
 .gm-side-row .si { color: var(--muted); flex: none; }
+.gm-side-ico { color: var(--muted); flex: none; }
+.gm-side-row.on .gm-side-ico { color: var(--accent); }
 .gm-side-toggle {
   width: 16px; height: 16px; flex: none; padding: 0; display: inline-flex;
   align-items: center; justify-content: center;
