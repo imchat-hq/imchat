@@ -97,8 +97,10 @@ async function refreshAccessToken(expectedAccess: string | null): Promise<string
 
 export async function api<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const token = getToken();
+  // FormData 由浏览器自己带 boundary，不能强行指定 JSON
+  const isForm = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   const headers: Record<string, string> = {
-    'content-type': 'application/json',
+    ...(isForm ? {} : { 'content-type': 'application/json' }),
     ...(init?.headers as Record<string, string> | undefined),
   };
   if (token) headers.authorization = `Bearer ${token}`;

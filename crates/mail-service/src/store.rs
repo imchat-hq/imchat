@@ -122,6 +122,27 @@ pub struct MailAddr {
     pub addr: String,
 }
 
+/// 待发送的附件（已从文件服务取到的字节）
+#[derive(Debug, Clone)]
+pub struct OutgoingAttachment {
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// 附件元信息（正文不内联，下载走 `GET /messages/{id}/attachments/{index}`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailAttachment {
+    /// 显示用文件名（服务器上的原始名字）
+    pub name: String,
+    /// MIME 类型
+    pub mime: String,
+    /// 字节数
+    pub size: u64,
+    /// 在原始报文里的序号（下载接口按它定位）
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailMessage {
     pub id: Uuid,
@@ -144,6 +165,9 @@ pub struct MailMessage {
     /// 标签名（详情页用；列表由 `summary()` 另填）
     #[serde(default)]
     pub labels: Vec<String>,
+    /// 附件元信息（详情页展示与下载用）
+    #[serde(default)]
+    pub attachments: Vec<MailAttachment>,
 }
 
 impl MailMessage {
@@ -259,7 +283,7 @@ pub trait MailProvider: Send + Sync {
         self.get(user, id).await
     }
 
-    /// 发送邮件（写入发件箱）
+    /// 发送邮件（写入发件箱）；`attachments` 为 (文件名, MIME, 内容)
     async fn send(
         &self,
         user: Uuid,
@@ -267,7 +291,16 @@ pub trait MailProvider: Send + Sync {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage>;
+
+    /// 读取某封邮件的附件内容：(文件名, MIME, 字节)
+    async fn attachment(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        index: usize,
+    ) -> MailResult<Option<(String, String, Vec<u8>)>>;
 
     /// 保存草稿到服务器草稿箱（`draft_id` 非空 = 覆盖旧草稿）
     async fn save_draft(

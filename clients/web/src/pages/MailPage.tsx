@@ -3,6 +3,7 @@ import {
   createLabel,
   deleteMessage,
   deleteLabel,
+  downloadAttachment,
   getCapabilities,
   getMailAccount,
   getMessage,
@@ -781,6 +782,20 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               <time dateTime={new Date(selected.ts).toISOString()}>{fullDate.format(selected.ts)}</time>
             </div>
             <div className="maildesk-body">{selected.body || '（无正文）'}</div>
+            {!!selected.attachments?.length && <div className="maildesk-letter-attachments">
+              <b>附件 {selected.attachments.length} 个</b>
+              <div className="maildesk-attachment-list">
+                {selected.attachments.map(item => (
+                  <button key={item.index} type="button" className="maildesk-attachment"
+                    title={`下载 ${item.name}`}
+                    onClick={() => void downloadAttachment(selected.id, item.index, item.name)}>
+                    <Icon name="clip" size="sm" />
+                    <span>{item.name}</span>
+                    <small>{attachmentSize(item.size)}</small>
+                  </button>
+                ))}
+              </div>
+            </div>}
           </article>
           {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
             onSent={message => {
@@ -845,7 +860,12 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               body: draft.body,
             });
             await reloadDrafts();
-            flash('草稿已保存到邮箱服务器，可在任意设备继续编辑');
+            // 草稿箱按 RFC 存正文与收件人；附件要第二批才落草稿，这里如实告知
+            flash(
+              draft.attachments?.length
+                ? '草稿已保存，附件暂不随草稿保留，正式发送时仍会带上'
+                : '草稿已保存到邮箱服务器，可在任意设备继续编辑',
+            );
           } catch (err) {
             setCompose(draft);
             flash(err instanceof Error ? err.message : '草稿保存失败，请重试');
@@ -855,12 +875,32 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         })();
       }}
       onSend={async draft => {
-        const sent = await sendMessage({ to: draft.to, subject: draft.subject, body: draft.body });
+        const attachments = (draft.attachments ?? [])
+          .filter((item): item is typeof item & { file_id: string } => !!item.file_id)
+          .map(item => ({
+            file_id: item.file_id,
+            name: item.name,
+            mime: item.mime ?? 'application/octet-stream',
+            size: item.size,
+          }));
+        const sent = await sendMessage({
+          to: draft.to,
+          subject: draft.subject,
+          body: draft.body,
+          attachments,
+        });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
         await discardDraft(draft.id);
         flash(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
       }} />}
   </div>;
+}
+
+/** 附件大小展示 */
+function attachmentSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function MailAction({ icon, label, onClick, disabled, pressed }: {

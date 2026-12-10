@@ -20,7 +20,10 @@ pub const POOL_MAX_LIFETIME: Duration = Duration::from_secs(240);
 /// 空闲连接回收时间：闲置 1 分钟即释放，避免长时间不用的连接变陈旧
 pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 从池里取连接（含需要新建连接）的最长等待：超过即失败，由上层返回可读错误
-pub const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+///
+/// 早期值 5s 在公网冷启动（建链 + TLS + 认证约 60–200ms，叠加并发）时偶发打满，
+/// 表现为"第一次操作报内部错误、再点一次就正常"，故放宽到 8s。
+pub const POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 统一口径的池参数（不含 URL 解析，供需要自定义 `PgConnectOptions` 的场景复用）
 pub fn pool_options(max_connections: u32) -> PgPoolOptions {
@@ -29,7 +32,11 @@ pub fn pool_options(max_connections: u32) -> PgPoolOptions {
         .acquire_timeout(POOL_ACQUIRE_TIMEOUT)
         .max_lifetime(POOL_MAX_LIFETIME)
         .idle_timeout(POOL_IDLE_TIMEOUT)
-        .test_before_acquire(true)
+        // 不开 test_before_acquire：
+        // 1) 公网链路上每次取连接都多一次探活往返（约 50–100ms），放大所有接口延迟；
+        // 2) 连接真被 NAT 静默丢弃时，探活本身就会永久阻塞，反而把连接长期占死在池里。
+        // 死连接的防线交给 max_lifetime：连接寿命（240s）远短于回收阈值，签出时即被替换。
+        .test_before_acquire(false)
 }
 
 /// 按统一口径建立连接池。

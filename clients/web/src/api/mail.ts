@@ -3,7 +3,7 @@
  * 每个用户可在客户端绑定自己的上游邮箱；服务端加密保存凭据并代理 IMAP/SMTP。
  * 未配置数据库时后端为演示邮箱（mode = "demo"）。
  */
-import { api, ApiError } from './client';
+import { api, ApiError, getToken } from './client';
 
 export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash';
 
@@ -32,8 +32,18 @@ export interface MailSummary {
   labels?: string[];
 }
 
+export interface MailAttachment {
+  name: string;
+  mime: string;
+  size: number;
+  /** 下载接口用的附件序号 */
+  index: number;
+}
+
 export interface MailMessage extends MailSummary {
   body: string;
+  /** 附件元信息；下载走 `downloadAttachment`，正文里不带字节 */
+  attachments?: MailAttachment[];
 }
 
 export interface FolderView {
@@ -80,10 +90,20 @@ export function getMessage(id: string): Promise<MailMessage> {
   return api<MailMessage>(`/api/v1/mail/messages/${id}`);
 }
 
+export interface SendAttachmentInput {
+  /** 已上传到文件服务的文件 id */
+  file_id: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
 export interface SendMailInput {
   to: { name?: string; addr: string }[];
   subject: string;
   body: string;
+  /** 附件（先调 uploadAttachment 拿到 file_id） */
+  attachments?: SendAttachmentInput[];
 }
 
 export function sendMessage(input: SendMailInput): Promise<MailMessage> {
@@ -91,6 +111,44 @@ export function sendMessage(input: SendMailInput): Promise<MailMessage> {
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+/** 把附件先传到文件服务，返回可随信发送的引用 */
+export async function uploadAttachment(file: File): Promise<{
+  file_id: string;
+  name: string;
+  mime?: string;
+  size: number;
+}> {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  const meta = await api<{ file_id: string; name: string; size: number; mime?: string }>(
+    '/api/v1/files/upload',
+    { method: 'POST', body: form },
+  );
+  return { file_id: meta.file_id, name: meta.name, mime: meta.mime, size: meta.size };
+}
+
+/** 下载附件：带 token 取二进制再交给浏览器保存 */
+export async function downloadAttachment(
+  messageId: string,
+  index: number,
+  fileName: string,
+): Promise<void> {
+  const token = getToken();
+  const resp = await fetch(`/api/v1/mail/messages/${messageId}/attachments/${index}`, {
+    headers: token ? { authorization: `Bearer ${token}` } : undefined,
+  });
+  if (!resp.ok) throw new ApiError('附件下载失败', resp.status, resp.status);
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
 }
 
 export interface SaveDraftInput {

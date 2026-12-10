@@ -14,17 +14,17 @@
 use crate::account::{MailAccountService, MailCredentials};
 use crate::folders::FolderRoleStore;
 use crate::store::{
-    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult,
-    MailSummary, MoveOutcome,
+    Folder, FolderDiscovery, MailAddr, MailAttachment, MailError, MailMessage, MailProvider,
+    MailResult, MailSummary, MoveOutcome, OutgoingAttachment,
 };
 use async_imap::types::{Flag, NameAttribute};
 use async_imap::Session;
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
-use lettre::message::Mailbox;
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::Credentials as SmtpCredentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-use mail_parser::MessageParser;
+use mail_parser::{MessageParser, MimeHeaders};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -549,6 +549,74 @@ impl MailProvider for ImapSmtpProvider {
         Ok(Some(msg))
     }
 
+    /// 取附件内容：重新 FETCH 该封邮件全文再解析（BODY.PEEK[]，不改变已读状态）。
+    ///
+    /// 附件不落库也不缓存——只在用户点下载时按需取一次，避免把邮件正文/附件搬到服务端存储。
+    async fn attachment(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        index: usize,
+    ) -> MailResult<Option<(String, String, Vec<u8>)>> {
+        let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
+            return Ok(None);
+        };
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let mailbox = match self.resolve_or_deleted(&mut session, user, folder).await? {
+            Some(r) => r.name,
+            None => {
+                let _ = session.logout().await;
+                return Ok(None);
+            }
+        };
+        let mailbox_info = session
+            .select(&mailbox)
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
+        if let Some(stale) = id_uidvalidity {
+            if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+                let _ = session.logout().await;
+                return Err(MailError::Stale);
+            }
+        }
+
+        let mut raw: Option<Vec<u8>> = None;
+        {
+            let mut fetches = session
+                .uid_fetch(uid.to_string(), "BODY.PEEK[]")
+                .await
+                .map_err(imap_err)?;
+            while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
+                if let Some(body) = fetch.body() {
+                    raw = Some(body.to_vec());
+                    break;
+                }
+            }
+        }
+        let _ = session.logout().await;
+
+        let Some(raw) = raw else { return Ok(None) };
+        let Some(parsed) = MessageParser::default().parse(raw.as_slice()) else {
+            return Ok(None);
+        };
+        let Some(part) = parsed.attachments().nth(index) else {
+            return Ok(None);
+        };
+        let name = part
+            .attachment_name()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("附件{}", index + 1));
+        let mime = part
+            .content_type()
+            .map(|ct| match ct.subtype() {
+                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                None => ct.ctype().to_string(),
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_string());
+        Ok(Some((name, mime, part.contents().to_vec())))
+    }
+
     /// 只读邮件：与 `get` 相同但不写 `\Seen`（打标签、取稳定 key 时用）
     async fn peek(&self, user: Uuid, id: Uuid) -> MailResult<Option<MailMessage>> {
         let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
@@ -600,6 +668,7 @@ impl MailProvider for ImapSmtpProvider {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage> {
         let creds = self.credentials(user).await?;
         if to.is_empty() {
@@ -621,9 +690,24 @@ impl MailProvider for ImapSmtpProvider {
         for addr in &to {
             builder = builder.to(mailbox_of(addr)?);
         }
-        let email = builder
-            .body(body.clone())
-            .map_err(|e| Self::backend(format!("构造邮件失败: {e}")))?;
+        let email = if attachments.is_empty() {
+            builder
+                .body(body.clone())
+                .map_err(|e| Self::backend(format!("构造邮件失败: {e}")))?
+        } else {
+            // 有附件：正文 + 各附件组成 multipart/mixed
+            let mut mixed = MultiPart::mixed().singlepart(SinglePart::plain(body.clone()));
+            for item in &attachments {
+                let mime = item
+                    .mime
+                    .parse()
+                    .unwrap_or_else(|_| "application/octet-stream".parse().expect("静态 MIME 合法"));
+                mixed = mixed.singlepart(Attachment::new(item.name.clone()).body(item.bytes.clone(), mime));
+            }
+            builder
+                .multipart(mixed)
+                .map_err(|e| Self::backend(format!("构造带附件邮件失败: {e}")))?
+        };
         let raw = email.formatted();
 
         self.smtp_transport(&creds)?
@@ -654,6 +738,16 @@ impl MailProvider for ImapSmtpProvider {
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            attachments: attachments
+                .iter()
+                .enumerate()
+                .map(|(index, item)| MailAttachment {
+                    name: item.name.clone(),
+                    mime: item.mime.clone(),
+                    size: item.bytes.len() as u64,
+                    index,
+                })
+                .collect(),
         })
     }
 
@@ -745,6 +839,8 @@ impl MailProvider for ImapSmtpProvider {
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            // 草稿暂不携带附件（第二批），这里显式留空避免误导
+            attachments: Vec::new(),
         })
     }
 
@@ -1338,6 +1434,7 @@ fn parse_message(
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            attachments: Vec::new(),
         };
     };
 
@@ -1387,7 +1484,31 @@ fn parse_message(
         message_id,
         archived: false,
         labels: Vec::new(),
+        attachments: attachment_meta(&parsed),
     }
+}
+
+/// 附件元信息（顺序即下载接口使用的 index）
+fn attachment_meta(parsed: &mail_parser::Message<'_>) -> Vec<MailAttachment> {
+    parsed
+        .attachments()
+        .enumerate()
+        .map(|(index, part)| MailAttachment {
+            name: part
+                .attachment_name()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("附件{}", index + 1)),
+            mime: part
+                .content_type()
+                .map(|ct| match ct.subtype() {
+                    Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                    None => ct.ctype().to_string(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string()),
+            size: part.contents().len() as u64,
+            index,
+        })
+        .collect()
 }
 
 fn address_list(address: &mail_parser::Address<'_>) -> Vec<MailAddr> {

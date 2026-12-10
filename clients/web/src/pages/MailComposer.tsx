@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import type { MailAddr } from '../api/mail';
+import { uploadAttachment as uploadMailAttachment } from '../api/mail';
 import { listUsers } from '../api/users';
 import Icon from '../components/Icons';
 import type { UserSummary } from '../types';
 
 export interface DraftAttachment {
+  /** 已上传到文件服务的 id；没有它说明还没传成功，不能随信发出 */
+  file_id?: string;
   name: string;
   size: number;
+  mime?: string;
 }
 
 export interface Draft {
@@ -70,6 +74,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
   const [directory, setDirectory] = useState<UserSummary[]>([]);
   const [error, setError] = useState('');
   const [sending, setSending] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const term = address.trim().toLowerCase();
   const suggestions = term ? directory.filter(user =>
     [user.display_name, user.username].some(text => text.toLowerCase().includes(term)) &&
@@ -160,6 +165,15 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
       setError('请填写收件人和邮件主题');
       return;
     }
+    if (uploading) {
+      setError('附件还在上传，请稍候再发送');
+      return;
+    }
+    const missing = (updated.attachments ?? []).filter(item => !item.file_id);
+    if (missing.length) {
+      setError(`「${missing[0].name}」尚未上传成功，请移除后重新添加`);
+      return;
+    }
     setError('');
     setSending(true);
     const block = `--\n${signature.name}\n${signature.addr}`;
@@ -175,13 +189,44 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     }
   }
 
-  function attach(files: FileList | null) {
-    if (!files) return;
-    const added = Array.from(files).map(file => ({ name: file.name, size: file.size }));
-    setValue(current => ({
-      ...current,
-      attachments: [...(current.attachments ?? []), ...added].slice(0, 5),
-    }));
+  async function attach(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const room = 5 - (value.attachments?.length ?? 0);
+    if (room <= 0) {
+      setError('最多可添加 5 个附件');
+      return;
+    }
+    setError('');
+    setUploading(true);
+    try {
+      const uploaded: DraftAttachment[] = [];
+      // 与后端一致：单文件 10MB、合计 20MB，超限直接挡在前面，避免传到一半才被拒
+      let total = (value.attachments ?? []).reduce((sum, item) => sum + item.size, 0);
+      for (const file of Array.from(files).slice(0, room)) {
+        if (file.size > 10 * 1024 * 1024) {
+          setError(`「${file.name}」超过 10MB，未添加`);
+          continue;
+        }
+        if (total + file.size > 20 * 1024 * 1024) {
+          setError(`附件合计不能超过 20MB，「${file.name}」未添加`);
+          continue;
+        }
+        // 选完立刻传，拿到 file_id；发送时后端据此取字节，不把文件塞进邮件请求体
+        const meta = await uploadMailAttachment(file);
+        total += meta.size;
+        uploaded.push({ name: meta.name, size: meta.size, file_id: meta.file_id, mime: meta.mime });
+      }
+      if (uploaded.length) {
+        setValue(current => ({
+          ...current,
+          attachments: [...(current.attachments ?? []), ...uploaded].slice(0, 5),
+        }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '附件上传失败');
+    } finally {
+      setUploading(false);
+    }
   }
 
   function toggleLabel(label: string) {
@@ -298,8 +343,9 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
             </div>
             <span className="maildesk-tool-divider" />
             <button type="button" className="maildesk-tool maildesk-tool-text" title="插入附件"
+              disabled={uploading}
               onMouseDown={event => event.preventDefault()} onClick={() => filePicker.current?.click()}>
-              <Icon name="clip" size="sm" />附件
+              <Icon name="clip" size="sm" />{uploading ? '上传中…' : '附件'}
             </button>
             <button type="button" className={`maildesk-tool maildesk-tool-text${showLabels ? ' on' : ''}`} title="邮件标签"
               onMouseDown={event => event.preventDefault()} onClick={() => setShowLabels(current => !current)}>

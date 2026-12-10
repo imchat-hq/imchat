@@ -17,7 +17,7 @@ pub mod imap_smtp;
 pub mod routes;
 pub mod store;
 
-use common::config::MailSettings;
+use common::config::{JwtConfig, MailSettings};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -28,4 +28,8 @@ pub struct AppState {
     pub accounts: Option<Arc<account::MailAccountService>>,
     /// 文件夹角色 / 标签库（演示模式为 None）
     pub folders: Option<Arc<folders::FolderRoleStore>>,
+    /// 文件服务地址（附件随信发送时按 file_id 取字节）
+    pub file_url: String,
+    /// 用于以当前用户身份访问文件服务（file-service 按上传者校验下载权限）
+    pub jwt: Arc<JwtConfig>,
 }

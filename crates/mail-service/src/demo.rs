@@ -6,8 +6,8 @@
 //! 生产环境请配置 [mail] 接入真实 IMAP/SMTP 桥接（同 trait 替换实现）。
 
 use crate::store::{
-    Folder, FolderDiscovery, MailAddr, MailError, MailMessage, MailProvider, MailResult,
-    MailSummary, MoveOutcome,
+    Folder, FolderDiscovery, MailAddr, MailAttachment, MailError, MailMessage, MailProvider,
+    MailResult, MailSummary, MoveOutcome, OutgoingAttachment,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -64,6 +64,7 @@ impl DemoProvider {
                 message_id: None,
                 archived: false,
                 labels: Vec::new(),
+                attachments: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -87,6 +88,7 @@ impl DemoProvider {
                 message_id: None,
                 archived: false,
                 labels: Vec::new(),
+                attachments: Vec::new(),
             },
             MailMessage {
                 id: Uuid::new_v4(),
@@ -105,6 +107,7 @@ impl DemoProvider {
                 message_id: None,
                 archived: false,
                 labels: Vec::new(),
+                attachments: Vec::new(),
             },
         ]
     }
@@ -190,6 +193,16 @@ impl MailProvider for DemoProvider {
         Ok(None)
     }
 
+    /// 演示邮箱只演示元信息，不保存附件字节
+    async fn attachment(
+        &self,
+        _user: Uuid,
+        _id: Uuid,
+        _index: usize,
+    ) -> MailResult<Option<(String, String, Vec<u8>)>> {
+        Ok(None)
+    }
+
     async fn send(
         &self,
         user: Uuid,
@@ -197,6 +210,7 @@ impl MailProvider for DemoProvider {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage> {
         let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
         let mb = map.get_mut(&user).ok_or(MailError::NotFound)?;
@@ -213,6 +227,16 @@ impl MailProvider for DemoProvider {
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            attachments: attachments
+                .iter()
+                .enumerate()
+                .map(|(index, item)| MailAttachment {
+                    name: item.name.clone(),
+                    mime: item.mime.clone(),
+                    size: item.bytes.len() as u64,
+                    index,
+                })
+                .collect(),
         };
         mb.messages.push(msg.clone());
         Ok(msg)
@@ -245,6 +269,7 @@ impl MailProvider for DemoProvider {
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            attachments: Vec::new(),
         };
         mb.messages.push(msg.clone());
         Ok(msg)

@@ -96,6 +96,11 @@ async fn main() -> anyhow::Result<()> {
         settings: Arc::new(settings.clone()),
         accounts,
         folders,
+        file_url: std::env::var("EIM_FILE_URL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8083".to_string()),
+        jwt: Arc::new(settings.jwt.clone()),
     };
 
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));

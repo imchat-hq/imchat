@@ -41,6 +41,11 @@ const MAIL_FOLDER_UNAVAILABLE_CODE: u16 = 5008;
 /// 标签重名（HTTP 409）
 const MAIL_LABEL_CONFLICT_CODE: u16 = 5009;
 
+/// 单封邮件附件个数上限
+const ATTACHMENT_MAX_COUNT: usize = 5;
+/// 单封邮件附件总大小上限（QQ 邮箱单封 50MB 左右，本端留余量按 20MB 卡）
+const ATTACHMENT_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
@@ -58,6 +63,11 @@ pub fn router(state: AppState) -> Router {
         )
         // 星标（IMAP \Flagged）
         .route("/api/v1/mail/messages/{id}/flag", post(set_flag))
+        // 附件下载（按需 FETCH 原邮件，不落地存储）
+        .route(
+            "/api/v1/mail/messages/{id}/attachments/{index}",
+            get(download_attachment),
+        )
         .route("/api/v1/mail/messages/{id}/labels", post(set_label))
         .route("/api/v1/mail/labels", get(list_labels).post(create_label))
         .route("/api/v1/mail/labels/{name}", delete(delete_label))
@@ -170,6 +180,22 @@ pub struct SendRequest {
     pub to: Vec<SendAddr>,
     pub subject: String,
     pub body: String,
+    /// 附件（前端已上传到 file-service，这里只带引用）
+    #[serde(default)]
+    pub attachments: Vec<SendAttachment>,
+}
+
+/// 待发送附件引用：文件已在 file-service 落盘
+#[derive(Debug, Deserialize)]
+pub struct SendAttachment {
+    pub file_id: Uuid,
+    /// 显示名（缺省用 file-service 元信息里的名字）
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -868,13 +894,155 @@ async fn send_message(
         return Err(bad_request(format!("正文不能超过 {BODY_MAX} 字")));
     }
 
+    // 附件：先校验个数与总量，再按 file_id 从文件服务取字节（不走前端 base64，
+    // 免得请求体膨胀 33%）
+    if body.attachments.len() > ATTACHMENT_MAX_COUNT {
+        return Err(bad_request(format!(
+            "最多可添加 {ATTACHMENT_MAX_COUNT} 个附件"
+        )));
+    }
+    let mut attachments: Vec<crate::store::OutgoingAttachment> =
+        Vec::with_capacity(body.attachments.len());
+    let mut total_bytes: u64 = 0;
+    for item in &body.attachments {
+        let (detected_mime, bytes) = fetch_file_bytes(&state, &claims, item.file_id).await?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > ATTACHMENT_MAX_BYTES {
+            return Err(bad_request(format!(
+                "附件总大小不能超过 {} MB",
+                ATTACHMENT_MAX_BYTES / 1024 / 1024
+            )));
+        }
+        let name = item
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| item.file_id.to_string());
+        let mime = item
+            .mime
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or(detected_mime);
+        attachments.push(crate::store::OutgoingAttachment { name, mime, bytes });
+    }
+
     let from = from_addr(&state, &claims.username);
     let msg = state
         .provider
-        .send(me, from, to_addrs, subject.to_string(), body.body.clone())
+        .send(
+            me,
+            from,
+            to_addrs,
+            subject.to_string(),
+            body.body.clone(),
+            attachments,
+        )
         .await
         .map_err(mail_err)?;
     Ok(Json(msg))
+}
+
+/// 以当前用户身份从 file-service 取附件字节，返回（服务端探测的 MIME, 内容）。
+///
+/// file-service 的下载接口按"上传者 / 会话成员 / 会议成员"校验，所以这里用同一个用户
+/// 的身份签一个短期令牌去取，不引入服务间超级权限。
+async fn fetch_file_bytes(
+    state: &AppState,
+    claims: &SessionClaims,
+    file_id: Uuid,
+) -> Result<(String, Vec<u8>), Response> {
+    let me = claims
+        .user_id()
+        .map_err(|_| err_response(ErrorCode::Unauthorized))?;
+    let (token, _) = common::jwt::issue(
+        &state.jwt,
+        &claims.username,
+        &claims.dept,
+        &claims.roles,
+        me,
+    )
+    .map_err(|e| {
+        tracing::error!(error = %e, "签发文件访问令牌失败");
+        err_response(ErrorCode::Internal)
+    })?;
+    let url = format!(
+        "{}/api/v1/files/{}",
+        state.file_url.trim_end_matches('/'),
+        file_id
+    );
+    let resp = reqwest::Client::new()
+        .get(&url)
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "请求文件服务失败");
+            bad_request("附件读取失败，请确认文件已上传成功")
+        })?;
+    if !resp.status().is_success() {
+        tracing::warn!(status = %resp.status(), file_id = %file_id, "附件不可用");
+        return Err(bad_request("附件不存在或无权访问"));
+    }
+    let mime = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "读取附件内容失败");
+            bad_request("附件读取失败")
+        })?
+        .to_vec();
+    Ok((mime, bytes))
+}
+
+/// GET /api/v1/mail/messages/{id}/attachments/{index} — 附件下载
+async fn download_attachment(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((id, index)): Path<(Uuid, usize)>,
+) -> Result<Response, Response> {
+    let me = me_of(&claims)?;
+    let Some((name, mime, bytes)) = state
+        .provider
+        .attachment(me, id, index)
+        .await
+        .map_err(mail_err)?
+    else {
+        return Err(err_response(ErrorCode::NotFound));
+    };
+    let disposition = format!("attachment; filename*=UTF-8''{}", percent_encode(&name));
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_DISPOSITION, disposition),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+/// RFC 5987 文件名编码（`filename*=UTF-8''...`）
+fn percent_encode(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() * 3);
+    for byte in name.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// POST /api/v1/mail/drafts — 保存草稿到服务器草稿箱（id 非空 = 覆盖旧草稿）

@@ -905,3 +905,40 @@
 [data-theme="dark"] .maildesk-confirm-btn:hover { background: rgba(148, 163, 184, .22); }
 [data-theme="dark"] .maildesk-confirm-btn.danger { background: #dc2626; color: #fff; }
 [data-theme="dark"] .maildesk-confirm-btn.danger:hover { background: #e23b3b; }
+
+/* 阅读器附件区（附件按需下载，不在正文里内联） */
+.maildesk-letter-attachments {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line, #e6e8ee);
+}
+.maildesk-letter-attachments > b {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, #6b7280);
+  margin-bottom: 8px;
+  letter-spacing: .02em;
+}
+.maildesk-attachment-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.maildesk-attachment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line, #e6e8ee);
+  border-radius: 10px;
+  background: #fff;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text, #111827);
+  text-align: left;
+}
+.maildesk-attachment:hover { border-color: var(--accent, #6d5efc); color: var(--accent, #6d5efc); }
+.maildesk-attachment span {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.maildesk-attachment small { color: var(--muted, #6b7280); font-size: 11px; }
