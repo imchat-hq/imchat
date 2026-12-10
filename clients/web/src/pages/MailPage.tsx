@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
 import {
   createLabel,
   deleteMessage,
@@ -143,6 +143,19 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  /** 同样的文案连续出现时也要重置计时，因此额外记一个序号（useState 同值不触发渲染） */
+  const [noticeTick, bumpNotice] = useReducer((n: number) => n + 1, 0);
+  /** 右下角操作提示：显示后自动消失，避免删信/存草稿后一直挂着 */
+  const flash = (message: string) => {
+    setNotice(message);
+    bumpNotice();
+  };
+  // 操作提示 3.4 秒后自动消失；同一文案连续出现时靠 noticeTick 重置计时
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 3400);
+    return () => window.clearTimeout(timer);
+  }, [notice, noticeTick]);
   const [confirmAsk, setConfirmAsk] = useState<{
     title: string; message: string; confirmText: string; confirmLabel: string; action: () => void;
   } | null>(null);
@@ -197,7 +210,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           setAccount((current) => current ?? unconfiguredAccount());
           setMessages([]);
         } else {
-          setNotice(error instanceof Error ? error.message : '邮件加载失败');
+          flash(error instanceof Error ? error.message : '邮件加载失败');
         }
       } finally {
         if (active) setLoading(false);
@@ -227,7 +240,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const timer = window.setTimeout(() => {
       void Promise.all([fetchMailbox('inbox', term), fetchMailbox('sent', term)]).then(([inbox, sent]) => {
         if (active) setBodyMatches({ term, ids: new Set([...inbox, ...sent].map(mail => mail.id)) });
-      }).catch((error: Error) => { if (active) setNotice(error.message); });
+      }).catch((error: Error) => { if (active) flash(error.message); });
     }, 250);
     return () => { active = false; window.clearTimeout(timer); };
   }, [term, view, revision]);
@@ -330,7 +343,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         setAccount((current) => current ?? unconfiguredAccount());
         setMessages([]);
       } else {
-        setNotice(err instanceof Error ? err.message : '无法打开邮件');
+        flash(err instanceof Error ? err.message : '无法打开邮件');
       }
     } finally {
       if (request === readerRequest.current) setOpening('');
@@ -344,11 +357,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: next } : current);
     try {
       await setFlagged(mail.id, next);
-      setNotice(next ? '已加星标（已同步到邮箱服务器）' : '已取消星标');
+      flash(next ? '已加星标（已同步到邮箱服务器）' : '已取消星标');
     } catch (err) {
       setMessages(current => current.map(item => item.id === mail.id ? { ...item, flagged: mail.flagged } : item));
       if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: mail.flagged } : current);
-      setNotice(err instanceof Error ? err.message : '星标失败');
+      flash(err instanceof Error ? err.message : '星标失败');
     }
   }
 
@@ -358,7 +371,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const name = labelInput.trim();
     if (!name) return;
     if (labels.some(item => item.name === name)) {
-      setNotice('同名标签已存在');
+      flash('同名标签已存在');
       return;
     }
     try {
@@ -367,9 +380,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       setLabelInput('');
       setLabelTone('clay');
       setAddingLabel(false);
-      setNotice(`已创建标签「${name}」`);
+      flash(`已创建标签「${name}」`);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : '创建标签失败');
+      flash(error instanceof Error ? error.message : '创建标签失败');
     }
   }
 
@@ -390,7 +403,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         ? { ...item, count: Math.max(0, item.count + (on ? 1 : -1)) } : item));
     } catch (error) {
       apply(before);
-      setNotice(error instanceof Error ? error.message : '标签操作失败');
+      flash(error instanceof Error ? error.message : '标签操作失败');
     }
   }
 
@@ -414,9 +427,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         ...item, labels: (item.labels ?? []).filter(label => label !== name),
       })));
       if (view === `label:${name}`) changeView('inbox');
-      setNotice(`已删除标签「${name}」`);
+      flash(`已删除标签「${name}」`);
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : '删除标签失败');
+      flash(error instanceof Error ? error.message : '删除标签失败');
     }
   }
 
@@ -430,7 +443,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     if (busy || !ids.length) return;
     const target: MailFolder = next ?? 'inbox';
     if (target === 'archive' && !canArchive) {
-      setNotice('当前邮箱服务器没有归档文件夹，归档功能暂不可用');
+      flash('当前邮箱服务器没有归档文件夹，归档功能暂不可用');
       return;
     }
     setBusy(true);
@@ -447,11 +460,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       const base = target === 'trash' ? `已移入回收站 ${done.length} 封`
         : target === 'archive' ? `已归档 ${done.length} 封`
         : `已还原 ${done.length} 封`;
-      setNotice(archivedInDb && target === 'archive' ? `${base}（仅在星辰IM 内可见）` : base);
+      flash(archivedInDb && target === 'archive' ? `${base}（仅在星辰IM 内可见）` : base);
       refresh(value => value + 1);
     }
     const error = failed.find(item => item instanceof Error) as Error | undefined;
-    if (error) setNotice(error.message);
+    if (error) flash(error.message);
     setBusy(false);
   }
 
@@ -476,7 +489,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     setMessages(current => current.filter(mail => !removed.includes(mail.id)));
     if (removed.includes(selected?.id ?? '') || removed.includes(opening)) closeReader();
     setChecked(current => current.filter(id => !removed.includes(id)));
-    setNotice(`已永久删除 ${removed.length} / ${ids.length} 封`);
+    flash(`已永久删除 ${removed.length} / ${ids.length} 封`);
     setBusy(false);
   }
 
@@ -500,7 +513,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       const message = await getMessage(id);
       setCompose({ id: message.id, to: message.to, subject: message.subject, body: message.body, updated: message.ts });
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '无法打开草稿');
+      flash(err instanceof Error ? err.message : '无法打开草稿');
     } finally {
       setOpening('');
     }
@@ -513,7 +526,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       await deleteMessage(id);
       await reloadDrafts();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '草稿清理失败');
+      flash(err instanceof Error ? err.message : '草稿清理失败');
     }
   }
 
@@ -533,9 +546,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       await deleteMessage(draft.id);
       setMessages(current => current.filter(mail => mail.id !== draft.id));
       if (compose?.id === draft.id) setCompose(undefined);
-      setNotice('草稿已删除');
+      flash('草稿已删除');
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : '删除草稿失败');
+      flash(err instanceof Error ? err.message : '删除草稿失败');
     }
   }
 
@@ -772,7 +785,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
             onSent={message => {
               setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
-              setNotice(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
+              flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
             }} />}
         </div> : <div className="maildesk-reader-empty">
           <div className="maildesk-empty-art" aria-hidden="true">
@@ -830,9 +843,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
             });
             setCompose(undefined);
             await reloadDrafts();
-            setNotice('草稿已保存到邮箱服务器，可在任意设备继续编辑');
+            flash('草稿已保存到邮箱服务器，可在任意设备继续编辑');
           } catch (err) {
-            setNotice(err instanceof Error ? err.message : '草稿保存失败');
+            flash(err instanceof Error ? err.message : '草稿保存失败');
           } finally {
             savingDraft.current = false;
           }
@@ -842,7 +855,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         const sent = await sendMessage({ to: draft.to, subject: draft.subject, body: draft.body });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
         await discardDraft(draft.id);
-        setNotice(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
+        flash(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
       }} />}
   </div>;
 }
