@@ -257,6 +257,27 @@ export function clearDesktopSession(): void {
 }
 
 /**
+ * 系统级待办便利贴：在屏幕右侧弹出独立置顶小窗（跨应用可见、不抢焦点）。
+ * 返回 false 表示不在桌面壳内或调用失败，调用方应回退为应用内提醒。
+ */
+export async function showTodoSticky(input: {
+  kind: 'start' | 'end';
+  title: string;
+  time: string;
+  seconds: number;
+  slot: number;
+}): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('show_todo_sticky', input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 桌面壳内原生整屏抓取：返回 data:image/png;base64。
  * 框选与编辑由独立截图覆盖窗口完成（与 Windows 一致）。
  */

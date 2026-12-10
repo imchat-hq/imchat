@@ -9,6 +9,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { listTasks, type Task } from '../api/tasks';
+import { isDesktopShell, showTodoSticky } from '../api/tauriBridge';
 import Icon from './Icons';
 
 interface Sticky {
@@ -95,7 +96,23 @@ export default function TodoReminder() {
       }
       if (add.length > 0) {
         // 最多同时展示 3 张，避免刷屏
-        setStickies((prev) => [...prev, ...add].slice(-3));
+        const batch = add.slice(-3);
+        if (isDesktopShell()) {
+          // 桌面端：弹出系统级置顶便利贴（切到其他应用也可见）
+          batch.forEach((s, slot) => {
+            void showTodoSticky({
+              kind: s.kind,
+              title: s.title,
+              time: s.time,
+              seconds: s.kind === 'start' ? START_SECONDS : END_SECONDS,
+              slot,
+            }).then((ok) => {
+              if (!ok) setStickies((prev) => [...prev, s].slice(-3));
+            });
+          });
+        } else {
+          setStickies((prev) => [...prev, ...batch].slice(-3));
+        }
       }
     };
     check();
@@ -125,13 +142,13 @@ export default function TodoReminder() {
           tabIndex={0}
           onClick={() => {
             setStickies((prev) => prev.filter((item) => item.key !== s.key));
-            navigate('/todo');
+            navigate('/todos');
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault();
               setStickies((prev) => prev.filter((item) => item.key !== s.key));
-              navigate('/todo');
+              navigate('/todos');
             }
           }}
         >

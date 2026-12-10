@@ -4,8 +4,9 @@
 use eim_desktop_lib::notifier::Notifier;
 use eim_desktop_lib::settings::{validate_server_url, SettingsStore};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -53,7 +54,8 @@ const TAURI_BRIDGE: &str = r#"
     open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
     open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1,
     window_minimize: 1, window_toggle_maximize: 1, window_close: 1, window_start_drag: 1,
-    window_set_auth_mode: 1
+    window_set_auth_mode: 1,
+    show_todo_sticky: 1, get_todo_sticky: 1, close_todo_sticky: 1, open_todo_page: 1
   };
   window.__TAURI__ = {
     core: {
@@ -305,6 +307,10 @@ fn main() {
             window_close,
             window_start_drag,
             window_set_auth_mode,
+            show_todo_sticky,
+            get_todo_sticky,
+            close_todo_sticky,
+            open_todo_page,
             open_shot_overlay,
             show_shot_window,
             get_shot_payload,
@@ -438,6 +444,134 @@ fn toggle_autostart(app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) -> anyhow
         item.set_checked(true)?;
     }
     Ok(())
+}
+
+// ==================== 待办提醒：系统级便利贴窗口 ====================
+
+static STICKY_PAYLOADS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn sticky_payloads() -> &'static Mutex<HashMap<String, String>> {
+    STICKY_PAYLOADS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 在屏幕右侧弹出系统级便利贴：独立置顶小窗，不抢焦点，切到其他应用也可见。
+///
+/// - `kind`：start（即将开始，默认 30 秒）/ end（已到期，默认 60 秒）
+/// - `slot`：同屏最多 3 张，按序号纵向堆叠
+#[tauri::command]
+fn show_todo_sticky(
+    app: AppHandle,
+    kind: String,
+    title: String,
+    time: String,
+    seconds: Option<u32>,
+    slot: Option<u32>,
+) -> Result<(), String> {
+    let seconds = seconds.unwrap_or(30).clamp(5, 600);
+    let slot = slot.unwrap_or(0).min(2);
+    let label = format!("todo-sticky-{}", uuid::Uuid::new_v4());
+    let payload = serde_json::json!({
+        "kind": kind,
+        "title": title,
+        "time": time,
+        "seconds": seconds,
+    })
+    .to_string();
+    if let Ok(mut map) = sticky_payloads().lock() {
+        map.insert(label.clone(), payload);
+    }
+
+    let mut builder =
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("sticky.html".into()))
+            .title("待办提醒")
+            .inner_size(320.0, 112.0)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .focused(false)
+            .visible(false)
+            .initialization_script(TAURI_BRIDGE);
+    #[cfg(target_os = "macos")]
+    {
+        // 首次点击即生效，避免为了点便利贴先激活整个应用
+        builder = builder.accept_first_mouse(true);
+    }
+    let win = builder
+        .build()
+        .map_err(|e| format!("打开待办提醒失败：{e}"))?;
+
+    // 贴在主窗口所在显示器右侧（距顶 72px，间隔 122px 向下堆叠）
+    let anchor = app
+        .get_webview_window("main")
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| win.primary_monitor().ok().flatten());
+    if let Some(monitor) = anchor {
+        let scale = monitor.scale_factor();
+        let pos = monitor.position();
+        let size = monitor.size();
+        let x = pos.x as f64 + size.width as f64 - (320.0 + 18.0) * scale;
+        let y = pos.y as f64 + (72.0 + slot as f64 * 122.0) * scale;
+        let _ = win.set_position(tauri::PhysicalPosition::new(
+            x.round() as i32,
+            y.round() as i32,
+        ));
+        let _ = win.set_size(tauri::PhysicalSize::new(
+            (320.0 * scale).round() as u32,
+            (112.0 * scale).round() as u32,
+        ));
+    }
+    win.show().map_err(|e| e.to_string())?;
+
+    // 兜底：页面脚本异常时也按时关闭，避免便利贴常驻
+    let app2 = app.clone();
+    let label2 = label.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(seconds) + 3));
+        if let Some(w) = app2.get_webview_window(&label2) {
+            let _ = w.close();
+        }
+        if let Ok(mut map) = sticky_payloads().lock() {
+            map.remove(&label2);
+        }
+    });
+    Ok(())
+}
+
+/// 便利贴页面读取自己的展示数据（JSON 字符串）
+#[tauri::command]
+fn get_todo_sticky(win: tauri::WebviewWindow) -> Option<String> {
+    sticky_payloads()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(win.label()).cloned())
+}
+
+/// 便利贴自行关闭
+#[tauri::command]
+fn close_todo_sticky(win: tauri::WebviewWindow) {
+    if let Ok(mut map) = sticky_payloads().lock() {
+        map.remove(win.label());
+    }
+    let _ = win.close();
+}
+
+/// 点击便利贴：关闭它并唤起主窗口跳转到待办页
+#[tauri::command]
+fn open_todo_page(app: AppHandle, win: tauri::WebviewWindow) {
+    if let Ok(mut map) = sticky_payloads().lock() {
+        map.remove(win.label());
+    }
+    let _ = win.close();
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.show();
+        let _ = main.unminimize();
+        let _ = main.set_focus();
+        // 主窗口隐藏期间 WebView 定时器可能被节流，用事件立即通知路由跳转
+        let _ = main.eval("window.dispatchEvent(new Event('eim-todo-open'))");
+    }
 }
 
 // ==================== IPC 命令 ====================

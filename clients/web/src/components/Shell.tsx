@@ -80,6 +80,13 @@ export default function Shell() {
   };
   const settingsCtx = { open: openSettings };
 
+  // 桌面端系统便利贴被点击：主窗口由原生层唤起后，路由跳到待办页
+  useEffect(() => {
+    const openTodo = () => navigate('/todos');
+    window.addEventListener('eim-todo-open', openTodo);
+    return () => window.removeEventListener('eim-todo-open', openTodo);
+  }, [navigate]);
+
   // 服务端模块清单（导航渲染数据源）；加载期间/失败时回退本地注册表
   const [serverNav, setServerNav] = useState<NavItem[] | null>(null);
   const refreshModules = useRef<() => void>(() => undefined);
