@@ -64,7 +64,10 @@ input, textarea { font-family: inherit; }
 .si-lg { width: 24px; height: 24px; }
 
 /* ===== 应用外壳：导航栏 + 内容 ===== */
-.app { display: flex; height: 100dvh; overflow: hidden; }
+/* 高度跟着 #root 走（100%），不用 100dvh：
+   桌面客户端在上面还要叠 36px 自绘标题栏，视口单位与窗口高度一旦差 1px 就会把文档撑出滚动，
+   于是滚轮一滑整个界面跟着动。100% 始终等于父级，不会出现这种偏差。 */
+.app { display: flex; height: 100%; overflow: hidden; }
 
 /* ---- 桌面壳自定义标题栏（仅 Tauri 内渲染；浏览器无此条）---- */
 /* 无边框窗口：窗口本身透明，由 .app 画底色并裁圆角 */
