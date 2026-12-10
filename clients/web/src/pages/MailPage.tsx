@@ -828,8 +828,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       onSave={draft => {
         if (savingDraft.current) return;
         savingDraft.current = true;
+        const hasContent = draft.subject.trim() || draft.body.trim() || draft.to.length;
+        // 关闭/保存不再等邮件服务器往返（APPEND 到 QQ 草稿箱要 1.5-2 秒），先关弹层；
+        // 若保存失败再把弹层恢复出来，内容不丢。
+        setCompose(undefined);
         void (async () => {
-          const hasContent = draft.subject.trim() || draft.body.trim() || draft.to.length;
           try {
             if (!hasContent) {
               await discardDraft(draft.id);
@@ -841,11 +844,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               subject: draft.subject,
               body: draft.body,
             });
-            setCompose(undefined);
             await reloadDrafts();
             flash('草稿已保存到邮箱服务器，可在任意设备继续编辑');
           } catch (err) {
-            flash(err instanceof Error ? err.message : '草稿保存失败');
+            setCompose(draft);
+            flash(err instanceof Error ? err.message : '草稿保存失败，请重试');
           } finally {
             savingDraft.current = false;
           }

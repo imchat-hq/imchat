@@ -679,24 +679,18 @@ impl MailProvider for ImapSmtpProvider {
             }
         };
 
-        let mut builder = Message::builder()
-            .from(mailbox_of(&MailAddr {
-                name: if creds.email.trim().is_empty() {
-                    from.name
-                } else {
-                    creds.email.clone()
-                },
-                addr: creds.email.clone(),
-            })?)
-            .subject(subject.clone())
-            .date_now();
-        for addr in &to {
-            builder = builder.to(mailbox_of(addr)?);
-        }
-        let email = builder
-            .body(body.clone())
-            .map_err(|e| Self::backend(format!("构造草稿失败: {e}")))?;
-        let raw = email.formatted();
+        // 草稿允许没有收件人：不能用 lettre 的 Message::builder().body()（会构造 Envelope 并
+        // 校验收件地址，未填收件人时报 "missing destination address, invalid envelope"），
+        // 这里直接拼 RFC 5322 报文。
+        let from_addr = MailAddr {
+            name: if creds.email.trim().is_empty() {
+                from.name
+            } else {
+                creds.email.clone()
+            },
+            addr: creds.email.clone(),
+        };
+        let raw = build_draft_raw(&from_addr, &to, &subject, &body);
 
         if let Err(e) = session
             .append(&mailbox, Some("(\\Draft)"), None, &raw)
@@ -1256,6 +1250,53 @@ pub fn decode_uid(id: Uuid) -> Option<(Folder, Option<u32>, u32)> {
     let uidvalidity = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
     let uid = u32::from_be_bytes([b[5], b[6], b[7], b[8]]);
     (uid > 0).then_some((folder, Some(uidvalidity), uid))
+}
+
+/// 拼草稿的原始报文（RFC 5322）。
+///
+/// 草稿是"未写完的邮件"，可以没有收件人，因此不能走 lettre 的 Envelope 校验。
+/// 收件人为空时直接不写 `To` 头；主题按 RFC 2047（base64）编码、正文按 base64 编码，
+/// 保证中文主题与正文在服务器草稿箱里不乱码。
+fn build_draft_raw(from: &MailAddr, to: &[MailAddr], subject: &str, body: &str) -> String {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    fn encode_addr(addr: &MailAddr) -> String {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine as _;
+        let name = addr.name.trim();
+        if name.is_empty() {
+            addr.addr.clone()
+        } else if name.is_ascii() {
+            format!("\"{}\" <{}>", name.replace('"', ""), addr.addr)
+        } else {
+            format!("=?UTF-8?B?{}?= <{}>", STANDARD.encode(name.as_bytes()), addr.addr)
+        }
+    }
+
+    let mut raw = String::new();
+    raw.push_str(&format!("From: {}\r\n", encode_addr(from)));
+    if !to.is_empty() {
+        let list: Vec<String> = to.iter().map(encode_addr).collect();
+        raw.push_str(&format!("To: {}\r\n", list.join(", ")));
+    }
+    if !subject.trim().is_empty() {
+        raw.push_str(&format!(
+            "Subject: =?UTF-8?B?{}?=\r\n",
+            STANDARD.encode(subject.as_bytes())
+        ));
+    }
+    raw.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+    raw.push_str("MIME-Version: 1.0\r\n");
+    raw.push_str("Content-Type: text/plain; charset=\"UTF-8\"\r\n");
+    raw.push_str("Content-Transfer-Encoding: base64\r\n");
+    raw.push_str("\r\n");
+    let encoded = STANDARD.encode(body.as_bytes());
+    for chunk in encoded.as_bytes().chunks(76) {
+        raw.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        raw.push_str("\r\n");
+    }
+    raw
 }
 
 fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
