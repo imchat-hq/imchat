@@ -360,7 +360,9 @@
 .maildesk-tool-divider { width: 1px; height: 16px; margin: 0 5px; background: var(--md-line-2); }
 .maildesk-back { display: none; }
 
-.maildesk-reader-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 30px; }
+/* 阅读区：正文独立滚动，回复框常驻面板底部 */
+.maildesk-reader-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.maildesk-letter-flow { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 26px; }
 .maildesk-letter { max-width: 760px; margin: 0 auto; padding: 32px 46px 4px; animation: maildeskPaper .5s cubic-bezier(.2, .8, .3, 1) both; }
 @keyframes maildeskPaper { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .maildesk-letter-labels { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -390,6 +392,14 @@
 .maildesk-tag-chooser { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc; }
 .maildesk-tag-chooser label { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
 
+/* 回复框停靠区：与正文左右对齐，始终贴住面板底部 */
+.maildesk-reply-dock {
+  flex: 0 0 auto;
+  padding: 0 46px 18px;
+  background: linear-gradient(to bottom, rgba(255, 255, 255, 0) 0, var(--md-surface) 16px);
+}
+.maildesk-reply-dock .maildesk-quick-reply { margin: 0 auto; }
+
 .maildesk-quick-reply {
   max-width: 760px; margin: 22px auto 0; overflow: hidden; display: grid;
   border: 1px solid var(--md-line); border-radius: 13px; background: #f8fafc;
@@ -399,7 +409,7 @@
 .maildesk-quick-reply label { padding: 11px 14px 0; font-size: 11px; color: var(--md-muted); }
 .maildesk-quick-reply label strong { color: var(--md-ink-2); font-weight: 500; margin-left: 3px; }
 .maildesk-quick-reply textarea {
-  width: 100%; min-height: 64px; padding: 9px 14px 12px; resize: vertical;
+  width: 100%; min-height: 64px; max-height: 34vh; padding: 9px 14px 12px; resize: vertical;
   background: transparent; border: 0; outline-offset: -2px; font-size: 13px; line-height: 1.7;
 }
 .maildesk-quick-reply textarea::placeholder { color: #a3aec0; }
@@ -659,6 +669,7 @@
   .maildesk-environment { display: none; }
   .maildesk-search { width: 190px; }
   .maildesk-letter { padding: 28px 30px 4px; }
+  .maildesk-reply-dock { padding: 0 30px 16px; }
   .maildesk-reader-subject { font-size: 20px; }
 }
 @container maildesk (max-width: 660px) {
@@ -673,7 +684,7 @@
   .maildesk-letter { padding: 20px 16px 4px; }
   .maildesk-sender { grid-template-columns: auto minmax(0, 1fr); }
   .maildesk-sender time { grid-column: 2; text-align: left; }
-  .maildesk-quick-reply { margin: 20px 16px 0; }
+  .maildesk-reply-dock { padding: 0 16px 14px; }
   .maildesk-message-position { display: none; }
 }
 @media (max-width: 720px) {

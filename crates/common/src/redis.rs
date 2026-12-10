@@ -24,6 +24,14 @@ const CRLF: &[u8] = b"\r\n";
 const POOL_SIZE: usize = 4;
 /// TCP 连接与 TLS 握手超时
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// 单条命令（含 AUTH/SELECT 握手）的最长等待。
+///
+/// 公网端口映射会**静默**回收空闲 TCP 会话（不回 RST），此时往连接上写命令仍然成功，
+/// 但永远等不到响应：内核要重传约 15 分钟才判定超时，足以让登录请求挂死、网关先返回 504。
+/// 加上命令级超时后，这种情况表现为"2 秒失败 → 断开连接 → 重连后重试成功"。
+const CMD_TIMEOUT: Duration = Duration::from_secs(2);
+/// 单条连接最多复用多久：比中间设备的空闲回收阈值保守得多，从源头减少踩到僵尸连接
+const CONN_MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 struct RedisTarget {
@@ -139,6 +147,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 pub struct RedisConn {
     reader: BufReader<Box<dyn AsyncStream>>,
     endpoint: String,
+    /// 建立时刻：超过 [`CONN_MAX_AGE`] 由连接池主动重建
+    born: std::time::Instant,
 }
 
 impl RedisConn {
@@ -174,6 +184,7 @@ impl RedisConn {
                 target.host,
                 target.port
             ),
+            born: std::time::Instant::now(),
         };
         if let Some(pass) = &target.password {
             let cmd: Vec<&[u8]> = match &target.username {
@@ -202,8 +213,18 @@ impl RedisConn {
         &self.endpoint
     }
 
-    /// 发送一条命令并读取一个响应。
+    /// 发送一条命令并读取一个响应（带命令级超时，见 [`CMD_TIMEOUT`]）。
     pub async fn command(&mut self, parts: &[&[u8]]) -> anyhow::Result<Resp> {
+        match tokio::time::timeout(CMD_TIMEOUT, self.command_inner(parts)).await {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!(
+                "Redis 命令超时（{}s，连接可能已被网络设备静默断开）",
+                CMD_TIMEOUT.as_secs()
+            ),
+        }
+    }
+
+    async fn command_inner(&mut self, parts: &[&[u8]]) -> anyhow::Result<Resp> {
         let mut buf = Vec::with_capacity(64);
         buf.extend_from_slice(format!("*{}\r\n", parts.len()).as_bytes());
         for p in parts {
@@ -214,6 +235,11 @@ impl RedisConn {
         self.reader.write_all(&buf).await?;
         self.reader.flush().await?;
         self.read().await
+    }
+
+    /// 连接已复用多久
+    fn age(&self) -> Duration {
+        self.born.elapsed()
     }
 
     /// 读取一个响应（订阅模式下用于持续接收推送消息）。
@@ -306,6 +332,11 @@ impl RedisClient {
         let mut guard = self.pool[slot].lock().await;
         let mut last_err: Option<anyhow::Error> = None;
         for _ in 0..2 {
+            // 超龄连接主动退役：公网空闲会话随时可能被中间设备静默回收，
+            // 与其在僵尸连接上等超时，不如先换一条新的
+            if guard.as_ref().is_some_and(|conn| conn.age() > CONN_MAX_AGE) {
+                *guard = None;
+            }
             if guard.is_none() {
                 match RedisConn::connect(&self.url).await {
                     Ok(c) => *guard = Some(c),

@@ -759,49 +759,53 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           </div>}
         </header>}
         {opening ? <p className="maildesk-empty" role="status">正在打开邮件…</p> : selected ? <div className="maildesk-reader-scroll">
-          <article className="maildesk-letter">
-            {(!!selected.labels?.length || !selected.read) && <div className="maildesk-letter-labels">
-              {renderLabels(selected)}{!selected.read && <span className="maildesk-tag clay">未读</span>}
-            </div>}
-            {addingTag && <div className="maildesk-tag-chooser">
-              {labels.map(item => <label key={item.name}><input type="checkbox"
-                checked={selected.labels?.includes(item.name) ?? false} onChange={() => void toggleLabel(selected.id, item.name)} />{item.name}</label>)}
-            </div>}
-            <div className="maildesk-subject-line">
-              <h1 className="maildesk-reader-subject">{selected.subject || '（无主题）'}</h1>
-              <button className="maildesk-action maildesk-subject-star" aria-label="星标当前邮件" aria-pressed={selected.flagged}
-                onClick={() => void toggleStar(selected)}><Icon name="star" /></button>
-            </div>
-            <div className="maildesk-sender">
-              <Avatar name={selected.from.name || selected.from.addr} size={40} className="maildesk-sender-avatar" />
-              <div className="maildesk-sender-details">
-                <strong>{selected.from.name || selected.from.addr}</strong>
-                {selected.from.name && <span>{selected.from.addr}</span>}
-                <div className="maildesk-recipient-line">收件人 <span>{selected.to.map(person => person.addr).join('，')}</span></div>
+          <div className="maildesk-letter-flow">
+            <article className="maildesk-letter">
+              {(!!selected.labels?.length || !selected.read) && <div className="maildesk-letter-labels">
+                {renderLabels(selected)}{!selected.read && <span className="maildesk-tag clay">未读</span>}
+              </div>}
+              {addingTag && <div className="maildesk-tag-chooser">
+                {labels.map(item => <label key={item.name}><input type="checkbox"
+                  checked={selected.labels?.includes(item.name) ?? false} onChange={() => void toggleLabel(selected.id, item.name)} />{item.name}</label>)}
+              </div>}
+              <div className="maildesk-subject-line">
+                <h1 className="maildesk-reader-subject">{selected.subject || '（无主题）'}</h1>
+                <button className="maildesk-action maildesk-subject-star" aria-label="星标当前邮件" aria-pressed={selected.flagged}
+                  onClick={() => void toggleStar(selected)}><Icon name="star" /></button>
               </div>
-              <time dateTime={new Date(selected.ts).toISOString()}>{fullDate.format(selected.ts)}</time>
-            </div>
-            <div className="maildesk-body">{selected.body || '（无正文）'}</div>
-            {!!selected.attachments?.length && <div className="maildesk-letter-attachments">
-              <b>附件 {selected.attachments.length} 个</b>
-              <div className="maildesk-attachment-list">
-                {selected.attachments.map(item => (
-                  <button key={item.index} type="button" className="maildesk-attachment"
-                    title={`下载 ${item.name}`}
-                    onClick={() => void downloadAttachment(selected.id, item.index, item.name)}>
-                    <Icon name="clip" size="sm" />
-                    <span>{item.name}</span>
-                    <small>{attachmentSize(item.size)}</small>
-                  </button>
-                ))}
+              <div className="maildesk-sender">
+                <Avatar name={selected.from.name || selected.from.addr} size={40} className="maildesk-sender-avatar" />
+                <div className="maildesk-sender-details">
+                  <strong>{selected.from.name || selected.from.addr}</strong>
+                  {selected.from.name && <span>{selected.from.addr}</span>}
+                  <div className="maildesk-recipient-line">收件人 <span>{selected.to.map(person => person.addr).join('，')}</span></div>
+                </div>
+                <time dateTime={new Date(selected.ts).toISOString()}>{fullDate.format(selected.ts)}</time>
               </div>
-            </div>}
-          </article>
-          {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
-            onSent={message => {
-              setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
-              flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
-            }} />}
+              <div className="maildesk-body">{selected.body || '（无正文）'}</div>
+              {!!selected.attachments?.length && <div className="maildesk-letter-attachments">
+                <b>附件 {selected.attachments.length} 个</b>
+                <div className="maildesk-attachment-list">
+                  {selected.attachments.map(item => (
+                    <button key={item.index} type="button" className="maildesk-attachment"
+                      title={`下载 ${item.name}`}
+                      onClick={() => void downloadAttachment(selected.id, item.index, item.name)}>
+                      <Icon name="clip" size="sm" />
+                      <span>{item.name}</span>
+                      <small>{attachmentSize(item.size)}</small>
+                    </button>
+                  ))}
+                </div>
+              </div>}
+            </article>
+          </div>
+          {selected.folder === 'inbox' && <div className="maildesk-reply-dock">
+            <QuickReply key={selected.id} message={selected}
+              onSent={message => {
+                setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
+                flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
+              }} />
+          </div>}
         </div> : <div className="maildesk-reader-empty">
           <div className="maildesk-empty-art" aria-hidden="true">
             <i /><i /><i />
