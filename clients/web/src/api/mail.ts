@@ -101,7 +101,10 @@ export interface SendAttachmentInput {
 export interface SendMailInput {
   to: { name?: string; addr: string }[];
   subject: string;
+  /** 纯文本正文：始终发送，供不解析 HTML 的客户端显示 */
   body: string;
+  /** HTML 正文：有富文本格式时带上，服务端组成 multipart/alternative */
+  body_html?: string;
   /** 附件（先调 uploadAttachment 拿到 file_id） */
   attachments?: SendAttachmentInput[];
 }

@@ -33,6 +33,7 @@ import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
+import RichTextEditor from '../components/RichTextEditor';
 import { useOpenSettings } from '../components/SettingsModal';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
@@ -891,6 +892,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           to: draft.to,
           subject: draft.subject,
           body: draft.body,
+          body_html: draft.bodyHtml,
           attachments,
         });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
@@ -1066,19 +1068,24 @@ function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpe
 }
 
 function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: MailMessage) => void }) {
-  const [body, setBody] = useState('');
+  const [rich, setRich] = useState({ text: '', html: '' });
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const ready = !!rich.text.trim();
 
-  async function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (sending || !body.trim()) return;
+  async function send(event?: FormEvent<HTMLFormElement>) {
+    event?.preventDefault();
+    if (sending || !ready) return;
     setSending(true);
     setError('');
     try {
       const subject = message.subject.replace(/^(回复|re)[:：]\s*/i, '');
-      onSent(await sendMessage({ to: [message.from], subject: `回复：${subject}`, body: body.trim() }));
-      setBody('');
+      onSent(await sendMessage({
+        to: [message.from],
+        subject: `回复：${subject}`,
+        body: rich.text.trim(),
+        body_html: rich.html,
+      }));
     } catch (error) {
       setError(error instanceof Error ? error.message : '回复发送失败');
     } finally {
@@ -1086,19 +1093,21 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
     }
   }
 
+  // key 绑邮件 id：切换到另一封时编辑器重建，不会把上一封的草稿内容带过来
   return <form className="maildesk-quick-reply" onSubmit={event => void send(event)}>
     <label htmlFor="maildesk-quick-body">回复 <strong>{message.from.name || message.from.addr}</strong><kbd style={{ float: 'right' }}>⌘ + ↵</kbd></label>
-    <textarea id="maildesk-quick-body" placeholder="写下回复…" value={body} maxLength={20000}
-      disabled={sending} onChange={event => setBody(event.target.value)} onKeyDown={event => {
-        if (event.key === 'Enter' && !event.nativeEvent.isComposing && (event.metaKey || event.ctrlKey)) {
-          event.preventDefault();
-          event.currentTarget.form?.requestSubmit();
-        }
-      }} />
+    <RichTextEditor
+      compact
+      ariaLabel="回复正文"
+      placeholder="写下回复…"
+      disabled={sending}
+      onChange={setRich}
+      onSubmit={() => void send()}
+    />
     {error && <p role="alert">{error}</p>}
     <div className="maildesk-reply-actions">
       <span>⌘ / Ctrl + Enter</span>
-      <button className="maildesk-primary" disabled={sending || !body.trim()}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
+      <button className="maildesk-primary" disabled={sending || !ready}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
     </div>
   </form>;
 }

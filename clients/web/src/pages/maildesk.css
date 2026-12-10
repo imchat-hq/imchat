@@ -408,11 +408,6 @@
 .maildesk-quick-reply:focus-within { border-color: rgba(79, 70, 229, .35); box-shadow: 0 0 0 4px rgba(79, 70, 229, .08); background: var(--md-surface); }
 .maildesk-quick-reply label { padding: 11px 14px 0; font-size: 11px; color: var(--md-muted); }
 .maildesk-quick-reply label strong { color: var(--md-ink-2); font-weight: 500; margin-left: 3px; }
-.maildesk-quick-reply textarea {
-  width: 100%; min-height: 64px; max-height: 34vh; padding: 9px 14px 12px; resize: vertical;
-  background: transparent; border: 0; outline-offset: -2px; font-size: 13px; line-height: 1.7;
-}
-.maildesk-quick-reply textarea::placeholder { color: #a3aec0; }
 .maildesk-quick-reply p { color: var(--md-danger); padding: 0 14px 6px; }
 .maildesk-reply-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 9px; border-top: 1px solid var(--md-line-2); }
 .maildesk-reply-actions span { color: var(--md-muted); padding-left: 4px; font-family: var(--md-font-mono); font-size: 9px; }
@@ -554,32 +549,49 @@
   height: 28px; border: 1px solid var(--md-line); border-radius: 7px;
   background: #fff; padding: 0 6px; font-size: 11.5px; color: var(--md-ink-2);
 }
-.maildesk-compose .maildesk-tool {
+.maildesk-editor-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool {
   min-width: 28px; height: 28px; padding: 0 6px; border-radius: 7px;
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   color: var(--md-ink-2); font-size: 12px; font-weight: 500;
   transition: background .14s, color .14s;
 }
-.maildesk-compose .maildesk-tool:hover { background: var(--md-hover); color: var(--md-ink); }
-.maildesk-compose .maildesk-tool.on { background: var(--md-accent-soft); color: var(--md-accent); }
-.maildesk-compose .maildesk-tool.bold { font-weight: 800; }
-.maildesk-compose .maildesk-tool.italic { font-style: italic; }
-.maildesk-compose .maildesk-tool.underline { text-decoration: underline; }
-.maildesk-compose .maildesk-tool.strike { text-decoration: line-through; }
-.maildesk-compose .maildesk-tool-text { font-size: 11px; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool:hover { background: var(--md-hover); color: var(--md-ink); }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool:disabled { opacity: .45; cursor: default; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool.on { background: var(--md-accent-soft); color: var(--md-accent); }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool.bold { font-weight: 800; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool.italic { font-style: italic; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool.underline { text-decoration: underline; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool.strike { text-decoration: line-through; }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-tool-text { font-size: 11px; }
 .maildesk-tool-divider { width: 1px; height: 18px; background: var(--md-line); margin: 0 3px; }
 .maildesk-colors { display: flex; align-items: center; gap: 5px; padding: 0 2px; }
-.maildesk-compose .maildesk-color {
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-color {
   width: 15px; height: 15px; border-radius: 50%;
   box-shadow: 0 0 0 1px rgba(15, 23, 42, .12) inset;
 }
-.maildesk-compose .maildesk-color:hover { transform: scale(1.15); }
+:is(.maildesk-compose, .maildesk-quick-reply) .maildesk-color:hover { transform: scale(1.15); }
 .maildesk-editor-body {
   flex: 1; min-height: 180px; overflow: auto; padding: 14px 16px;
   outline: none; white-space: pre-wrap; overflow-wrap: anywhere;
   font-size: 14px; line-height: 1.8; color: var(--md-ink);
 }
 .maildesk-editor-body:empty::before { content: attr(data-placeholder); color: #a3aec0; pointer-events: none; }
+
+/* 紧凑模式：阅读区回复框内的编辑器，去掉自身边框（外框由回复框提供） */
+.maildesk-editor-compact {
+  flex: none; min-height: 0; margin-top: 0; border: 0; border-radius: 0; background: transparent;
+}
+.maildesk-editor-compact:focus-within { border-color: transparent; box-shadow: none; }
+.maildesk-editor-compact .maildesk-editor-toolbar {
+  padding: 6px 8px 2px; border-bottom: 0; background: transparent; gap: 3px;
+}
+.maildesk-editor-compact .maildesk-editor-toolbar select { height: 26px; font-size: 11px; }
+.maildesk-editor-compact .maildesk-editor-toolbar .maildesk-tool { min-width: 26px; height: 26px; }
+.maildesk-editor-compact .maildesk-editor-body {
+  min-height: 72px; max-height: 30vh; padding: 6px 14px 10px;
+  font-size: 13px; line-height: 1.7;
+}
 .maildesk-editor-signature {
   flex: none; padding: 10px 16px 13px; border-top: 1px dashed var(--md-line);
   color: var(--md-muted); font-size: 11px; line-height: 1.5;

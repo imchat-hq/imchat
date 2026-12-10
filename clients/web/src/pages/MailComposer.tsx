@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { MailAddr } from '../api/mail';
 import { uploadAttachment as uploadMailAttachment } from '../api/mail';
 import { listUsers } from '../api/users';
 import Icon from '../components/Icons';
+import RichTextEditor from '../components/RichTextEditor';
 import type { UserSummary } from '../types';
 
 export interface DraftAttachment {
@@ -19,6 +20,8 @@ export interface Draft {
   cc?: MailAddr[];
   subject: string;
   body: string;
+  /** 带格式的 HTML 正文；发送时随 body 一起走 multipart/alternative */
+  bodyHtml?: string;
   attachments?: DraftAttachment[];
   labels?: string[];
   updated: number;
@@ -35,21 +38,6 @@ interface Props {
 
 const addressPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LABELS = ['工作', '重要', '跟进', '个人'];
-const FONT_FAMILIES = [
-  ['default', '默认字体'],
-  ['"PingFang SC","Microsoft YaHei",sans-serif', '无衬线'],
-  ['"Songti SC","SimSun",serif', '宋体'],
-  ['"Heiti SC","SimHei",sans-serif', '黑体'],
-  ['Arial,Helvetica,sans-serif', 'Arial'],
-] as const;
-const FONT_SIZES = [
-  ['2', '12px'],
-  ['3', '14px'],
-  ['4', '16px'],
-  ['5', '18px'],
-  ['6', '20px'],
-] as const;
-const COLORS = ['#0f172a', '#4f46e5', '#0e9f6e', '#d97706', '#e11d48'];
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
@@ -59,7 +47,6 @@ function formatSize(bytes: number) {
 
 export default function MailComposer({ draft, domain, signature, onSave, onDiscard, onSend }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const editor = useRef<HTMLDivElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState<Draft>(() => ({
     ...draft,
@@ -88,23 +75,6 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     void listUsers().then(users => { if (active) setDirectory(users); }).catch(() => {});
     return () => { active = false; };
   }, []);
-
-  useEffect(() => {
-    const node = editor.current;
-    if (node) node.innerText = draft.body;
-    try { document.execCommand('styleWithCSS', false, 'true'); } catch { /* 忽略浏览器差异 */ }
-  }, [draft.body]);
-
-  function syncBody() {
-    const node = editor.current;
-    if (node) setValue(current => ({ ...current, body: node.innerText.replace(/\n+$/, '') }));
-  }
-
-  function format(command: string, arg?: string) {
-    editor.current?.focus();
-    try { document.execCommand(command, false, arg); } catch { /* 忽略浏览器差异 */ }
-    syncBody();
-  }
 
   function addRecipient(field: 'to' | 'cc', contact?: MailAddr) {
     const text = field === 'to' ? address : ccAddress;
@@ -253,13 +223,6 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     ));
   }
 
-  function onEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-      event.preventDefault();
-      void send();
-    }
-  }
-
   return <dialog ref={dialog} className="maildesk-compose" aria-labelledby="maildesk-compose-title"
     onCancel={event => { event.preventDefault(); if (!sending) save(); }}>
     <header>
@@ -312,51 +275,28 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
           </div>
         </div>
 
-        <div className="maildesk-editor">
-          <div className="maildesk-editor-toolbar" role="toolbar" aria-label="正文格式">
-            <select aria-label="字体" defaultValue="default" onChange={event => {
-              if (event.target.value !== 'default') format('fontName', event.target.value);
-            }}>
-              {FONT_FAMILIES.map(([font, label]) => <option key={font} value={font}>{label}</option>)}
-            </select>
-            <select aria-label="字号" defaultValue="3" onChange={event => format('fontSize', event.target.value)}>
-              {FONT_SIZES.map(([size, label]) => <option key={size} value={size}>{label}</option>)}
-            </select>
-            <span className="maildesk-tool-divider" />
-            <button type="button" className="maildesk-tool bold" title="加粗" aria-label="加粗"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('bold')}>B</button>
-            <button type="button" className="maildesk-tool italic" title="斜体" aria-label="斜体"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('italic')}>I</button>
-            <button type="button" className="maildesk-tool underline" title="下划线" aria-label="下划线"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('underline')}>U</button>
-            <button type="button" className="maildesk-tool strike" title="删除线" aria-label="删除线"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('strikeThrough')}>S</button>
-            <button type="button" className="maildesk-tool" title="无序列表" aria-label="无序列表"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('insertUnorderedList')}>•</button>
-            <button type="button" className="maildesk-tool" title="有序列表" aria-label="有序列表"
-              onMouseDown={event => event.preventDefault()} onClick={() => format('insertOrderedList')}>1.</button>
-            <span className="maildesk-tool-divider" />
-            <div className="maildesk-colors" aria-label="文字颜色">
-              {COLORS.map(color => <button key={color} type="button" className="maildesk-color"
-                style={{ background: color }} title={`文字颜色 ${color}`} aria-label={`文字颜色 ${color}`}
-                onMouseDown={event => event.preventDefault()} onClick={() => format('foreColor', color)} />)}
-            </div>
-            <span className="maildesk-tool-divider" />
-            <button type="button" className="maildesk-tool maildesk-tool-text" title="插入附件"
-              disabled={uploading}
-              onMouseDown={event => event.preventDefault()} onClick={() => filePicker.current?.click()}>
-              <Icon name="clip" size="sm" />{uploading ? '上传中…' : '附件'}
-            </button>
-            <button type="button" className={`maildesk-tool maildesk-tool-text${showLabels ? ' on' : ''}`} title="邮件标签"
-              onMouseDown={event => event.preventDefault()} onClick={() => setShowLabels(current => !current)}>
-              <Icon name="tag" size="sm" />标签
-            </button>
-            <input ref={filePicker} type="file" multiple hidden
-              onChange={event => { attach(event.target.files); event.target.value = ''; }} />
-          </div>
-          <div ref={editor} className="maildesk-editor-body" contentEditable suppressContentEditableWarning
-            role="textbox" aria-multiline="true" aria-label="正文" data-placeholder="撰写邮件…"
-            onInput={syncBody} onKeyDown={onEditorKeyDown} />
+        <div className="maildesk-editor-wrap">
+          <RichTextEditor
+            initialText={draft.body}
+            placeholder="撰写邮件…"
+            ariaLabel="正文"
+            disabled={sending}
+            onChange={rich => setValue(current => ({ ...current, body: rich.text, bodyHtml: rich.html }))}
+            onSubmit={() => void send()}
+            tools={<>
+              <button type="button" className="maildesk-tool maildesk-tool-text" title="插入附件"
+                disabled={uploading || sending}
+                onMouseDown={event => event.preventDefault()} onClick={() => filePicker.current?.click()}>
+                <Icon name="clip" size="sm" />{uploading ? '上传中…' : '附件'}
+              </button>
+              <button type="button" className={`maildesk-tool maildesk-tool-text${showLabels ? ' on' : ''}`} title="邮件标签"
+                onMouseDown={event => event.preventDefault()} onClick={() => setShowLabels(current => !current)}>
+                <Icon name="tag" size="sm" />标签
+              </button>
+              <input ref={filePicker} type="file" multiple hidden
+                onChange={event => { attach(event.target.files); event.target.value = ''; }} />
+            </>}
+          />
           <div className="maildesk-editor-signature">
             <strong>{signature.name}</strong>
             <span>{signature.addr}</span>

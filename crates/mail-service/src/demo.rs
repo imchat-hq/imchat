@@ -210,6 +210,7 @@ impl MailProvider for DemoProvider {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        _body_html: Option<String>,
         attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage> {
         let mut map = self.mailboxes.write().unwrap_or_else(|e| e.into_inner());
@@ -362,6 +363,7 @@ mod tests {
                 vec![demo_addr("wangfang")],
                 "会议邀请".into(),
                 "下午三点会议室见".into(),
+                None,
                 Vec::new(),
             )
             .await

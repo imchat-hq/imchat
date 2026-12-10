@@ -179,7 +179,11 @@ pub struct SendRequest {
     /// 收件人（1-10 个）
     pub to: Vec<SendAddr>,
     pub subject: String,
+    /// 纯文本正文（始终发送）
     pub body: String,
+    /// 带格式的 HTML 正文；有值时与 body 组成 multipart/alternative
+    #[serde(default)]
+    pub body_html: Option<String>,
     /// 附件（前端已上传到 file-service，这里只带引用）
     #[serde(default)]
     pub attachments: Vec<SendAttachment>,
@@ -893,6 +897,15 @@ async fn send_message(
     if body.body.chars().count() > BODY_MAX {
         return Err(bad_request(format!("正文不能超过 {BODY_MAX} 字")));
     }
+    // HTML 正文只承载格式，长度给纯文本的 4 倍余量（标签本身占空间）
+    if let Some(html) = body.body_html.as_deref() {
+        if html.chars().count() > BODY_MAX * 4 {
+            return Err(bad_request(format!(
+                "带格式的正文过长（上限 {} 字）",
+                BODY_MAX * 4
+            )));
+        }
+    }
 
     // 附件：先校验个数与总量，再按 file_id 从文件服务取字节（不走前端 base64，
     // 免得请求体膨胀 33%）
@@ -939,6 +952,7 @@ async fn send_message(
             to_addrs,
             subject.to_string(),
             body.body.clone(),
+            body.body_html.clone().filter(|html| !html.trim().is_empty()),
             attachments,
         )
         .await

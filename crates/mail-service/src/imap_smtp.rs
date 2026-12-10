@@ -668,6 +668,7 @@ impl MailProvider for ImapSmtpProvider {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        body_html: Option<String>,
         attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage> {
         let creds = self.credentials(user).await?;
@@ -675,39 +676,17 @@ impl MailProvider for ImapSmtpProvider {
             return Err(MailError::Invalid("收件人不能为空".into()));
         }
 
-        let mut builder = Message::builder()
-            .from(mailbox_of(&MailAddr {
-                // 发件人固定为当前绑定邮箱（与 IM 登录账号无关）
-                name: if creds.email.trim().is_empty() {
-                    from.name
-                } else {
-                    creds.email.clone()
-                },
-                addr: creds.email.clone(),
-            })?)
-            .subject(subject.clone())
-            .date_now();
-        for addr in &to {
-            builder = builder.to(mailbox_of(addr)?);
-        }
-        let email = if attachments.is_empty() {
-            builder
-                .body(body.clone())
-                .map_err(|e| Self::backend(format!("构造邮件失败: {e}")))?
-        } else {
-            // 有附件：正文 + 各附件组成 multipart/mixed
-            let mut mixed = MultiPart::mixed().singlepart(SinglePart::plain(body.clone()));
-            for item in &attachments {
-                let mime = item
-                    .mime
-                    .parse()
-                    .unwrap_or_else(|_| "application/octet-stream".parse().expect("静态 MIME 合法"));
-                mixed = mixed.singlepart(Attachment::new(item.name.clone()).body(item.bytes.clone(), mime));
-            }
-            builder
-                .multipart(mixed)
-                .map_err(|e| Self::backend(format!("构造带附件邮件失败: {e}")))?
+        // 发件人固定为当前绑定邮箱（与 IM 登录账号无关）
+        let effective_from = MailAddr {
+            name: if creds.email.trim().is_empty() {
+                from.name.clone()
+            } else {
+                creds.email.clone()
+            },
+            addr: creds.email.clone(),
         };
+        let email =
+            build_message(effective_from, &to, &subject, &body, body_html.as_deref(), &attachments)?;
         let raw = email.formatted();
 
         self.smtp_transport(&creds)?
@@ -1407,6 +1386,67 @@ fn mailbox_of(addr: &MailAddr) -> MailResult<Mailbox> {
     ))
 }
 
+/// 组装待发邮件（独立成函数，便于对 MIME 结构做单测）。
+///
+/// 结构规则：
+/// - 只有纯文本：`text/plain`
+/// - 有 HTML：`multipart/alternative`（纯文本在前、HTML 在后，客户端优先取后者）
+/// - 有附件：在最外层再包 `multipart/mixed`，正文（含 HTML 备选）作为第一部分
+fn build_message(
+    from: MailAddr,
+    to: &[MailAddr],
+    subject: &str,
+    body: &str,
+    body_html: Option<&str>,
+    attachments: &[OutgoingAttachment],
+) -> MailResult<Message> {
+    let mut builder = Message::builder()
+        .from(mailbox_of(&from)?)
+        .subject(subject.to_string())
+        .date_now();
+    for addr in to {
+        builder = builder.to(mailbox_of(addr)?);
+    }
+
+    let has_html = body_html.is_some_and(|html| !html.trim().is_empty());
+    let alternative = || {
+        let mut alt = MultiPart::alternative().singlepart(SinglePart::plain(body.to_string()));
+        if let Some(html) = body_html {
+            alt = alt.singlepart(SinglePart::html(html.to_string()));
+        }
+        alt
+    };
+
+    let email = if attachments.is_empty() {
+        if has_html {
+            builder
+                .multipart(alternative())
+                .map_err(|e| MailError::Backend(format!("构造 HTML 邮件失败: {e}")))?
+        } else {
+            builder
+                .body(body.to_string())
+                .map_err(|e| MailError::Backend(format!("构造邮件失败: {e}")))?
+        }
+    } else {
+        let mut mixed = if has_html {
+            MultiPart::mixed().multipart(alternative())
+        } else {
+            MultiPart::mixed().singlepart(SinglePart::plain(body.to_string()))
+        };
+        for item in attachments {
+            let mime = item
+                .mime
+                .parse()
+                .unwrap_or_else(|_| "application/octet-stream".parse().expect("静态 MIME 合法"));
+            mixed = mixed.singlepart(Attachment::new(item.name.clone()).body(item.bytes.clone(), mime));
+        }
+        builder
+            .multipart(mixed)
+            .map_err(|e| MailError::Backend(format!("构造带附件邮件失败: {e}")))?
+    };
+    Ok(email)
+}
+
 fn parse_message(
     raw: &[u8],
     folder: Folder,
@@ -1630,5 +1670,98 @@ mod tests {
             classify("连接 1.2.3.4:993 失败: Connection refused"),
             "port"
         );
+    }
+
+    fn from_addr() -> MailAddr {
+        MailAddr {
+            name: "张三".into(),
+            addr: "sender@example.com".into(),
+        }
+    }
+
+    fn to_addr() -> MailAddr {
+        MailAddr {
+            name: "李四".into(),
+            addr: "receiver@example.com".into(),
+        }
+    }
+
+    #[test]
+    fn plain_message_has_no_multipart() {
+        let raw = build_message(from_addr(), &[to_addr()], "标题", "只有纯文本", None, &[])
+            .unwrap()
+            .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        // 纯文本时 lettre 省略默认 Content-Type，报文里不应出现任何 multipart
+        assert!(!text.contains("multipart/"), "{text}");
+        let parsed = MessageParser::default().parse(&raw).expect("报文可解析");
+        assert!(!text.contains("text/html"), "纯文本邮件不应带 HTML 段");
+        assert_eq!(parsed.body_text(0).as_deref(), Some("只有纯文本"));
+    }
+
+    #[test]
+    fn html_message_uses_multipart_alternative() {
+        let raw = build_message(
+            from_addr(),
+            &[to_addr()],
+            "带格式",
+            "加粗的文字",
+            Some("<p><b>加粗的文字</b></p>"),
+            &[],
+        )
+        .unwrap()
+        .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        // 纯文本与 HTML 必须同时存在，且 HTML 在后
+        assert!(text.contains("multipart/alternative"), "{text}");
+        assert!(text.contains("text/plain"), "{text}");
+        assert!(text.contains("text/html"), "{text}");
+        let plain_at = text.find("text/plain").unwrap();
+        let html_at = text.find("text/html").unwrap();
+        assert!(plain_at < html_at, "HTML 应排在纯文本之后: {text}");
+        // 正文按 base64 传输，必须解析后确认格式真的还在
+        let parsed = MessageParser::default().parse(&raw).expect("报文可解析");
+        assert_eq!(parsed.body_text(0).as_deref(), Some("加粗的文字"));
+        let html = parsed.body_html(0).expect("HTML 正文丢失");
+        assert!(html.contains("<b>"), "HTML 正文里丢了加粗: {html}");
+    }
+
+    #[test]
+    fn attachments_wrap_alternative_in_mixed() {
+        let raw = build_message(
+            from_addr(),
+            &[to_addr()],
+            "带附件",
+            "正文",
+            Some("<p>正文</p>"),
+            &[OutgoingAttachment {
+                name: "说明.txt".into(),
+                mime: "text/plain".into(),
+                bytes: b"hello".to_vec(),
+            }],
+        )
+        .unwrap()
+        .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("multipart/mixed"), "{text}");
+        assert!(text.contains("multipart/alternative"), "{text}");
+        assert!(text.contains("text/html"), "{text}");
+        let mixed_at = text.find("multipart/mixed").unwrap();
+        let alt_at = text.find("multipart/alternative").unwrap();
+        assert!(mixed_at < alt_at, "mixed 应是最外层: {text}");
+        // 附件文件名按 RFC 2047/2231 编码，这里只断言确实挂了一个附件段
+        assert!(text.contains("Content-Disposition: attachment"), "{text}");
+    }
+
+    #[test]
+    fn blank_html_falls_back_to_plain() {
+        let raw = build_message(from_addr(), &[to_addr()], "标题", "正文", Some("   "), &[])
+            .unwrap()
+            .formatted();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(!text.contains("multipart/"), "{text}");
+        assert!(!text.contains("text/html"), "空 HTML 不应生成 HTML 段");
+        let parsed = MessageParser::default().parse(&raw).expect("报文可解析");
+        assert_eq!(parsed.body_text(0).as_deref(), Some("正文"));
     }
 }

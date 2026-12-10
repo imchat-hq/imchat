@@ -283,7 +283,11 @@ pub trait MailProvider: Send + Sync {
         self.get(user, id).await
     }
 
-    /// 发送邮件（写入发件箱）；`attachments` 为 (文件名, MIME, 内容)
+    /// 发送邮件（写入发件箱）
+    ///
+    /// `body` 为纯文本正文；`body_html` 有值时组成 multipart/alternative，
+    /// 让支持 HTML 的客户端显示格式、不支持的客户端仍能读出文字。
+    /// `attachments` 为 (文件名, MIME, 内容)，有附件时整体再包一层 multipart/mixed。
     async fn send(
         &self,
         user: Uuid,
@@ -291,6 +295,7 @@ pub trait MailProvider: Send + Sync {
         to: Vec<MailAddr>,
         subject: String,
         body: String,
+        body_html: Option<String>,
         attachments: Vec<OutgoingAttachment>,
     ) -> MailResult<MailMessage>;
 
