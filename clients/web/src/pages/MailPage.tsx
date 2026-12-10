@@ -800,13 +800,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               </div>}
             </article>
           </div>
-          {selected.folder === 'inbox' && <div className="maildesk-reply-dock">
-            <QuickReply key={selected.id} message={selected}
-              onSent={message => {
-                setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
-                flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
-              }} />
-          </div>}
+          {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
+            onSent={message => {
+              setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
+              flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
+            }} />}
         </div> : <div className="maildesk-reader-empty">
           <div className="maildesk-empty-art" aria-hidden="true">
             <i /><i /><i />
@@ -1071,7 +1069,17 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
   const [rich, setRich] = useState({ text: '', html: '' });
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  // 默认收起：阅读时正文尽量完整，只有点了右下角悬浮按钮才展开回复框
+  const [open, setOpen] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
   const ready = !!rich.text.trim();
+  const hasDraft = !!rich.text.trim();
+
+  useEffect(() => {
+    if (!open) return;
+    const body = panel.current?.querySelector<HTMLElement>('.maildesk-editor-body');
+    body?.focus();
+  }, [open]);
 
   async function send(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault();
@@ -1086,6 +1094,7 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
         body: rich.text.trim(),
         body_html: rich.html,
       }));
+      setOpen(false);
     } catch (error) {
       setError(error instanceof Error ? error.message : '回复发送失败');
     } finally {
@@ -1094,20 +1103,33 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
   }
 
   // key 绑邮件 id：切换到另一封时编辑器重建，不会把上一封的草稿内容带过来
-  return <form className="maildesk-quick-reply" onSubmit={event => void send(event)}>
-    <label htmlFor="maildesk-quick-body">回复 <strong>{message.from.name || message.from.addr}</strong><kbd style={{ float: 'right' }}>⌘ + ↵</kbd></label>
-    <RichTextEditor
-      compact
-      ariaLabel="回复正文"
-      placeholder="写下回复…"
-      disabled={sending}
-      onChange={setRich}
-      onSubmit={() => void send()}
-    />
-    {error && <p role="alert">{error}</p>}
-    <div className="maildesk-reply-actions">
-      <span>⌘ / Ctrl + Enter</span>
-      <button className="maildesk-primary" disabled={sending || !ready}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
+  return <>
+    {!open && <button type="button" className="maildesk-reply-fab" aria-label="回复这封邮件"
+      title={hasDraft ? '继续写回复（有未发送的草稿）' : '回复'}
+      onClick={() => setOpen(true)}>
+      <Icon name="reply" />
+      {hasDraft && <i className="maildesk-reply-fab-dot" aria-hidden="true" />}
+    </button>}
+    <div ref={panel} className="maildesk-reply-dock" hidden={!open}>
+      <form className="maildesk-quick-reply" onSubmit={event => void send(event)}>
+        <label htmlFor="maildesk-quick-body">回复 <strong>{message.from.name || message.from.addr}</strong><kbd style={{ float: 'right' }}>⌘ + ↵</kbd></label>
+        <RichTextEditor
+          compact
+          ariaLabel="回复正文"
+          placeholder="写下回复…"
+          disabled={sending}
+          onChange={setRich}
+          onSubmit={() => void send()}
+        />
+        {error && <p role="alert">{error}</p>}
+        <div className="maildesk-reply-actions">
+          <span>⌘ / Ctrl + Enter</span>
+          <div className="maildesk-reply-actions-end">
+            <button type="button" className="maildesk-reply-collapse" onClick={() => setOpen(false)} disabled={sending}>收起</button>
+            <button className="maildesk-primary" disabled={sending || !ready}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
+          </div>
+        </div>
+      </form>
     </div>
-  </form>;
+  </>;
 }

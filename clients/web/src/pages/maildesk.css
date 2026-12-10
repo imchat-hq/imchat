@@ -361,8 +361,8 @@
 .maildesk-back { display: none; }
 
 /* 阅读区：正文独立滚动，回复框常驻面板底部 */
-.maildesk-reader-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.maildesk-letter-flow { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 26px; }
+.maildesk-reader-scroll { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.maildesk-letter-flow { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding-bottom: 88px; }
 .maildesk-letter { max-width: 760px; margin: 0 auto; padding: 32px 46px 4px; animation: maildeskPaper .5s cubic-bezier(.2, .8, .3, 1) both; }
 @keyframes maildeskPaper { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
 .maildesk-letter-labels { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 12px; }
@@ -392,13 +392,44 @@
 .maildesk-tag-chooser { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc; }
 .maildesk-tag-chooser label { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
 
-/* 回复框停靠区：与正文左右对齐，始终贴住面板底部 */
+/* 回复入口：默认只有右下角一个悬浮按钮，点了才展开回复框 */
+.maildesk .maildesk-reply-fab {
+  position: absolute; right: 26px; bottom: 22px; z-index: 4;
+  width: 54px; height: 54px; display: grid; place-items: center;
+  border: 0; border-radius: 50%; cursor: pointer; color: #fff;
+  background: linear-gradient(140deg, #6d6df6, #4f46e5 55%, #4338ca);
+  box-shadow: 0 14px 28px -10px rgba(79, 70, 229, .62), 0 2px 6px rgba(15, 23, 42, .12);
+  transition: transform .18s cubic-bezier(.2, .8, .3, 1), box-shadow .18s;
+  animation: maildeskFabIn .24s cubic-bezier(.2, .8, .3, 1) both;
+}
+.maildesk .maildesk-reply-fab .si { width: 23px; height: 23px; stroke: #fff; stroke-width: 1.9; }
+.maildesk .maildesk-reply-fab:hover { transform: translateY(-2px); box-shadow: 0 18px 32px -10px rgba(79, 70, 229, .66), 0 3px 8px rgba(15, 23, 42, .14); }
+.maildesk .maildesk-reply-fab:active { transform: translateY(0) scale(.96); }
+.maildesk .maildesk-reply-fab:focus-visible { outline: 3px solid rgba(79, 70, 229, .35); outline-offset: 3px; }
+.maildesk-reply-fab-dot {
+  position: absolute; top: 11px; right: 11px; width: 9px; height: 9px; border-radius: 50%;
+  background: #fbbf24; box-shadow: 0 0 0 2px #fff;
+}
+@keyframes maildeskFabIn { from { opacity: 0; transform: translateY(8px) scale(.9); } to { opacity: 1; transform: none; } }
+
+/* 回复框停靠区：展开后贴住面板底部，与正文左右对齐 */
 .maildesk-reply-dock {
   flex: 0 0 auto;
   padding: 0 46px 18px;
   background: linear-gradient(to bottom, rgba(255, 255, 255, 0) 0, var(--md-surface) 16px);
+  animation: maildeskDockIn .22s cubic-bezier(.2, .8, .3, 1) both;
 }
+.maildesk-reply-dock[hidden] { display: none; }
+@keyframes maildeskDockIn { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 .maildesk-reply-dock .maildesk-quick-reply { margin: 0 auto; }
+.maildesk-reply-actions-end { display: flex; align-items: center; gap: 4px; }
+.maildesk .maildesk-reply-collapse {
+  border: 0; background: none; cursor: pointer; color: var(--md-muted);
+  font-size: 11px; padding: 0 8px; min-height: 26px; border-radius: 7px;
+  transition: color .15s, background .15s;
+}
+.maildesk .maildesk-reply-collapse:hover:not(:disabled) { color: var(--md-ink-2); background: var(--md-line-2); }
+.maildesk .maildesk-reply-collapse:disabled { opacity: .5; cursor: default; }
 
 .maildesk-quick-reply {
   max-width: 760px; margin: 22px auto 0; overflow: hidden; display: grid;
