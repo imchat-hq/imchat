@@ -35,7 +35,8 @@ import { getToken, wsTicketUrl } from '../api/client';
 import { createDm, createGroup, getHistory, leaveGroup, listConversations } from '../api/im';
 import { fmtSize } from '../api/files';
 import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
-import { listUsers } from '../api/users';
+import { getDepartmentMembers, getDepartmentTree, listUsers, type DepartmentNode } from '../api/users';
+import { getContactGroupMembers, listContactGroups, type ContactGroup } from '../api/contactGroups';
 import { isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
 
@@ -239,6 +240,15 @@ export default function ChatPage() {
   const [showGroup, setShowGroup] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
   const [groupSel, setGroupSel] = useState<Set<string>>(new Set());
+  /** 建群弹层左栏：'all' | 'dept:<id>' | 'group:<id>'（与通讯录同源的组织架构 / 个人分组） */
+  const [groupSide, setGroupSide] = useState('all');
+  const [groupTab, setGroupTab] = useState<'dept' | 'group'>('dept');
+  const [deptTree, setDeptTree] = useState<DepartmentNode[]>([]);
+  const [myGroups, setMyGroups] = useState<ContactGroup[]>([]);
+  const [openDepts, setOpenDepts] = useState<Set<string>>(new Set());
+  /** 左栏选中节点对应的成员；null = 用全量通讯录 */
+  const [sideMembers, setSideMembers] = useState<UserSummary[] | null>(null);
+  const [sideLoading, setSideLoading] = useState(false);
   /** 会话信息抽屉（群聊：群名/成员/在线状态） */
   const [showInfo, setShowInfo] = useState(false);
   /** 群成员搜索关键词 */
@@ -1097,10 +1107,66 @@ export default function ChatPage() {
       setShowGroup(false);
       setGroupTitle('');
       setGroupSel(new Set());
+      setGroupSide('all');
+      setContactQuery('');
     } catch (e) {
       setNotice(errMessage(e));
     }
   };
+
+  /** 打开「创建群聊」：清空选择，并加载左栏的组织架构与个人分组 */
+  const openGroupDialog = () => {
+    setShowGroup(true);
+    setGroupTitle('');
+    setGroupSel(new Set());
+    setGroupSide('all');
+    setGroupTab('dept');
+    setContactQuery('');
+    setSideMembers(null);
+    if (deptTree.length === 0) {
+      getDepartmentTree()
+        .then((r) => {
+          setDeptTree(r.nodes);
+          setOpenDepts(new Set(r.nodes.map((n) => n.id)));
+        })
+        .catch(() => setDeptTree([]));
+    }
+    if (myGroups.length === 0) {
+      listContactGroups()
+        .then((r) => setMyGroups(r.groups))
+        .catch(() => setMyGroups([]));
+    }
+  };
+
+  /** 按左栏选中项拉成员；搜索时用全量通讯录，否则按节点过滤 */
+  useEffect(() => {
+    if (!showGroup || groupSide === 'all') {
+      setSideMembers(null);
+      return;
+    }
+    const idx = groupSide.indexOf(':');
+    const kind = groupSide.slice(0, idx);
+    const id = groupSide.slice(idx + 1);
+    let alive = true;
+    setSideLoading(true);
+    const task =
+      kind === 'dept'
+        ? getDepartmentMembers(id, { recursive: true, limit: 300 }).then((r) => r.users)
+        : getContactGroupMembers(id).then((r) => r.users);
+    task
+      .then((users) => {
+        if (alive) setSideMembers(users);
+      })
+      .catch(() => {
+        if (alive) setSideMembers([]);
+      })
+      .finally(() => {
+        if (alive) setSideLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [groupSide, showGroup]);
 
   /** 图片放入输入框（不立即发送，可补充文字） */
   const addPending = useCallback((file: File) => {
@@ -1473,6 +1539,69 @@ export default function ChatPage() {
     );
   }, [contacts, contactQuery, meId]);
 
+  /** 建群弹层右侧成员：搜索时跨全量通讯录，否则跟随左栏选中的部门/分组 */
+  const groupContacts = useMemo(() => {
+    const q = contactQuery.trim().toLowerCase();
+    if (q) return filteredContacts;
+    // 「我的分组」还没选具体分组时，右侧不铺全公司的人，免得误以为分组=全员
+    if (groupTab === 'group' && groupSide === 'all') return [];
+    return (sideMembers ?? contacts).filter((c) => c.id !== meId);
+  }, [contacts, filteredContacts, sideMembers, contactQuery, groupTab, groupSide, meId]);
+
+  const toggleGroupPick = (id: string) => {
+    setGroupSel((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  /** 左栏部门树行：展开箭头 + 部门名 + 含子部门人数，与通讯录同构 */
+  const renderDeptRow = (node: DepartmentNode, depth: number): ReactNode => {
+    const open = openDepts.has(node.id);
+    return (
+      <div key={node.id}>
+        <div
+          className={`gm-side-row${groupSide === `dept:${node.id}` ? ' on' : ''}`}
+          style={{ paddingLeft: 6 + depth * 12 }}
+          role="button"
+          tabIndex={0}
+          onClick={() => setGroupSide(`dept:${node.id}`)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setGroupSide(`dept:${node.id}`);
+            }
+          }}
+        >
+          {node.children.length > 0 ? (
+            <button
+              className="gm-side-toggle"
+              title={open ? '收起' : '展开'}
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenDepts((prev) => {
+                  const next = new Set(prev);
+                  if (next.has(node.id)) next.delete(node.id);
+                  else next.add(node.id);
+                  return next;
+                });
+              }}
+            >
+              <Icon name={open ? 'chevron-down' : 'chevron-right'} size="xs" />
+            </button>
+          ) : (
+            <span className="gm-side-toggle" />
+          )}
+          <span className="gm-side-name">{node.name}</span>
+          <span className="gm-side-count">{node.total_member_count}</span>
+        </div>
+        {open && node.children.map((child) => renderDeptRow(child, depth + 1))}
+      </div>
+    );
+  };
+
   const wsBadge =
     wsStatus === 'open'
       ? { cls: 'open', text: '在线' }
@@ -1643,14 +1772,14 @@ export default function ChatPage() {
               placeholder="搜索联系人 / 会话"
             />
           </div>
-          <button className="plus" onClick={() => setShowContacts(true)} title="发起私聊">
+          <button className="plus" onClick={openGroupDialog} title="创建群聊">
             <Icon name="plus" size="sm" />
           </button>
         </div>
         <div className="conv-scroll">
           {filteredConvs.length === 0 && (
             <div className="conv-empty">
-              {sortedConvs.length === 0 ? '还没有会话\n点右上「＋」发起私聊' : '没有匹配的会话'}
+              {sortedConvs.length === 0 ? '还没有会话\n点右上「＋」创建群聊' : '没有匹配的会话'}
             </div>
           )}
           {filteredConvs.map((conv) => {
@@ -2160,7 +2289,7 @@ export default function ChatPage() {
             <div className="logo-big">
               <Icon name="msg" />
             </div>
-            <p>选择左侧会话，或点「＋」发起私聊 / 群聊</p>
+            <p>选择左侧会话，点右上「＋」可创建群聊；找人私聊请到通讯录双击同事</p>
           </div>
         )}
       </div>
@@ -2209,72 +2338,175 @@ export default function ChatPage() {
         </div>
       )}
 
-      {/* 发起群聊弹层：群名 + 多选成员 */}
+      {/* 创建群聊弹层：左栏组织架构 / 我的分组，右栏群名 + 多选成员 */}
       {showGroup && (
         <div className="modal-mask" onClick={() => setShowGroup(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal group-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>发起群聊</span>
+              <span>创建群聊</span>
               <button onClick={() => setShowGroup(false)} title="关闭">
                 <Icon name="close" size="sm" />
-                </button>
-            </div>
-            <input
-              className="modal-search"
-              placeholder="群名称（必填，最多 64 字）"
-              value={groupTitle}
-              onChange={(e) => setGroupTitle(e.target.value)}
-              maxLength={64}
-              autoFocus
-            />
-            <div className="modal-sub">选择成员（已选 {groupSel.size} 人）</div>
-            <input
-              className="modal-search"
-              placeholder="搜索姓名 / 账号 / 部门"
-              value={contactQuery}
-              onChange={(e) => setContactQuery(e.target.value)}
-            />
-            <div className="modal-list">
-              {filteredContacts.length === 0 && (
-                <div className="modal-empty">没有匹配的同事</div>
-              )}
-              {filteredContacts.map((c) => {
-                const on = groupSel.has(c.id);
-                return (
-                  <button
-                    key={c.id}
-                    className={`modal-item${on ? ' sel' : ''}`}
-                    onClick={() =>
-                      setGroupSel((prev) => {
-                        const next = new Set(prev);
-                        if (on) next.delete(c.id);
-                        else next.add(c.id);
-                        return next;
-                      })
-                    }
-                  >
-                    <div className="av sm" style={{ background: avColor(c.username) }}>
-                      {c.display_name.charAt(0)}
-                    </div>
-                    <div className="mi-main">
-                      <div className="mi-name">{c.display_name}</div>
-                      <div className="mi-sub">
-                        {c.username} · {c.department}
-                      </div>
-                    </div>
-                    <span className={`check${on ? ' on' : ''}`}>{on ? '✓' : ''}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="modal-foot">
-              <button
-                className="primary"
-                disabled={!groupTitle.trim() || groupSel.size === 0}
-                onClick={createGroupNow}
-              >
-                创建群聊（{groupSel.size + 1} 人）
               </button>
+            </div>
+            <div className="gm-body">
+              <div className="gm-side">
+                <div className="gm-tabs">
+                  <button
+                    className={groupTab === 'dept' ? 'on' : ''}
+                    onClick={() => {
+                      setGroupTab('dept');
+                      setGroupSide('all');
+                    }}
+                  >
+                    组织架构
+                  </button>
+                  <button
+                    className={groupTab === 'group' ? 'on' : ''}
+                    onClick={() => {
+                      setGroupTab('group');
+                      setGroupSide('all');
+                    }}
+                  >
+                    我的分组
+                  </button>
+                </div>
+                <div className="gm-side-scroll">
+                  {groupTab === 'dept' ? (
+                    <>
+                      <div
+                        className={`gm-side-row${groupSide === 'all' ? ' on' : ''}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setGroupSide('all')}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setGroupSide('all');
+                          }
+                        }}
+                      >
+                        <span className="gm-side-toggle" />
+                        <Icon name="users" size="xs" />
+                        <span className="gm-side-name">全部同事</span>
+                        <span className="gm-side-count">{Math.max(0, contacts.length - 1)}</span>
+                      </div>
+                      {deptTree.map((node) => renderDeptRow(node, 0))}
+                      {deptTree.length === 0 && <div className="gm-side-empty">暂无部门数据</div>}
+                    </>
+                  ) : (
+                    <>
+                      {myGroups.map((g) => (
+                        <div
+                          key={g.id}
+                          className={`gm-side-row${groupSide === `group:${g.id}` ? ' on' : ''}`}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => setGroupSide(`group:${g.id}`)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              setGroupSide(`group:${g.id}`);
+                            }
+                          }}
+                        >
+                          <span className="gm-side-toggle" />
+                          <Icon name="folder" size="xs" />
+                          <span className="gm-side-name">{g.name}</span>
+                          {g.member_count != null && (
+                            <span className="gm-side-count">{g.member_count}</span>
+                          )}
+                        </div>
+                      ))}
+                      {myGroups.length === 0 && (
+                        <div className="gm-side-empty">还没有分组，可在通讯录里创建</div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="gm-main">
+                <input
+                  className="gm-title"
+                  placeholder="群名称（必填，最多 64 字）"
+                  value={groupTitle}
+                  onChange={(e) => setGroupTitle(e.target.value)}
+                  maxLength={64}
+                  autoFocus
+                />
+                <input
+                  className="modal-search gm-search"
+                  placeholder="搜索姓名 / 账号 / 部门"
+                  value={contactQuery}
+                  onChange={(e) => setContactQuery(e.target.value)}
+                />
+                {groupSel.size > 0 && (
+                  <div className="gm-chips">
+                    {[...groupSel].map((id) => {
+                      const u = contacts.find((x) => x.id === id);
+                      if (!u) return null;
+                      return (
+                        <button key={id} className="gm-chip" title="移出" onClick={() => toggleGroupPick(id)}>
+                          <span
+                            className="gm-chip-av"
+                            style={{ background: u.avatar_color || avColor(u.username) }}
+                          >
+                            {u.display_name.charAt(0)}
+                          </span>
+                          {u.display_name}
+                          <span className="gm-chip-x">×</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+                <div className="modal-list gm-list">
+                  {groupContacts.length === 0 && (
+                    <div className="modal-empty">
+                      {sideLoading
+                        ? '加载中…'
+                        : groupTab === 'group' && groupSide === 'all' && !contactQuery.trim()
+                          ? '从左侧选择一个分组，或用上方搜索找人'
+                          : '没有匹配的同事'}
+                    </div>
+                  )}
+                  {groupContacts.map((c) => {
+                    const on = groupSel.has(c.id);
+                    return (
+                      <button
+                        key={c.id}
+                        className={`modal-item${on ? ' sel' : ''}`}
+                        onClick={() => toggleGroupPick(c.id)}
+                      >
+                        <Avatar
+                          name={c.display_name}
+                          avatar={c.avatar || ''}
+                          color={c.avatar_color || avColor(c.username)}
+                          className="sm"
+                          status={statuses[c.id] ?? 'offline'}
+                        />
+                        <div className="mi-main">
+                          <div className="mi-name">{c.display_name}</div>
+                          <div className="mi-sub">
+                            {c.username} · {c.department}
+                          </div>
+                        </div>
+                        <span className={`check${on ? ' on' : ''}`}>{on ? '✓' : ''}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="modal-foot gm-foot">
+                  <span className="gm-hint">已选 {groupSel.size} 人</span>
+                  <button
+                    className="primary"
+                    disabled={!groupTitle.trim() || groupSel.size === 0}
+                    onClick={createGroupNow}
+                  >
+                    创建群聊（{groupSel.size + 1} 人）
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
