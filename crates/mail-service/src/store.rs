@@ -368,6 +368,7 @@ mod tests {
             message_id: None,
             archived: false,
             labels: Vec::new(),
+            attachments: Vec::new(),
         };
         let s = m.summary();
         assert_eq!(s.preview.chars().count(), 80);

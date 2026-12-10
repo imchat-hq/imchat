@@ -25,6 +25,8 @@ fn app() -> axum::Router {
         settings: Arc::new(MailSettings::default()),
         accounts: None,
         folders: None,
+        file_url: String::new(),
+        jwt: Arc::new(MailSettings::default().jwt),
     };
     routes::router(state)
 }

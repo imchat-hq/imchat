@@ -362,6 +362,7 @@ mod tests {
                 vec![demo_addr("wangfang")],
                 "会议邀请".into(),
                 "下午三点会议室见".into(),
+                Vec::new(),
             )
             .await
             .unwrap();
