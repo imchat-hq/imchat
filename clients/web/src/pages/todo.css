@@ -264,7 +264,7 @@
 }
 .taskdesk-sub .si { width: 10px; height: 10px; }
 .taskdesk-owner { margin-left: auto; display: inline-flex; align-items: center; }
-.taskdesk-owner .av { width: 20px; height: 20px; border-radius: 7px; font-size: 9.5px; }
+.taskdesk-owner .av { width: 20px; height: 20px; border-radius: 50%; font-size: 9.5px; }
 .taskdesk-star {
   width: 24px; height: 24px; flex: none; margin-top: -2px;
   display: grid; place-items: center; border-radius: 7px;
@@ -287,7 +287,8 @@
 
 .taskdesk-quick {
   position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 5;
-  display: flex; align-items: center; gap: 10px; height: 48px; padding: 0 10px 0 11px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  min-height: 48px; height: auto; padding: 8px 10px 8px 11px;
   background: #fff; border: 1px solid var(--td-line); border-radius: 14px;
   box-shadow: 0 18px 40px -24px rgba(15, 23, 42, .42);
   transition: border-color .18s, box-shadow .18s;
@@ -297,6 +298,21 @@
 .taskdesk-quick input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12.5px; }
 .taskdesk-quick input::placeholder { color: #a3aec0; }
 .taskdesk-quick button { display: grid; place-items: center; color: var(--td-accent); }
+
+/* 新建待办：展开的开始/结束时间与提前提醒 */
+.taskdesk-quick-time {
+  flex: 0 0 100%; display: flex; flex-wrap: wrap; gap: 12px;
+  padding-top: 8px; border-top: 1px dashed var(--td-line);
+}
+.taskdesk-quick-time label {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11px; color: var(--td-muted);
+}
+.taskdesk-quick-time input, .taskdesk-quick-time select {
+  background: var(--td-field); border: 1px solid var(--td-line); border-radius: 8px;
+  color: var(--td-ink); font-size: 12px; padding: 5px 7px; outline: none;
+}
+.taskdesk-quick-time input:focus, .taskdesk-quick-time select:focus { border-color: rgba(79, 70, 229, .4); }
 
 /* ==================== 详情 ==================== */
 .taskdesk-detail { display: flex; flex-direction: column; position: relative; }
@@ -460,7 +476,7 @@
   transition: background .16s, border-color .16s, box-shadow .16s;
 }
 .taskdesk-comment:focus-within { background: #fff; border-color: rgba(79, 70, 229, .35); box-shadow: 0 0 0 4px rgba(79, 70, 229, .08); }
-.taskdesk-comment .av { width: 26px; height: 26px; border-radius: 8px; font-size: 10.5px; }
+.taskdesk-comment .av { width: 26px; height: 26px; border-radius: 50%; font-size: 10.5px; }
 .taskdesk-comment input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; font-size: 12.5px; padding: 7px 0; }
 .taskdesk-comment input::placeholder { color: #a3aec0; }
 .taskdesk-comment-send {

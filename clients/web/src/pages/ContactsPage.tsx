@@ -875,6 +875,10 @@ export default function ContactsPage() {
 
   /** 发起私聊 → 创建/复用会话 → 跳转聊天页并打开 */
   const startDm = async (peer: UserSummary) => {
+    if (peer.id === me?.user_id) {
+      setNotice('不能给自己发消息');
+      return;
+    }
     setBusyId(peer.id);
     try {
       const conv = await createDm(peer.id);

@@ -284,6 +284,10 @@ impl ImStore for FileStore {
         Ok(conv)
     }
 
+    async fn get_message(&self, conv_id: Uuid, msg_id: Uuid) -> Option<StoredMessage> {
+        self.inner.get_message(conv_id, msg_id).await
+    }
+
     async fn get_conversation(&self, id: Uuid) -> Option<Conversation> {
         self.inner.get_conversation(id).await
     }

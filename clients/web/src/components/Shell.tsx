@@ -19,6 +19,7 @@ import Icon from './Icons';
 import Avatar from './Avatar';
 import NavSettingsModal from './NavSettingsModal';
 import SettingsModal, { SettingsOpenContext } from './SettingsModal';
+import TodoReminder from './TodoReminder';
 import { BADGE_ITEM_ID, NAV_REGISTRY, type NavItem } from '../config/nav';
 import TitleBar, { MacTrafficLights, isMacDesktopShell } from './TitleBar';
 import { isDesktopShell, setAuthWindowMode, windowStartDrag } from '../api/tauriBridge';
@@ -125,40 +126,58 @@ export default function Shell() {
   const avName = myProfile?.display_name || me?.username || '?';
   const avAvatar = myProfile?.avatar || '';
   const avBg = myProfile?.avatar_color || avColor(me?.username ?? '?');
-  const infoRows: Array<[string, string]> = [
-    ['账号', me?.username || '未设置'],
-    ['部门', me?.department || myProfile?.department || '未设置'],
-    ['手机', myProfile?.phone || '未设置'],
-    ['邮箱', myProfile?.email || '未设置'],
+  const infoRows: Array<[string, string, string]> = [
+    ['user', '账号', me?.username || '未设置'],
+    ['building', '部门', me?.department || myProfile?.department || '未设置'],
+    ['phone', '手机', myProfile?.phone || '未设置'],
+    ['mail', '邮箱', myProfile?.email || '未设置'],
   ];
-  if (myProfile?.landline) infoRows.push(['座机', myProfile.landline]);
-  if (myProfile?.bio) infoRows.push(['签名', myProfile.bio]);
+  if (myProfile?.landline) infoRows.push(['phone', '座机', myProfile.landline]);
+  if (myProfile?.bio) infoRows.push(['at', '签名', myProfile.bio]);
 
-  // 顶部头像：个人信息面板（基础资料 + 联系方式）
+  // 顶部头像：个人信息面板（渐变头图 + 资料行 + 快捷入口）
   const profileCard = menuOpen && (
     <div className="user-menu profile-card">
-      <div className="um-head">
-        <Avatar name={avName} avatar={avAvatar} color={avBg} status={myStatus} />
-        <div>
+      <div className="um-hero">
+        <Avatar
+          name={avName}
+          avatar={avAvatar}
+          color={avBg}
+          status={myStatus}
+          className="um-avatar"
+        />
+        <div className="um-id">
           <div className="um-name">{avName}</div>
-          <div className="um-sub">
-            {me?.department}
-            {myProfile?.title ? ` · ${myProfile.title}` : ''}
+          <div className="um-sub" title={myProfile?.title || me?.department}>
+            {myProfile?.title || me?.department || '未设置部门'}
           </div>
-          <div className="um-state">
+          <span className={`um-pill ${myStatus}`}>
             <i className={`presence-dot ${myStatus}`} aria-hidden="true" />
             {PRESENCE_LABELS[myStatus]}
-          </div>
+          </span>
         </div>
       </div>
       <dl className="um-rows">
-        {infoRows.map(([label, value]) => (
+        {infoRows.map(([icon, label, value]) => (
           <div className="um-row" key={label}>
+            <span className="um-ico">
+              <Icon name={icon} size="xs" />
+            </span>
             <dt>{label}</dt>
             <dd title={value}>{value}</dd>
           </div>
         ))}
       </dl>
+      <button
+        type="button"
+        className="um-edit"
+        onClick={() => {
+          setMenuOpen(false);
+          openSettings('profile');
+        }}
+      >
+        <Icon name="user" size="sm" /> 编辑个人信息
+      </button>
     </div>
   );
 
@@ -290,6 +309,8 @@ export default function Shell() {
       {settingsTab !== null && (
         <SettingsModal initialTab={settingsTab} onClose={closeSettings} />
       )}
+      {/* 待办到点提醒：右侧便利贴，自动消失 */}
+      <TodoReminder />
      </SettingsOpenContext.Provider>
     </MsgBadgeContext.Provider>
   );

@@ -1,5 +1,5 @@
 /** 表情选择面板：静态表情分组 + 动态表情（点击插入输入框） */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Popover } from '@base-ui/react/popover';
 import Icon from './Icons';
 import {
@@ -18,6 +18,38 @@ interface Props {
 export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
   const [tab, setTab] = useState<'static' | 'anim'>('static');
   const [recent, setRecent] = useState<string[]>(loadRecentEmojis);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  /** 分组分批渲染：打开面板先渲染前 2 组，其余分帧补齐，避免一次创建数百节点卡顿 */
+  const [groupCount, setGroupCount] = useState(STATIC_EMOJI_GROUPS.length);
+
+  useEffect(() => {
+    if (!open) {
+      // 关闭时复位，保证下次打开首帧只渲染前 2 组
+      setGroupCount(2);
+      return;
+    }
+    setGroupCount(2);
+    let i = 2;
+    let timer = 0;
+    const step = () => {
+      i = Math.min(STATIC_EMOJI_GROUPS.length, i + 3);
+      setGroupCount(i);
+      if (i < STATIC_EMOJI_GROUPS.length) timer = window.setTimeout(step, 40);
+    };
+    timer = window.setTimeout(step, 50);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  /** 分组快捷跳转：把目标分组滚动到面板顶部 */
+  const jumpTo = (title: string) => {
+    const body = bodyRef.current;
+    if (!body) return;
+    const target = body.querySelector<HTMLElement>(`[data-emoji-group="${title}"]`);
+    if (!target) return;
+    const top =
+      target.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop;
+    body.scrollTo({ top, behavior: 'smooth' });
+  };
 
   const pick = (char: string) => {
     onPick(char);
@@ -68,7 +100,31 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
               </Popover.Close>
             </div>
 
-            <div className="emoji-body">
+            {tab === 'static' && (
+              <div className="emoji-cats">
+                {recent.length > 0 && (
+                  <button
+                    type="button"
+                    className="emoji-cat"
+                    onClick={() => bodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+                  >
+                    最近
+                  </button>
+                )}
+                {STATIC_EMOJI_GROUPS.map((group) => (
+                  <button
+                    key={`cat-${group.title}`}
+                    type="button"
+                    className="emoji-cat"
+                    onClick={() => jumpTo(group.title)}
+                  >
+                    {group.title}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="emoji-body" ref={bodyRef}>
               {tab === 'static' ? (
                 <>
                   {recent.length > 0 && (
@@ -89,8 +145,8 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                       </div>
                     </div>
                   )}
-                  {STATIC_EMOJI_GROUPS.map((group) => (
-                    <div className="emoji-group" key={group.title}>
+                  {STATIC_EMOJI_GROUPS.slice(0, groupCount).map((group) => (
+                    <div className="emoji-group" key={group.title} data-emoji-group={group.title}>
                       <div className="emoji-group-title">{group.title}</div>
                       <div className="emoji-grid">
                         {group.items.map((char) => (
@@ -110,11 +166,11 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                 </>
               ) : (
                 <div className="emoji-anim-wrap">
-                  <div className="emoji-anim-hint">动态表情在消息气泡中会持续播放动画，悬停可预览</div>
+                  <div className="emoji-anim-hint">发送后聊天区会播放一次大特效，悬停可见动画效果</div>
                   <div className="emoji-anim-grid">
                     {ANIMATED_EMOJIS.map((item) => (
                       <button
-                        key={item.name}
+                        key={item.char}
                         type="button"
                         className="emoji-anim-btn"
                         onClick={() => pick(item.char)}

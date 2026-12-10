@@ -276,6 +276,16 @@ impl ImStore for MemoryStore {
         Ok(out)
     }
 
+    async fn get_message(&self, conv_id: Uuid, msg_id: Uuid) -> Option<StoredMessage> {
+        self.messages
+            .read()
+            .await
+            .get(&conv_id)?
+            .iter()
+            .find(|m| m.msg_id == msg_id)
+            .cloned()
+    }
+
     async fn members(&self, conv_id: Uuid) -> Result<Vec<Uuid>, StoreError> {
         self.convs
             .read()

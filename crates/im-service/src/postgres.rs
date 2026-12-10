@@ -380,6 +380,19 @@ impl ImStore for PgStore {
         Ok(list)
     }
 
+    async fn get_message(&self, conv_id: Uuid, msg_id: Uuid) -> Option<StoredMessage> {
+        let row = sqlx::query_as::<_, MsgRow>(
+            "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+             FROM messages WHERE conv_id = $1 AND msg_id = $2",
+        )
+        .bind(conv_id)
+        .bind(msg_id)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()??;
+        StoredMessage::try_from(row).ok()
+    }
+
     async fn append(
         &self,
         conv_id: Uuid,

@@ -12,8 +12,8 @@
     min-height: 100vh; display: flex; align-items: center; justify-content: center;
   }
   .card { width: 380px; background: #171e2e; border: 1px solid #2a3552; border-radius: 14px; padding: 28px 26px; }
-  .logo { width: 52px; height: 52px; border-radius: 12px; background: linear-gradient(135deg, #4f8cff, #38d39f);
-          display: flex; align-items: center; justify-content: center; font-size: 26px; margin-bottom: 16px; }
+  .logo { width: 52px; height: 52px; border-radius: 12px; overflow: hidden;
+          display: flex; align-items: center; justify-content: center; margin-bottom: 16px; }
   h1 { font-size: 16px; margin-bottom: 6px; }
   .sub { font-size: 12px; color: #8b98b8; line-height: 1.6; margin-bottom: 18px; }
   label { display: block; font-size: 12px; color: #8b98b8; margin: 12px 0 5px; }
@@ -36,7 +36,28 @@
 </head>
 <body>
   <div class="card">
-    <div class="logo">💬</div>
+    <div class="logo" aria-hidden="true">
+      <svg width="52" height="52" viewBox="0 0 1024 1024">
+        <defs>
+          <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#4E7BFF"/>
+            <stop offset=".52" stop-color="#6A5BFF"/>
+            <stop offset="1" stop-color="#A85CFF"/>
+          </linearGradient>
+          <linearGradient id="ll" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#4F7CFF"/>
+            <stop offset="1" stop-color="#9B5CF6"/>
+          </linearGradient>
+        </defs>
+        <rect width="1024" height="1024" rx="228" fill="url(#lg)"/>
+        <path d="M 316 628 L 316 772 Q 316 802 342 785 L 452 628 Z" fill="#fff"/>
+        <rect x="196" y="246" width="632" height="404" rx="152" fill="#fff"/>
+        <rect x="318" y="366" width="322" height="36" rx="18" fill="url(#ll)"/>
+        <rect x="318" y="448" width="250" height="36" rx="18" fill="url(#ll)"/>
+        <rect x="318" y="530" width="178" height="36" rx="18" fill="url(#ll)"/>
+        <circle cx="548" cy="548" r="18" fill="url(#ll)"/>
+      </svg>
+    </div>
     <h1>企业通讯助手</h1>
     <div id="loading" class="spin">正在连接服务器…</div>
     <div id="setup">

@@ -109,6 +109,15 @@ pub struct CreateTaskRequest {
     /// 截止时间（unix 毫秒）
     #[serde(default)]
     pub due_at: Option<i64>,
+    /// 开始时间（unix 毫秒）
+    #[serde(default)]
+    pub start_at: Option<i64>,
+    /// 结束时间（unix 毫秒）
+    #[serde(default)]
+    pub end_at: Option<i64>,
+    /// 开始前 N 分钟提醒（0..=1440；None 或 0 = 不提醒）
+    #[serde(default)]
+    pub remind_before_min: Option<i64>,
     /// low / normal / high（默认 normal）
     #[serde(default)]
     pub priority: Option<String>,
@@ -180,6 +189,40 @@ fn parse_due_patch(
                 .ok_or_else(|| bad_request("due_at 需为毫秒时间戳或 null"))?;
             validate_due(Some(ms))?;
             Ok(Some(Some(ms)))
+        }
+    }
+}
+
+/// 从兜底 Map 解析时间字段补丁语义（缺失=不修改；null=清除；数字=设置）
+fn parse_time_patch(
+    rest: &std::collections::HashMap<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<Option<i64>>, Response> {
+    match rest.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(v) => {
+            let ms = v
+                .as_i64()
+                .ok_or_else(|| bad_request(format!("{key} 需为毫秒时间戳或 null")))?;
+            Ok(Some(Some(ms)))
+        }
+    }
+}
+
+/// 从兜底 Map 解析提醒分钟补丁语义（缺失=不修改；null=清除；数字=设置）
+fn parse_remind_patch(
+    rest: &std::collections::HashMap<String, serde_json::Value>,
+) -> Result<Option<Option<i64>>, Response> {
+    match rest.get("remind_before_min") {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(v) => {
+            let min = v
+                .as_i64()
+                .ok_or_else(|| bad_request("remind_before_min 需为分钟整数或 null"))?;
+            validate_remind(Some(min))?;
+            Ok(Some(Some(min)))
         }
     }
 }
@@ -264,6 +307,29 @@ fn validate_due(due: Option<i64>) -> Result<(), Response> {
     if let Some(d) = due {
         if d <= 0 {
             return Err(bad_request("截止时间无效"));
+        }
+    }
+    Ok(())
+}
+
+/// 开始/结束时间顺序校验（两者都有值时结束不得早于开始）
+fn validate_time_range(start: Option<i64>, end: Option<i64>) -> Result<(), Response> {
+    if let (Some(s), Some(e)) = (start, end) {
+        if e < s {
+            return Err(bad_request("结束时间不能早于开始时间"));
+        }
+    }
+    Ok(())
+}
+
+const REMIND_MAX_MIN: i64 = 1440;
+
+fn validate_remind(v: Option<i64>) -> Result<(), Response> {
+    if let Some(m) = v {
+        if !(0..=REMIND_MAX_MIN).contains(&m) {
+            return Err(bad_request(format!(
+                "提醒时间需在 0~{REMIND_MAX_MIN} 分钟之间"
+            )));
         }
     }
     Ok(())
@@ -425,6 +491,8 @@ async fn create_task(
     let description = validate_desc(&body.description)?;
     let priority = validate_priority(&body.priority)?;
     validate_due(body.due_at)?;
+    validate_time_range(body.start_at, body.end_at)?;
+    validate_remind(body.remind_before_min)?;
     let tags = validate_tags(&body.tags)?;
     let project = validate_project(&body.project.map(Some))?;
 
@@ -436,6 +504,9 @@ async fn create_task(
         status: TaskStatus::Todo,
         priority: priority.unwrap_or_default(),
         due_at: body.due_at,
+        start_at: body.start_at,
+        end_at: body.end_at,
+        remind_before_min: body.remind_before_min,
         assignee_id: body.assignee_id.unwrap_or(me),
         creator_id: me,
         created_at: now,
@@ -494,9 +565,18 @@ async fn patch_task(
     let description = validate_desc(&body.description)?;
     let priority = validate_priority(&body.priority)?;
     let due_at = parse_due_patch(&body.rest)?;
+    let start_at = parse_time_patch(&body.rest, "start_at")?;
+    let end_at = parse_time_patch(&body.rest, "end_at")?;
+    let remind_before_min = parse_remind_patch(&body.rest)?;
     let project = parse_project_patch(&body.rest)?;
     let tags = validate_tags(&body.tags)?;
     let subtasks = validate_subtasks(&body.subtasks)?;
+
+    // 合并当前值后校验时间区间（PATCH 可能只改其中一端）
+    validate_time_range(
+        start_at.clone().unwrap_or(existing.start_at),
+        end_at.clone().unwrap_or(existing.end_at),
+    )?;
 
     let patch = TaskPatch {
         title,
@@ -504,6 +584,9 @@ async fn patch_task(
         priority,
         assignee_id: body.assignee_id,
         due_at,
+        start_at,
+        end_at,
+        remind_before_min,
         project,
         tags,
         starred: body.starred,

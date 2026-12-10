@@ -15,8 +15,18 @@ import {
   uploadFile,
   type FileMeta,
 } from '../api/files';
+import { isDesktopShell } from '../api/tauriBridge';
+import {
+  cancelDownload,
+  openDownloaded,
+  pauseDownload,
+  revealDownloaded,
+  startDownload,
+  useDownload,
+} from '../downloadStore';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
+import { ProgressRing } from '../components/ProgressRing';
 
 function fmtDate(ms: number): string {
   const d = new Date(ms);
@@ -92,6 +102,125 @@ function PreviewImage({ meta }: { meta: FileMeta }) {
   return <img className="fl-preview-img" src={url} alt={meta.name} />;
 }
 
+/**
+ * 下载控件：
+ * - 桌面端走原生流式下载，展示实时进度环、暂停/继续/取消；
+ *   完成后明确提示保存路径，并提供「打开」「位置」操作（不再只靠一次性弹窗）
+ * - 浏览器端交给浏览器下载管理器
+ */
+function DownloadControl({
+  meta,
+  onNotice,
+}: {
+  meta: FileMeta;
+  onNotice: (kind: 'err' | 'ok', text: string) => void;
+}) {
+  const desktop = isDesktopShell();
+  const dl = useDownload(meta.file_id);
+  const [browserBusy, setBrowserBusy] = useState(false);
+  const lastStatus = useRef(dl.status);
+
+  // 状态跃迁时提示：完成给出保存路径，失败给出原因
+  useEffect(() => {
+    if (dl.status === lastStatus.current) return;
+    lastStatus.current = dl.status;
+    if (dl.status === 'done' && dl.path) onNotice('ok', `已下载到：${dl.path}`);
+    if (dl.status === 'error' && dl.error) onNotice('err', dl.error);
+  }, [dl.status, dl.path, dl.error, onNotice]);
+
+  if (!desktop) {
+    return (
+      <button
+        className="btn ghost sm"
+        disabled={browserBusy}
+        onClick={() => {
+          setBrowserBusy(true);
+          downloadFile(meta.file_id, meta.name)
+            .catch((e) => onNotice('err', e instanceof Error ? e.message : '下载失败'))
+            .finally(() => setBrowserBusy(false));
+        }}
+      >
+        <Icon name="download" size="xs" /> {browserBusy ? '下载中' : '下载'}
+      </button>
+    );
+  }
+
+  const showRing = dl.status === 'downloading' || dl.status === 'paused';
+  return (
+    <div className="fl-dl">
+      {showRing && <ProgressRing pct={dl.pct} size={28} stroke={3} />}
+      {dl.status === 'idle' && (
+        <button
+          className="btn ghost sm"
+          onClick={() => void startDownload(meta.file_id, meta.name)}
+        >
+          <Icon name="download" size="xs" /> 下载
+        </button>
+      )}
+      {dl.status === 'downloading' && (
+        <>
+          <span className="file-state">下载中</span>
+          <button className="file-action" onClick={() => void pauseDownload(meta.file_id)}>
+            暂停
+          </button>
+          <button className="file-action" onClick={() => void cancelDownload(meta.file_id)}>
+            取消
+          </button>
+        </>
+      )}
+      {dl.status === 'paused' && (
+        <>
+          <span className="file-state">已暂停</span>
+          <button
+            className="file-action"
+            onClick={() => void startDownload(meta.file_id, meta.name, true)}
+          >
+            继续
+          </button>
+          <button className="file-action" onClick={() => void cancelDownload(meta.file_id)}>
+            取消
+          </button>
+        </>
+      )}
+      {dl.status === 'error' && (
+        <>
+          <span className="file-state err" title={dl.error}>
+            下载失败
+          </span>
+          <button
+            className="file-action"
+            title={dl.error ?? '从已下载部分继续'}
+            onClick={() => void startDownload(meta.file_id, meta.name, true)}
+          >
+            重试
+          </button>
+        </>
+      )}
+      {dl.status === 'done' && (
+        <>
+          <span className="file-state done" title={dl.path}>
+            已下载
+          </span>
+          <button
+            className="file-action"
+            title={dl.path ? `打开文件（${dl.path}）` : '打开文件'}
+            onClick={() => void openDownloaded(meta.file_id)}
+          >
+            <Icon name="file" size="xs" /> 打开
+          </button>
+          <button
+            className="file-action"
+            title={dl.path ? `打开所在位置（${dl.path}）` : '打开文件位置'}
+            onClick={() => void revealDownloaded(meta.file_id)}
+          >
+            <Icon name="folder" size="xs" /> 位置
+          </button>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function FilesPage() {
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [total, setTotal] = useState(0);
@@ -141,7 +270,12 @@ export default function FilesPage() {
     }
   };
 
+  // 缩略图点击（非图片）也走与按钮一致的下载路径：桌面端进入进度队列
   const onDownload = async (m: FileMeta) => {
+    if (isDesktopShell()) {
+      await startDownload(m.file_id, m.name);
+      return;
+    }
     try {
       await downloadFile(m.file_id, m.name);
     } catch (e) {
@@ -224,9 +358,7 @@ export default function FilesPage() {
                   {isImage(m.mime) && <span className="pill g">图片</span>}
                 </div>
               </div>
-              <button className="btn ghost sm" onClick={() => void onDownload(m)}>
-                <Icon name="download" size="xs" /> 下载
-              </button>
+              <DownloadControl meta={m} onNotice={flash} />
             </div>
           ))}
       </div>
@@ -242,9 +374,7 @@ export default function FilesPage() {
             </div>
             <PreviewImage meta={preview} />
             <div className="td-create-actions">
-              <button className="btn" onClick={() => void onDownload(preview)}>
-                <Icon name="download" size="xs" /> 下载
-              </button>
+              <DownloadControl meta={preview} onNotice={flash} />
             </div>
           </div>
         </div>

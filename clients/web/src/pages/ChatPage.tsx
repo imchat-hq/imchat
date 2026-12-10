@@ -32,7 +32,15 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { getToken, wsTicketUrl } from '../api/client';
-import { createDm, createGroup, getHistory, leaveGroup, listConversations } from '../api/im';
+import {
+  createDm,
+  createGroup,
+  getHistory,
+  leaveGroup,
+  listConversations,
+  recallMessage,
+  sendMessage,
+} from '../api/im';
 import { fmtSize } from '../api/files';
 import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
 import { getDepartmentMembers, getDepartmentTree, listUsers, type DepartmentNode } from '../api/users';
@@ -77,7 +85,7 @@ import ScreenshotEditor from '../components/ScreenshotEditor';
 import ScreenshotCropModal from '../components/ScreenshotCropModal';
 import { Button, Dialog } from '../ui';
 import ToastStack, { type ToastItem } from '../components/Toasts';
-import UserProfileModal from '../components/UserProfileModal';
+import { ProfileCardHost, openProfileCard } from '../components/UserProfileModal';
 import { avColor, useMsgBadge } from '../components/Shell';
 import { usePresence } from '../components/PresenceProvider';
 import { presenceLabel } from '../api/presence';
@@ -192,10 +200,39 @@ function errMessage(e: unknown): string {
 
 /** 会话列表预览文本：文字消息 → 文本；文件消息 → [文件] 文件名 */
 function previewOf(payload: MsgPayload): string {
+  if (payload.recall) return '撤回了一条消息';
   if (payload.meeting_invite) return `[会议邀请] ${payload.meeting_invite.title}`;
   if (payload.text) return payload.text.replace(/[\r\n\t]+/g, ' '); // 列表单行预览：换行折叠
   if (payload.file) return `[文件] ${payload.file.name}`;
   return '[消息]';
+}
+
+/** 消息可复制/可引用的纯文本内容 */
+function messageText(m: ChatMessage): string {
+  if (m.payload.text) return m.payload.text;
+  if (m.payload.file) return m.payload.file.name;
+  if (m.payload.meeting_invite) return `[会议邀请] ${m.payload.meeting_invite.title}`;
+  return '';
+}
+
+/** 撤回时限（与服务端一致：2 分钟） */
+const RECALL_WINDOW_MS = 2 * 60 * 1000;
+
+/** 气泡顶部：转发来源标记 */
+function BubbleForward({ payload }: { payload: MsgPayload }) {
+  if (!payload.forward) return null;
+  return <div className="bub-forward">转发自 {payload.forward.name}</div>;
+}
+
+/** 气泡底部：引用内容（群聊时姓名在上、内容在下） */
+function BubbleQuote({ payload, stacked }: { payload: MsgPayload; stacked?: boolean }) {
+  if (!payload.quote) return null;
+  return (
+    <div className={`bub-quote${stacked ? ' stacked' : ''}`}>
+      <span>{payload.quote.name}</span>
+      <div>{payload.quote.text}</div>
+    </div>
+  );
 }
 
 interface ConvPreview {
@@ -253,8 +290,6 @@ export default function ChatPage() {
   const [showInfo, setShowInfo] = useState(false);
   /** 群成员搜索关键词 */
   const [infoQuery, setInfoQuery] = useState('');
-  /** 个人资料卡（点击头像打开） */
-  const [profileUser, setProfileUser] = useState<UserSummary | null>(null);
   /** 进行中的文件上传（已迁移到全局 store） */
   // 兼容旧引用：状态由 useUploads 提供，见上方 uploads
   /** 文件拖拽悬停（聊天区投放遮罩） */
@@ -532,6 +567,7 @@ export default function ChatPage() {
       // 自己的回显不重复触发；重连补发的 10s 前历史消息也不抖。
       const shakePayload = (frame.payload ?? {}) as MsgPayload;
       const isShake = shakePayload.shake === true;
+      const isRecall = !!shakePayload.recall;
       const fresh = Date.now() - frame.ts < 10000;
       // 对方发来动态表情：仅在当前会话播放一次大特效
       if (!isEcho && fresh && isActive) {
@@ -547,7 +583,7 @@ export default function ChatPage() {
       // - 标题栏闪烁（标签页不可见时）
       // - 桌面通知 + 提示音（铃铛开关开启，且页面不可见或在别的会话）
       // - 右上角气泡（别的会话或页面不可见时；纯应用内、无需系统权限）
-      if (!isEcho && fresh) {
+      if (!isEcho && fresh && !isRecall) {
         const meta = convMetaResolver.current(convId);
         const peerName = meta.name;
         const shakeText = meta.isGroup ? '抖了抖群 🫨' : '抖了抖你 🫨';
@@ -576,7 +612,9 @@ export default function ChatPage() {
       }
 
       if (!isActive) {
-        setUnread((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+        if (!isRecall) {
+          setUnread((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
+        }
       } else {
         const seq = frame.conv_seq ?? 0;
         if (seq > 0) reportRead(convId, seq);
@@ -608,19 +646,24 @@ export default function ChatPage() {
       const [cs, us] = await Promise.all([listConversations(), listUsers()]);
       setConvs(cs);
       setContacts(us);
+      // 已删除（本地隐藏）的会话不参与未读数与默认选中
+      const hidden = new Set(loadHiddenConvIds());
       // 未读数以服务端为准（刷新/换设备后一致）；当前打开的会话视为已读
       setUnread((prev) => {
         const next: Record<string, number> = {};
-        for (const c of cs) next[c.id] = c.id === activeRef.current ? 0 : (c.unread ?? 0);
+        for (const c of cs) {
+          if (!hidden.has(c.id)) next[c.id] = c.id === activeRef.current ? 0 : (c.unread ?? 0);
+        }
         for (const [id, n] of Object.entries(prev)) {
-          if (!(id in next)) next[id] = n;
+          if (!hidden.has(id) && !(id in next)) next[id] = n;
         }
         return next;
       });
       setActiveId((prev) => {
-        if (prev && cs.some((c) => c.id === prev)) return prev;
-        if (cs.length === 0) return null;
-        return [...cs].sort(
+        const visible = cs.filter((c) => !hidden.has(c.id));
+        if (prev && visible.some((c) => c.id === prev)) return prev;
+        if (visible.length === 0) return null;
+        return [...visible].sort(
           (a, b) =>
             (b.last_msg_ts ?? 0) - (a.last_msg_ts ?? 0) ||
             b.created_at - a.created_at,
@@ -851,15 +894,97 @@ export default function ChatPage() {
     }
 
     if (!text) return;
-    if (!sendPayload({ text })) {
+    if (!sendPayload(quote ? { text, quote } : { text })) {
       setNotice('连接已断开，正在重连，请稍后重试');
       return;
     }
     setDraft('');
     setEmojiOpen(false);
     setMention(null);
+    setQuote(null);
     const el = inputRef.current;
     if (el && manualHeightRef.current === null) el.style.height = ''; // 自动模式才重置
+  };
+
+  /** 消息发送者显示名（引用/转发标签用） */
+  const msgSenderName = (m: ChatMessage): string => {
+    if (m.sender_id === meId) return '我';
+    const u = contactMap.get(m.sender_id);
+    return u ? u.display_name || u.username : activePeer?.display_name || '同事';
+  };
+
+  /** 引用一条消息：显示在输入框上方，随下一条文本一起发送 */
+  const beginQuote = (m: ChatMessage) => {
+    setMsgMenu(null);
+    setQuote({
+      msg_id: m.msg_id,
+      name: msgSenderName(m),
+      text: (messageText(m) || '[消息]').slice(0, 120),
+    });
+    inputRef.current?.focus();
+  };
+
+  /** 复制消息文本 */
+  const copyMsg = async (m: ChatMessage) => {
+    setMsgMenu(null);
+    const text = messageText(m);
+    if (!text) {
+      setNotice('该消息无可复制内容');
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice('已复制到剪贴板');
+    } catch {
+      setNotice('复制失败，请手动选择文本复制');
+    }
+  };
+
+  /** 撤回消息：服务端校验发送者与 2 分钟时限 */
+  const recallMsg = async (m: ChatMessage) => {
+    setMsgMenu(null);
+    try {
+      const marker = await recallMessage(m.conv_id, m.msg_id);
+      // 用返回的标记消息即时刷新（WS 回显由 msg_id 去重）
+      applyFrame({
+        msg_type: 'chat',
+        msg_id: marker.msg_id,
+        conv_id: marker.conv_id,
+        conv_seq: marker.seq,
+        client_msg_id: marker.client_msg_id,
+        sender_id: marker.sender_id,
+        payload: marker.payload,
+        ts: marker.ts,
+      });
+    } catch (e) {
+      setNotice(errMessage(e));
+    }
+  };
+
+  /** 转发到指定会话（文本/文件/会议邀请原样携带，并标注来源） */
+  const doForward = async (conv: Conversation) => {
+    if (!forwardMsg || forwarding) return;
+    const p = forwardMsg.payload;
+    const payload: MsgPayload = {
+      ...(p.text ? { text: p.text } : {}),
+      ...(p.file ? { file: p.file } : {}),
+      ...(p.meeting_invite ? { meeting_invite: p.meeting_invite } : {}),
+      forward: { name: msgSenderName(forwardMsg), ts: forwardMsg.ts },
+    };
+    if (!payload.text && !payload.file && !payload.meeting_invite) {
+      setNotice('该消息暂不支持转发');
+      return;
+    }
+    setForwarding(true);
+    try {
+      await sendMessage(conv.id, payload);
+      setForwardMsg(null);
+      setNotice(`已转发到「${convName(conv)}」`);
+    } catch (e) {
+      setNotice(errMessage(e));
+    } finally {
+      setForwarding(false);
+    }
   };
 
 
@@ -885,7 +1010,7 @@ export default function ChatPage() {
     return () => document.removeEventListener('pointerdown', onDown);
   }, [mention]);
 
-  /** 输入框自动增高：随内容长高，上限 240px 后内部滚动；手动拖拽后不再自动 */
+  /** 输入框自动增高：随内容长高，上限 240px 后内部滚动；手动拖拽分界线后不再自动 */
   const manualHeightRef = useRef<number | null>(null);
   const autoGrow = () => {
     if (manualHeightRef.current !== null) return;
@@ -895,7 +1020,7 @@ export default function ChatPage() {
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   };
 
-  /** 拖拽条：按住上下拖调整输入框高度（上限 55% 视口高），双击恢复自动模式 */
+  /** 拖拽消息区与发送框之间的分界线，上下调整发送框高度（双击恢复自动） */
   const onGripDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     const el = inputRef.current;
     if (!el) return;
@@ -1083,6 +1208,10 @@ export default function ChatPage() {
   );
 
   const startDm = async (peer: UserSummary) => {
+    if (peer.id === meId) {
+      setNotice('不能给自己发消息');
+      return;
+    }
     try {
       const conv = await createDm(peer.id);
       setConvs((prev) =>
@@ -1321,9 +1450,13 @@ export default function ChatPage() {
       if (conv.title) return conv.title;
       const peer = peerOf(conv);
       if (peer) return peer.display_name || peer.username;
-      return conv.id.slice(0, 8);
+      if (conv.kind === 'dm') {
+        // 成员只有自己：历史遗留的“自己与自己”的单聊，避免显示会话 id
+        return conv.members.every((m) => m === meId) ? '我自己' : '未知用户';
+      }
+      return conv.kind === 'group' ? '未命名群聊' : '未知会话';
     },
-    [peerOf],
+    [peerOf, meId],
   );
 
   // 提醒/气泡的会话元信息解析（applyFrame 通过 convMetaResolver ref 调用）
@@ -1370,6 +1503,19 @@ export default function ChatPage() {
     y: number;
     conv: Conversation;
   } | null>(null);
+  /** 消息右键菜单：引用/复制/转发/撤回 */
+  const [msgMenu, setMsgMenu] = useState<{
+    x: number;
+    y: number;
+    msg: ChatMessage;
+  } | null>(null);
+  /** 当前输入的引用（发送后清空） */
+  const [quote, setQuote] = useState<{ msg_id: string; name: string; text: string } | null>(
+    null,
+  );
+  /** 待转发的消息（打开转发目标选择弹窗） */
+  const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
+  const [forwarding, setForwarding] = useState(false);
   const togglePin = useCallback((id: string) => {
     setPinnedIds((prev) => {
       const next = prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id];
@@ -1603,9 +1749,10 @@ export default function ChatPage() {
     );
   };
 
+  // 注意：这是消息通道（WebSocket）连接状态，不是对方在线状态，避免与人员在线状态混淆
   const wsBadge =
     wsStatus === 'open'
-      ? { cls: 'open', text: '在线' }
+      ? { cls: 'open', text: '已连接' }
       : wsStatus === 'connecting'
         ? { cls: 'connecting', text: '连接中' }
         : { cls: 'reconnecting', text: '重连中…' };
@@ -1629,7 +1776,23 @@ export default function ChatPage() {
       const u = contactMap.get(id);
       return u ? u.display_name || u.username : '同事';
     };
+    // 被撤回的原消息不再渲染，只保留一条「撤回提示」
+    const recalled = new Set<string>();
     for (const m of messages) {
+      if (m.payload.recall) recalled.add(m.payload.recall.msg_id);
+    }
+    for (const m of messages) {
+      if (recalled.has(m.msg_id)) continue;
+      if (m.payload.recall) {
+        prevTs = m.ts;
+        prevDay = new Date(m.ts).toDateString();
+        nodes.push(
+          <div key={m.msg_id} className="sysmsg recall-msg">
+            {m.sender_id === meId ? '你' : senderLabel(m.sender_id)} 撤回了一条消息
+          </div>,
+        );
+        continue;
+      }
       const mine = m.sender_id === meId;
       if (m.payload.shake === true) {
         prevTs = m.ts;
@@ -1677,7 +1840,18 @@ export default function ChatPage() {
           : undefined);
       // 微信桌面版样式：发送方与接收方一致——头像恒在左，气泡在右
       nodes.push(
-        <div key={m.msg_id} className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}`}>
+        <div
+          key={m.msg_id}
+          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}`}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setMsgMenu({
+              x: Math.min(e.clientX, window.innerWidth - 170),
+              y: Math.min(e.clientY, window.innerHeight - 190),
+              msg: m,
+            });
+          }}
+        >
           <Avatar
             name={mine ? myProfile?.display_name || me?.username || '我' : othersAv}
             avatar={
@@ -1691,12 +1865,13 @@ export default function ChatPage() {
                 : (isGroup ? senderUser?.avatar_color : activePeer?.avatar_color) ||
                   avColor(othersAv)
             }
-            onClick={profileTarget ? () => setProfileUser(profileTarget) : undefined}
+            onClick={profileTarget ? () => openProfileCard(profileTarget) : undefined}
           />
           {!mine && isGroup ? (
             <div className="bub-wrap">
               <div className="sender-name">{senderLabel(m.sender_id)}</div>
               <div className="bub">
+                <BubbleForward payload={m.payload} />
                 <div className="bub-text">
                   {m.payload.file ? (
                     <>
@@ -1710,9 +1885,13 @@ export default function ChatPage() {
                   )}
                 </div>
               </div>
+              {/* 引用：群聊中姓名在上、内容在下 */}
+              <BubbleQuote payload={m.payload} stacked />
             </div>
           ) : (
+            <div className="msg-col">
             <div className="bub">
+              <BubbleForward payload={m.payload} />
               <div className="bub-text">
                 {m.payload.file ? (
                   <>
@@ -1725,10 +1904,9 @@ export default function ChatPage() {
                   <MessageText text={m.payload.text ?? '[不支持的消息]'} members={activeMembers} meId={meId} />
                 )}
               </div>
-              <div className="meta">
-                <span>{fmtClock(m.ts)}</span>
-                {mine && <span>{m.pending ? '发送中…' : '已送达 ✓'}</span>}
-              </div>
+            </div>
+            {/* 引用：气泡下方灰色小字（微信式） */}
+            <BubbleQuote payload={m.payload} />
             </div>
           )}
         </div>,
@@ -1825,7 +2003,7 @@ export default function ChatPage() {
                       peer
                         ? (e) => {
                             e.stopPropagation();
-                            setProfileUser(peer);
+                            openProfileCard(peer);
                           }
                         : undefined
                     }
@@ -1927,10 +2105,23 @@ export default function ChatPage() {
                     ({activeOnlineCount}/{activeMembers.length})
                   </span>
                 )}
-                <span className={`conn ${wsBadge.cls}`}>
-                  <span className="dot" />
-                  {wsBadge.text}
-                </span>
+                {/* 单聊：显示对方真实在线状态（依据全局 Presence） */}
+                {activeConv.kind === 'chat' && activePeer && (
+                  <span
+                    className={`conn ${statuses[activePeer.id] ?? 'offline'}`}
+                    title={`对方当前：${presenceLabel(statuses[activePeer.id])}`}
+                  >
+                    <span className="dot" />
+                    {presenceLabel(statuses[activePeer.id])}
+                  </span>
+                )}
+                {/* 消息通道：仅异常（连接中/重连中）时提示，正常时保持界面干净 */}
+                {wsStatus !== 'open' && (
+                  <span className={`conn ${wsBadge.cls}`} title="消息通道连接状态">
+                    <span className="dot" />
+                    {wsBadge.text}
+                  </span>
+                )}
               </div>
               <div className="ops">
                 <span
@@ -2017,7 +2208,7 @@ export default function ChatPage() {
                         <div
                           key={u.id}
                           className="ci-member"
-                          onClick={() => setProfileUser(u)}
+                          onClick={() => openProfileCard(u)}
                           title={`查看 ${u.display_name} 的资料`}
                         >
                           <Avatar
@@ -2183,9 +2374,10 @@ export default function ChatPage() {
                   ))}
                 </div>
               )}
+              {/* 消息区与发送框之间的分界线：按住上下拖动调整发送框高度 */}
               <div
                 className="composer-grip"
-                title="按住上下拖动调整输入框高度 · 双击恢复默认"
+                title="按住上下拖动调整发送框高度 · 双击恢复默认"
                 onPointerDown={onGripDown}
                 onDoubleClick={resetComposerHeight}
               />
@@ -2258,6 +2450,22 @@ export default function ChatPage() {
                 />
               )}
               <div className="inputbox">
+                {/* 引用条：输入框顶部左侧，宽度随内容（微信式） */}
+                {quote && (
+                  <div className="quote-bar">
+                    <span className="quote-name">{quote.name}：</span>
+                    <span className="quote-text">{quote.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setQuote(null)}
+                      title="取消引用"
+                      aria-label="取消引用"
+                    >
+                      <Icon name="close" size="xs" />
+                    </button>
+                  </div>
+                )}
+                <div className="inputbox-main">
                 <textarea
                   ref={inputRef}
                   value={draft}
@@ -2282,6 +2490,7 @@ export default function ChatPage() {
                   <Icon name="send" size="xs" />
                   发送
                 </button>
+                </div>
               </div>
             </form>
           </>
@@ -2513,18 +2722,8 @@ export default function ChatPage() {
         </div>
       )}
 
-      {/* 个人资料卡：点击会话/消息/群成员头像打开 */}
-      {profileUser && (
-        <UserProfileModal
-          user={profileUser}
-          status={statuses[profileUser.id]}
-          onClose={() => setProfileUser(null)}
-          onMessage={(u) => {
-            setProfileUser(null);
-            void startDm(u);
-          }}
-        />
-      )}
+      {/* 个人资料卡：点击会话/消息/群成员头像打开（独立宿主，避免聊天列表重渲染） */}
+      <ProfileCardHost onMessage={(u) => void startDm(u)} />
 
       {/* 截图区域选择 */}
       {/* 截图方式选择（桌面端，仿微信：可隐藏当前窗口） */}
@@ -2667,6 +2866,103 @@ export default function ChatPage() {
             )}
           </div>
         </>
+      )}
+
+      {/* 消息右键菜单：引用 / 复制 / 转发 / 撤回 */}
+      {msgMenu && (
+        <>
+          <div className="conv-menu-backdrop" onMouseDown={() => setMsgMenu(null)} />
+          <div
+            className="conv-menu"
+            style={{ left: msgMenu.x, top: msgMenu.y }}
+            role="menu"
+          >
+            <button
+              className="conv-menu-item"
+              role="menuitem"
+              onClick={() => beginQuote(msgMenu.msg)}
+            >
+              引用
+            </button>
+            <button
+              className="conv-menu-item"
+              role="menuitem"
+              onClick={() => void copyMsg(msgMenu.msg)}
+            >
+              复制
+            </button>
+            <button
+              className="conv-menu-item"
+              role="menuitem"
+              onClick={() => {
+                setForwardMsg(msgMenu.msg);
+                setMsgMenu(null);
+              }}
+            >
+              转发
+            </button>
+            {msgMenu.msg.sender_id === meId &&
+              !msgMenu.msg.pending &&
+              Date.now() - msgMenu.msg.ts <= RECALL_WINDOW_MS && (
+                <button
+                  className="conv-menu-item danger"
+                  role="menuitem"
+                  onClick={() => void recallMsg(msgMenu.msg)}
+                >
+                  撤回
+                </button>
+              )}
+          </div>
+        </>
+      )}
+
+      {/* 转发：选择目标会话 */}
+      {forwardMsg && (
+        <div className="modal-mask" onClick={() => !forwarding && setForwardMsg(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>转发到</h3>
+              <button onClick={() => setForwardMsg(null)} aria-label="关闭">
+                <Icon name="close" size="sm" />
+              </button>
+            </div>
+            <div className="modal-list">
+              {sortedConvs.length === 0 && <div className="modal-empty">暂无会话</div>}
+              {sortedConvs.map((c) => {
+                const peer = peerOf(c);
+                return (
+                  <button
+                    key={c.id}
+                    className="modal-item"
+                    disabled={forwarding}
+                    onClick={() => void doForward(c)}
+                  >
+                    {c.kind === 'group' ? (
+                      <div
+                        className="av group-av"
+                        style={{ background: avColor(c.title ?? c.id) }}
+                      >
+                        <Icon name="users" size="xs" />
+                      </div>
+                    ) : (
+                      <Avatar
+                        name={convName(c)}
+                        avatar={peer?.avatar || ''}
+                        color={peer?.avatar_color || avColor(peer?.username ?? c.id)}
+                        className="sm"
+                      />
+                    )}
+                    <div className="mi-main">
+                      <div className="mi-name">{convName(c)}</div>
+                      <div className="mi-sub">{c.kind === 'group' ? '群聊' : '单聊'}</div>
+                    </div>
+                    <Icon name="send" size="sm" />
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 右上角消息气泡 */}

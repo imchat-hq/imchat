@@ -105,6 +105,9 @@ pub trait ImStore: Send + Sync {
     /// 打开（或复用）单聊会话 —— 幂等，重复调用返回同一会话
     async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError>;
 
+    /// 按 msg_id 读取单条消息（撤回校验用；不存在返回 None）
+    async fn get_message(&self, conv_id: Uuid, msg_id: Uuid) -> Option<StoredMessage>;
+
     /// 创建群会话。creator 自动入组；member_ids 去重且剔除 creator。
     /// 每次调用都新建会话（群聊无幂等去重需求）。
     async fn create_group(

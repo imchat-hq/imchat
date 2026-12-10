@@ -1,0 +1,162 @@
+/**
+ * 待办提醒（客户端本地定时）：
+ * - 每分钟拉取一次未完成待办；每 10 秒按开始/结束时间检查一次
+ * - 开始前 remind_before_min 分钟弹「即将开始」便利贴，30 秒自动关闭
+ * - 到达结束时间弹「已到期」便利贴，60 秒自动关闭
+ * - 同一任务同一时间点只提醒一次（localStorage 去重，重启不重复）
+ * - 便利贴固定屏幕右侧，点击跳到待办页，可手动关闭
+ */
+import { useEffect, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { listTasks, type Task } from '../api/tasks';
+import Icon from './Icons';
+
+interface Sticky {
+  key: string;
+  taskId: string;
+  kind: 'start' | 'end';
+  title: string;
+  time: string;
+  expiresAt: number;
+}
+
+const START_SECONDS = 30;
+const END_SECONDS = 60;
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
+
+function firedKey(task: Task, kind: 'start' | 'end', at: number) {
+  return `eim-todo-remind:${task.id}:${kind}:${at}`;
+}
+
+export default function TodoReminder() {
+  const navigate = useNavigate();
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [stickies, setStickies] = useState<Sticky[]>([]);
+  const fired = useRef(new Set<string>());
+
+  // 拉取待办（1 分钟内缓存，每 60 秒刷新）
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      // 进行中的待办同样需要提醒，这里取全部后本地排除已完成
+      listTasks({ scope: 'all', limit: 200 })
+        .then((res) => {
+          if (alive) setTasks(res.tasks.filter((task) => task.status !== 'done'));
+        })
+        .catch(() => {});
+    };
+    load();
+    const timer = window.setInterval(load, 60_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // 到点检查：开始前提醒 / 到期提醒
+  useEffect(() => {
+    const check = () => {
+      const now = Date.now();
+      const add: Sticky[] = [];
+      for (const task of tasks) {
+        const start = task.start_at;
+        const end = task.end_at ?? task.due_at;
+        const lead = (task.remind_before_min ?? 0) * 60_000;
+        if (start && lead > 0 && now >= start - lead && now < start + 5 * 60_000) {
+          const key = firedKey(task, 'start', start);
+          if (!fired.current.has(key) && !localStorage.getItem(key)) {
+            fired.current.add(key);
+            localStorage.setItem(key, '1');
+            add.push({
+              key,
+              taskId: task.id,
+              kind: 'start',
+              title: task.title,
+              time: `开始于 ${clock.format(start)}`,
+              expiresAt: now + START_SECONDS * 1000,
+            });
+          }
+        }
+        if (end && now >= end && now < end + 5 * 60_000) {
+          const key = firedKey(task, 'end', end);
+          if (!fired.current.has(key) && !localStorage.getItem(key)) {
+            fired.current.add(key);
+            localStorage.setItem(key, '1');
+            add.push({
+              key,
+              taskId: task.id,
+              kind: 'end',
+              title: task.title,
+              time: `结束于 ${clock.format(end)}`,
+              expiresAt: now + END_SECONDS * 1000,
+            });
+          }
+        }
+      }
+      if (add.length > 0) {
+        // 最多同时展示 3 张，避免刷屏
+        setStickies((prev) => [...prev, ...add].slice(-3));
+      }
+    };
+    check();
+    const timer = window.setInterval(check, 10_000);
+    return () => window.clearInterval(timer);
+  }, [tasks]);
+
+  // 到时间自动关闭便利贴
+  useEffect(() => {
+    if (stickies.length === 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setStickies((prev) => prev.filter((s) => s.expiresAt > now));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [stickies.length]);
+
+  if (stickies.length === 0) return null;
+
+  return (
+    <div className="todo-stickies" role="status" aria-live="polite">
+      {stickies.map((s) => (
+        <div
+          key={s.key}
+          className={`todo-sticky ${s.kind}`}
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            setStickies((prev) => prev.filter((item) => item.key !== s.key));
+            navigate('/todo');
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              setStickies((prev) => prev.filter((item) => item.key !== s.key));
+              navigate('/todo');
+            }
+          }}
+        >
+          <span className="todo-sticky-ico">
+            <Icon name={s.kind === 'start' ? 'clock' : 'bell'} size="sm" />
+          </span>
+          <span className="todo-sticky-main">
+            <b>{s.kind === 'start' ? '待办即将开始' : '待办已到期'}</b>
+            <span className="todo-sticky-title">{s.title}</span>
+            <small>
+              {s.time} · {Math.max(0, Math.ceil((s.expiresAt - Date.now()) / 1000))}s 后自动关闭
+            </small>
+          </span>
+          <button
+            type="button"
+            aria-label="关闭提醒"
+            onClick={(event) => {
+              event.stopPropagation();
+              setStickies((prev) => prev.filter((item) => item.key !== s.key));
+            }}
+          >
+            <Icon name="close" size="xs" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}

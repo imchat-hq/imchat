@@ -38,6 +38,10 @@ ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS tags TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS starred BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS subtasks TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS comments TEXT NOT NULL DEFAULT '[]';
+-- 待办时间与提醒字段
+ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS start_at BIGINT;
+ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS end_at BIGINT;
+ALTER TABLE eim_tasks ADD COLUMN IF NOT EXISTS remind_before_min BIGINT;
 CREATE INDEX IF NOT EXISTS idx_tasks_assignee ON eim_tasks (assignee_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_creator ON eim_tasks (creator_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_due ON eim_tasks (due_at) WHERE due_at IS NOT NULL;
@@ -45,7 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_due ON eim_tasks (due_at) WHERE due_at IS N
 
 const COLS: &str = "id, title, description, status, priority, due_at, assignee_id, creator_id, \
                     created_at, updated_at, done_at, source_conv_id, source_msg_id, \
-                    project, tags, starred, subtasks, comments";
+                    project, tags, starred, subtasks, comments, \
+                    start_at, end_at, remind_before_min";
 
 fn parse_json<T: serde::de::DeserializeOwned>(s: &str, fallback: T) -> T {
     serde_json::from_str(s).unwrap_or(fallback)
@@ -60,6 +65,9 @@ fn map_row(row: &sqlx::postgres::PgRow) -> Result<Task, sqlx::Error> {
         priority: crate::store::TaskPriority::parse(&row.try_get::<String, _>("priority")?)
             .unwrap_or_default(),
         due_at: row.try_get("due_at")?,
+        start_at: row.try_get("start_at")?,
+        end_at: row.try_get("end_at")?,
+        remind_before_min: row.try_get("remind_before_min")?,
         assignee_id: row.try_get("assignee_id")?,
         creator_id: row.try_get("creator_id")?,
         created_at: row.try_get("created_at")?,
@@ -107,7 +115,7 @@ impl PgStore {
 impl TaskStore for PgStore {
     async fn create(&self, task: Task) -> StoreResult<Task> {
         sqlx::query(&format!(
-            "INSERT INTO eim_tasks ({COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)"
+            "INSERT INTO eim_tasks ({COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)"
         ))
         .bind(task.id)
         .bind(&task.title)
@@ -127,6 +135,9 @@ impl TaskStore for PgStore {
         .bind(task.starred)
         .bind(serde_json::to_string(&task.subtasks).unwrap_or_else(|_| "[]".into()))
         .bind(serde_json::to_string(&task.comments).unwrap_or_else(|_| "[]".into()))
+        .bind(task.start_at)
+        .bind(task.end_at)
+        .bind(task.remind_before_min)
         .execute(&self.pool)
         .await
         .map_err(Self::db_err)?;
@@ -249,6 +260,15 @@ impl TaskStore for PgStore {
         if let Some(due) = patch.due_at.clone() {
             t.due_at = due;
         }
+        if let Some(start) = patch.start_at.clone() {
+            t.start_at = start;
+        }
+        if let Some(end) = patch.end_at.clone() {
+            t.end_at = end;
+        }
+        if let Some(rem) = patch.remind_before_min.clone() {
+            t.remind_before_min = rem;
+        }
         if let Some(project) = patch.project.clone() {
             t.project = project;
         }
@@ -264,7 +284,8 @@ impl TaskStore for PgStore {
         t.updated_at = chrono::Utc::now().timestamp_millis();
         sqlx::query(
             "UPDATE eim_tasks SET title=$2, description=$3, priority=$4, assignee_id=$5, \
-             due_at=$6, updated_at=$7, project=$8, tags=$9, starred=$10, subtasks=$11 WHERE id=$1",
+             due_at=$6, updated_at=$7, project=$8, tags=$9, starred=$10, subtasks=$11, \
+             start_at=$12, end_at=$13, remind_before_min=$14 WHERE id=$1",
         )
         .bind(t.id)
         .bind(&t.title)
@@ -277,6 +298,9 @@ impl TaskStore for PgStore {
         .bind(serde_json::to_string(&t.tags).unwrap_or_else(|_| "[]".into()))
         .bind(t.starred)
         .bind(serde_json::to_string(&t.subtasks).unwrap_or_else(|_| "[]".into()))
+        .bind(t.start_at)
+        .bind(t.end_at)
+        .bind(t.remind_before_min)
         .execute(&self.pool)
         .await
         .map_err(Self::db_err)?;

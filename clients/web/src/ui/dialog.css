@@ -3,7 +3,8 @@
   inset: 0;
   z-index: var(--ui-z-modal);
   background: rgba(0, 0, 0, .55);
-  animation: ui-fade-in var(--ui-duration-normal) var(--ui-ease);
+  /* 遮罩快速淡入：聊天区模糊层较多，长动画容易掉帧 */
+  animation: ui-fade-in 90ms linear;
 }
 
 .ui-dialog__popup {
@@ -78,18 +79,37 @@
   to { opacity: 1; }
 }
 
+/* 原地淡入（不做上下位移，避免观感上「从窗口顶部弹出」） */
 @keyframes ui-dialog-in {
-  from { opacity: 0; transform: translate(-50%, -48%) scale(.98); }
+  from { opacity: 0; transform: translate(-50%, -50%) scale(.985); }
   to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
 }
 
-/* 个人资料弹窗（试点迁移） */
-.user-profile-dialog {
-  width: min(92vw, 440px);
-  padding: 16px;
+/* 个人资料卡：轻量浮层（不用 Dialog，避免焦点陷阱/滚动锁定导致的开卡顿） */
+.ucm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--ui-z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 不压暗背景：仅保留透明点击层用于点击空白处关闭 */
+  background: transparent;
 }
-.user-profile-dialog .ui-dialog__body { padding: 0; }
-.user-profile-dialog .ucm-body { padding: 8px 0 0; }
+.ucm-card {
+  position: relative;
+  width: min(92vw, 440px);
+  max-height: min(86vh, 720px);
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--ui-shadow-lg);
+}
+.ucm-card .ui-dialog__body { padding: 0; }
+.ucm-card .ucm-body { padding: 8px 0 0; }
 
 /* 导航设置弹窗（试点迁移） */
 .nav-settings-dialog {

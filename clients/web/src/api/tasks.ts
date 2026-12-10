@@ -25,6 +25,12 @@ export interface Task {
   priority: TaskPriority;
   /** 截止时间（unix 毫秒；null = 无） */
   due_at: number | null;
+  /** 开始时间（unix 毫秒；null = 无） */
+  start_at: number | null;
+  /** 结束时间（unix 毫秒；null = 无） */
+  end_at: number | null;
+  /** 开始前多少分钟提醒（0 / null = 不提醒） */
+  remind_before_min: number | null;
   assignee_id: string;
   creator_id: string;
   created_at: number;
@@ -72,6 +78,9 @@ export interface CreateTaskInput {
   title: string;
   description?: string;
   due_at?: number | null;
+  start_at?: number | null;
+  end_at?: number | null;
+  remind_before_min?: number | null;
   priority?: TaskPriority;
   assignee_id?: string;
   project?: string;
@@ -91,6 +100,11 @@ export interface PatchTaskInput {
   assignee_id?: string;
   /** undefined = 不修改；null = 清除截止时间；数字 = 设置 */
   due_at?: number | null;
+  /** undefined = 不修改；null = 清除；数字 = 设置（毫秒） */
+  start_at?: number | null;
+  end_at?: number | null;
+  /** undefined = 不修改；0 = 不提醒 */
+  remind_before_min?: number | null;
   status?: TaskStatus;
   project?: string | null;
   tags?: string[];

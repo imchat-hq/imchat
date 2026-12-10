@@ -102,6 +102,15 @@ impl TaskStore for MemoryStore {
         if let Some(due) = patch.due_at.clone() {
             t.due_at = due;
         }
+        if let Some(start) = patch.start_at.clone() {
+            t.start_at = start;
+        }
+        if let Some(end) = patch.end_at.clone() {
+            t.end_at = end;
+        }
+        if let Some(rem) = patch.remind_before_min.clone() {
+            t.remind_before_min = rem;
+        }
         if let Some(p) = patch.project.clone() {
             t.project = p;
         }
@@ -173,6 +182,9 @@ mod tests {
             status: TaskStatus::Todo,
             priority: TaskPriority::Normal,
             due_at: None,
+            start_at: None,
+            end_at: None,
+            remind_before_min: None,
             assignee_id: assignee,
             creator_id: creator,
             created_at,

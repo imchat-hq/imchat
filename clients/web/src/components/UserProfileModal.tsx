@@ -5,14 +5,15 @@
  * - 同事：读取联系卡片（GET /users/{id}/card），手机号 / 生日由服务端掩码，
  *   座机 / 邮箱保留，便于工作协同
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { getProfile, getUserCard } from '../api/users';
 import { presenceLabel, type PresenceStatus } from '../api/presence';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from './Avatar';
-import { Button, Dialog } from '../ui';
+import { Button } from '../ui';
 import Icon from './Icons';
 import { avColor } from './avatarColor';
+import { usePresence } from './PresenceProvider';
 import type { ProfileView, UserSummary } from '../types';
 
 interface Props {
@@ -30,20 +31,97 @@ function genderLabel(g: string): string {
   return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
 }
 
+// ==================== 全局资料卡状态 ====================
+// 与消息列表解耦：点击头像只通知资料卡宿主重渲染，避免整页历史消息重绘造成卡顿。
+
+let cardTarget: UserSummary | null = null;
+const cardListeners = new Set<() => void>();
+
+function emitCard() {
+  for (const listener of cardListeners) listener();
+}
+
+function subscribeCard(listener: () => void): () => void {
+  cardListeners.add(listener);
+  return () => {
+    cardListeners.delete(listener);
+  };
+}
+
+function getCard(): UserSummary | null {
+  return cardTarget;
+}
+
+/** 打开资料卡（任意位置可调用，不触发聊天页重渲染） */
+export function openProfileCard(user: UserSummary): void {
+  cardTarget = user;
+  emitCard();
+}
+
+/** 关闭资料卡 */
+export function closeProfileCard(): void {
+  if (!cardTarget) return;
+  cardTarget = null;
+  emitCard();
+}
+
+/** 资料卡宿主：订阅全局状态，仅有弹窗自身随状态重渲染 */
+export function ProfileCardHost({ onMessage }: { onMessage?: (user: UserSummary) => void }) {
+  const user = useSyncExternalStore(subscribeCard, getCard, getCard);
+  const { statuses } = usePresence();
+  if (!user) return null;
+  return (
+    <UserProfileModal
+      user={user}
+      status={statuses[user.id]}
+      onClose={closeProfileCard}
+      onMessage={
+        onMessage
+          ? (u) => {
+              closeProfileCard();
+              onMessage(u);
+            }
+          : undefined
+      }
+    />
+  );
+}
+
+/** 资料卡缓存：二次打开立即渲染，避免「加载中 → 内容」的高度跳变 */
+const CARD_TTL_MS = 5 * 60 * 1000;
+const cardCache = new Map<string, { at: number; data: ProfileView }>();
+
+function cachedCard(id: string): ProfileView | null {
+  const hit = cardCache.get(id);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CARD_TTL_MS) {
+    cardCache.delete(id);
+    return null;
+  }
+  return hit.data;
+}
+
 export default function UserProfileModal({ user, status, onClose, onMessage }: Props) {
   const { me } = useAuth();
   const isSelf = user.id === me?.user_id;
-  const [profile, setProfile] = useState<ProfileView | null>(null);
-  const [state, setState] = useState<LoadState>('loading');
+  const [profile, setProfile] = useState<ProfileView | null>(() => cachedCard(user.id));
+  const [state, setState] = useState<LoadState>(() => (cachedCard(user.id) ? 'ok' : 'loading'));
 
   useEffect(() => {
     let alive = true;
+    const cached = cachedCard(user.id);
+    if (cached) {
+      setProfile(cached);
+      setState('ok');
+      return;
+    }
     setState('loading');
     setProfile(null);
     const req = isSelf ? getProfile(user.id) : getUserCard(user.id);
     req
       .then((p) => {
         if (!alive) return;
+        cardCache.set(user.id, { at: Date.now(), data: p });
         setProfile(p);
         setState('ok');
       })
@@ -86,26 +164,19 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
   }, [profile, user]);
 
   return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      title="个人资料"
-      className="user-profile-dialog"
-      footer={
-        <>
-          {!isSelf && onMessage && (
-            <Button variant="primary" size="sm" onClick={() => onMessage(user)}>
-              <Icon name="msg" size="sm" /> 发消息
-            </Button>
-          )}
-          <Button variant="secondary" size="sm" onClick={onClose}>
-            关闭
-          </Button>
-        </>
-      }
-    >
+    <div className="ucm-overlay" onClick={onClose} role="presentation">
+      <div
+        className="ucm-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="个人资料"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <button type="button" className="ui-dialog__close" onClick={onClose} aria-label="关闭">
+          ×
+        </button>
+        <h3 className="ui-dialog__title">个人资料</h3>
+        <div className="ui-dialog__body">
       <div className="ucm-body">
           <div className="ucm-hero">
             <Avatar
@@ -147,6 +218,18 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
             </>
           )}
       </div>
-    </Dialog>
+        </div>
+        <div className="ui-dialog__footer">
+          {!isSelf && onMessage && (
+            <Button variant="primary" size="sm" onClick={() => onMessage(user)}>
+              <Icon name="msg" size="sm" /> 发消息
+            </Button>
+          )}
+          <Button variant="secondary" size="sm" onClick={onClose}>
+            关闭
+          </Button>
+        </div>
+      </div>
+    </div>
   );
 }

@@ -44,6 +44,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/conversations/{id}/messages",
             get(history).post(send_message),
         )
+        // 撤回消息（仅发送者本人、2 分钟内）：追加一条撤回标记并广播
+        .route(
+            "/api/v1/conversations/{id}/messages/{msg_id}/recall",
+            post(recall_message),
+        )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         .route("/api/v1/conversations/{id}/leave", post(leave_group))
         // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
@@ -234,6 +239,10 @@ async fn create_dm(
     let me = claims
         .user_id()
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    // 不允许与自己建单聊（会产生成员重复的会话）
+    if req.peer_id == me {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
     let conv = state
         .store
         .open_dm(me, req.peer_id)
@@ -339,24 +348,65 @@ async fn send_message(
         .await
     {
         Ok(msg) => {
-            // 实时广播给在线成员（经总线，支持跨节点）
-            let frame = crate::ws::chat_frame_from_stored(&msg);
-            // 消息已落库；成员读取失败只影响实时广播，记录后继续返回成功
-            let members = match state.store.members(conv_id).await {
-                Ok(members) => members,
-                Err(e) => {
-                    tracing::error!(conv_id = %conv_id, "成员读取失败，跳过实时广播: {e}");
-                    Vec::new()
-                }
-            };
-            state
-                .bus
-                .publish(crate::bus::BusEvent::chat(conv_id, msg.seq, members, frame))
-                .await;
+            broadcast_stored(&state, &msg).await;
             Ok(Json(msg))
         }
         Err(e) => Err(ApiError::from_store(e)),
     }
+}
+
+/// 实时广播一条已落库消息给在线成员（成员读取失败只影响实时广播）
+async fn broadcast_stored(state: &AppState, msg: &StoredMessage) {
+    let frame = crate::ws::chat_frame_from_stored(msg);
+    let members = match state.store.members(msg.conv_id).await {
+        Ok(members) => members,
+        Err(e) => {
+            tracing::error!(conv_id = %msg.conv_id, "成员读取失败，跳过实时广播: {e}");
+            Vec::new()
+        }
+    };
+    state
+        .bus
+        .publish(crate::bus::BusEvent::chat(
+            msg.conv_id,
+            msg.seq,
+            members,
+            frame,
+        ))
+        .await;
+}
+
+/// 撤回消息：校验发送者本人 + 2 分钟时限，追加撤回标记消息并广播
+/// 标记 payload: { "recall": { "msg_id": ..., "sender_id": ... } }
+async fn recall_message(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((conv_id, msg_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<StoredMessage>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let target = state
+        .store
+        .get_message(conv_id, msg_id)
+        .await
+        .ok_or(ApiError(ErrorCode::NotFound))?;
+    if target.sender_id != me {
+        return Err(ApiError(ErrorCode::Forbidden));
+    }
+    if chrono::Utc::now().timestamp_millis() - target.ts > 2 * 60 * 1000 {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    let payload = serde_json::json!({
+        "recall": { "msg_id": msg_id.to_string(), "sender_id": me.to_string() },
+    });
+    let marker = state
+        .store
+        .append(conv_id, me, Uuid::new_v4(), payload)
+        .await
+        .map_err(ApiError::from_store)?;
+    broadcast_stored(&state, &marker).await;
+    Ok(Json(marker))
 }
 
 async fn mark_read(

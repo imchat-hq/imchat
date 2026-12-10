@@ -56,6 +56,14 @@ export function markRead(convId: string, seq: number): Promise<void> {
   });
 }
 
+/** 撤回消息（仅发送者本人、2 分钟内；服务端追加撤回标记并广播） */
+export function recallMessage(convId: string, msgId: string): Promise<ChatMessage> {
+  return api<ChatMessage>(
+    `/api/v1/conversations/${convId}/messages/${msgId}/recall`,
+    { method: 'POST' },
+  );
+}
+
 /** 退出群聊（从群成员中移除自己） */
 export function leaveGroup(convId: string): Promise<void> {
   return api<void>(`/api/v1/conversations/${convId}/leave`, { method: 'POST' });

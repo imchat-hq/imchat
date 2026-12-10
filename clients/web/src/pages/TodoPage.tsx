@@ -60,6 +60,11 @@ export default function TodoPage() {
   const [reload, setReload] = useState(0);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
+  /** 新建待办的时间设置（默认收起） */
+  const [timeOpen, setTimeOpen] = useState(false);
+  const [startAt, setStartAt] = useState('');
+  const [endAt, setEndAt] = useState('');
+  const [remindMin, setRemindMin] = useState('10');
   const quick = useRef<HTMLInputElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -247,9 +252,13 @@ export default function TodoPage() {
   async function submitQuick() {
     if (!title.trim() || !canLeaveDetail()) return;
     await mutate(async () => {
+      const start = startAt ? new Date(startAt).getTime() : null;
       const created = await createTask({
         title: title.trim(),
         due_at: today,
+        start_at: start,
+        end_at: endAt ? new Date(endAt).getTime() : null,
+        remind_before_min: start ? Number(remindMin) : 0,
         project: view.startsWith('project:') ? view.slice(8) : undefined,
       });
       setTasks(current => [created, ...current]);
@@ -257,6 +266,9 @@ export default function TodoPage() {
       setTitle('');
       setQuery('');
       setFilter('all');
+      setStartAt('');
+      setEndAt('');
+      setTimeOpen(false);
       selectTask(created.id, true);
     });
   }
@@ -415,7 +427,25 @@ export default function TodoPage() {
           <input ref={quick} aria-label="新待办标题" value={title} maxLength={200} placeholder="添加待办，回车创建…"
             disabled={loading || !!loadError} onChange={event => setTitle(event.target.value)} />
           <kbd>N</kbd>
+          <button type="button" className="taskdesk-icon" aria-label="设置开始/结束时间" title="设置开始/结束时间"
+            aria-expanded={timeOpen} onClick={() => setTimeOpen(v => !v)}><Icon name="clock" /></button>
           <button aria-label="创建待办" disabled={loading || !!loadError || busy || !title.trim()}><Icon name="send" /></button>
+          {timeOpen && (
+            <div className="taskdesk-quick-time">
+              <label>开始<input type="datetime-local" value={startAt} onChange={event => setStartAt(event.target.value)} /></label>
+              <label>结束<input type="datetime-local" value={endAt} onChange={event => setEndAt(event.target.value)} /></label>
+              <label>提醒
+                <select value={remindMin} disabled={!startAt} onChange={event => setRemindMin(event.target.value)}>
+                  <option value="0">不提醒</option>
+                  <option value="5">提前 5 分钟</option>
+                  <option value="10">提前 10 分钟</option>
+                  <option value="15">提前 15 分钟</option>
+                  <option value="30">提前 30 分钟</option>
+                  <option value="60">提前 1 小时</option>
+                </select>
+              </label>
+            </div>
+          )}
         </form>
       </section>
 

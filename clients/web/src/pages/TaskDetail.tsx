@@ -35,6 +35,9 @@ export default function TaskDetail({ task, users, projects, busy, onBack, onDirt
   const [notes, setNotes] = useState(task.description);
   const [project, setProject] = useState(task.project ?? '');
   const [due, setDue] = useState(localDateTime(task.due_at));
+  const [startAt, setStartAt] = useState(localDateTime(task.start_at));
+  const [endAt, setEndAt] = useState(localDateTime(task.end_at));
+  const [remindMin, setRemindMin] = useState(String(task.remind_before_min ?? 0));
   const [tags, setTags] = useState<string[]>(task.tags);
   const [tagInput, setTagInput] = useState<string | null>(null);
   const [subtask, setSubtask] = useState('');
@@ -42,7 +45,10 @@ export default function TaskDetail({ task, users, projects, busy, onBack, onDirt
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('saved');
   const notesTimer = useRef<number>();
   const dirty = title !== task.title || notes !== task.description ||
-    project !== (task.project ?? '') || due !== localDateTime(task.due_at) || tags.join('\u0000') !== task.tags.join('\u0000');
+    project !== (task.project ?? '') || due !== localDateTime(task.due_at) ||
+    startAt !== localDateTime(task.start_at) || endAt !== localDateTime(task.end_at) ||
+    remindMin !== String(task.remind_before_min ?? 0) ||
+    tags.join('\u0000') !== task.tags.join('\u0000');
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   useEffect(() => () => window.clearTimeout(notesTimer.current), []);
 
@@ -76,6 +82,21 @@ export default function TaskDetail({ task, users, projects, busy, onBack, onDirt
   async function saveDue(next: string) {
     if (next === localDateTime(task.due_at)) return;
     await commit({ due_at: next ? new Date(next).getTime() : null });
+  }
+
+  async function saveStart(next: string) {
+    if (next === localDateTime(task.start_at)) return;
+    await commit({ start_at: next ? new Date(next).getTime() : null });
+  }
+
+  async function saveEnd(next: string) {
+    if (next === localDateTime(task.end_at)) return;
+    await commit({ end_at: next ? new Date(next).getTime() : null });
+  }
+
+  async function saveRemind(next: string) {
+    if (next === String(task.remind_before_min ?? 0)) return;
+    await commit({ remind_before_min: Number(next) });
   }
 
   async function addTag() {
@@ -188,6 +209,28 @@ export default function TaskDetail({ task, users, projects, busy, onBack, onDirt
                   <span className={`taskdesk-pdot ${value}`} />{label}
                 </button>)}
               </div>
+            </div>
+            <div className="taskdesk-prop">
+              <span className="taskdesk-prop-k">开始时间</span>
+              <input className="taskdesk-prop-date" type="datetime-local" value={startAt} disabled={busy}
+                onChange={event => { setStartAt(event.target.value); void saveStart(event.target.value); }} />
+            </div>
+            <div className="taskdesk-prop">
+              <span className="taskdesk-prop-k">结束时间</span>
+              <input className="taskdesk-prop-date" type="datetime-local" value={endAt} disabled={busy}
+                onChange={event => { setEndAt(event.target.value); void saveEnd(event.target.value); }} />
+            </div>
+            <div className="taskdesk-prop">
+              <span className="taskdesk-prop-k">开始前提醒</span>
+              <select className="taskdesk-prop-date" value={remindMin} disabled={busy || !startAt}
+                onChange={event => { setRemindMin(event.target.value); void saveRemind(event.target.value); }}>
+                <option value="0">不提醒</option>
+                <option value="5">5 分钟</option>
+                <option value="10">10 分钟</option>
+                <option value="15">15 分钟</option>
+                <option value="30">30 分钟</option>
+                <option value="60">1 小时</option>
+              </select>
             </div>
             <div className="taskdesk-prop">
               <span className="taskdesk-prop-k">截止日期</span>

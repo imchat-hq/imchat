@@ -125,6 +125,15 @@ pub struct Task {
     pub priority: TaskPriority,
     /// 截止时间（unix 毫秒；None = 无截止时间）
     pub due_at: Option<i64>,
+    /// 开始时间（unix 毫秒；None = 无）
+    #[serde(default)]
+    pub start_at: Option<i64>,
+    /// 结束时间（unix 毫秒；None = 无）
+    #[serde(default)]
+    pub end_at: Option<i64>,
+    /// 开始前多少分钟提醒（None 或 0 = 不提醒；范围 0..=1440）
+    #[serde(default)]
+    pub remind_before_min: Option<i64>,
     pub assignee_id: Uuid,
     pub creator_id: Uuid,
     pub created_at: i64,
@@ -166,6 +175,9 @@ pub struct TaskPatch {
     pub priority: Option<TaskPriority>,
     pub assignee_id: Option<Uuid>,
     pub due_at: Option<Option<i64>>,
+    pub start_at: Option<Option<i64>>,
+    pub end_at: Option<Option<i64>>,
+    pub remind_before_min: Option<Option<i64>>,
     pub project: Option<Option<String>>,
     pub tags: Option<Vec<String>>,
     pub starred: Option<bool>,
@@ -265,6 +277,9 @@ mod tests {
             status: TaskStatus::Todo,
             priority: TaskPriority::Normal,
             due_at: None,
+            start_at: None,
+            end_at: None,
+            remind_before_min: None,
             assignee_id: a,
             creator_id: b,
             created_at: 0,

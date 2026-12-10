@@ -132,12 +132,35 @@ export interface MeetingInvitePayload {
   location: string;
 }
 
+/** 引用（回复）某条消息的快照 */
+export interface QuoteRef {
+  msg_id: string;
+  /** 被引用消息发送者显示名 */
+  name: string;
+  /** 被引用内容摘要（≤120 字） */
+  text: string;
+}
+
+/** 转发元信息：标明消息来源 */
+export interface ForwardRef {
+  /** 原消息发送者显示名 */
+  name: string;
+  /** 原消息时间 */
+  ts: number;
+}
+
 export interface MsgPayload {
   text?: string;
   /** 文件消息附件（file-service 上传产物） */
   file?: FileRef;
   /** 会议邀请卡片 */
   meeting_invite?: MeetingInvitePayload;
+  /** 引用（回复）快照 */
+  quote?: QuoteRef;
+  /** 转发来源标记 */
+  forward?: ForwardRef;
+  /** 撤回标记：撤回目标消息与操作者（本条消息仅作为提示展示） */
+  recall?: { msg_id: string; sender_id: string };
   [key: string]: unknown;
 }
 

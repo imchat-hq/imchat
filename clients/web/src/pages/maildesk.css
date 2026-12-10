@@ -272,7 +272,7 @@
   text-align: left; padding: 0; border-radius: 3px;
 }
 .maildesk-avatar { width: 34px; height: 34px; flex: none; margin-top: 0; }
-.maildesk-avatar .av, .maildesk-avatar > * { width: 34px; height: 34px; border-radius: 10px; font-size: 13px; }
+.maildesk-avatar .av, .maildesk-avatar > * { width: 34px; height: 34px; border-radius: 50%; font-size: 13px; }
 .maildesk-row-text { flex: 1; min-width: 0; display: block; }
 .maildesk-row-head { display: flex; align-items: center; gap: 6px; min-height: 16px; }
 .maildesk-row-head strong {
@@ -384,7 +384,7 @@
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center;
   margin: 20px 0 24px; padding-bottom: 20px; border-bottom: 1px solid var(--md-line-2);
 }
-.maildesk-sender .maildesk-sender-avatar { width: 40px; height: 40px; border-radius: 12px; font-size: 14px; }
+.maildesk-sender .maildesk-sender-avatar { width: 40px; height: 40px; border-radius: 50%; font-size: 14px; }
 .maildesk-sender-details { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
 .maildesk-sender-details strong { display: block; font-size: 13.5px; font-weight: 600; }
 .maildesk-sender-details > span { font-family: var(--md-font-mono); font-size: 10.5px; color: var(--md-muted); }
