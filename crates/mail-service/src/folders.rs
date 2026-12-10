@@ -8,8 +8,7 @@
 
 use crate::store::{FolderDiscovery, MailError, MailResult};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgPool, PgPoolOptions};
-use std::time::Duration;
+use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 /// 参与角色映射的四个文件夹（收件箱固定叫 INBOX，不需要映射）
@@ -174,11 +173,7 @@ pub struct FolderRoleStore {
 
 impl FolderRoleStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("邮件文件夹角色 / 标签表结构已就绪");
         Ok(Self { pool })

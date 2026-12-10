@@ -12,7 +12,7 @@ use crate::store::{
     CatchUpCursor, Conversation, ConversationKind, ImStore, StoreError, StoredMessage,
 };
 use async_trait::async_trait;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 /// 建表语句（幂等，连接时执行；生产迁移后续切换 sqlx migrate）
@@ -115,11 +115,7 @@ pub struct PgStore {
 impl PgStore {
     /// 连接数据库并初始化表结构
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL 表结构已就绪");
         Ok(Self { pool })

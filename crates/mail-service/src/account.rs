@@ -8,7 +8,7 @@
 use crate::crypto::MailCipher;
 use crate::store::{MailError, MailResult};
 use serde::{Deserialize, Serialize};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -124,11 +124,7 @@ impl MailAccountService {
         max_connections: u32,
         cipher: Arc<MailCipher>,
     ) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("mail_accounts 表结构已就绪");
         Ok(Self { pool, cipher })

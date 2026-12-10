@@ -7,7 +7,7 @@ use crate::store::{
     StoreError, StoreResult, Task, TaskFilter, TaskPatch, TaskScope, TaskStatus, TaskStore,
 };
 use async_trait::async_trait;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -81,10 +81,7 @@ pub struct PgStore {
 
 impl PgStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         Ok(Self { pool })
     }

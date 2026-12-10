@@ -10,10 +10,9 @@ use super::model::{
 };
 use super::store::ContactGroupStore;
 use async_trait::async_trait;
-use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
+use sqlx::postgres::{PgPool, Postgres};
 use sqlx::Transaction;
 use std::collections::HashSet;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// 通讯录分组表结构（幂等）。
@@ -63,11 +62,7 @@ pub struct PgContactGroupStore {
 
 impl PgContactGroupStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL 通讯录分组表已就绪");
         Ok(Self { pool })

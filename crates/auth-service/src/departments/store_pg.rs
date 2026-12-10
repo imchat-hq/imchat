@@ -14,10 +14,9 @@ use super::tree::{build_forest, member_counts, TreeIndex};
 use crate::auth::store::StoredUser;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::postgres::{PgPool, PgPoolOptions, Postgres};
+use sqlx::postgres::{PgPool, Postgres};
 use sqlx::Transaction;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::time::Duration;
 use uuid::Uuid;
 
 /// 部门相关表结构（设计 §4.1，幂等）。
@@ -89,11 +88,7 @@ pub struct PgDepartmentStore {
 
 impl PgDepartmentStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL departments 表已就绪");
         Ok(Self { pool })

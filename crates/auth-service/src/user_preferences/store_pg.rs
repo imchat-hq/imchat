@@ -6,9 +6,8 @@ use super::model::{PreferenceError, MAX_PREFERENCES};
 use super::store::UserPreferenceStore;
 use async_trait::async_trait;
 use serde_json::Value;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use std::collections::BTreeMap;
-use std::time::Duration;
 use uuid::Uuid;
 
 /// 用户偏好表结构（幂等）。
@@ -32,11 +31,7 @@ pub struct PgUserPreferenceStore {
 
 impl PgUserPreferenceStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL user_preferences 表已就绪");
         Ok(Self { pool })

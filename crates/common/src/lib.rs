@@ -7,6 +7,7 @@ pub mod fsutil;
 pub mod http;
 pub mod jwt;
 pub mod metrics;
+pub mod pg;
 pub mod modules;
 pub mod observe;
 pub mod redis;

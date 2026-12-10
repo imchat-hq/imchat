@@ -8,7 +8,7 @@ use crate::auth::store::{StoredUser, UserStore, UserStoreError};
 use async_trait::async_trait;
 use protocol::api::AdminUserPatch;
 use protocol::api::{UserSource, UserStatus};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::PgPool;
 use uuid::Uuid;
 
 pub const SCHEMA: &str = r#"
@@ -142,11 +142,7 @@ impl PgUserStore {
         max_connections: u32,
         cipher: SeedCipher,
     ) -> anyhow::Result<Self> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .acquire_timeout(std::time::Duration::from_secs(5))
-            .connect(url)
-            .await?;
+        let pool = common::pg::pg_pool(url, max_connections).await?;
         sqlx::raw_sql(SCHEMA).execute(&pool).await?;
         tracing::info!("PostgreSQL users 表已就绪");
         Ok(Self { pool, cipher })
