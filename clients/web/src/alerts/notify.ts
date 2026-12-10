@@ -216,12 +216,18 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
  * 发桌面通知。点击 → window.focus()（多数浏览器/OS 会把窗口带到最前）。
  * tag 相同的通知会被替换（避免刷屏）。
  */
-export function showDesktopNotification(title: string, body: string, tag: string) {
+export function showDesktopNotification(
+  title: string,
+  body: string,
+  tag: string,
+  onClick?: () => void,
+) {
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   try {
     const n = new Notification(title, { body, tag });
     n.onclick = () => {
       window.focus();
+      onClick?.();
       n.close();
     };
   } catch {

@@ -4248,3 +4248,22 @@ html.tauri-shell body { background: transparent !important; }
 [data-theme="dark"] .todo-sticky.end {
   background: #3d211b; border-color: #5f3429; color: #ffd9cf;
 }
+
+/* ===== 个人中心·待办提醒配置 ===== */
+.todo-pref-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  padding: 10px 0;
+}
+.todo-pref-row + .todo-pref-row { border-top: 1px solid var(--line); }
+.todo-pref-k { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.todo-pref-hint { font-size: 11px; color: var(--muted); font-weight: 400; }
+.todo-pref-select {
+  flex: none; min-width: 132px;
+  background: rgba(127, 127, 127, .08); color: var(--text);
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 9px; font-size: 12.5px; cursor: pointer;
+}
+.todo-pref-select:focus { outline: none; border-color: var(--accent); }
+.todo-pref-switch {
+  flex: none; width: 18px; height: 18px; cursor: pointer; accent-color: var(--accent);
+}

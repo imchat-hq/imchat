@@ -27,6 +27,11 @@ import {
   savePreference,
   writeLocalContactsSectionOrder,
 } from '../api/preferences';
+import {
+  REMIND_MIN_OPTIONS,
+  STICKY_SECONDS_OPTIONS,
+  useTodoPrefs,
+} from '../config/todoPrefs';
 import { getTheme, setTheme, type Theme } from '../theme';
 import Icon from './Icons';
 import { Dialog } from '../ui';
@@ -48,6 +53,7 @@ export const useOpenSettings = () => useContext(SettingsOpenContext);
 const NAV = [
   { id: 'general', label: '通用', icon: 'gear' },
   { id: 'chat', label: '聊天', icon: 'msg' },
+  { id: 'todo', label: '待办', icon: 'calendar' },
   { id: 'mail', label: '邮件', icon: 'mail' },
   { id: 'profile', label: '个人信息', icon: 'user' },
   { id: 'security', label: '安全', icon: 'shield' },
@@ -89,6 +95,7 @@ export default function SettingsModal({ initialTab, onClose }: Props) {
           <div className="setm-pane">
             {tab === 'general' && <GeneralTab />}
             {tab === 'chat' && <ChatTab />}
+            {tab === 'todo' && <TodoTab />}
             {tab === 'mail' && <MailTab />}
             {tab === 'profile' && <ProfileTab />}
             {tab === 'security' && <SecuritySettingsPage embedded />}
@@ -262,6 +269,103 @@ function ChatTab() {
         ))
       )}
     </div>
+  );
+}
+
+/* ---------- 待办：提醒与便利贴偏好 ---------- */
+
+function TodoTab() {
+  const { me } = useAuth();
+  const [prefs, update] = useTodoPrefs(me?.user_id);
+
+  return (
+    <>
+      <div className="pcard">
+        <div className="h">提醒时间</div>
+        <p className="psub" style={{ marginBottom: 12 }}>
+          新建待办时默认使用的「开始前提醒」分钟数；单个待办仍可在详情里单独调整。
+        </p>
+        <label className="todo-pref-row">
+          <span className="todo-pref-k">默认提前提醒</span>
+          <select
+            className="todo-pref-select"
+            value={prefs.defaultRemindMin}
+            onChange={(e) => update({ defaultRemindMin: Number(e.target.value) })}
+          >
+            {REMIND_MIN_OPTIONS.map((m) => (
+              <option key={m} value={m}>
+                {m === 0 ? '不提醒' : `开始前 ${m} 分钟`}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="pcard" style={{ marginTop: 12 }}>
+        <div className="h">便利贴</div>
+        <p className="psub" style={{ marginBottom: 12 }}>
+          桌面端为屏幕右侧置顶浮窗，浏览器端为页面内便利贴；到期自动关闭。
+        </p>
+        <label className="todo-pref-row">
+          <span className="todo-pref-k">开始提醒停留</span>
+          <select
+            className="todo-pref-select"
+            value={prefs.startStickySeconds}
+            onChange={(e) => update({ startStickySeconds: Number(e.target.value) })}
+          >
+            {STICKY_SECONDS_OPTIONS.map((s) => (
+              <option key={s} value={s}>
+                {s} 秒
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="todo-pref-row">
+          <span className="todo-pref-k">到期提醒停留</span>
+          <select
+            className="todo-pref-select"
+            value={prefs.endStickySeconds}
+            onChange={(e) => update({ endStickySeconds: Number(e.target.value) })}
+          >
+            {STICKY_SECONDS_OPTIONS.map((s) => (
+              <option key={s} value={s}>
+                {s} 秒
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+
+      <div className="pcard" style={{ marginTop: 12 }}>
+        <div className="h">提醒开关</div>
+        <label className="todo-pref-row">
+          <span className="todo-pref-k">
+            到期提醒
+            <small className="todo-pref-hint">结束时间到点弹「待办已到期」便利贴</small>
+          </span>
+          <input
+            type="checkbox"
+            className="todo-pref-switch"
+            checked={prefs.endReminderEnabled}
+            onChange={(e) => update({ endReminderEnabled: e.target.checked })}
+          />
+        </label>
+        <label className="todo-pref-row">
+          <span className="todo-pref-k">
+            系统通知（浏览器）
+            <small className="todo-pref-hint">
+              标签页在后台时推送系统通知，需浏览器通知授权
+            </small>
+          </span>
+          <input
+            type="checkbox"
+            className="todo-pref-switch"
+            checked={prefs.systemNotify}
+            onChange={(e) => update({ systemNotify: e.target.checked })}
+          />
+        </label>
+      </div>
+    </>
   );
 }
 

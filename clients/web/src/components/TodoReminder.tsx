@@ -1,15 +1,19 @@
 /**
  * 待办提醒（客户端本地定时）：
  * - 每分钟拉取一次未完成待办；每 10 秒按开始/结束时间检查一次
- * - 开始前 remind_before_min 分钟弹「即将开始」便利贴，30 秒自动关闭
- * - 到达结束时间弹「已到期」便利贴，60 秒自动关闭
+ * - 开始前 remind_before_min 分钟弹「即将开始」便利贴
+ * - 到达结束时间弹「已到期」便利贴（可在个人中心关闭）
+ * - 便利贴停留时长、默认提前提醒、系统通知开关均取自个人中心「待办」配置
  * - 同一任务同一时间点只提醒一次（localStorage 去重，重启不重复）
- * - 便利贴固定屏幕右侧，点击跳到待办页，可手动关闭
+ * - 桌面端为屏幕右侧系统级置顶浮窗，浏览器端为页面内便利贴
  */
 import { useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../auth/AuthContext';
 import { listTasks, type Task } from '../api/tasks';
 import { isDesktopShell, showTodoSticky } from '../api/tauriBridge';
+import { flashTitle, playAlert, showDesktopNotification } from '../alerts/notify';
+import { useTodoPrefs } from '../config/todoPrefs';
 import Icon from './Icons';
 
 interface Sticky {
@@ -21,8 +25,6 @@ interface Sticky {
   expiresAt: number;
 }
 
-const START_SECONDS = 30;
-const END_SECONDS = 60;
 const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
 
 function firedKey(task: Task, kind: 'start' | 'end', at: number) {
@@ -31,6 +33,8 @@ function firedKey(task: Task, kind: 'start' | 'end', at: number) {
 
 export default function TodoReminder() {
   const navigate = useNavigate();
+  const { me } = useAuth();
+  const [prefs] = useTodoPrefs(me?.user_id);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [stickies, setStickies] = useState<Sticky[]>([]);
   const fired = useRef(new Set<string>());
@@ -56,6 +60,8 @@ export default function TodoReminder() {
 
   // 到点检查：开始前提醒 / 到期提醒
   useEffect(() => {
+    const startSeconds = prefs.startStickySeconds;
+    const endSeconds = prefs.endStickySeconds;
     const check = () => {
       const now = Date.now();
       const add: Sticky[] = [];
@@ -74,11 +80,16 @@ export default function TodoReminder() {
               kind: 'start',
               title: task.title,
               time: `开始于 ${clock.format(start)}`,
-              expiresAt: now + START_SECONDS * 1000,
+              expiresAt: now + startSeconds * 1000,
             });
           }
         }
-        if (end && now >= end && now < end + 5 * 60_000) {
+        if (
+          prefs.endReminderEnabled &&
+          end &&
+          now >= end &&
+          now < end + 5 * 60_000
+        ) {
           const key = firedKey(task, 'end', end);
           if (!fired.current.has(key) && !localStorage.getItem(key)) {
             fired.current.add(key);
@@ -89,7 +100,7 @@ export default function TodoReminder() {
               kind: 'end',
               title: task.title,
               time: `结束于 ${clock.format(end)}`,
-              expiresAt: now + END_SECONDS * 1000,
+              expiresAt: now + endSeconds * 1000,
             });
           }
         }
@@ -104,13 +115,27 @@ export default function TodoReminder() {
               kind: s.kind,
               title: s.title,
               time: s.time,
-              seconds: s.kind === 'start' ? START_SECONDS : END_SECONDS,
+              seconds: s.kind === 'start' ? startSeconds : endSeconds,
               slot,
             }).then((ok) => {
               if (!ok) setStickies((prev) => [...prev, s].slice(-3));
             });
           });
         } else {
+          // 浏览器无法做置顶浮窗：标签页在后台时发系统通知 + 标题闪烁，
+          // 页面内再贴便利贴（切回来能看到，无需系统通知重复打扰）
+          if (document.hidden && prefs.systemNotify) {
+            batch.forEach((s) => {
+              showDesktopNotification(
+                s.kind === 'start' ? '待办即将开始' : '待办已到期',
+                `${s.title} · ${s.time}`,
+                s.key,
+                () => navigate('/todos'),
+              );
+            });
+            flashTitle('待办提醒');
+          }
+          playAlert('msg');
           setStickies((prev) => [...prev, ...batch].slice(-3));
         }
       }
@@ -118,7 +143,7 @@ export default function TodoReminder() {
     check();
     const timer = window.setInterval(check, 10_000);
     return () => window.clearInterval(timer);
-  }, [tasks]);
+  }, [tasks, navigate, prefs]);
 
   // 到时间自动关闭便利贴
   useEffect(() => {

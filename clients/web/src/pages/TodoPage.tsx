@@ -4,6 +4,8 @@ import {
   type PatchTaskInput, type Task,
 } from '../api/tasks';
 import { listUsers } from '../api/users';
+import { useAuth } from '../auth/AuthContext';
+import { useTodoPrefs } from '../config/todoPrefs';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
@@ -46,6 +48,8 @@ function projectColor(name: string) {
 const priorityWeight: Record<string, number> = { high: 0, normal: 1, low: 2 };
 
 export default function TodoPage() {
+  const { me } = useAuth();
+  const [prefs] = useTodoPrefs(me?.user_id);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [view, setView] = useState('today');
@@ -64,7 +68,7 @@ export default function TodoPage() {
   const [timeOpen, setTimeOpen] = useState(false);
   const [startAt, setStartAt] = useState('');
   const [endAt, setEndAt] = useState('');
-  const [remindMin, setRemindMin] = useState('10');
+  const [remindMin, setRemindMin] = useState(() => String(prefs.defaultRemindMin));
   const quick = useRef<HTMLInputElement>(null);
   const search = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
