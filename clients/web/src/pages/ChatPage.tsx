@@ -42,6 +42,8 @@ import {
   sendMessage,
 } from '../api/im';
 import { fmtSize } from '../api/files';
+import { chatStore, type ConvPreview } from '../api/chatStore';
+import { loadChatCache, saveChatCache } from '../api/chatCache';
 import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
 import { getDepartmentMembers, getDepartmentTree, listUsers, type DepartmentNode } from '../api/users';
 import { getContactGroupMembers, listContactGroups, type ContactGroup } from '../api/contactGroups';
@@ -235,11 +237,6 @@ function BubbleQuote({ payload, stacked }: { payload: MsgPayload; stacked?: bool
   );
 }
 
-interface ConvPreview {
-  text: string;
-  ts: number;
-}
-
 /** 待发送附件（图片先放入输入框，可补充文字后一起发送） */
 interface PendingFile {
   id: string;
@@ -259,9 +256,12 @@ export default function ChatPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
-  const [convs, setConvs] = useState<Conversation[]>([]);
-  const [contacts, setContacts] = useState<UserSummary[]>([]);
-  const [activeId, setActiveId] = useState<string | null>(null);
+  // 消息数据层：按账号隔离、页面卸载后保留在内存。进入页面先用已有数据立即显示，
+  // 再向服务器刷新（会话/未读以服务器为准，历史消息与实时推送按序号合并去重）。
+  const store = chatStore(meId);
+  const [convs, setConvs] = useState<Conversation[]>(() => store.convs);
+  const [contacts, setContacts] = useState<UserSummary[]>(() => store.contacts);
+  const [activeId, setActiveId] = useState<string | null>(() => store.activeId);
   /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
   const uploads = useUploads(activeId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -270,8 +270,8 @@ export default function ChatPage() {
   const [oldestSeq, setOldestSeq] = useState<number | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
   const [draft, setDraft] = useState('');
-  const [unread, setUnread] = useState<Record<string, number>>({});
-  const [previews, setPreviews] = useState<Record<string, ConvPreview>>({});
+  const [unread, setUnread] = useState<Record<string, number>>(() => store.unread);
+  const [previews, setPreviews] = useState<Record<string, ConvPreview>>(() => store.previews);
   const [showContacts, setShowContacts] = useState(false);
   /** 发起群聊弹层：群名 + 多选成员 */
   const [showGroup, setShowGroup] = useState(false);
@@ -319,7 +319,7 @@ export default function ChatPage() {
     localStorage.setItem('eim.conv-width', String(convWidth));
   }, [convWidth]);
   const [notice, setNotice] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => !store.loaded);
   const [shaking, setShaking] = useState(false);
   /** 右上角消息气泡（最多叠 3 条，5s 自动消失） */
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -354,7 +354,10 @@ export default function ChatPage() {
   const wsRef = useRef<WebSocket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeRef = useRef<string | null>(null);
-  const seenRef = useRef<Set<string>>(new Set());
+  /** 全局去重集合与各会话最大序号由数据层跨挂载保留（页面卸载再进入不重复处理旧帧） */
+  const seenRef = store.seenRef;
+  /** “当前消息区属于哪个会话”：回写数据层时用它挡住切换会话那一帧的旧消息 */
+  const msgOwnerRef = useRef<string | null>(null);
   /** 每个会话已上报的已读序号（去重，避免重复帧） */
   const reportedReadRef = useRef<Record<string, number>>({});
   /** WS 尚未就绪时暂存的已读位点，连接建立后统一补发 */
@@ -380,7 +383,7 @@ export default function ChatPage() {
   const lastFrameAt = useRef(Date.now());
   const oldestSeqRef = useRef<number | null>(null);
   /** 各会话已见过的最大 conv_seq（缺口检测基线） */
-  const lastSeqRef = useRef<Record<string, number>>({});
+  const lastSeqRef = store.lastSeqRef;
   /** 正在补拉缺口的会话（避免并发重复请求） */
   const gapFillRef = useRef<Set<string>>(new Set());
 
@@ -556,7 +559,8 @@ export default function ChatPage() {
               (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
           );
         }
-        // 按 conv_seq 有序插入（跨节点广播可能乱序到达）
+        // 按 conv_seq 有序插入（跨节点广播可能乱序到达）；同一 msg_id 只保留一条
+        if (prev.some((m) => m.msg_id === msgId)) return prev;
         return [...prev, incoming].sort(
           (a, b) =>
             (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
@@ -644,6 +648,8 @@ export default function ChatPage() {
   const refreshConvs = useCallback(async () => {
     try {
       const [cs, us] = await Promise.all([listConversations(), listUsers()]);
+      store.refreshed = true;
+      store.loaded = true;
       setConvs(cs);
       setContacts(us);
       // 已删除（本地隐藏）的会话不参与未读数与默认选中
@@ -670,11 +676,12 @@ export default function ChatPage() {
         )[0].id;
       });
     } catch (e) {
+      // 已有数据（内存/本机缓存）时刷新失败不打断显示，只提示
       setNotice(errMessage(e));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [store]);
 
   useEffect(() => {
     refreshConvsRef.current = refreshConvs;
@@ -792,9 +799,13 @@ export default function ChatPage() {
   /** 切换会话 → 加载历史 + 清未读 + 推进已读位点 */
   useEffect(() => {
     activeRef.current = activeId;
-    setMessages([]);
-    setHasMore(false);
-    setOldestSeq(null);
+    msgOwnerRef.current = activeId;
+    // 先显示数据层里已有的该会话消息（切换会话不用等网络），服务器历史返回后再校正
+    const cached = activeId ? store.messagesOf(activeId) : undefined;
+    const paging = activeId ? store.pagingOf(activeId) : undefined;
+    setMessages(cached ?? []);
+    setHasMore(paging?.hasMore ?? false);
+    setOldestSeq(paging?.oldestSeq ?? null);
     if (!activeId) return;
 
     let cancelled = false;
@@ -804,10 +815,14 @@ export default function ChatPage() {
         if (cancelled) return;
         const msgs = page.messages;
         for (const m of msgs) seenRef.current.add(m.msg_id);
+        // 服务器这一页是权威数据：比它更早的旧缓存不保留（可能已被撤回/删除）
+        const histMax = msgs.reduce((mx, m) => Math.max(mx, m.seq), 0);
         setMessages((prev) => {
-          // 加载中到达的帧（补发/回显）可能不在历史窗口里，合并保留
+          // 加载中到达的帧（比历史窗口更新 / 尚未回显的乐观消息）合并保留
           const histIds = new Set(msgs.map((m) => m.msg_id));
-          const extra = prev.filter((m) => !histIds.has(m.msg_id));
+          const extra = prev.filter(
+            (m) => !histIds.has(m.msg_id) && (!m.seq || m.seq > histMax),
+          );
           return [...msgs, ...extra].sort(
             (a, b) => (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
           );
@@ -839,7 +854,73 @@ export default function ChatPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeId, reportRead]);
+  }, [activeId, reportRead, store, seenRef]);
+
+  // ---- 数据层回写（write-through）：页面状态一变就同步到内存数据层，离开页面后不丢 ----
+  useEffect(() => {
+    store.convs = convs;
+    if (convs.length > 0) store.loaded = true;
+  }, [convs, store]);
+  useEffect(() => {
+    store.contacts = contacts;
+  }, [contacts, store]);
+  useEffect(() => {
+    store.unread = unread;
+  }, [unread, store]);
+  useEffect(() => {
+    store.previews = previews;
+  }, [previews, store]);
+  useEffect(() => {
+    store.activeId = activeId;
+  }, [activeId, store]);
+  // 消息区只属于 msgOwnerRef 记录的会话；切换会话的那一帧提交里两者不等，不回写
+  useEffect(() => {
+    if (activeId && msgOwnerRef.current === activeId) store.setMessages(activeId, messages);
+  }, [messages, activeId, store]);
+  useEffect(() => {
+    if (activeId && msgOwnerRef.current === activeId) {
+      store.setPaging(activeId, { hasMore, oldestSeq });
+    }
+  }, [hasMore, oldestSeq, activeId, store]);
+
+  // ---- 本机加密缓存：重启后首次进入先读缓存，之后有变化即（防抖）整份加密写入 ----
+  useEffect(() => {
+    if (!me || store.loaded || store.refreshed) return;
+    let alive = true;
+    void loadChatCache(meId).then((snap) => {
+      // 服务器已先返回时不覆盖
+      if (!alive || !snap || store.loaded || store.refreshed) return;
+      store.restore(snap);
+      setConvs(snap.convs);
+      setContacts(snap.contacts);
+      setUnread(snap.unread);
+      setPreviews(snap.previews);
+      setLoading(false);
+      if (snap.activeId) setActiveId(snap.activeId);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [me, meId, store]);
+
+  const saveTimer = useRef<number | null>(null);
+  useEffect(() => {
+    if (!store.loaded) return;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      saveTimer.current = null;
+      store.trim();
+      void saveChatCache(meId, store.snapshot());
+    }, 1500);
+  }, [convs, contacts, unread, previews, activeId, messages, hasMore, oldestSeq, meId, store]);
+  // 离开页面时把还没来得及写的最后一次变化补写（已退出登录则不写）
+  useEffect(
+    () => () => {
+      if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      if (store.loaded && getToken()) void saveChatCache(meId, store.snapshot());
+    },
+    [meId, store],
+  );
 
   // 新消息滚动到底部
   useEffect(() => {

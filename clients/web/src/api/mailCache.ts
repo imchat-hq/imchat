@@ -44,8 +44,9 @@ export function mailCacheSupported(): boolean {
   return typeof crypto !== 'undefined' && typeof crypto.subtle !== 'undefined';
 }
 
-/** 当前打开的数据库连接；整库删除前必须先关闭 */
+/** 当前打开的数据库连接；整库删除前必须先关闭（同一时刻只持有一个缓存库的连接） */
 let currentDb: IDBDatabase | null = null;
+let currentDbName: string | null = null;
 
 /**
  * 本次运行期间各账号已派生的密钥（只在内存，不写磁盘）。
@@ -75,20 +76,28 @@ function done(tx: IDBTransaction): Promise<void> {
   });
 }
 
-/** 整库删除（退出登录、关闭缓存、密钥失效时调用） */
-export async function clearMailCache(): Promise<void> {
-  forgetMailCacheKey();
-  if (currentDb) {
+/** 整库删除某个本机加密缓存库（先关闭自己持有的连接） */
+export async function clearSecureDb(name: string): Promise<void> {
+  if (currentDbName === name && currentDb) {
     currentDb.close();
     currentDb = null;
   }
   await new Promise<void>((resolve) => {
-    const req = indexedDB.deleteDatabase(DB_NAME);
+    const req = indexedDB.deleteDatabase(name);
     req.onsuccess = () => resolve();
     req.onerror = () => resolve();
     // 仍有连接未关闭时会阻塞；这里已关闭自己持有的连接，直接返回即可
     req.onblocked = () => resolve();
   });
+}
+
+/**
+ * 邮件缓存的密钥与整库删除。
+ * 传入 `userId` 时同时忘掉该账号在内存中的密钥（密钥已被服务端作废的情况）。
+ */
+export async function clearMailCache(userId?: string): Promise<void> {
+  if (userId) forgetMailCacheKey(userId);
+  await clearSecureDb(DB_NAME);
 }
 
 export interface MailCache {
@@ -109,37 +118,68 @@ function b64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
 }
 
 /**
- * 打开当前账号的本机缓存。
- * 返回 null 的情况：已关闭缓存、环境不支持加密、取不到密钥、缓存已损坏（此时会清空）。
+ * 当前账号在本机加密缓存上的密钥（HKDF-SHA-256 由“账号根密钥 + 账号 id”派生，AES-256-GCM）。
+ * 邮件缓存与会话缓存共用：同一条密钥派生规则，换账号登录无法解密他人的缓存。
+ * 优先用本次运行已派生的密钥；否则向服务端取根密钥后派生。
+ * 取不到（环境不支持加密 / 离线且本次运行尚未取过）时返回 null。
+ */
+export async function accountCacheKey(userId: string): Promise<CryptoKey | null> {
+  if (!mailCacheSupported()) return null;
+  const cached = sessionKeys.get(userId);
+  if (cached) return cached;
+  try {
+    const { secret } = await getCacheKey();
+    const material = await crypto.subtle.importKey('raw', b64ToBytes(secret), 'HKDF', false, [
+      'deriveKey',
+    ]);
+    const key = await crypto.subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt: new TextEncoder().encode('imchat-mail-cache-v1'),
+        info: new TextEncoder().encode(userId),
+      },
+      material,
+      { name: 'AES-GCM', length: 256 },
+      // 密钥不可导出：只能通过本对象加解密，无法从内存中取出密钥字节
+      false,
+      ['encrypt', 'decrypt'],
+    );
+    sessionKeys.set(userId, key);
+    return key;
+  } catch {
+    return null;
+  }
+}
+
+/** 加密后的记录形态（每条记录一个随机 IV） */
+export interface Sealed {
+  iv: ArrayBuffer;
+  data: ArrayBuffer;
+  bytes: number;
+}
+
+export async function sealJson(key: CryptoKey, value: unknown): Promise<Sealed> {
+  const plain = new TextEncoder().encode(JSON.stringify(value));
+  const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  return { iv: iv.buffer as ArrayBuffer, data, bytes: plain.byteLength };
+}
+
+/** 解密一条记录；密钥已更换或数据损坏时抛出异常，由调用方决定是否清空 */
+export async function unsealJson<T>(key: CryptoKey, sealed: { iv: ArrayBuffer; data: ArrayBuffer }): Promise<T> {
+  const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(sealed.iv) }, key, sealed.data);
+  return JSON.parse(new TextDecoder().decode(plain)) as T;
+}
+
+/**
+ * 打开当前账号的本机邮件缓存。
+ * 返回 null 的情况：已关闭缓存、环境不支持加密、取不到密钥。
  */
 export async function openMailCache(userId: string): Promise<MailCache | null> {
-  if (!mailCacheEnabled() || !mailCacheSupported()) return null;
-  let key = sessionKeys.get(userId) ?? null;
-  if (!key) {
-    try {
-      const { secret } = await getCacheKey();
-      const material = await crypto.subtle.importKey('raw', b64ToBytes(secret), 'HKDF', false, [
-        'deriveKey',
-      ]);
-      key = await crypto.subtle.deriveKey(
-        {
-          name: 'HKDF',
-          hash: 'SHA-256',
-          salt: new TextEncoder().encode('imchat-mail-cache-v1'),
-          info: new TextEncoder().encode(userId),
-        },
-        material,
-        { name: 'AES-GCM', length: 256 },
-        // 密钥不可导出：只能通过本对象加解密，无法从内存中取出密钥字节
-        false,
-        ['encrypt', 'decrypt'],
-      );
-      sessionKeys.set(userId, key);
-    } catch {
-      return null;
-    }
-  }
-
+  if (!mailCacheEnabled()) return null;
+  const key = await accountCacheKey(userId);
+  if (!key) return null;
   const db = await new Promise<IDBDatabase | null>((resolve) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
@@ -157,27 +197,20 @@ export async function openMailCache(userId: string): Promise<MailCache | null> {
   });
   if (!db) return null;
   currentDb = db;
+  currentDbName = DB_NAME;
 
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
   const prefix = `${userId}:`;
-
-  const seal = async (value: unknown) => {
-    const plain = encoder.encode(JSON.stringify(value));
-    const iv = crypto.getRandomValues(new Uint8Array(IV_LEN));
-    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
-    return { iv: iv.buffer as ArrayBuffer, data, bytes: plain.byteLength };
-  };
-  const unseal = async <T,>(entry: { iv: ArrayBuffer; data: ArrayBuffer }): Promise<T> => {
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: new Uint8Array(entry.iv) }, key, entry.data);
-    return JSON.parse(decoder.decode(plain)) as T;
-  };
+  const seal = (value: unknown) => sealJson(key, value);
+  const unseal = <T,>(entry: { iv: ArrayBuffer; data: ArrayBuffer }) => unsealJson<T>(key, entry);
 
   /** 解密失败 = 密钥已更换或数据损坏：本机缓存已无法使用，清空 */
   const unusable = async () => {
     db.close();
-    if (currentDb === db) currentDb = null;
-    await clearMailCache();
+    if (currentDb === db) {
+      currentDb = null;
+      currentDbName = null;
+    }
+    await clearMailCache(userId);
   };
 
   /**
@@ -296,7 +329,10 @@ export async function openMailCache(userId: string): Promise<MailCache | null> {
 
     close() {
       db.close();
-      if (currentDb === db) currentDb = null;
+      if (currentDb === db) {
+        currentDb = null;
+        currentDbName = null;
+      }
     },
   };
   return cache;

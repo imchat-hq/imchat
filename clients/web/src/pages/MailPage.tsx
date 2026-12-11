@@ -271,7 +271,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const dropCache = async () => {
       cache.current?.close();
       cache.current = null;
-      await clearMailCache();
+      await clearMailCache(userId);
     };
     const onAccount = () => {
       void dropCache().then(() => { if (active) reopenCache(); });

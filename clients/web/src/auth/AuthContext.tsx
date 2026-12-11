@@ -26,7 +26,9 @@ import {
   totpStatus,
 } from '../api/auth';
 import { clearDesktopSession, pushSession } from '../api/tauriBridge';
-import { clearMailCache } from '../api/mailCache';
+import { clearMailCache, forgetMailCacheKey } from '../api/mailCache';
+import { clearChatCache } from '../api/chatCache';
+import { forgetChatStores } from '../api/chatStore';
 import type { MeInfo } from '../types';
 
 /** 绑定提醒状态：null = 无需绑定；number = 剩余提醒次数（0 表示再登录将被强制） */
@@ -155,8 +157,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setMe(null);
     clearDesktopSession();
     clearMfaBindPrompt();
-    // 本机邮件缓存只属于当前账号，退出登录即清空
+    // 本机缓存（邮件、会话/消息）只属于当前账号，退出登录即清空，并忘掉内存中的解密密钥
+    forgetChatStores();
+    forgetMailCacheKey();
     void clearMailCache();
+    void clearChatCache();
   }, [clearMfaBindPrompt]);
 
   const value = useMemo(
