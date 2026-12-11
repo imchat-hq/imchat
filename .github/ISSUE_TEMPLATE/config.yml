@@ -1,13 +1,13 @@
-# 创建 GitHub 仓库后，请把下文的 OWNER/REPO 替换为实际值，
+# 创建 GitHub 仓库后，请把下文的 imchat-hq/imchat 替换为实际值，
 # 例如 zhangsan/imchat。url 必须是完整地址，不能用相对路径。
 blank_issues_enabled: false
 contact_links:
   - name: 安全漏洞
-    url: https://github.com/OWNER/REPO/security/advisories/new
+    url: https://github.com/imchat-hq/imchat/security/advisories/new
     about: 请勿公开提交安全问题，使用私密漏洞报告渠道
   - name: 使用与部署问题
-    url: https://github.com/OWNER/REPO/discussions
+    url: https://github.com/imchat-hq/imchat/discussions
     about: 安装、配置、部署类问题请在 Discussions 讨论
   - name: 贡献指南
-    url: https://github.com/OWNER/REPO/blob/main/CONTRIBUTING.md
+    url: https://github.com/imchat-hq/imchat/blob/main/CONTRIBUTING.md
     about: 提交代码前请先阅读环境搭建与提交规范
