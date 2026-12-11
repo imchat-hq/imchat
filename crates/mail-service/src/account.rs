@@ -26,6 +26,15 @@ CREATE TABLE IF NOT EXISTS mail_accounts (
     created_at   BIGINT NOT NULL,
     updated_at   BIGINT NOT NULL
 );
+
+-- 客户端本机邮件缓存的加密根密钥（每用户随机 32 字节）。
+-- 只下发给已登录的本人的请求；客户端用它派生 AES 密钥加密本机缓存，
+-- 密钥不落客户端磁盘，其他人拿到缓存文件也无法解密。
+CREATE TABLE IF NOT EXISTS mail_cache_keys (
+    user_id    UUID PRIMARY KEY,
+    secret     BYTEA NOT NULL,
+    created_at BIGINT NOT NULL
+);
 "#;
 
 const DEFAULT_IMAP_PORT: u16 = 993;
@@ -246,14 +255,53 @@ impl MailAccountService {
         self.view(user).await
     }
 
-    /// 解绑（删除）当前用户邮箱账号。
+    /// 解绑（删除）当前用户邮箱账号。同时作废本机缓存密钥，
+    /// 该账号此前缓存在各设备上的邮件随之无法解密。
     pub async fn delete(&self, user: Uuid) -> MailResult<()> {
         sqlx::query("DELETE FROM mail_accounts WHERE user_id = $1")
             .bind(user)
             .execute(&self.pool)
             .await
             .map_err(db_err)?;
+        sqlx::query("DELETE FROM mail_cache_keys WHERE user_id = $1")
+            .bind(user)
+            .execute(&self.pool)
+            .await
+            .map_err(db_err)?;
         Ok(())
+    }
+
+    /// 本机缓存加密根密钥（32 字节随机数）；首次使用时创建。
+    pub async fn cache_key(&self, user: Uuid) -> MailResult<Vec<u8>> {
+        const SQL: &str = "SELECT secret FROM mail_cache_keys WHERE user_id = $1";
+        if let Some(secret) = sqlx::query_scalar::<_, Vec<u8>>(SQL)
+            .bind(user)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+        {
+            return Ok(secret);
+        }
+        let mut secret = vec![0u8; 32];
+        aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut secret);
+        // 同一用户两台设备同时首次请求时只保留先到的一条，后到的重新读取已存密钥
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO mail_cache_keys (user_id, secret, created_at) VALUES ($1, $2, $3) \
+             ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user)
+        .bind(&secret)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(db_err)?;
+        sqlx::query_scalar::<_, Vec<u8>>(SQL)
+            .bind(user)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| MailError::Backend("本机缓存密钥创建失败".into()))
     }
 
     /// 用请求配置（字段留空回退已存值、密码留空回退已存密码）实际测试连接。

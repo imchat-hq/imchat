@@ -371,3 +371,13 @@ export const MAIL_NEW_EVENT = 'eim:mail-new';
 
 /** 新邮件检查间隔（秒）的本地存储键；取值与含义见 alerts/mailPrefs.ts */
 export const MAIL_POLL_SECS_KEY = 'eim.mail.pollSecs';
+
+// ==================== 本机邮件缓存加密密钥 ====================
+
+/**
+ * 取本机邮件缓存的加密根密钥（base64，每个账号一个，服务端随机生成）。
+ * 只返回给已登录的本人；解绑邮箱后旧密钥作废。
+ */
+export function getCacheKey(): Promise<{ secret: string }> {
+  return api<{ secret: string }>('/api/v1/mail/cache-key');
+}

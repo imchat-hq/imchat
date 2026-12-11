@@ -30,6 +30,13 @@ import {
   type MailMessage,
   type MailSummary,
 } from '../api/mail';
+import {
+  clearMailCache,
+  mailCacheEnabled,
+  openMailCache,
+  type MailCache,
+} from '../api/mailCache';
+import { MAIL_PREFS_CHANGED_EVENT } from '../alerts/mailPrefs';
 import { useAuth } from '../auth/AuthContext';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
@@ -167,6 +174,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const root = useRef<HTMLDivElement>(null);
   const readerRequest = useRef(0);
   const savingDraft = useRef(false);
+  /** 本机加密缓存；未开启或不可用时为 null */
+  const cache = useRef<MailCache | null>(null);
+  /** 变化时重新打开本机缓存（换绑邮箱、设置里重新开启缓存） */
+  const [cacheEpoch, reopenCache] = useReducer((n: number) => n + 1, 0);
   const term = query.trim().toLowerCase();
   const mailboxReady = mode === 'demo' || !!account?.configured;
   const address = account?.configured ? account.email : `${username}@${domain}`;
@@ -206,12 +217,15 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         const all = await fetchAllFolders();
         if (!active) return;
         setMessages(all);
+        void cache.current?.putList(all);
       } catch (error) {
         if (!active) return;
         if (isMailNotConfigured(error)) {
           setMode('bridge');
           setAccount((current) => current ?? unconfiguredAccount());
           setMessages([]);
+        } else if (cache.current) {
+          flash('刷新失败，当前显示的是本机缓存的邮件');
         } else {
           flash(error instanceof Error ? error.message : '邮件加载失败');
         }
@@ -222,11 +236,58 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     return () => { active = false; };
   }, [revision]);
 
-  // 系统设置中保存/解绑邮箱后，回到邮件页自动刷新
+  // 本机加密缓存：先取出上次看到的邮件列表立即显示，网络刷新完成后再覆盖
   useEffect(() => {
-    const handler = () => refresh(value => value + 1);
-    window.addEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
-    return () => window.removeEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
+    if (!mailCacheEnabled()) return;
+    let active = true;
+    let opened: MailCache | null = null;
+    void openMailCache(userId)
+      .then((handle) => {
+        opened = handle;
+        if (!active || !handle) return null;
+        cache.current = handle;
+        return handle.getList();
+      })
+      .then((list) => {
+        // 网络已经先返回时不覆盖
+        if (active && list?.length) setMessages(current => (current.length ? current : list));
+      });
+    return () => {
+      active = false;
+      opened?.close();
+      if (cache.current === opened) cache.current = null;
+    };
+  }, [userId, cacheEpoch]);
+
+  // 列表有变化（已读、星标、删除、新邮件）后写回本机缓存
+  useEffect(() => {
+    if (!loading) void cache.current?.putList(messages);
+  }, [messages, loading]);
+
+  // 换绑/解绑邮箱：旧邮箱的缓存不再适用，清空后重新建立；
+  // 设置里关闭本机缓存：立即清空
+  useEffect(() => {
+    let active = true;
+    const dropCache = async () => {
+      cache.current?.close();
+      cache.current = null;
+      await clearMailCache();
+    };
+    const onAccount = () => {
+      void dropCache().then(() => { if (active) reopenCache(); });
+      refresh(value => value + 1);
+    };
+    const onPrefs = () => {
+      if (mailCacheEnabled()) reopenCache();
+      else void dropCache();
+    };
+    window.addEventListener(MAIL_ACCOUNT_UPDATED_EVENT, onAccount);
+    window.addEventListener(MAIL_PREFS_CHANGED_EVENT, onPrefs);
+    return () => {
+      active = false;
+      window.removeEventListener(MAIL_ACCOUNT_UPDATED_EVENT, onAccount);
+      window.removeEventListener(MAIL_PREFS_CHANGED_EVENT, onPrefs);
+    };
   }, []);
 
   // 停留在邮件页时收到新邮件：直接插到列表顶部，不重新拉取所有文件夹
@@ -348,13 +409,22 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const request = ++readerRequest.current;
     setOpening(mail.id);
     setAddingTag(false);
+    // 本机缓存里有这封邮件：先显示，网络取回后再覆盖
+    const cached = await cache.current?.getMessage(mail.id);
+    if (cached && request === readerRequest.current) {
+      setSelected(cached);
+      setOpening('');
+    }
     try {
       const message = await getMessage(mail.id);
       setMessages(current => current.map(item => item.id === message.id ? { ...item, read: message.read } : item));
       if (request === readerRequest.current) setSelected(message);
+      void cache.current?.putMessage(message);
     } catch (err) {
       if (request !== readerRequest.current) return;
-      if (isMailNotConfigured(err)) {
+      if (cached) {
+        flash('刷新失败，当前显示的是本机缓存的邮件');
+      } else if (isMailNotConfigured(err)) {
         setMode('bridge');
         setAccount((current) => current ?? unconfiguredAccount());
         setMessages([]);

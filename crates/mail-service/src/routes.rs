@@ -55,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/mail/capabilities", get(mail_capabilities))
         // 收件箱状态（客户端定时轮询，只读服务端内存）
         .route("/api/v1/mail/inbox/state", get(inbox_state))
+        .route("/api/v1/mail/cache-key", get(cache_key))
         .route(
             "/api/v1/mail/messages",
             get(list_messages).post(send_message),
@@ -1393,6 +1394,32 @@ fn accounts_of(state: &AppState) -> Result<Arc<MailAccountService>, Response> {
         .accounts
         .clone()
         .ok_or_else(|| bad_request("当前为演示邮箱模式，未启用邮箱账号绑定（请配置数据库后重试）"))
+}
+
+/// GET /api/v1/mail/cache-key — 本机邮件缓存的加密根密钥（base64，仅本人可取）
+async fn cache_key(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<CacheKeyView>, Response> {
+    let me = me_of(&claims)?;
+    let secret = match &state.accounts {
+        Some(accounts) => accounts.cache_key(me).await.map_err(mail_err)?,
+        // 演示模式没有数据库：给临时密钥，服务重启后本机缓存无法解密会被客户端清空
+        None => {
+            let mut secret = vec![0u8; 32];
+            aes_gcm::aead::rand_core::RngCore::fill_bytes(&mut aes_gcm::aead::OsRng, &mut secret);
+            secret
+        }
+    };
+    use base64::Engine as _;
+    Ok(Json(CacheKeyView {
+        secret: base64::engine::general_purpose::STANDARD.encode(secret),
+    }))
+}
+
+#[derive(Serialize)]
+struct CacheKeyView {
+    secret: String,
 }
 
 /// GET /api/v1/mail/account — 当前用户绑定的邮箱配置（无密码）
