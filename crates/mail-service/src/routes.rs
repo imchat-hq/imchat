@@ -53,6 +53,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/mail/folders", get(list_folders))
         .route("/api/v1/mail/capabilities", get(mail_capabilities))
+        // 收件箱状态（客户端定时轮询，只读服务端内存）
+        .route("/api/v1/mail/inbox/state", get(inbox_state))
         .route(
             "/api/v1/mail/messages",
             get(list_messages).post(send_message),
@@ -403,6 +405,59 @@ async fn list_folders(
     }))
 }
 
+/// GET /api/v1/mail/inbox/state?after=<uid> — 收件箱状态（客户端定时轮询用）
+///
+/// 只读服务端内存，不连接邮件服务器：`uid_next` 比上一轮大即有新邮件；
+/// `fresh` 是邮件编号不小于 `after` 的邮件（最多 10 封，仅用于提醒）。
+/// 服务刚启动、后台尚未轮询过该用户时，这里顺带轮询一次建立基线（仅此一次较慢）。
+async fn inbox_state(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<InboxStateQuery>,
+) -> Result<Json<InboxStateView>, Response> {
+    let me = me_of(&claims)?;
+    state
+        .provider
+        .ensure_mailbox(me, &claims.username)
+        .await
+        .map_err(mail_err)?;
+    let state_value = match state.provider.inbox_state(me).await {
+        Some(s) => s,
+        None => state
+            .provider
+            .poll_inbox(me)
+            .await
+            .map_err(mail_err)?
+            .unwrap_or_default(),
+    };
+    let fresh = match q.after {
+        Some(after) if after > 0 => state.provider.inbox_fresh(me, after).await,
+        _ => Vec::new(),
+    };
+    Ok(Json(InboxStateView {
+        uid_validity: state_value.uid_validity,
+        uid_next: state_value.uid_next,
+        unread: state_value.unread,
+        fresh,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxStateQuery {
+    /// 上一轮返回的 `uid_next`：返回自此起新到的邮件
+    #[serde(default)]
+    pub after: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct InboxStateView {
+    pub uid_validity: u32,
+    /// 0 表示当前邮箱模式不支持新邮件检测（演示邮箱）
+    pub uid_next: u32,
+    pub unread: u64,
+    pub fresh: Vec<MailSummary>,
+}
+
 /// GET /api/v1/mail/capabilities — 本账号的文件夹能力与功能归属
 ///
 /// 前端据此决定「回收站/归档/标签」的展示形态，不做本地猜测。
@@ -601,7 +656,7 @@ async fn admin_clear_folder(
     } else {
         // 恢复自动 = 回到探测结果。manual 行删掉后该角色会是空的，
         // 立刻重探并写回 auto，避免员工端短暂看到“无回收站”而误降级。
-        match state.provider.discover_folders(user_id).await {
+        match state.provider.redetect_folders(user_id).await {
             Ok(d) => {
                 if let Err(e) = store.save_discovery(user_id, &d).await {
                     tracing::warn!(error = %e, "恢复自动后写回探测结果失败");
@@ -625,7 +680,7 @@ async fn admin_probe_folders(
     let store = mail_store(&state)?;
     let d = state
         .provider
-        .discover_folders(user_id)
+        .redetect_folders(user_id)
         .await
         .map_err(mail_err)?;
     store.save_discovery(user_id, &d).await.map_err(mail_err)?;
@@ -952,7 +1007,9 @@ async fn send_message(
             to_addrs,
             subject.to_string(),
             body.body.clone(),
-            body.body_html.clone().filter(|html| !html.trim().is_empty()),
+            body.body_html
+                .clone()
+                .filter(|html| !html.trim().is_empty()),
             attachments,
         )
         .await
@@ -1358,6 +1415,8 @@ async fn save_account(
     let me = me_of(&claims)?;
     let accounts = accounts_of(&state)?;
     let view = accounts.save(me, input).await.map_err(mail_err)?;
+    // 换绑后旧邮箱的列表/正文/文件夹探测结果都不能再用
+    state.provider.mailbox_changed(me).await;
     Ok(Json(view))
 }
 
@@ -1369,6 +1428,7 @@ async fn delete_account(
     let me = me_of(&claims)?;
     let accounts = accounts_of(&state)?;
     accounts.delete(me).await.map_err(mail_err)?;
+    state.provider.mailbox_changed(me).await;
     Ok(StatusCode::NO_CONTENT)
 }
 

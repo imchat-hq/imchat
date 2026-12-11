@@ -337,6 +337,57 @@ pub trait MailProvider: Send + Sync {
     ///
     /// 目标为回收站而服务器没有回收站文件夹时，降级为打 `\Deleted`（`mode = flag`）。
     async fn move_message(&self, user: Uuid, id: Uuid, to: Folder) -> MailResult<MoveOutcome>;
+
+    // ==================== 新邮件检测 ====================
+    // 以下方法都有默认实现：演示邮箱等无需后台检测的实现不必改动。
+
+    /// 轮询一次收件箱（由服务端定时任务调用）。返回最新状态；
+    /// 无需轮询的实现返回 `None`。有新邮件时实现方应把新邮件并入列表缓存。
+    async fn poll_inbox(&self, user: Uuid) -> MailResult<Option<InboxState>> {
+        let _ = user;
+        Ok(None)
+    }
+
+    /// 最近访问过邮箱的用户；定时检测只为他们轮询，未绑定邮箱的不在其中。
+    async fn active_users(&self) -> Vec<Uuid> {
+        Vec::new()
+    }
+
+    /// 已缓存的收件箱状态（只读内存，不连接邮件服务器）
+    async fn inbox_state(&self, user: Uuid) -> Option<InboxState> {
+        let _ = user;
+        None
+    }
+
+    /// 收件箱里 UID 不小于 `after` 的邮件摘要（来自列表缓存，不连接邮件服务器）
+    async fn inbox_fresh(&self, user: Uuid, after: u32) -> Vec<MailSummary> {
+        let _ = (user, after);
+        Vec::new()
+    }
+
+    // ==================== 缓存维护 ====================
+
+    /// 强制重新探测文件夹能力（跳过缓存）。管理端“重新探测”时使用。
+    async fn redetect_folders(&self, user: Uuid) -> MailResult<FolderDiscovery> {
+        self.discover_folders(user).await
+    }
+
+    /// 用户绑定的邮箱账号发生变化（换绑 / 解绑）：清掉该用户全部缓存，
+    /// 避免把上一个邮箱的邮件内容或文件夹映射用到新邮箱上。
+    async fn mailbox_changed(&self, user: Uuid) {
+        let _ = user;
+    }
+}
+
+/// 收件箱状态（新邮件检测用；只含计数，不含邮件内容）
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct InboxState {
+    /// UIDVALIDITY：变了说明邮箱被重建，旧基线作废
+    pub uid_validity: u32,
+    /// 服务器下一个将分配的邮件编号；比上一轮大 = 有新邮件
+    pub uid_next: u32,
+    /// 未读数
+    pub unread: u64,
 }
 
 #[cfg(test)]

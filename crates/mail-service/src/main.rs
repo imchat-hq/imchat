@@ -5,6 +5,7 @@
 //! 存储：`EIM_DATABASE_URL`（或 [database].url）配置 PostgreSQL 时，启用“每人绑定
 //!       自己的上游邮箱”的真实 IMAP/SMTP 代理；留空则使用演示邮箱（仅限本地联调）。
 //! 密钥：`EIM_MAIL_KEY` 用于加密邮箱密码/授权码；生产模式缺失将拒绝启动。
+//! 新邮件检测：`EIM_MAIL_POLL_SECS` 设置服务端轮询间隔（秒，默认 60，0 = 关闭）。
 
 use anyhow::Context;
 use common::config::MailSettings;
@@ -103,9 +104,17 @@ async fn main() -> anyhow::Result<()> {
         jwt: Arc::new(settings.jwt.clone()),
     };
 
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app =
+        routes::router(state.clone()).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "mail-service 就绪");
+
+    // 新邮件定时检测：只为近 30 分钟访问过邮箱的用户轮询
+    let poll_interval = mail_service::watcher::interval_from_env();
+    tokio::spawn(mail_service::watcher::run(
+        state.provider.clone(),
+        poll_interval,
+    ));
 
     axum::serve(listener, app)
         .with_graceful_shutdown(common::shutdown::signal())

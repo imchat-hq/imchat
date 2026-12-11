@@ -16,6 +16,7 @@ pub mod folders;
 pub mod imap_smtp;
 pub mod routes;
 pub mod store;
+pub mod watcher;
 
 use common::config::{JwtConfig, MailSettings};
 use std::sync::Arc;

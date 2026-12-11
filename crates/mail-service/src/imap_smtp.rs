@@ -1,8 +1,8 @@
 //! 真实邮箱桥接（IMAP 收 / SMTP 发）
 //!
 //! 单用户 → 自己的上游邮箱：每次调用按 `user_id` 从 `mail_accounts` 读取并解密凭据，
-//! 连接用户配置的 IMAP/SMTP 服务器。服务端只做协议代理与短期内存缓存，
-//! 不落库任何邮件正文/附件。
+//! 连接用户配置的 IMAP/SMTP 服务器。服务端只做协议代理，不落库任何邮件正文/附件；
+//! 正文只进有上限的短期内存缓存（见 `Cache::put_body`），用于让重复打开邮件不必重连服务器。
 //!
 //! 能力（M1）：
 //! - 收件箱：UID SEARCH ALL → 取最近 50 封 → UID FETCH (FLAGS BODY.PEEK[]) → mail-parser 解析
@@ -14,8 +14,8 @@
 use crate::account::{MailAccountService, MailCredentials};
 use crate::folders::FolderRoleStore;
 use crate::store::{
-    Folder, FolderDiscovery, MailAddr, MailAttachment, MailError, MailMessage, MailProvider,
-    MailResult, MailSummary, MoveOutcome, OutgoingAttachment,
+    Folder, FolderDiscovery, InboxState, MailAddr, MailAttachment, MailError, MailMessage,
+    MailProvider, MailResult, MailSummary, MoveOutcome, OutgoingAttachment,
 };
 use async_imap::types::{Flag, NameAttribute};
 use async_imap::Session;
@@ -66,6 +66,18 @@ impl Special {
 const RECENT_LIMIT: usize = 50;
 /// 列表/未读数缓存有效期（避免一次页面加载反复登录 IMAP）
 const CACHE_TTL: Duration = Duration::from_secs(30);
+/// 文件夹能力探测结果复用时间（每次重新探测要连接 IMAP 并逐个试选文件夹，约数秒）
+const DISCOVERY_TTL: Duration = Duration::from_secs(600);
+/// 正文缓存有效期；超过后重新打开会去邮件服务器取一次
+const BODY_TTL: Duration = Duration::from_secs(600);
+/// 正文缓存总上限（所有用户合计）
+const BODY_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// 单个用户的正文缓存上限，避免一人占用过多把其他人的挤掉
+const BODY_CACHE_USER_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 单封正文超过此大小不进缓存（按需去服务器取）
+const BODY_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
+/// 用户多久没访问邮箱就不再为其轮询新邮件、也不再算活跃
+const ACTIVE_WINDOW: Duration = Duration::from_secs(1800);
 const IMAP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct CachedList {
@@ -84,10 +96,204 @@ struct CachedUnread {
     value: u64,
 }
 
+/// 已解析的邮件正文（不含附件字节）；`used` 越大表示越近被打开/写入
+struct CachedBody {
+    at: Instant,
+    used: u64,
+    msg: MailMessage,
+    bytes: usize,
+}
+
+struct CachedDiscovery {
+    at: Instant,
+    value: FolderDiscovery,
+}
+
 #[derive(Default)]
 struct Cache {
     lists: HashMap<(Uuid, &'static str), CachedList>,
     unread: HashMap<(Uuid, &'static str), CachedUnread>,
+    bodies: HashMap<(Uuid, Uuid), CachedBody>,
+    body_bytes: usize,
+    body_bytes_by_user: HashMap<Uuid, usize>,
+    /// 淘汰用的逻辑时钟，每次写入/读取 +1
+    tick: u64,
+    discoveries: HashMap<Uuid, CachedDiscovery>,
+    /// 最近一次访问邮箱的时间（新邮件检测只为活跃用户轮询）
+    active: HashMap<Uuid, Instant>,
+    /// 收件箱轮询基线（上一轮的 UIDNEXT 等）
+    inbox: HashMap<Uuid, InboxState>,
+}
+
+impl Cache {
+    fn body_size(msg: &MailMessage) -> usize {
+        msg.body.len() + msg.subject.len() + msg.attachments.len() * 64 + 128
+    }
+
+    /// 写入正文缓存，并按“单用户上限 → 总上限”的顺序淘汰最久未使用的条目
+    fn put_body(&mut self, user: Uuid, msg: MailMessage) {
+        let bytes = Self::body_size(&msg);
+        if bytes > BODY_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        self.tick += 1;
+        let used = self.tick;
+        let key = (user, msg.id);
+        if let Some(old) = self.bodies.insert(
+            key,
+            CachedBody {
+                at: Instant::now(),
+                used,
+                msg,
+                bytes,
+            },
+        ) {
+            self.body_bytes -= old.bytes;
+            *self.body_bytes_by_user.entry(user).or_default() -= old.bytes;
+        }
+        self.body_bytes += bytes;
+        *self.body_bytes_by_user.entry(user).or_default() += bytes;
+
+        let user_bytes = self.body_bytes_by_user.get(&user).copied().unwrap_or(0);
+        if user_bytes > BODY_CACHE_USER_MAX_BYTES {
+            self.evict_user(user, BODY_CACHE_USER_MAX_BYTES / 10 * 9);
+        }
+        if self.body_bytes > BODY_CACHE_MAX_BYTES {
+            self.evict_global(BODY_CACHE_MAX_BYTES / 10 * 9);
+        }
+        // 顺便清理已过期的条目，不必单独起定时任务
+        if self.tick % 64 == 0 {
+            let cutoff = Instant::now() - BODY_TTL;
+            let expired: Vec<(Uuid, Uuid)> = self
+                .bodies
+                .iter()
+                .filter(|(_, b)| b.at < cutoff)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in expired {
+                self.remove_body(k);
+            }
+        }
+    }
+
+    fn remove_body(&mut self, key: (Uuid, Uuid)) {
+        if let Some(b) = self.bodies.remove(&key) {
+            self.body_bytes -= b.bytes;
+            if let Some(v) = self.body_bytes_by_user.get_mut(&key.0) {
+                *v -= b.bytes;
+                if *v == 0 {
+                    self.body_bytes_by_user.remove(&key.0);
+                }
+            }
+        }
+    }
+
+    /// 淘汰某用户最久未使用的正文，直到不超过 `limit`
+    fn evict_user(&mut self, user: Uuid, limit: usize) {
+        loop {
+            let current = self.body_bytes_by_user.get(&user).copied().unwrap_or(0);
+            if current <= limit {
+                return;
+            }
+            let oldest = self
+                .bodies
+                .iter()
+                .filter(|((u, _), _)| *u == user)
+                .min_by_key(|(_, b)| b.used)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => self.remove_body(k),
+                None => return,
+            }
+        }
+    }
+
+    /// 淘汰全局最久未使用的正文，直到不超过 `limit`
+    fn evict_global(&mut self, limit: usize) {
+        while self.body_bytes > limit {
+            let oldest = self
+                .bodies
+                .iter()
+                .min_by_key(|(_, b)| b.used)
+                .map(|(k, _)| *k);
+            match oldest {
+                Some(k) => self.remove_body(k),
+                None => return,
+            }
+        }
+    }
+
+    /// 用刚拉取的列表刷新某文件夹的正文缓存：
+    /// 列表里已不存在的邮件（被删除/移走）作废，列表里的邮件写入最新内容。
+    fn sync_folder_bodies(&mut self, user: Uuid, fresh: Vec<MailMessage>) {
+        let folder = fresh.first().map(|m| m.folder);
+        if let Some(folder) = folder {
+            let keep: std::collections::HashSet<Uuid> = fresh.iter().map(|m| m.id).collect();
+            let stale: Vec<(Uuid, Uuid)> = self
+                .bodies
+                .keys()
+                .filter(|(u, id)| {
+                    *u == user
+                        && decode_uid(*id).is_some_and(|(f, _, _)| f == folder)
+                        && !keep.contains(id)
+                })
+                .copied()
+                .collect();
+            for k in stale {
+                self.remove_body(k);
+            }
+        }
+        for msg in fresh {
+            self.put_body(user, msg);
+        }
+    }
+
+    /// 清掉某用户某文件夹的全部正文缓存（移动/删除/改星标后内容位置或状态已变）
+    fn drop_folder_bodies(&mut self, user: Uuid, folder: Folder) {
+        let keys: Vec<(Uuid, Uuid)> = self
+            .bodies
+            .keys()
+            .filter(|(u, id)| *u == user && decode_uid(*id).is_some_and(|(f, _, _)| f == folder))
+            .copied()
+            .collect();
+        for k in keys {
+            self.remove_body(k);
+        }
+    }
+
+    /// 把某一封邮件在正文与列表缓存里的已读状态改为已读
+    fn mark_read(&mut self, user: Uuid, id: Uuid) {
+        if let Some(b) = self.bodies.get_mut(&(user, id)) {
+            b.msg.read = true;
+        }
+        if let Some(list) = self.lists.get_mut(&(user, Folder::Inbox.as_str())) {
+            for item in list.items.iter_mut().filter(|m| m.id == id) {
+                item.read = true;
+            }
+        }
+        if let Some(u) = self.unread.get_mut(&(user, Folder::Inbox.as_str())) {
+            u.value = u.value.saturating_sub(1);
+            u.at = Instant::now();
+        }
+    }
+
+    /// 清掉某用户的全部缓存
+    fn drop_user(&mut self, user: Uuid) {
+        self.lists.retain(|(u, _), _| *u != user);
+        self.unread.retain(|(u, _), _| *u != user);
+        self.discoveries.remove(&user);
+        self.active.remove(&user);
+        self.inbox.remove(&user);
+        let keys: Vec<(Uuid, Uuid)> = self
+            .bodies
+            .keys()
+            .filter(|(u, _)| *u == user)
+            .copied()
+            .collect();
+        for k in keys {
+            self.remove_body(k);
+        }
+    }
 }
 
 pub struct ImapSmtpProvider {
@@ -387,6 +593,7 @@ impl ImapSmtpProvider {
         }
 
         let mut items = Vec::with_capacity(uids.len());
+        let mut parsed = Vec::with_capacity(uids.len());
         if !uids.is_empty() {
             let set = uids
                 .iter()
@@ -406,11 +613,20 @@ impl ImapSmtpProvider {
                     if let Some(raw) = fetch.body() {
                         let msg = parse_message(raw, folder, uidvalidity, uid, seen, flagged);
                         items.push(msg.summary());
+                        // 原文已经下载到手：正文留在有上限的缓存里，用户点开时不必再去服务器取。
+                        // 附件字节不入缓存（仍按需下载）。
+                        parsed.push(msg);
                     }
                 }
             }
         }
         let _ = session.logout().await;
+        // 列表拿到的是此刻的最新状态：列表里已不存在的邮件，其正文缓存一并作废；
+        // 不在最近 50 封里、但用户单独打开过的旧邮件不受影响。
+        {
+            let mut cache = self.cache.lock().await;
+            cache.sync_folder_bodies(user, parsed);
+        }
         items.sort_by_key(|m| std::cmp::Reverse(m.ts));
         Ok(items)
     }
@@ -419,6 +635,96 @@ impl ImapSmtpProvider {
         let mut cache = self.cache.lock().await;
         cache.lists.remove(&(user, folder.as_str()));
         cache.unread.remove(&(user, folder.as_str()));
+        cache.drop_folder_bodies(user, folder);
+    }
+
+    /// 取收件箱里 UID ≥ `after` 的新到邮件，并入列表与正文缓存（不标记已读）
+    async fn fetch_new(&self, session: &mut ImapSession, user: Uuid, after: u32) -> MailResult<()> {
+        let mailbox_info = session
+            .select("INBOX")
+            .await
+            .map_err(|e| Self::backend(format!("IMAP 选择文件夹 INBOX 失败: {e}")))?;
+        let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
+        let mut uids: Vec<u32> = session
+            .uid_search(format!("UID {after}:*"))
+            .await
+            .map_err(imap_err)?
+            .into_iter()
+            .filter(|uid| *uid >= after)
+            .collect();
+        uids.sort_unstable();
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let set = uids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut fresh = Vec::new();
+        {
+            let mut fetches = session
+                .uid_fetch(&set, "(FLAGS BODY.PEEK[])")
+                .await
+                .map_err(imap_err)?;
+            while let Some(fetch) = fetches.try_next().await.map_err(imap_err)? {
+                let Some(uid) = fetch.uid else { continue };
+                // `UID n:*` 在 n 超出范围时仍会返回最后一封，这里只认真正新到的
+                if uid < after {
+                    continue;
+                }
+                let seen = fetch.flags().any(|f| matches!(f, Flag::Seen));
+                let flagged = fetch.flags().any(|f| matches!(f, Flag::Flagged));
+                if let Some(raw) = fetch.body() {
+                    fresh.push(parse_message(
+                        raw,
+                        Folder::Inbox,
+                        uidvalidity,
+                        uid,
+                        seen,
+                        flagged,
+                    ));
+                }
+            }
+        }
+        let count = fresh.len();
+        let mut cache = self.cache.lock().await;
+        if let Some(list) = cache.lists.get_mut(&(user, Folder::Inbox.as_str())) {
+            for msg in &fresh {
+                list.items.retain(|m| m.id != msg.id);
+                list.items.push(msg.summary());
+            }
+            list.items.sort_by_key(|m| std::cmp::Reverse(m.ts));
+            list.items.truncate(RECENT_LIMIT);
+            list.at = Instant::now();
+        }
+        for msg in fresh {
+            cache.put_body(user, msg);
+        }
+        if count > 0 {
+            tracing::info!(%user, count, "检测到新邮件");
+        }
+        Ok(())
+    }
+
+    /// 标记已读放到后台执行：命中正文缓存时先返回邮件，不让用户等这次 IMAP 往返
+    fn mark_seen_later(&self, user: Uuid, id_uidvalidity: Option<u32>, uid: u32) {
+        let accounts = self.accounts.clone();
+        tokio::spawn(async move {
+            match accounts.credentials(user).await {
+                Ok(creds) => {
+                    if let Err(e) = mark_seen(&creds, id_uidvalidity, uid).await {
+                        tracing::warn!(error = %e, %uid, "后台标记邮件已读失败");
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "后台标记已读：读取邮箱账号失败"),
+            }
+        });
+    }
+
+    /// 记录用户访问时间；新邮件检测只为近期访问过的用户轮询
+    async fn touch(&self, user: Uuid) {
+        self.cache.lock().await.active.insert(user, Instant::now());
     }
 }
 
@@ -427,11 +733,22 @@ impl MailProvider for ImapSmtpProvider {
     /// 单用户绑定自己的邮箱：这里只校验账号是否存在，真正的连接在每次操作时建立。
     async fn ensure_mailbox(&self, user: Uuid, _username: &str) -> MailResult<()> {
         let _ = self.credentials(user).await?;
+        self.touch(user).await;
         Ok(())
     }
 
     async fn discover_folders(&self, user: Uuid) -> MailResult<FolderDiscovery> {
-        self.discover(user).await
+        {
+            let cache = self.cache.lock().await;
+            if let Some(c) = cache
+                .discoveries
+                .get(&user)
+                .filter(|c| c.at.elapsed() < DISCOVERY_TTL)
+            {
+                return Ok(c.value.clone());
+            }
+        }
+        self.redetect_folders(user).await
     }
 
     async fn list(
@@ -495,6 +812,32 @@ impl MailProvider for ImapSmtpProvider {
         let Some((folder, id_uidvalidity, uid)) = decode_uid(id) else {
             return Ok(None);
         };
+        // 1) 正文缓存命中（列表拉取或上一次打开时已取到）：直接返回，不连接邮件服务器
+        let cached = {
+            let mut cache = self.cache.lock().await;
+            cache.tick += 1;
+            let tick = cache.tick;
+            let cutoff = Instant::now() - BODY_TTL;
+            match cache.bodies.get_mut(&(user, id)) {
+                Some(b) if b.at >= cutoff => {
+                    b.used = tick;
+                    Some(b.msg.clone())
+                }
+                Some(_) => {
+                    cache.remove_body((user, id));
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(mut msg) = cached {
+            if !msg.read {
+                msg.read = true;
+                self.cache.lock().await.mark_read(user, id);
+                self.mark_seen_later(user, id_uidvalidity, uid);
+            }
+            return Ok(Some(msg));
+        }
         let creds = self.credentials(user).await?;
         let mut session = self.connect(&creds).await?;
         let mailbox = match self.resolve_or_deleted(&mut session, user, folder).await? {
@@ -545,7 +888,12 @@ impl MailProvider for ImapSmtpProvider {
         }
         let _ = session.logout().await;
         msg.read = true;
-        self.invalidate(user, folder).await;
+        {
+            let mut cache = self.cache.lock().await;
+            // 已读状态只改缓存里这一封，不再让整个文件夹的列表缓存失效（否则下次刷新列表要重新下载全部邮件）
+            cache.mark_read(user, id);
+            cache.put_body(user, msg.clone());
+        }
         Ok(Some(msg))
     }
 
@@ -685,8 +1033,14 @@ impl MailProvider for ImapSmtpProvider {
             },
             addr: creds.email.clone(),
         };
-        let email =
-            build_message(effective_from, &to, &subject, &body, body_html.as_deref(), &attachments)?;
+        let email = build_message(
+            effective_from,
+            &to,
+            &subject,
+            &body,
+            body_html.as_deref(),
+            &attachments,
+        )?;
         let raw = email.formatted();
 
         self.smtp_transport(&creds)?
@@ -1077,6 +1431,120 @@ impl MailProvider for ImapSmtpProvider {
         );
         Ok(value)
     }
+
+    /// 轮询收件箱：一条 STATUS 指令取 UIDNEXT / UNSEEN（数据量极小，不下载邮件）。
+    ///
+    /// UIDNEXT 比上一轮大 = 有新邮件，此时才选中收件箱、只取新到的那几封，
+    /// 并把它们并入列表与正文缓存，客户端随后刷新列表不再需要重新下载整个文件夹。
+    async fn poll_inbox(&self, user: Uuid) -> MailResult<Option<InboxState>> {
+        let creds = self.credentials(user).await?;
+        let mut session = self.connect(&creds).await?;
+        let status = session
+            .status("INBOX", "(UIDNEXT UIDVALIDITY UNSEEN)")
+            .await
+            .map_err(imap_err)?;
+        let uid_validity = status.uid_validity.unwrap_or(0);
+        let uid_next = status.uid_next.unwrap_or(0);
+        let unread = u64::from(status.unseen.unwrap_or(0));
+
+        let previous = self.cache.lock().await.inbox.get(&user).copied();
+        // 首次只建立基线；邮箱被重建（UIDVALIDITY 变化）时旧基线作废，同样不当作新邮件
+        let grown = previous.is_some_and(|p| {
+            p.uid_validity == uid_validity && p.uid_next > 0 && uid_next > p.uid_next
+        });
+        if grown {
+            let after = previous.map(|p| p.uid_next).unwrap_or(0);
+            if let Err(e) = self.fetch_new(&mut session, user, after).await {
+                // 取新邮件失败不影响基线：下一轮会按“无新邮件”继续，列表由 30s 缓存自然刷新
+                tracing::warn!(error = %e, "拉取新到邮件失败");
+            }
+        }
+        let _ = session.logout().await;
+
+        let state = InboxState {
+            uid_validity,
+            uid_next,
+            unread,
+        };
+        let mut cache = self.cache.lock().await;
+        cache.inbox.insert(user, state);
+        cache.unread.insert(
+            (user, Folder::Inbox.as_str()),
+            CachedUnread {
+                at: Instant::now(),
+                value: unread,
+            },
+        );
+        Ok(Some(state))
+    }
+
+    async fn active_users(&self) -> Vec<Uuid> {
+        let mut cache = self.cache.lock().await;
+        cache.active.retain(|_, at| at.elapsed() < ACTIVE_WINDOW);
+        cache.active.keys().copied().collect()
+    }
+
+    async fn inbox_state(&self, user: Uuid) -> Option<InboxState> {
+        self.cache.lock().await.inbox.get(&user).copied()
+    }
+
+    async fn inbox_fresh(&self, user: Uuid, after: u32) -> Vec<MailSummary> {
+        let cache = self.cache.lock().await;
+        let mut fresh: Vec<(u32, MailSummary)> = cache
+            .lists
+            .get(&(user, Folder::Inbox.as_str()))
+            .map(|l| l.items.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|m| decode_uid(m.id).map(|(_, _, uid)| (uid, m.clone())))
+            .filter(|(uid, _)| *uid >= after)
+            .collect();
+        fresh.sort_by(|a, b| b.0.cmp(&a.0));
+        fresh.into_iter().take(10).map(|(_, m)| m).collect()
+    }
+
+    async fn redetect_folders(&self, user: Uuid) -> MailResult<FolderDiscovery> {
+        let value = self.discover(user).await?;
+        self.cache.lock().await.discoveries.insert(
+            user,
+            CachedDiscovery {
+                at: Instant::now(),
+                value: value.clone(),
+            },
+        );
+        Ok(value)
+    }
+
+    async fn mailbox_changed(&self, user: Uuid) {
+        self.cache.lock().await.drop_user(user);
+    }
+}
+
+/// 在收件箱里把指定邮件标记为已读（不返回正文）
+async fn mark_seen(
+    creds: &MailCredentials,
+    id_uidvalidity: Option<u32>,
+    uid: u32,
+) -> MailResult<()> {
+    let mut session = imap_connect(creds)
+        .await
+        .map_err(|e| MailError::Backend(format!("IMAP 连接失败: {e}")))?;
+    let mailbox_info = session.select("INBOX").await.map_err(imap_err)?;
+    if let Some(stale) = id_uidvalidity {
+        if norm_uidvalidity(stale) != norm_uidvalidity(mailbox_info.uid_validity.unwrap_or(0)) {
+            let _ = session.logout().await;
+            return Err(MailError::Stale);
+        }
+    }
+    {
+        let mut stored = session
+            .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+            .await
+            .map_err(imap_err)?;
+        while stored.try_next().await.map_err(imap_err)?.is_some() {}
+    }
+    let _ = session.logout().await;
+    Ok(())
 }
 
 impl ImapSmtpProvider {
@@ -1345,7 +1813,11 @@ fn build_draft_raw(from: &MailAddr, to: &[MailAddr], subject: &str, body: &str) 
         } else if name.is_ascii() {
             format!("\"{}\" <{}>", name.replace('"', ""), addr.addr)
         } else {
-            format!("=?UTF-8?B?{}?= <{}>", STANDARD.encode(name.as_bytes()), addr.addr)
+            format!(
+                "=?UTF-8?B?{}?= <{}>",
+                STANDARD.encode(name.as_bytes()),
+                addr.addr
+            )
         }
     }
 
@@ -1438,7 +1910,8 @@ fn build_message(
                 .mime
                 .parse()
                 .unwrap_or_else(|_| "application/octet-stream".parse().expect("静态 MIME 合法"));
-            mixed = mixed.singlepart(Attachment::new(item.name.clone()).body(item.bytes.clone(), mime));
+            mixed =
+                mixed.singlepart(Attachment::new(item.name.clone()).body(item.bytes.clone(), mime));
         }
         builder
             .multipart(mixed)
