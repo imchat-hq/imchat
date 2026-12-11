@@ -180,6 +180,12 @@ fn main() {
             {
                 builder = builder.decorations(false).transparent(true);
             }
+            #[cfg(target_os = "windows")]
+            {
+                // WebView2 下 Tauri 的原生文件拖放接管后，页面内的 HTML5 拖放（通讯录区块排序等）
+                // 会被立即取消（dragstart 后直接 dragend）。关闭原生接管，文件拖发与排序都走 HTML5。
+                builder = builder.disable_drag_drop_handler();
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 // macOS 14+/Windows WebView2 101+：按 profile 隔离 cookie/localStorage
