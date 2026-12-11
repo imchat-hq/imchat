@@ -17,6 +17,7 @@
     -webkit-user-select: none; user-select: none;
   }
   .note.end { background: linear-gradient(180deg, #ffeae4, #ffd9cf); border-color: #f0b9a9; color: #6b2b1d; }
+  .note.mail { background: linear-gradient(180deg, #e8f1ff, #d3e4ff); border-color: #a9c4f0; color: #1d3a6b; }
   .ico {
     flex: none; width: 24px; height: 24px; border-radius: 8px; font-size: 13px;
     display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .07);
@@ -54,11 +55,20 @@
 
   function render() {
     var end = payload.kind === 'end';
-    document.getElementById('note').className = 'note' + (end ? ' end' : '');
-    document.getElementById('ico').textContent = end ? '🔔' : '⏰';
-    document.getElementById('head').textContent = end ? '待办已到期' : '待办即将开始';
+    var mail = payload.page === 'mail';
+    var note = document.getElementById('note');
+    note.className = 'note' + (mail ? ' mail' : end ? ' end' : '');
+    note.title = mail ? '点击查看邮件' : '点击查看待办';
+    document.title = mail ? '新邮件提醒' : '待办提醒';
+    document.getElementById('ico').textContent = mail ? '✉' : end ? '🔔' : '⏰';
+    document.getElementById('head').textContent = mail
+      ? '收到新邮件'
+      : end ? '待办已到期' : '待办即将开始';
     document.getElementById('title').textContent = payload.title || '';
-    document.getElementById('time').textContent = payload.time || '';
+    document.getElementById('time').textContent = mail
+      ? (payload.sender || '')
+      : (payload.time || '');
+    document.querySelector('.meta span:last-child').textContent = mail ? '点击查看邮件' : '点击查看待办';
   }
 
   function tick() {

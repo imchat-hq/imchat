@@ -25,6 +25,7 @@ import TitleBar, { MacTrafficLights, isMacDesktopShell } from './TitleBar';
 import {
   isDesktopShell,
   setAuthWindowMode,
+  showMailSticky,
   showNativeNotification,
   windowStartDrag,
 } from '../api/tauriBridge';
@@ -121,25 +122,34 @@ export default function Shell() {
       const sender = first.from?.name || '新邮件';
       const text =
         fresh.length > 1 ? `${first.subject} 等 ${fresh.length} 封新邮件` : first.subject;
-      if (document.hidden) flashTitle('新邮件');
       const notify = () =>
         showDesktopNotification('新邮件', `${sender}：${text}`, 'mail-new', () =>
           navigate('/mail'),
         );
-      // 桌面壳用系统原生通知；浏览器用网页通知（需已授权）
-      void showNativeNotification('新邮件', `${sender}：${text}`).then(ok => {
-        if (!ok) notify();
+      if (document.hidden) flashTitle('新邮件');
+      // 桌面壳：屏幕右上角弹便利贴（与待办提醒同款，点击打开邮件页）；
+      // 不在桌面壳或便利贴打开失败时，回退为系统通知 / 网页通知
+      void showMailSticky({ subject: text, sender }).then(ok => {
+        if (ok) return;
+        void showNativeNotification('新邮件', `${sender}：${text}`).then(sent => {
+          if (!sent) notify();
+        });
       });
     };
     window.addEventListener(MAIL_NEW_EVENT, onNewMail);
     return () => window.removeEventListener(MAIL_NEW_EVENT, onNewMail);
   }, [onMailPage, navigate]);
 
-  // 桌面端系统便利贴被点击：主窗口由原生层唤起后，路由跳到待办页
+  // 桌面端系统便利贴被点击：主窗口由原生层唤起后，跳转到待办页 / 邮件页
   useEffect(() => {
     const openTodo = () => navigate('/todos');
+    const openMail = () => navigate('/mail');
     window.addEventListener('eim-todo-open', openTodo);
-    return () => window.removeEventListener('eim-todo-open', openTodo);
+    window.addEventListener('eim-mail-open', openMail);
+    return () => {
+      window.removeEventListener('eim-todo-open', openTodo);
+      window.removeEventListener('eim-mail-open', openMail);
+    };
   }, [navigate]);
 
   // 服务端模块清单（导航渲染数据源）；加载期间/失败时回退本地注册表

@@ -272,6 +272,31 @@ export async function showNativeNotification(title: string, body: string): Promi
 }
 
 /**
+ * 系统级新邮件便利贴：与待办便利贴同一套置顶小窗（屏幕右上角、不抢焦点），点击打开邮件页。
+ * 返回 false 表示不在桌面壳内或调用失败，调用方应回退为系统通知。
+ */
+export async function showMailSticky(input: {
+  subject: string;
+  sender: string;
+}): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('show_todo_sticky', {
+      kind: 'start',
+      title: input.subject,
+      time: '',
+      seconds: 30,
+      page: 'mail',
+      sender: input.sender,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 系统级待办便利贴：在屏幕右侧弹出独立置顶小窗（跨应用可见、不抢焦点）。
  * 返回 false 表示不在桌面壳内或调用失败，调用方应回退为应用内提醒。
  */

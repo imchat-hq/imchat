@@ -29,7 +29,7 @@ export default function MailNotifySettings() {
     <div className="pcard" style={{ marginTop: 12 }}>
       <div className="h">新邮件提醒</div>
       <p className="psub" style={{ marginBottom: 4 }}>
-        有新邮件时左侧「邮件」图标显示新邮件数。检查只读取服务端已检测到的结果，不会连邮件服务器。
+        有新邮件时左侧「邮件」图标显示新邮件数，桌面端还会在屏幕右上角弹出提醒便利贴。检查只读取服务端已检测到的结果，不会连邮件服务器。
       </p>
       <label className="todo-pref-row">
         <span className="todo-pref-k">
@@ -54,9 +54,9 @@ export default function MailNotifySettings() {
       </label>
       <label className="todo-pref-row">
         <span className="todo-pref-k">
-          系统通知
+          弹出提醒
           <small className="todo-pref-hint">
-            桌面客户端弹系统通知；浏览器需先在聊天页点铃铛授权
+            桌面客户端在屏幕右上角弹便利贴，点击可打开邮件；浏览器为系统通知，需先在聊天页点铃铛授权
           </small>
         </span>
         <input

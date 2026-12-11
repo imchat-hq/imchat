@@ -465,7 +465,9 @@ fn sticky_payloads() -> &'static Mutex<HashMap<String, String>> {
 /// 在屏幕右侧弹出系统级便利贴：独立置顶小窗，不抢焦点，切到其他应用也可见。
 ///
 /// - `kind`：start（即将开始，默认 30 秒）/ end（已到期，默认 60 秒）
-/// - `slot`：同屏最多 3 张，按序号纵向堆叠
+/// - `page`：`mail` 时为新邮件便利贴（点击打开邮件页），缺省为待办
+/// - `sender`：仅邮件便利贴使用，显示发件人
+/// - `slot`：同屏最多 3 张，按序号纵向堆叠；缺省时接在现有便利贴下面
 /// 注意：创建窗口的命令必须是 async——同步命令在主线程的 IPC 回调里执行，
 /// 其中 `build()` 在 Windows 上不会返回，会连带卡死整个 UI 线程。
 #[tauri::command]
@@ -476,15 +478,29 @@ async fn show_todo_sticky(
     time: String,
     seconds: Option<u32>,
     slot: Option<u32>,
+    page: Option<String>,
+    sender: Option<String>,
 ) -> Result<(), String> {
     let seconds = seconds.unwrap_or(30).clamp(5, 600);
-    let slot = slot.unwrap_or(0).min(2);
+    let is_mail = page.as_deref() == Some("mail");
+    let slot = slot.unwrap_or_else(|| {
+        u32::try_from(
+            app.webview_windows()
+                .keys()
+                .filter(|label| label.starts_with("todo-sticky-"))
+                .count(),
+        )
+        .unwrap_or(0)
+    })
+    .min(2);
     let label = format!("todo-sticky-{}", uuid::Uuid::new_v4());
     let payload = serde_json::json!({
         "kind": kind,
         "title": title,
         "time": time,
         "seconds": seconds,
+        "page": if is_mail { "mail" } else { "todo" },
+        "sender": sender.unwrap_or_default(),
     })
     .to_string();
     if let Ok(mut map) = sticky_payloads().lock() {
@@ -493,7 +509,7 @@ async fn show_todo_sticky(
 
     let mut builder =
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("sticky.html".into()))
-            .title("待办提醒")
+            .title(if is_mail { "新邮件提醒" } else { "待办提醒" })
             .inner_size(320.0, 112.0)
             .resizable(false)
             .decorations(false)
@@ -534,7 +550,7 @@ async fn show_todo_sticky(
         ));
     }
     win.show().map_err(|e| e.to_string())?;
-    tracing::info!("待办提醒已弹出 label={label} seconds={seconds}");
+    tracing::info!("便利贴已弹出 label={label} page={} seconds={seconds}", if is_mail { "mail" } else { "todo" });
 
     // 兜底：页面脚本异常时也按时关闭，避免便利贴常驻
     let app2 = app.clone();
@@ -569,9 +585,16 @@ fn close_todo_sticky(win: tauri::WebviewWindow) {
     let _ = win.close();
 }
 
-/// 点击便利贴：关闭它并唤起主窗口跳转到待办页
+/// 点击便利贴：关闭它并唤起主窗口，跳转到对应页面（待办 / 邮件）
 #[tauri::command]
 fn open_todo_page(app: AppHandle, win: tauri::WebviewWindow) {
+    let is_mail = sticky_payloads()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(win.label()).cloned())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("page").and_then(|p| p.as_str()).map(str::to_owned))
+        .is_some_and(|page| page == "mail");
     if let Ok(mut map) = sticky_payloads().lock() {
         map.remove(win.label());
     }
@@ -581,7 +604,8 @@ fn open_todo_page(app: AppHandle, win: tauri::WebviewWindow) {
         let _ = main.unminimize();
         let _ = main.set_focus();
         // 主窗口隐藏期间 WebView 定时器可能被节流，用事件立即通知路由跳转
-        let _ = main.eval("window.dispatchEvent(new Event('eim-todo-open'))");
+        let event = if is_mail { "eim-mail-open" } else { "eim-todo-open" };
+        let _ = main.eval(&format!("window.dispatchEvent(new Event('{event}'))"));
     }
 }
 
