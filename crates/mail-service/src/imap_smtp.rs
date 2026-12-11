@@ -2053,7 +2053,8 @@ fn parse_message(
             }
         }
         if has_replacement(&subject) || has_replacement(&body) {
-            let head = String::from_utf8_lossy(&raw[..raw.len().min(600)]).replace(['\r', '\n'], " | ");
+            let head =
+                String::from_utf8_lossy(&raw[..raw.len().min(600)]).replace(['\r', '\n'], " | ");
             tracing::warn!(subject, head, "邮件解析后仍有乱码，未能自动修复");
         } else {
             tracing::info!(subject, "邮件乱码已自动修复");
@@ -2126,14 +2127,64 @@ fn sanitize_html(html: &str) -> String {
     let mut builder = ammonia::Builder::default();
     builder
         .add_tags(&[
-            "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
-            "div", "span", "p", "br", "hr", "a", "img", "b", "strong", "i", "em", "u", "s",
-            "blockquote", "pre", "code", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
-            "center", "font", "small", "sub", "sup",
+            "table",
+            "thead",
+            "tbody",
+            "tfoot",
+            "tr",
+            "td",
+            "th",
+            "caption",
+            "colgroup",
+            "col",
+            "div",
+            "span",
+            "p",
+            "br",
+            "hr",
+            "a",
+            "img",
+            "b",
+            "strong",
+            "i",
+            "em",
+            "u",
+            "s",
+            "blockquote",
+            "pre",
+            "code",
+            "ul",
+            "ol",
+            "li",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "center",
+            "font",
+            "small",
+            "sub",
+            "sup",
         ])
         .add_generic_attributes(&[
-            "style", "class", "width", "height", "align", "valign", "colspan", "rowspan",
-            "border", "cellpadding", "cellspacing", "bgcolor", "color", "face", "size", "title",
+            "style",
+            "class",
+            "width",
+            "height",
+            "align",
+            "valign",
+            "colspan",
+            "rowspan",
+            "border",
+            "cellpadding",
+            "cellspacing",
+            "bgcolor",
+            "color",
+            "face",
+            "size",
+            "title",
         ])
         .add_tag_attributes("a", &["href", "target"])
         .add_tag_attributes("img", &["src", "alt", "width", "height"])
@@ -2141,7 +2192,10 @@ fn sanitize_html(html: &str) -> String {
 
     let clean = builder.clean(html).to_string();
     // 远程图片：不发送来源信息、懒加载
-    clean.replace("<img ", "<img referrerpolicy=\"no-referrer\" loading=\"lazy\" ")
+    clean.replace(
+        "<img ",
+        "<img referrerpolicy=\"no-referrer\" loading=\"lazy\" ",
+    )
 }
 
 fn strip_html(html: &str) -> String {
@@ -2275,8 +2329,16 @@ mod tests {
             b64(body),
         );
         let msg = parse_message(raw.as_bytes(), Folder::Inbox, 1, 1, false, false);
-        assert!(!crate::encoding_fix::has_replacement(&msg.subject), "{}", msg.subject);
-        assert!(!crate::encoding_fix::has_replacement(&msg.body), "{}", msg.body);
+        assert!(
+            !crate::encoding_fix::has_replacement(&msg.subject),
+            "{}",
+            msg.subject
+        );
+        assert!(
+            !crate::encoding_fix::has_replacement(&msg.body),
+            "{}",
+            msg.body
+        );
         assert!(msg.body.contains("回复的原邮件"), "{}", msg.body);
         assert!(msg.body.contains("163 邮箱"), "{}", msg.body);
     }

@@ -255,13 +255,7 @@ fn show_notification(_app: &AppHandle, title: &str, body: &str) {
 
 #[cfg(not(windows))]
 fn show_notification(app: &AppHandle, title: &str, body: &str) {
-    if let Err(e) = app
-        .notification()
-        .builder()
-        .title(title)
-        .body(body)
-        .show()
-    {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
         tracing::warn!("桌面客户端：通知发送失败 {e}");
     }
 }

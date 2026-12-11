@@ -19,7 +19,10 @@ pub fn has_replacement(text: &str) -> bool {
 
 /// 把字节按 GB18030 解码成文本（兼容 GBK / GB2312）
 fn decode_gb(bytes: &[u8]) -> String {
-    encoding_rs::GB18030.decode_without_bom_handling(bytes).0.into_owned()
+    encoding_rs::GB18030
+        .decode_without_bom_handling(bytes)
+        .0
+        .into_owned()
 }
 
 /// 把字节按邮件声明的字符集解码；字符集不认识时按 UTF-8 处理
@@ -147,7 +150,9 @@ pub fn fix_encoded_words(raw: &str) -> Option<String> {
                         break;
                     }
                     match parse_encoded_word(bytes, j) {
-                        Some(next) if next.charset == word.charset && next.encoding == word.encoding => {
+                        Some(next)
+                            if next.charset == word.charset && next.encoding == word.encoding =>
+                        {
                             run.push(next.data);
                             end = next.end;
                         }
@@ -278,10 +283,9 @@ fn decode_qp_body(body: &[u8]) -> Vec<u8> {
                 continue;
             }
             if i + 2 < body.len() {
-                if let Ok(byte) = u8::from_str_radix(
-                    std::str::from_utf8(&body[i + 1..i + 3]).unwrap_or("zz"),
-                    16,
-                ) {
+                if let Ok(byte) =
+                    u8::from_str_radix(std::str::from_utf8(&body[i + 1..i + 3]).unwrap_or("zz"), 16)
+                {
                     out.push(byte);
                     i += 3;
                     continue;
@@ -345,7 +349,9 @@ pub fn repair_raw(raw: &[u8]) -> Vec<u8> {
         }
     }
     let line = |index: usize| -> &[u8] { &raw[lines[index].0..lines[index].1] };
-    let copy = |out: &mut Vec<u8>, from: usize, to: usize| out.extend_from_slice(&raw[lines[from].0..lines[to - 1].1]);
+    let copy = |out: &mut Vec<u8>, from: usize, to: usize| {
+        out.extend_from_slice(&raw[lines[from].0..lines[to - 1].1])
+    };
 
     let mut out = Vec::with_capacity(raw.len() + 32);
     let mut i = 0;
@@ -424,7 +430,11 @@ pub fn repair_raw(raw: &[u8]) -> Vec<u8> {
                             (header_name(l).as_deref() == Some("content-transfer-encoding"))
                                 .then(|| String::from_utf8_lossy(trim_eol(l)).into_owned())
                         })
-                        .map(|l| l.split_once(':').map(|(_, v)| v.to_string()).unwrap_or_default())
+                        .map(|l| {
+                            l.split_once(':')
+                                .map(|(_, v)| v.to_string())
+                                .unwrap_or_default()
+                        })
                         .next()
                         .unwrap_or_default();
                     // 只有正文确实不是 UTF-8 时才改字符集，正常邮件不受影响
@@ -474,7 +484,11 @@ mod tests {
         let repaired = repair_raw(&raw);
         // 正文保持原始字节，只改字符集声明
         let text = String::from_utf8_lossy(&repaired).into_owned();
-        assert!(text.starts_with("Subject: 你好，世界\r\n"), "{:?}", &text[..text.len().min(60)]);
+        assert!(
+            text.starts_with("Subject: 你好，世界\r\n"),
+            "{:?}",
+            &text[..text.len().min(60)]
+        );
         assert!(text.contains("charset=\"gb18030\""), "{text}");
     }
 
@@ -505,7 +519,10 @@ mod tests {
         let second = BASE64.encode(b);
         let raw = format!("=?utf-8?B?{first}?= =?utf-8?B?{second}?=");
         let mut naive = String::new();
-        for part in [&raw[10..10 + first.len()], &raw[raw.len() - second.len() - 2..raw.len() - 2]] {
+        for part in [
+            &raw[10..10 + first.len()],
+            &raw[raw.len() - second.len() - 2..raw.len() - 2],
+        ] {
             let decoded: Vec<u8> = BASE64.decode(part).unwrap();
             naive.push_str(&String::from_utf8_lossy(&decoded));
         }

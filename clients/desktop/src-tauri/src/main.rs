@@ -483,16 +483,17 @@ async fn show_todo_sticky(
 ) -> Result<(), String> {
     let seconds = seconds.unwrap_or(30).clamp(5, 600);
     let is_mail = page.as_deref() == Some("mail");
-    let slot = slot.unwrap_or_else(|| {
-        u32::try_from(
-            app.webview_windows()
-                .keys()
-                .filter(|label| label.starts_with("todo-sticky-"))
-                .count(),
-        )
-        .unwrap_or(0)
-    })
-    .min(2);
+    let slot = slot
+        .unwrap_or_else(|| {
+            u32::try_from(
+                app.webview_windows()
+                    .keys()
+                    .filter(|label| label.starts_with("todo-sticky-"))
+                    .count(),
+            )
+            .unwrap_or(0)
+        })
+        .min(2);
     let label = format!("todo-sticky-{}", uuid::Uuid::new_v4());
     let payload = serde_json::json!({
         "kind": kind,
@@ -509,7 +510,11 @@ async fn show_todo_sticky(
 
     let mut builder =
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("sticky.html".into()))
-            .title(if is_mail { "新邮件提醒" } else { "待办提醒" })
+            .title(if is_mail {
+                "新邮件提醒"
+            } else {
+                "待办提醒"
+            })
             .inner_size(320.0, 112.0)
             .resizable(false)
             .decorations(false)
@@ -550,7 +555,10 @@ async fn show_todo_sticky(
         ));
     }
     win.show().map_err(|e| e.to_string())?;
-    tracing::info!("便利贴已弹出 label={label} page={} seconds={seconds}", if is_mail { "mail" } else { "todo" });
+    tracing::info!(
+        "便利贴已弹出 label={label} page={} seconds={seconds}",
+        if is_mail { "mail" } else { "todo" }
+    );
 
     // 兜底：页面脚本异常时也按时关闭，避免便利贴常驻
     let app2 = app.clone();
@@ -604,7 +612,11 @@ fn open_todo_page(app: AppHandle, win: tauri::WebviewWindow) {
         let _ = main.unminimize();
         let _ = main.set_focus();
         // 主窗口隐藏期间 WebView 定时器可能被节流，用事件立即通知路由跳转
-        let event = if is_mail { "eim-mail-open" } else { "eim-todo-open" };
+        let event = if is_mail {
+            "eim-mail-open"
+        } else {
+            "eim-todo-open"
+        };
         let _ = main.eval(&format!("window.dispatchEvent(new Event('{event}'))"));
     }
 }
@@ -1538,7 +1550,12 @@ fn window_start_drag(app: AppHandle, win: tauri::WebviewWindow) {
             let Ok(hwnd) = win.hwnd() else { return };
             unsafe {
                 ReleaseCapture();
-                SendMessageW(hwnd.0 as *mut core::ffi::c_void, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+                SendMessageW(
+                    hwnd.0 as *mut core::ffi::c_void,
+                    WM_SYSCOMMAND,
+                    SC_MOVE | HTCAPTION,
+                    0,
+                );
             }
         });
     }
