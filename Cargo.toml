@@ -18,7 +18,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "Proprietary"
+license = "AGPL-3.0-or-later"
+description = "企业级统一通讯协作平台：Rust 后端 + React 三端 + Tauri 桌面壳，支持私有化交付"
 authors = ["Enterprise IM Team"]
 
 [workspace.dependencies]

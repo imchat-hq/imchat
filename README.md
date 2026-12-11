@@ -1,261 +1,564 @@
 # 企业通讯助手（Enterprise IM）
 
-企业级统一通讯协作平台 · Rust 技术栈 · 500–1000 人规模 · 集群部署
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-1.97.0-orange.svg)](rust-toolchain.toml)
+[![Tauri](https://img.shields.io/badge/Tauri-2.x-24C8DB.svg)](https://tauri.app)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
-## 项目文档
+企业级统一通讯协作平台 · Rust 技术栈 · 500–1000 人规模 · 支持私有化交付
 
-| 文档 | 说明 |
-|------|------|
-| [01-需求文档](docs/01-需求文档.md) | PRD：功能需求（FR-*）、非功能需求（NFR）、角色、阶段范围 |
-| [02-需求分析与拆分](docs/02-需求分析与拆分.md) | WBS 分解、MoSCoW 优先级、依赖关系、迭代计划、工作量估算 |
-| [03-架构设计文档](docs/03-架构设计文档.md) | 五层架构、技术选型、消息投递/认证/文件直传/RAG 核心设计、ADR |
-| [04-架构部署文档](docs/04-架构部署文档.md) | 容量规划、K8s 拓扑、端口清单、高可用容灾、CI/CD、监控 |
-| [05-需求验收测试文档](docs/05-需求验收测试文档.md) | 功能/性能/安全/混沌验收用例、准出标准、验收流程 |
-| [架构与原型图](prototype/architecture-and-prototype.html) | 整体架构图 + 10 个页面高保真原型（浏览器打开） |
+- 后端：11 个 Rust crate（含 9 个可独立部署的服务）+ Tauri 桌面内核
+- 前端：员工端 Web、管理后台、桌面端三套独立应用
+- 工具链：Rust 1.97.0（见 `rust-toolchain.toml`）、Node 18+、pnpm
+- 许可证：AGPL-3.0-or-later（另有商业授权）
 
-## 核心特性
+---
 
-- **即时通讯**：单聊/群聊（≤1000 人大群读扩散）、消息可靠投递、已读回执、多端同步
-- **聊天文件传输**：截图工具、Ctrl+V 粘贴、拖拽发送、大文件直传 MinIO（预签名 URL + 断点续传）
-- **AI 助手**：企业知识库 RAG 问答（混合检索、强制引用溯源、部门权限隔离）、LLM 网关双后端
-- **办公协作**：邮件桥接、工作待办（多来源归集）、会议集成（LiveKit 自托管）、工具箱 SSO
-- **本地文件搜索**：桌面端 tantivy 索引 + notify 增量监听，搜索结果一键发送到聊天
-- **认证安全**：LDAP/OIDC + 本地账号自助注册（管理员审核）+ 动码令可配置（TOTP / RADIUS 硬件令牌独立启停叠加）、MFA 策略、审计日志
-- **管理后台**（独立 Web 系统，admin-service `:8090` 独立部署）：监控面板（节点资源 + 各服务实例状态聚合）、用户管理（新增本地账号 + 目录只读 + 注册审核 + 角色分配 + 密码重置 + 动码令按用户策略）、角色管理（RBAC：角色→菜单/操作权限）、菜单管理（数据驱动：新增/编辑/删除/拖拽排序/图标，员工端导航即时生效，无需重启服务）、服务管理（实例注册表 + 监控视图）、**服务配置**分组（邮件服务 / 动码令服务 / LDAP 服务 / 客户端配置：软件名称、公司名称、LOGO）；仅 admin 角色可登录
+## 目录
+
+- [功能特性](#功能特性)
+- [服务与端口](#服务与端口)
+- [技术栈](#技术栈)
+- [架构总览](#架构总览)
+- [快速开始](#快速开始)
+- [目录结构](#目录结构)
+- [配置说明](#配置说明)
+- [API 概览](#api-概览)
+- [测试](#测试)
+- [构建与部署](#构建与部署)
+- [桌面端](#桌面端)
+- [项目文档](#项目文档)
+- [常见问题](#常见问题)
+- [已知限制](#已知限制)
+
+---
+
+## 功能特性
+
+### 即时通讯
+
+- 单聊会话创建（幂等）、消息实时收发（WebSocket）
+- 会话内单调序号 `conv_seq`、`client_msg_id` 幂等去重
+- 离线补发：基于已读位点 `last_read_seq`，重连自动追平
+- 历史翻页、已读上报、未读角标、会话置顶
+- 消息撤回、引用、转发、复制；右键菜单
+- 乐观发送与回显对账、全局 `msg_id` 去重、断线指数退避重连
+- 表情（静态分组 + 16 个 CSS 动态表情）、@提及（键盘导航 + 高亮）
+- 消息页内存数据层 + 本机加密缓存
+
+### 文件传输
+
+- 聊天内发送文件、截图、粘贴上传、拖拽发送
+- sha256 内容寻址去重：相同内容只落一份
+- 大文件预签名直传（MinIO）、断点续传
+- 「我的上传」汇总页：列表、搜索、预览、下载
+
+### 办公协作
+
+| 模块 | 能力 |
+| --- | --- |
+| 待办 | 任务 CRUD、到期分级、统计卡、聊天消息转待办（字段预留）、开始/到期便利贴提醒 |
+| 邮件 | IMAP/SMTP 桥接、多账号、文件夹角色、标签、中文乱码自动修复（GBK/GB18030）、HTML 正文消毒渲染、新邮件便利贴提醒 |
+| 会议 | 会议 CRUD、参与人、LiveKit 入会 token 签发、会议记录 |
+| AI 助手 | RAG 问答、知识库检索、引用溯源、置信度；私有化 vLLM / 企业 API 双后端 |
+| 通讯录 | 部门树、联系人群组、拼音首字母分组、A-Z 索引、隐私字段按角色可见 |
+
+### 认证与安全
+
+- 可插拔 `AuthProvider`：mock_ldap（开发）/ LDAP / OIDC
+- 本地账号自助注册 + 管理员审核
+- TOTP 动码令：绑定/验证/时间窗容差，种子 AES-256-GCM 信封加密落库
+- 登录锁定（5 次 / 15 分钟）、登录 IP 限流
+- MFA 策略、会话 TTL、绑定提醒次数（管理端可配，auth 热加载）
+- 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录
+- 隐私字段（手机/座机/邮箱/生日/签名）仅 admin 或本人可见
+
+### 管理后台
+
+独立部署的 Web 系统（admin-service :8090），仅 admin 角色可登录：
+
+- 监控面板：节点 CPU/内存/负载/磁盘 + 各服务实例状态聚合，5s 刷新 + 趋势图
+- 用户管理：新增本地账号、LDAP 目录只读、注册审核、角色分配、密码重置、动码令策略与重置
+- 角色管理：RBAC 角色 CRUD + 菜单权限矩阵
+- 菜单管理：数据驱动增删改 + 拖拽排序 + 图标选择，员工端导航即时生效
+- 服务管理：实例注册表、扩容登记、版本/节点/运行时长/资源
+- 服务配置：邮件服务、动码令服务、LDAP 服务、客户端配置（软件名/公司名/LOGO）
+
+### 桌面端
+
+- Tauri 2：加载 Web 端、服务器地址配置、多 profile 隔离
+- 系统级置顶便利贴：待办与邮件提醒，不抢焦点，点击跳转对应页面
+- 截图工具、原生通知、托盘、开机自启
+
+---
+
+## 服务与端口
+
+| 服务 | 端口 | 职责 | 存储 | 配置模板 |
+| --- | --- | --- | --- | --- |
+| gateway | 8080 | 托管 Web、`/api/*` 反代、`/ws` 透传 | 无 | `gateway.example.toml` |
+| auth-service | 8081 | 登录/注册/动码令/部门/群组/用户偏好 | PG 或内存 | `auth.example.toml` |
+| im-service | 8082 | 会话、消息、已读、WS、消息总线 | PG 或内存 | `im.example.toml` |
+| file-service | 8083 | 上传下载、去重、预签名直传 | 本地盘 / MinIO | `file.example.toml` |
+| ai-service | 8084 | RAG 检索与问答 | `data/kb/` + 内存向量 | `ai.example.toml` |
+| task-service | 8085 | 待办 | PG 或内存 | `task.example.toml` |
+| mail-service | 8086 | IMAP/SMTP 桥接、缓存、标签 | PG / 本地缓存 | `mail.example.toml` |
+| meet-service | 8087 | 会议、LiveKit token | PG 或 `data/meetings.json` | `meet.example.toml` |
+| admin-service | 8090 | 管理 API、监控聚合、托管管理前端 | `data/*.json` + PG | `admin.example.toml` |
+
+所有服务统一提供：`GET /healthz`（公开）、`GET /metrics`（Prometheus）、`GET /api/v1/system/stats`（内部令牌保护）、`x-request-id` 透传。
+
+---
 
 ## 技术栈
 
 ```
-服务端   Rust: Axum + Tokio + SQLx + tonic(gRPC) + Redis + Qdrant
-桌面端   Tauri 2.x（Rust 内核：截图/上传/本地搜索 + React/TS UI）
-Web 端   React + TypeScript（Vite）
-数据     PostgreSQL 16 主从 · Redis 哨兵 · MinIO ×4 · Qdrant
-AI       vLLM 私有化 / 企业 API（LLM 网关统一抽象）
-部署     Kubernetes 3 节点 + 独立数据节点，HPA 弹性扩容
+后端     Rust 1.97 · axum 0.8 · tokio 1 · sqlx 0.8（PostgreSQL）· tower-http
+认证     jsonwebtoken 9 · otpauth 0.5（TOTP）· argon2 · aes-gcm · sha2
+前端     React 18 · TypeScript · Vite · pnpm
+桌面     Tauri 2（WebView2 / WKWebView）+ Rust 内核
+数据     PostgreSQL 16 · Redis（多副本消息总线）· MinIO（对象存储）
+AI       内置哈希向量（开发）/ OpenAI 兼容 embedding 服务（生产）· vLLM 或企业 API
 ```
 
-## 里程碑
+---
 
-| 阶段 | 范围 | 周期 |
-|------|------|------|
-| M1 MVP | 认证+动码令、单聊/群聊、消息可靠性、桌面/Web 基础版 | 6 周 |
-| M2 协作核心 | 文件传输、AI 助手/知识库、待办、邮件 | 6 周 |
-| M3 集成完善 | 会议、工具箱、本地文件搜索、管理后台 | 6 周 |
-| M4 产品化 | 移动端、调优、灰度上线 | 持续 |
+## 架构总览
 
-## 当前进度（M1 + M2）
+```
+浏览器 / 桌面端
+      │  同源 /api/* 与 /ws
+      ▼
+┌─────────────────────────────┐
+│ gateway :8080               │  静态托管 + 反向代理 + WS 透传
+│  ├─ JWT 白名单中间件         │
+│  ├─ 注册表动态路由（3s）     │
+│  └─ 上游不可达 → 静态配置    │
+└──────┬──────────────────────┘
+       │
+       ├─→ auth-service :8081 ──→ PostgreSQL
+       ├─→ im-service  :8082 ──→ PostgreSQL / Redis 总线
+       ├─→ file-service:8083 ──→ 本地盘 / MinIO
+       ├─→ ai-service  :8084 ──→ data/kb + embedding
+       ├─→ task-service:8085 ──→ PostgreSQL
+       ├─→ mail-service:8086 ──→ IMAP/SMTP 服务器
+       ├─→ meet-service:8087 ──→ LiveKit
+       └─→ admin-service:8090 ─→ data/*.json + PostgreSQL
 
-- [x] cargo workspace 骨架：`protocol` / `common` / `auth-service` / `gateway` / `im-service` 五个 crate
-- [x] 统一错误码（1xxx 认证 / 2xxx IM / 3xxx 文件 / 4xxx AI / 5xxx 通用）+ WS 帧协议定义
-- [x] 认证中心：可插拔 `AuthProvider`（mock_ldap 开发版）+ **TOTP 动码令**（绑定/验证/时间窗容差）+ 登录锁定（5 次/15 分钟）+ JWT 签发
-- [x] API 网关：JWT 校验中间件 + `/api/v1/me` 联调回显 + **Web 端 SPA 静态托管**（`[gateway].web_dist`）+ **反向代理**（`/api/v1/auth/*`、`/api/v1/users` → auth；`/api/v1/conversations/*` → im，`[gateway].upstream` 配置上游地址）+ 未接入服务 501 占位
-- [x] **IM 消息链路**（im-service :8082）：
-  - WebSocket 实时收发（JWT 握手校验、Ping/Pong 心跳）
-  - 会话内单调序号 `conv_seq` + `client_msg_id` 幂等去重（TC-IM-01/03）
-  - 离线补发：基于 `last_read_seq` 位点，重连自动追平（TC-IM-02）
-  - REST：单聊会话创建（幂等）/ 历史翻页 / REST 发消息（同样实时广播）/ 已读上报
-  - 越权防护：非会话成员 403（TC-SEC 相关）
-- [x] **PostgreSQL 持久化层**（im-service）：
-  - `ImStore` trait 抽象 + 双实现：`MemoryStore`（开发）/ `PgStore`（生产，sqlx）
-  - 序号事务内原子分配（`UPDATE ... RETURNING`）、`UNIQUE(conv_id, client_msg_id)` 幂等约束、`dm_index` 并发安全建会话
-  - 配置 `[database].url` 即切换 PG，留空回退内存存储
-  - PG 集成测试门控：`EIM_TEST_DATABASE_URL=postgres://... cargo test -p im-service` 即对真实库跑全量端到端
-- [x] **认证侧持久化**（auth-service）：
-  - `UserStore` trait 抽象 + 双实现：`MemoryUserStore`（开发）/ `PgUserStore`（生产，sqlx）
-  - TOTP 种子 **AES-256-GCM 信封加密**落库（AAD 绑定 user_id，密文不可跨用户搬运）；密钥由 `[auth.mfa.totp].seed_key` 注入（生产走 Vault），留空 = 随机密钥并告警
-  - 主认证通过后自动同步用户目录（`users` 表），种子跨服务重启存活
-  - **启动时目录预填充**：`AuthProvider::directory()` 枚举（mock 返回演示用户表；真实 LDAP base search 属 M2），Web 端联系人选择器依赖完整目录
-  - 配置 `[auth.database].url` 即切换 PG，留空回退内存存储
-- [x] **Web 端**（`clients/web`，React 18 + TypeScript + Vite）：
-  - 完整应用外壳：服务端驱动侧边导航（模块清单来自 `/api/v1/modules`，未启用模块不下发）+ 登录态管理 + 路由守卫
-  - **聊天全功能**：会话列表 + 联系人发起私聊 + 实时收发（WS 经网关代理，可多副本）+ 乐观发送/回显对账 + 全局 msg_id 去重 + 未读角标 + 历史翻页 + 已读位点上报 + 断线指数退避重连 + 心跳保活 + **会话置顶**
-  - **表情与 @提及**：静态表情面板（常用/手势/心情/动物/美食/活动/符号分组 + 最近使用）、**动态表情**（16 个内置 CSS 动画，悬停预览、消息气泡内持续播放、尊重 `prefers-reduced-motion`）、**@提及**（输入 @ 或工具栏唤起成员选择，支持 ↑↓/Enter/Tab 键盘导航，气泡内高亮，@我时气泡强调）
-  - **个人中心**（微信式弹窗：左菜单 + 右配置）：主题切换（深色/浅色）、置顶会话管理、个人信息（昵称/部门/职务/性别/生日/手机/座机/邮箱/签名 + 头像：系统预置 24 张分类素材或自定义上传；部门可自行维护）、动码令绑定
-  - **通讯录**（微信式双栏）：左栏拼音首字母分组（pinyin-pro）+ A-Z 快速索引 + 搜索（姓名/账号/部门/职务），右栏资料卡；隐私字段（手机/座机/邮箱/生日/签名）仅 admin 或本人可见，与后端隐私契约一致；单击查看资料、双击发起私聊
-  - **动码令绑定全流程**：管理员要求动码令但用户未绑定时，登录先放行并在页面顶部提醒绑定（剩余次数可配，用尽后登录被拒）；绑定使用**登录态**（无需再输密码）生成种子，手机验证器扫码/录入后输入 6 位码确认，之后每次登录都需验证码；管理员可在用户管理「动码令」中下发绑定信息或重置
-  - 会议 / 工具箱为占位页（M3 里程碑填充）
-- [x] **M2 协作核心**：
-  - **文件传输**（file-service :8083）：聊天内发送文件 / 截图 / 粘贴上传（进度条）+ sha256 内容寻址去重 + 下载；**文件页**（原型未定义独立页，为「我的上传」汇总）：行式列表 + 扩展名色块/图片缩略图 + 搜索 + 上传 + 预览 + 下载
-  - **AI 助手**（ai-service :8084）：RAG 问答（知识库见 `data/kb/`）
-  - **待办**（task-service :8085，对齐原型「工作待办」）：统计卡（今日到期 / 已完成本周 / 逾期）+ 任务行（勾选完成 / 到期 pill 红黄分级 / 来源行 / 优先级 pill）；新建弹窗（标题/描述/优先级/截止时间）；「说一句话建任务」语音入口占位（M3）；`TaskStore` 双实现（Memory / PostgreSQL `eim_tasks`）；`source_conv_id`/`source_msg_id` 预留聊天消息转待办
-  - **邮件**（mail-service :8086，对齐原型「邮件」）：左侧栏（写邮件 + 收件箱/已发送；星标/草稿/回收站后端未实现置灰占位）+ 行式列表（头像/预览/未读点/多选批量删除）+ 统计注记；**演示邮箱**——IMAP/SMTP 桥接**未实现**：`config/mail.toml` 填写后启动打 WARN 并回退演示模式（诚实降级），侧栏底部标注「演示邮箱 · 桥接待接入」
-  - 三模块经菜单管理（`data/modules.json`）启用，员工端导航即时显示，无需改代码
-- [x] **管理后台**（`clients/admin`，独立 React 应用；admin-service `:8090` 独立部署托管）：
-  - 独立登录（登录代理转发 auth-service 校验 + admin 角色把关）
-  - **监控面板**（首页）：节点 CPU/内存/负载/磁盘 + 6 服务运行状态聚合，5s 自动刷新 + 趋势迷你图
-  - **用户管理**：新增本地账号（直接启用，无需审核）+ LDAP 目录只读 + 本地注册账号审核（待审核→启用/停用）+ 角色分配（弹窗勾选，列表仅展示摘要标签）+ 本地账号密码重置（LDAP 账号回企业目录）+ 动码令按用户策略 + **动码令绑定信息下发/重置**
-  - **角色管理**（RBAC）：角色 CRUD（内置 admin/user 保护）+ 菜单权限勾选矩阵 + 操作权限（预留）；`data/roles.json` 持久化
-  - **菜单管理**（数据驱动）：新增/编辑/删除菜单 + **拖拽排序** + 图标选择（内置 SVG 精灵 35 枚或 emoji）+ 名称/路由/描述/启停/实现状态；持久化 `data/modules.json`（唯一数据源），员工端导航刷新即生效，**无需重启或改代码**；删除菜单自动清理角色库引用；新菜单员工端显示占位页（自定义路由兜底），前端实现后勾选「已实现」
-  - **服务管理**：服务实例注册表（扩容节点登记/启停/删除，`data/service-registry.json` 持久化）+ 各服务实例版本/节点/监听/运行时长/内存/CPU + 所在节点宿主指标。网关每 3s 轮询注册表做动态路由（同服务多实例轮询负载均衡；新增实例 ≤3s 生效；注册表不可达回退静态配置上游）
-  - **服务配置**（侧边栏分组）：
-    - **邮件服务**：SMTP/IMAP 配置（密码永不回传）
-    - **动码令服务**：MFA 强制 / RADIUS / 会话 TTL / **绑定提醒次数**（auth-service 登录时热加载）
-    - **LDAP 服务**：企业目录连接参数（provider/地址/Base DN/绑定账号/过滤器/超时，`data/ldap-config.json` 持久化，绑定密码脱敏）+ 连通测试；真实 LDAP/OIDC Provider 后续迭代接入
-    - **客户端配置**：软件名称/公司名称/LOGO（≤300KB 图片，`data/brand.json` 持久化）；员工端经网关公开端点 `/api/v1/brand` 读取（登录前可用），登录页/侧边栏/浏览器标题即时生效
-- [x] **桌面端**（`clients/desktop`，Tauri 2）：加载 Web 端 + 服务器配置 + 原生通知 + 托盘 + 开机自启
-- [x] 220+ 项单元/集成测试全过（含真实 WS 客户端端到端测试、种子加密/重启存活用例、目录预填充用例、注册审核全流程、管理后台登录代理/监控聚合、待办/邮件/文件全量用例）+ 18 项三服务联调 E2E（MFA 绑定 → 登录 → 建会话 → 双端 WS 收发 → 历史 → 已读 → 断线补发）
-- [ ] 真实 LDAP 对接、RADIUS 硬件动码令
-- [ ] 群聊（读扩散）、多网关路由表（Redis）、已读回执 UI 链路、真实 LDAP/RADIUS
+管理后台（独立域名/端口）──→ admin-service :8090
+会议音视频 ──→ 客户端直连 LiveKit（不经网关）
+```
 
-## 开发快速开始
+要点：
+
+- 所有服务共享同一个 PostgreSQL，表名前缀按领域区分
+- 网关不校验 JWT 业务语义，WS 握手由 im-service 校验
+- 管理端配置写入 `data/*.json`，依赖方按 mtime 热加载或定时轮询
+- 服务实例注册表使网关支持动态扩容与轮询负载均衡
+
+---
+
+## 快速开始
+
+### 前置要求
+
+| 依赖 | 版本 | 说明 |
+| --- | --- | --- |
+| Rust | 1.97.0 | `rust-toolchain.toml` 已锁定，rustup 自动安装 |
+| Node.js | 18+ | 前端构建 |
+| pnpm | 8+ | 前端包管理 |
+| PostgreSQL | 16（可选） | 不配则各服务用内存存储，重启丢数据 |
+| Redis | 7（可选） | 仅 im-service 多副本消息总线需要 |
+
+### 1. 准备配置
 
 ```bash
-# 1. 准备配置（首次）
-cp config/auth.example.toml config/auth.toml
+cp config/auth.example.toml    config/auth.toml
 cp config/gateway.example.toml config/gateway.toml
-cp config/task.example.toml config/task.toml     # 待办（[database].url 留空 = 内存存储）
-cp config/mail.example.toml config/mail.toml     # 邮件（[mail] 留空 = 演示邮箱模式）
+cp config/im.example.toml      config/im.toml
+cp config/file.example.toml    config/file.toml
+cp config/ai.example.toml      config/ai.toml
+cp config/task.example.toml    config/task.toml
+cp config/mail.example.toml    config/mail.toml
+cp config/meet.example.toml    config/meet.toml
+cp config/admin.example.toml   config/admin.toml
+```
 
-# 2. 启动服务：认证中心（:8081）、网关（:8080）、IM（:8082）、文件（:8083）、
-#    AI（:8084）、待办（:8085）、邮件（:8086）、管理后台（:8090）
-cargo run -p auth-service
-cargo run -p gateway
-cargo run -p im-service
-cargo run -p file-service
-cargo run -p ai-service
-cargo run -p task-service
-cargo run -p mail-service
-cargo run -p admin-service   # 管理后台（独立部署；jwt.secret 须与 auth/gateway 一致）
+所有 `[database].url` 留空即使用内存存储（开发默认）。
 
-# 3. Web 端（React + TS + Vite，位于 clients/web）
-cd clients/web
-pnpm install          # 首次
-pnpm dev              # 开发模式：http://localhost:5173（/api 自动代理到网关 :8080）
-pnpm build            # 生产构建 → dist/，由网关托管
-cd ../..
+### 2. 启动后端
 
-# 3b. 管理后台（独立 React 应用，位于 clients/admin）
-cd clients/admin
-pnpm install          # 首次
-pnpm dev              # 开发模式：http://localhost:5174（/api 代理到 admin-service :8090）
-pnpm build            # 生产构建 → dist/，由 admin-service 托管于根路径
-cd ../..
+按顺序启动，auth 最先：
 
-# 4. 浏览器访问 http://localhost:8080（网关托管 Web 端 + 反向代理 API）
-#    管理后台：http://localhost:8090（admin/admin123 登录；仅限内网管理网段）
-#    演示：admin/admin123 登录（未要求动码令时直接进入；要求但未绑定时登录后提示绑定）
-#    动码令绑定在登录后的「个人中心 · 安全」完成（用登录态生成种子，手机验证器扫码）
+```bash
+cargo run -p auth-service    # :8081
+cargo run -p im-service      # :8082
+cargo run -p file-service    # :8083
+cargo run -p ai-service      # :8084
+cargo run -p task-service    # :8085
+cargo run -p mail-service    # :8086
+cargo run -p meet-service    # :8087
+cargo run -p admin-service   # :8090（jwt.secret 须与 auth/gateway 一致）
+cargo run -p gateway         # :8080
+```
 
-# 5. 冒烟（CLI）：绑定动码令 → 生成验证码 → 登录 → 访问网关
+也可以只起最小集合：`auth + im + gateway + web`。
+
+### 3. 启动前端
+
+```bash
+# 员工端
+cd clients/web && pnpm install && pnpm dev     # http://localhost:5173，/api 代理到 :8080
+
+# 管理后台（另开终端）
+cd clients/admin && pnpm install && pnpm dev   # http://localhost:5174，/api 代理到 :8090
+```
+
+### 4. 访问
+
+| 入口 | 地址 | 账号 |
+| --- | --- | --- |
+| 员工端（生产构建后） | http://localhost:8080 | `admin/admin123` |
+| 员工端（开发） | http://localhost:5173 | 同上 |
+| 管理后台 | http://localhost:8090 或 :5174 | `admin/admin123`（仅 admin 角色） |
+
+演示账号（仅 mock_ldap）：`admin/admin123`、`zhangming/pass123`、`wangfang/pass123`。
+
+### 5. 冒烟验证
+
+```bash
+# 登录取 token
+curl -X POST localhost:8081/api/v1/auth/login \
+  -H 'content-type: application/json' \
+  -d '{"username":"admin","password":"admin123"}'
+
+# 携带 JWT 访问网关
+curl localhost:8080/api/v1/me -H "authorization: Bearer <TOKEN>"
+
+# 动码令绑定（如已启用 MFA）
 curl -X POST localhost:8081/api/v1/auth/totp/setup \
   -H 'content-type: application/json' \
   -d '{"username":"admin","password":"admin123"}'
-# 用返回的 secret 生成当前验证码（模拟手机 App）：
-cargo run -p auth-service --example totp -- <SECRET>
-# 带验证码登录，取 token：
-curl -X POST localhost:8081/api/v1/auth/login \
-  -H 'content-type: application/json' \
-  -d '{"username":"admin","password":"admin123","totp_code":"<CODE>"}'
-# 携带 JWT 访问网关：
-curl localhost:8080/api/v1/me -H "authorization: Bearer <TOKEN>"
-
-# 测试
-cargo test
+cargo run -p auth-service --example totp -- <SECRET>   # 生成当前验证码
 ```
 
-### 开发环境切换（内网 / 外网）
+### 6. 开发环境切换（内网 / 外网）
 
-数据库与 Redis 地址通过环境变量覆盖（`EIM_DATABASE_URL` / `EIM_REDIS_URL`），无需改 TOML：
-
-| 场景 | 说明 | 切换命令 |
-|------|------|----------|
-| 内网开发 | 数据库/Redis 在内网，直接连 IP:端口，无需端口映射 | `source scripts/dev-env.sh intranet` |
-| 外网开发 | 通过域名 + NAT 端口映射访问 | `source scripts/dev-env.sh wan` |
-
-首次使用先复制模板并填写真实地址与密码：
+数据库与 Redis 地址通过环境变量覆盖，无需改 TOML：
 
 ```bash
-cp deploy/dev/env.intranet.example deploy/dev/env.intranet   # 或 env.wan.example
+cp deploy/dev/env.intranet.example deploy/dev/env.intranet
 vi deploy/dev/env.intranet
 source scripts/dev-env.sh intranet   # 每个启动服务的终端都要 source 一次
 source scripts/dev-env.sh status     # 查看当前地址（密码已脱敏）
 ```
 
-- `EIM_DATABASE_URL` 由 auth / im / meet / task 读取；`EIM_REDIS_URL` 由 auth / gateway / im / file 读取。
-- 真实文件 `deploy/dev/env.intranet`、`deploy/dev/env.wan` 已加入 `.gitignore`，不会入库。
-- 外网访问需放行映射端口并配置来源白名单；共享环境建议 PostgreSQL 连接串加 `?sslmode=require`。
-- Docker Compose 同样生效：`source scripts/dev-env.sh wan && docker compose -f deploy/compose/docker-compose.a.yml up -d`。
+| 场景 | 说明 |
+| --- | --- |
+| 内网开发 | 直接连数据库/Redis IP:端口，无需端口映射 |
+| 外网开发 | 通过域名 + NAT 端口映射访问 |
 
-演示账号（仅 mock_ldap）：`admin/admin123`、`zhangming/pass123`、`wangfang/pass123`
+- `EIM_DATABASE_URL` 由 auth / im / meet / task 读取；`EIM_REDIS_URL` 由 auth / gateway / im / file 读取
+- 真实文件 `deploy/dev/env.intranet`、`env.wan` 已 gitignore
+- 共享环境建议连接串加 `?sslmode=require`
+
+---
 
 ## 目录结构
 
 ```
-enterprise-im/
-├── docs/                  # 项目文档
-├── prototype/             # 架构与原型 HTML
-├── config/                # 配置（*.example.toml 入库，实际配置 gitignore）
-├── Cargo.toml             # workspace
+imchat/
+├── Cargo.toml                 # workspace 定义与统一依赖版本
+├── rust-toolchain.toml        # Rust 1.97.0
+├── config/                    # 各服务 *.example.toml（实际 *.toml 不入库）
+├── data/                      # 运行时数据：管理端 JSON、能力配置、知识库、上传文件
+├── deploy/                    # docker / k8s / compose / livekit / dev 环境变量
+├── docs/                      # 设计、评审、实施、验收文档
+├── prototype/                 # 架构图与高保真原型
+├── scripts/                   # dev-env.sh 等
 ├── crates/
-│   ├── protocol/          # 共享协议：DTO/错误码/WS 帧/JWT Claims
-│   ├── common/            # 配置加载、JWT、日志
-│   ├── auth-service/      # 认证中心（:8081，纯认证：登录/注册/动码令/用户管理 API）
-│   ├── admin-service/     # 管理后台服务（:8090，独立部署：登录代理/菜单/安全/邮箱/监控聚合/托管管理前端）
-│   ├── gateway/           # API 网关（:8080，托管 Web 端 + 反向代理各服务）
-│   ├── im-service/        # IM 消息服务（:8082，WS + REST）
-│   ├── file-service/      # 文件服务（:8083，上传/下载/列表，sha256 内容寻址去重）
-│   ├── ai-service/        # AI 助手 RAG（:8084）
-│   ├── task-service/      # 待办服务（:8085，Memory/PostgreSQL 双存储）
-│   └── mail-service/      # 邮件服务（:8086，演示邮箱；IMAP/SMTP 桥接待接入）
-├── clients/
-│   ├── web/               # 员工端 Web（React + TS + Vite；pnpm dev / pnpm build）
-│   ├── admin/             # 管理后台（独立 React 应用；admin-service :8090 托管）
-│   └── desktop/           # 桌面端（Tauri 2）
-└── deploy/                # K8s / Helm（后续）
+│   ├── protocol/              # 共享协议：DTO / 错误码 / WS 帧 / JWT Claims
+│   ├── common/                # 公共库：配置 / JWT / 模块注册表 / 运行时配置 / 指标
+│   ├── gateway/               # API 网关 + 静态托管 + WS 代理
+│   ├── auth-service/          # 认证中心（含部门、群组、用户偏好）
+│   ├── im-service/            # IM 消息服务
+│   ├── file-service/          # 文件服务
+│   ├── ai-service/            # AI 助手 RAG
+│   ├── task-service/          # 待办
+│   ├── mail-service/          # 邮件桥接
+│   ├── meet-service/          # 会议
+│   └── admin-service/         # 管理后台服务
+└── clients/
+    ├── web/                   # 员工端 React + TS + Vite
+    ├── admin/                 # 管理后台 React（独立部署）
+    └── desktop/               # Tauri 2：shell 静态页 + src-tauri 内核
 ```
 
-## IM API 速查（im-service :8082）
+---
 
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/healthz` | 健康检查（公开） |
-| GET | `/ws?token=<jwt>` | WebSocket 消息通道（握手时校验 JWT） |
-| POST | `/api/v1/conversations/dm` | 创建/复用单聊会话 `{"peer_id": "uuid"}` |
-| GET | `/api/v1/conversations` | 我的会话列表 |
-| GET | `/api/v1/conversations/{id}/messages?before_seq=&limit=` | 历史消息（seq 升序） |
-| POST | `/api/v1/conversations/{id}/messages` | REST 发消息 `{"client_msg_id","payload"}`（幂等） |
-| POST | `/api/v1/conversations/{id}/read` | 已读上报 `{"seq": n}` |
+## 配置说明
 
-WS 上行/下行均为 `WsFrame` JSON（见 `protocol/src/ws.rs`）：Chat 帧必带 `conv_id` + `client_msg_id`，服务端回填 `msg_id` + `conv_seq` 后广播。注意 `msg_type` 为 **snake_case** 序列化（`chat` / `ping` / `pong` / `error`…）。
+### 优先级
 
-> **架构说明**：Web 端 HTTP 与 WebSocket 都走网关单源——HTTP 走 `/api/*` 反向代理，WS 走同源 `/ws`（网关按服务实例注册表轮询选择 im-service 副本并双向透传，JWT 由 im-service 握手校验）；会议音视频仍由客户端直连 LiveKit。部署形态见 [方案 A 部署指南](docs/方案A-部署指南.md)。
+```
+代码默认值 → TOML → 环境变量覆盖 → 运行时 JSON（data/*.json）
+```
 
-## 部署（方案 A：单集群多副本）
+### TOML
 
-- 部署指南：[docs/方案A-部署指南.md](docs/方案A-部署指南.md)
-- Docker Compose（单机验证）：`docker compose -f deploy/compose/docker-compose.a.yml up -d --build`
-- Kubernetes（生产）：`deploy/k8s/`（Deployment/Service/HPA/Ingress/PDB/LiveKit）
-- 镜像构建：`deploy/docker/Dockerfile.backend|gateway|admin`
-- LiveKit 多节点集群：`deploy/livekit/livekit-cluster.example.yaml`
+`config/<svc>.toml`，路径可用 `EIM_<SVC>_CONFIG` 指定。`*.example.toml` 入库，实际配置 gitignore。主要字段：
 
-要点：所有服务共享 PostgreSQL；`im-service` 通过 `EIM_ADMIN_URL + EIM_INTERNAL_TOKEN` 轮询「部署与总线」配置，多副本时切换为 cluster + Redis 消息总线；网关 WS 代理按注册表轮询 im-service 副本。
+| 文件 | 关键字段 |
+| --- | --- |
+| `auth.toml` | `addr`、`jwt.secret`、`[auth.database].url`、`[auth.mfa.totp].seed_key` |
+| `gateway.toml` | `addr`、`upstream.{auth,im,file,ai,task,mail,meet,admin}_url`、`web_dist` |
+| `im.toml` | `addr`、`[database].url`、`admin_url`（能力配置轮询） |
+| `meet.toml` | `addr`、`[livekit].api_key/api_secret`、`[database].url` |
+| `admin.toml` | `addr`、`jwt.secret`、各服务 `*_url` |
 
-## 存储与测试
-- im-service 存储走 `ImStore` trait：`config/im.toml` 配置 `[database].url` 用 PostgreSQL，留空用内存（重启丢数据）。
-- auth-service 存储走 `UserStore` trait：`config/auth.toml` 配置 `[auth.database].url` 用 PostgreSQL；TOTP 种子始终加密落库（`seed_key` 留空则种子不跨重启）。
-- task-service 存储走 `TaskStore` trait：`config/task.toml` 配置 `[database].url` 用 PostgreSQL（`eim_tasks` 表），留空用内存。
-- meet-service 存储走 `MeetingStore` trait：`config/meet.toml` 配置 `[database].url` 用 PostgreSQL（多副本必须）；留空时使用**文件存储** `data/meetings.json`（单机/开发，重启不丢会议与邀请状态）。
-- mail-service 当前为演示邮箱（内存 + 种子数据，重启重置）；IMAP/SMTP 桥接待实现。
-- 有 PostgreSQL 时跑真实库集成测试（两个服务共用同一个测试库，表名不冲突）：
-  ```bash
-  createdb eim_test
-  EIM_TEST_DATABASE_URL=postgres://localhost/eim_test cargo test -p im-service -p auth-service
-  ```
-  未设置该变量时 PG 用例显式跳过（输出"跳过 PG 测试"）。
-## 安全与可观测性（环境变量）
+### 环境变量
 
-生产部署建议全部通过 Secret 注入：
+生产建议全部通过 Secret 注入：
 
 | 变量 | 默认 | 说明 |
-|---|---|---|
-| EIM_ENV | dev | production 启用严格校验：默认弱密钥/空密钥拒绝启动、禁用 mock 演示目录 |
-| EIM_STRICT_SECURITY | 空 | 1/true 等价生产严格校验（本地验证用） |
-| EIM_INTERNAL_TOKEN | 空 | 内部端点令牌：/api/v1/internal/registry 与各服务 /api/v1/system/stats；网关/管理端自动携带，未配置时开发放行 |
-| EIM_CORS_ORIGINS | 空 | 逗号分隔来源白名单；空 = 开发期全开 |
-| EIM_JWT_ISSUER / EIM_JWT_AUDIENCE | 空 | JWT 签发方/受众；配置后签发写入并强制校验 |
-| EIM_LOGIN_IP_RATE | 30 | 登录入口每 IP 每分钟上限（超限 429） |
+| --- | --- | --- |
+| `EIM_ENV` | `dev` | `production` 启用严格校验：弱密钥/空密钥拒绝启动、禁用 mock 演示目录 |
+| `EIM_STRICT_SECURITY` | 空 | `1`/`true` 等价严格校验（本地验证用） |
+| `EIM_DATABASE_URL` | 空 | 覆盖各服务数据库地址；空 = 内存存储 |
+| `EIM_REDIS_URL` | 空 | 覆盖 Redis 地址；空 = 单机模式 |
+| `EIM_INTERNAL_TOKEN` | 空 | 内部端点令牌；未配置时开发放行 |
+| `EIM_JWT_SECRET` | 空 | JWT 签名密钥，多服务必须一致 |
+| `EIM_CORS_ORIGINS` | 空 | 逗号分隔来源白名单；空 = 开发期全开 |
+| `EIM_JWT_ISSUER` / `EIM_JWT_AUDIENCE` | 空 | 配置后签发写入并强制校验 |
+| `EIM_LOGIN_IP_RATE` | 30 | 登录入口每 IP 每分钟上限 |
+| `EIM_MAIL_KEY` | 空 | 邮件账号口令加密密钥 |
+| `EIM_TEST_DATABASE_URL` | 空 | 仅在跑 PG 集成测试时使用 |
 
-可观测性：每个服务暴露 GET /metrics（Prometheus 文本：进程 RSS/CPU/运行时长、宿主 CPU/内存/运行时长）；所有服务透传/生成 x-request-id（缺失自动生成并回写响应头，便于日志关联）。
-CI：.github/workflows/ci.yml（fmt / clippy / cargo test + Web/Admin 构建）。
+### 运行时 JSON（`data/`）
 
-整改明细见 [docs/审计整改记录.md](docs/审计整改记录.md)。
+| 文件 | 内容 | 消费方 |
+| --- | --- | --- |
+| `security-policy.json` | 安全策略 | auth（mtime 热加载） |
+| `roles.json` | 角色权限 | auth（登录时读取） |
+| `modules.json` | 菜单注册表 | 员工端导航 |
+| `brand.json` | 品牌（名称/LOGO） | 员工端登录前公开读取 |
+| `ldap-config.json` | LDAP 连接参数 | admin |
+| `mail-config.json` | 邮件配置页展示 | admin |
+| `meet-config.json` | 会议配置 | meet（mtime 热加载） |
+| `service-registry.json` | 服务实例注册表 | gateway（3s 轮询） |
+| `capabilities/*.json` | 部署模式与总线配置 | im（5s 轮询） |
+
+### 存储切换
+
+| 服务 | 切换方式 | 留空行为 |
+| --- | --- | --- |
+| auth | `[auth.database].url` | 内存，TOTP 种子不跨重启 |
+| im | `[database].url` | 内存，重启丢消息 |
+| task | `[database].url` | 内存 |
+| meet | `[database].url` | 文件存储 `data/meetings.json` |
+| mail | 账号配置 + PG | 演示数据 |
+
+多副本部署时所有有状态服务必须配 PG。
+
+---
+
+## API 概览
+
+### 网关路径前缀
+
+| 前缀 | 上游 |
+| --- | --- |
+| `/api/v1/auth/*`、`/api/v1/users*`、`/api/v1/me/*` | auth-service |
+| `/api/v1/conversations/*`、`/ws` | im-service |
+| `/api/v1/files/*` | file-service |
+| `/api/v1/ai/*` | ai-service |
+| `/api/v1/tasks/*` | task-service |
+| `/api/v1/mail/*` | mail-service |
+| `/api/v1/meetings/*` | meet-service |
+| `/api/v1/modules`、`/api/v1/brand` | 网关自身 / admin |
+
+### IM 速查（im-service :8082）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/healthz` | 健康检查 |
+| GET | `/ws?token=<jwt>` | WebSocket 通道 |
+| POST | `/api/v1/conversations/dm` | 创建/复用单聊 `{"peer_id"}` |
+| GET | `/api/v1/conversations` | 会话列表 |
+| GET | `/api/v1/conversations/{id}/messages?before_seq=&limit=` | 历史（seq 升序） |
+| POST | `/api/v1/conversations/{id}/messages` | 发消息 `{"client_msg_id","payload"}` |
+| POST | `/api/v1/conversations/{id}/read` | 已读上报 `{"seq": n}` |
+
+WS 上行/下行均为 `WsFrame` JSON（`crates/protocol/src/ws.rs`）。`msg_type` 为 **snake_case**（`chat` / `ping` / `pong` / `error`）。Chat 帧必带 `conv_id` + `client_msg_id`，服务端回填 `msg_id` + `conv_seq`。
+
+---
+
+## 测试
+
+```bash
+cargo test                                  # 全量
+cargo test -p im-service                    # 单 crate
+cargo test -p auth-service --test api       # 单测试文件
+cargo clippy --all-targets                  # 静态检查
+cargo fmt --check                           # 格式检查
+```
+
+PG 集成测试需显式指定测试库，未设置时相关用例打印「跳过 PG 测试」并返回成功：
+
+```bash
+createdb eim_test
+EIM_TEST_DATABASE_URL=postgres://localhost/eim_test cargo test -p im-service -p auth-service
+```
+
+测试分布：`crates/*/tests/` 为接口级测试（`auth-service/tests/api.rs` 1648 行、`admin-service/tests/admin_api.rs` 1574 行最大），各 crate 内部另有单元测试。
+
+---
+
+## 构建与部署
+
+```bash
+# 前端构建
+cd clients/web && pnpm build       # → dist/，由网关托管
+cd clients/admin && pnpm build     # → dist/，由 admin-service 托管
+
+# 后端
+cargo build --release
+```
+
+| 方式 | 命令 / 位置 |
+| --- | --- |
+| Docker Compose（单机验证） | `docker compose -f deploy/compose/docker-compose.a.yml up -d --build` |
+| Kubernetes（生产） | `deploy/k8s/`（Deployment / Service / HPA / Ingress / PDB / LiveKit） |
+| 镜像构建 | `deploy/docker/Dockerfile.backend\|gateway\|admin` |
+| LiveKit 多节点 | `deploy/livekit/livekit-cluster.example.yaml` |
+
+部署要点：
+
+- 所有服务共享 PostgreSQL；有状态服务多副本必须配 PG
+- im-service 通过 `EIM_ADMIN_URL + EIM_INTERNAL_TOKEN` 轮询部署与总线配置，多副本时切 cluster + Redis 总线
+- 网关 WS 代理按注册表轮询 im-service 副本
+- 生产必须设置 `EIM_ENV=production`，弱密钥会被拒绝启动
+
+详细部署见 [方案 A 部署指南](docs/方案A-部署指南.md) 与 [04-架构部署文档](docs/04-架构部署文档.md)。
+
+---
+
+## 桌面端
+
+```bash
+cd clients/desktop
+pnpm install
+pnpm tauri dev      # 开发
+pnpm tauri build    # 打包
+```
+
+结构：
+
+```
+clients/desktop/
+├── shell/                # 本地静态页：index.html、settings.html、sticky.html
+└── src-tauri/
+    ├── main.rs           # 全部 Tauri 命令与窗口管理
+    ├── notifier.rs       # 系统通知
+    └── settings.rs       # 服务器地址、profile
+```
+
+注意：
+
+- `withGlobalTauri: false`，只通过 `TAURI_BRIDGE` 白名单注入命令（安全加固）
+- **新增 Tauri 命令必须加入 `main.rs` 顶部的 `allowed` 白名单**，否则前端调用被拒
+- 建窗口的命令必须是 `async fn`，同步命令在 Windows 上会卡死 UI 线程
+
+---
+
+## 项目文档
+
+| 文档 | 说明 |
+| --- | --- |
+| [01-需求文档](docs/01-需求文档.md) | PRD：功能需求（FR-*）、非功能需求（NFR）、角色、阶段范围 |
+| [02-需求分析与拆分](docs/02-需求分析与拆分.md) | WBS 分解、MoSCoW 优先级、依赖关系、迭代计划、工作量估算 |
+| [03-架构设计文档](docs/03-架构设计文档.md) | 五层架构、技术选型、消息投递/认证/文件直传/RAG 设计、ADR |
+| [04-架构部署文档](docs/04-架构部署文档.md) | 容量规划、K8s 拓扑、端口清单、高可用容灾、CI/CD、监控 |
+| [05-需求验收测试文档](docs/05-需求验收测试文档.md) | 功能/性能/安全/混沌验收用例、准出标准、验收流程 |
+| [19-代码说明文档](docs/19-代码说明文档.md) | 代码地图：crate 职责、关键链路、数据模型、扩展指南、常见坑 |
+| [方案A-部署指南](docs/方案A-部署指南.md) | 单集群多副本部署步骤 |
+| [审计整改记录](docs/审计整改记录.md) | 历史审计问题与修复明细 |
+| [17-统一配置中心实施方案](docs/17-统一配置中心实施方案.md) | 配置中心设计（规划中） |
+| [架构与原型图](prototype/architecture-and-prototype.html) | 整体架构 + 高保真原型（浏览器打开） |
+
+---
+
+## 常见问题
+
+**登录返回 401，账号密码确认无误？**
+检查 `jwt.secret` 是否在 auth / gateway / admin 三处一致；`EIM_ENV=production` 下弱密钥会被拒绝，启动日志会明确报错。
+
+**改了配置不生效？**
+按来源排查：TOML 与环境变量需重启；`data/*.json` 由消费方 mtime 热加载或 3–5s 轮询；员工端菜单改完需前端刷新。
+
+**前端请求 502 / 501？**
+501 表示网关未接入该前缀，检查 `gateway.toml` 的 `upstream`；502 表示上游不可达，确认对应服务已启动。
+
+**消息重复或丢失？**
+重复检查 `client_msg_id` 是否单调唯一；丢失看重连是否带 `last_read_seq`，以及 im-service 是否为多副本但未配 Redis 总线。
+
+**管理后台登不进去？**
+仅 admin 角色可登录；确认 `admin.toml` 的 `jwt.secret` 与 auth 一致，账号在 `roles.json` 中具备 admin 角色。
+
+**Windows 桌面端窗口异常？**
+便利贴是 `transparent + always_on_top + skip_taskbar` 的独立置顶窗口，不进任务栏也不进 Alt+Tab，只能点其关闭按钮或退出应用。
+
+**数据库表少了字段？**
+建表只用 `CREATE TABLE IF NOT EXISTS`，不会自动加列；升级需手动执行 `ALTER TABLE`。
+
+---
+
+## 已知限制
+
+- 群聊（读扩散）未实现，当前仅单聊
+- 真实 LDAP / OIDC / RADIUS 硬件令牌对接进行中，开发用 mock 目录
+- 已读回执 UI 链路、多网关路由表（Redis）未完成
+- AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
+- 管理端运行时配置存于 `data/*.json`，依赖共享目录，跨机多副本需共享存储；配置中心方案见文档 17
+- 移动端未开始
+
+---
+
+## 许可证
+
+本项目采用 **AGPL-3.0-or-later**，全文见 [LICENSE](LICENSE)。
+
+| 使用方式 | 是否需要商业授权 |
+|---|---|
+| 内部自用、私有化部署，不对外提供服务 | 不需要，遵守 AGPL 即可 |
+| 修改后以网络服务形式对外提供 | 需按 AGPL 开源你的修改，或购买商业授权 |
+| 集成进闭源产品分发 | 需要商业授权 |
+| 云厂商对外提供托管服务 | 需要商业授权 |
+
+商业授权同时提供部署支持与定制开发，联系方式见仓库主页。
+
+### 为什么选 AGPL
+
+这个项目的定位是「可私有化交付的企业 IM」。AGPL 允许企业自由部署与修改，
+同时防止第三方直接把代码包装成云服务出售而不回馈社区。如果你所在组织对 AGPL
+有合规顾虑，商业授权可以提供替代许可。
+
+---
+
+## 参与贡献
+
+欢迎提交 Issue 与 PR。开始之前请阅读：
+
+- [贡献指南](CONTRIBUTING.md)：环境搭建、提交规范、测试要求、PR 要求
+- [行为准则](CODE_OF_CONDUCT.md)
+- [治理说明](GOVERNANCE.md)：谁决定、怎么决定
+- [安全政策](SECURITY.md)：**漏洞请走私密渠道，不要开公开 Issue**
+
+首次贡献可以从 `good first issue` 标签开始。
+
+---
+
+## 当前状态
+
+项目处于 **0.1.0**，可用但仍在演进。已知限制见上方「已知限制」小节，
+完整的开源准备状态见 [开源准备清单](docs/开源准备清单.md)。
