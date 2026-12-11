@@ -59,3 +59,7 @@ updates:
       interval: monthly
     commit-message:
       prefix: "chore(ci)"
+    ignore:
+      # 该 action 的 tag 是 Rust 工具链版本号，不是 action 版本号。
+      # 自动升级会指向不存在的 Rust 版本，必须与 rust-toolchain.toml 手工同步。
+      - dependency-name: "dtolnay/rust-toolchain"
