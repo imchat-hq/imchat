@@ -1,5 +1,4 @@
-# 创建 GitHub 仓库后，请把下文的 imchat-hq/imchat 替换为实际值，
-# 例如 zhangsan/imchat。url 必须是完整地址，不能用相对路径。
+# 仓库地址变更时，请同步更新下文的组织名与仓库名。
 blank_issues_enabled: false
 contact_links:
   - name: 安全漏洞
