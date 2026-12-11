@@ -392,6 +392,15 @@
 .maildesk-recipient-line { color: var(--md-muted); font-size: 11px; margin-top: 3px; }
 .maildesk-recipient-line span { color: var(--md-ink-2); margin-left: 2px; }
 .maildesk-body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.88; color: var(--md-ink-2); }
+/* HTML 正文：恢复正常排版，限制图片与表格溢出 */
+.maildesk-body.maildesk-html { white-space: normal; }
+.maildesk-html img { max-width: 100%; height: auto; }
+.maildesk-html table { max-width: 100%; border-collapse: collapse; }
+.maildesk-html td, .maildesk-html th { padding: 2px 4px; }
+.maildesk-html a { color: #0b74d1; text-decoration: underline; }
+.maildesk-html blockquote { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--md-line); color: var(--md-ink-2); }
+.maildesk-html p { margin: 0 0 6px; }
+.maildesk-html pre { white-space: pre-wrap; }
 .maildesk-tag-chooser { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--md-line); border-radius: 9px; background: #f8fafc; }
 .maildesk-tag-chooser label { display: inline-flex; gap: 5px; align-items: center; font-size: 12px; }
 

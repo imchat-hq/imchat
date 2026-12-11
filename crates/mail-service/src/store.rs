@@ -151,6 +151,9 @@ pub struct MailMessage {
     pub to: Vec<MailAddr>,
     pub subject: String,
     pub body: String,
+    /// 消毒后的 HTML 正文（邮件带 HTML 版本时提供；客户端优先渲染它）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_html: Option<String>,
     /// 时间（unix 毫秒）
     pub ts: i64,
     pub read: bool,
@@ -418,6 +421,7 @@ mod tests {
             to: vec![],
             subject: "s".into(),
             body: "x".repeat(200),
+            body_html: None,
             ts: 0,
             read: false,
             flagged: true,

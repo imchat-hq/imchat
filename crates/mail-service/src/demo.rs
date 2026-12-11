@@ -58,6 +58,7 @@ impl DemoProvider {
                      如需重置密码，请联系 IT 服务部（分机 8000）。\n\n\
                      —— IT 服务部"
                 ),
+                body_html: None,
                 ts: now - 2 * h,
                 read: false,
                 flagged: false,
@@ -82,6 +83,7 @@ impl DemoProvider {
                      3. 假期申请表已更新，请查收 OA 系统。\n\n\
                      —— 人力资源部"
                 ),
+                body_html: None,
                 ts: now - 26 * h,
                 read: false,
                 flagged: false,
@@ -101,6 +103,7 @@ impl DemoProvider {
                 subject: "EIM 企业通讯助手上线公告".to_string(),
                 body: "各位同事：\n\n企业通讯助手（EIM）已正式上线，支持单聊/群聊、\n文件传输、通讯录、待办与邮件集成。\n使用问题请联系管理员。\n\n—— EIM 项目组"
                     .to_string(),
+                body_html: None,
                 ts: now - 72 * h,
                 read: true,
                 flagged: true,
@@ -222,6 +225,7 @@ impl MailProvider for DemoProvider {
             to,
             subject,
             body,
+            body_html: None,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
@@ -264,6 +268,7 @@ impl MailProvider for DemoProvider {
             to,
             subject,
             body,
+            body_html: None,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,

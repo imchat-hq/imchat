@@ -42,6 +42,8 @@ export interface MailAttachment {
 
 export interface MailMessage extends MailSummary {
   body: string;
+  /** 服务端消毒后的 HTML 正文（邮件带 HTML 版本时提供，优先渲染） */
+  body_html?: string;
   /** 附件元信息；下载走 `downloadAttachment`，正文里不带字节 */
   attachments?: MailAttachment[];
 }

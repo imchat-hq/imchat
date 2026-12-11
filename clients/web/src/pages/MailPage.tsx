@@ -867,7 +867,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
                 </div>
                 <time dateTime={new Date(selected.ts).toISOString()}>{fullDate.format(selected.ts)}</time>
               </div>
-              <div className="maildesk-body">{selected.body || '（无正文）'}</div>
+              {selected.body_html
+                ? <div className="maildesk-body maildesk-html"
+                    // 内容已在服务端做白名单消毒（去脚本/内联事件）
+                    dangerouslySetInnerHTML={{ __html: selected.body_html }} />
+                : <div className="maildesk-body">{selected.body || '（无正文）'}</div>}
               {!!selected.attachments?.length && <div className="maildesk-letter-attachments">
                 <b>附件 {selected.attachments.length} 个</b>
                 <div className="maildesk-attachment-list">

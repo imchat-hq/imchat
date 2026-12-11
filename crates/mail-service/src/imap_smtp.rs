@@ -1066,6 +1066,7 @@ impl MailProvider for ImapSmtpProvider {
             to,
             subject,
             body,
+            body_html: None,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
@@ -1167,6 +1168,7 @@ impl MailProvider for ImapSmtpProvider {
             to,
             subject,
             body,
+            body_html: None,
             ts: chrono::Utc::now().timestamp_millis(),
             read: true,
             flagged: false,
@@ -1942,6 +1944,7 @@ fn parse_message(
             to: Vec::new(),
             subject: "（无法解析的邮件）".into(),
             body: String::new(),
+            body_html: None,
             ts: now,
             read: seen,
             flagged,
@@ -1984,7 +1987,8 @@ fn parse_message(
                 .filter(|text| !text.trim().is_empty())
         })
         .unwrap_or_default();
-
+    // HTML 正文（消毒后给客户端渲染；纯文本仍是主要回退）
+    let mut html_raw = parsed.body_html(0).map(|h| h.into_owned());
     // 中文邮件乱码修复：只有解析结果里出现替换字符（U+FFFD）时才介入，正常邮件原样保留
     let garbled = has_replacement(&subject)
         || has_replacement(&body)
@@ -2040,6 +2044,12 @@ fn parse_message(
                         to = list;
                     }
                 }
+                if html_raw.as_deref().map_or(true, has_replacement) {
+                    html_raw = reparsed
+                        .body_html(0)
+                        .map(|h| h.into_owned())
+                        .filter(|h| !has_replacement(h));
+                }
             }
         }
         if has_replacement(&subject) || has_replacement(&body) {
@@ -2057,6 +2067,9 @@ fn parse_message(
         to,
         subject,
         body,
+        body_html: html_raw
+            .map(|html| sanitize_html(&html))
+            .filter(|html| !html.trim().is_empty()),
         ts,
         read: seen,
         flagged,
@@ -2107,6 +2120,30 @@ fn address_list(address: &mail_parser::Address<'_>) -> Vec<MailAddr> {
 }
 
 /// 极简 HTML → 文本（仅用于纯文本正文缺失时的兜底）。
+/// HTML 正文消毒：白名单标签/属性，去掉脚本、内联事件与外来样式表；
+/// 保留表格与内联样式，让签名、引用块等排版得以还原。
+fn sanitize_html(html: &str) -> String {
+    let mut builder = ammonia::Builder::default();
+    builder
+        .add_tags(&[
+            "table", "thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup", "col",
+            "div", "span", "p", "br", "hr", "a", "img", "b", "strong", "i", "em", "u", "s",
+            "blockquote", "pre", "code", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+            "center", "font", "small", "sub", "sup",
+        ])
+        .add_generic_attributes(&[
+            "style", "class", "width", "height", "align", "valign", "colspan", "rowspan",
+            "border", "cellpadding", "cellspacing", "bgcolor", "color", "face", "size", "title",
+        ])
+        .add_tag_attributes("a", &["href", "target"])
+        .add_tag_attributes("img", &["src", "alt", "width", "height"])
+        .link_rel(Some("noopener noreferrer"));
+
+    let clean = builder.clean(html).to_string();
+    // 远程图片：不发送来源信息、懒加载
+    clean.replace("<img ", "<img referrerpolicy=\"no-referrer\" loading=\"lazy\" ")
+}
+
 fn strip_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -2192,6 +2229,56 @@ mod tests {
     #[test]
     fn html_fallback_strips_tags() {
         assert_eq!(strip_html("<p>你好&nbsp;世界</p>"), "你好 世界");
+    }
+
+    #[test]
+    fn html_body_is_sanitized_and_kept() {
+        let body = "<html><body><script>alert(1)</script>\
+                    <table><tr><td>zhangxionghui</td></tr>\
+                    <tr><td>18152798006@163.com</td></tr></table></body></html>";
+        let raw = format!(
+            "From: a@163.com\r\n\
+             To: b@qq.com\r\n\
+             Subject: t\r\n\
+             Content-Type: multipart/alternative; boundary=\"x\"\r\n\
+             \r\n--x\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             \r\nplain\r\n--x\r\n\
+             Content-Type: text/html; charset=utf-8\r\n\
+             \r\n{body}\r\n--x--\r\n"
+        );
+        let msg = parse_message(raw.as_bytes(), Folder::Inbox, 1, 2, false, false);
+        let html = msg.body_html.expect("应返回 HTML 正文");
+        assert!(!html.contains("script"), "{html}");
+        assert!(!html.contains("alert"), "{html}");
+        assert!(html.contains("<table>"), "{html}");
+        assert!(html.contains("zhangxionghui"), "{html}");
+    }
+
+    #[test]
+    fn gbk_reply_mail_decodes_without_replacement() {
+        use base64::Engine as _;
+        let b64 = |text: &str| {
+            let (bytes, _, _) = encoding_rs::GB18030.encode(text);
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        };
+        let body = "这是一封回复邮件，来自 163 邮箱。\r\n---- 回复的原邮件 ----\r\n";
+        let raw = format!(
+            "From: =?gb2312?B?{}?= <18152798006@163.com>\r\n\
+             To: 624132134@qq.com\r\n\
+             Subject: =?gb2312?B?{}?=\r\n\
+             Content-Type: text/plain; charset=\"gb2312\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n{}\r\n",
+            b64("张雄辉"),
+            b64("回复测试邮件"),
+            b64(body),
+        );
+        let msg = parse_message(raw.as_bytes(), Folder::Inbox, 1, 1, false, false);
+        assert!(!crate::encoding_fix::has_replacement(&msg.subject), "{}", msg.subject);
+        assert!(!crate::encoding_fix::has_replacement(&msg.body), "{}", msg.body);
+        assert!(msg.body.contains("回复的原邮件"), "{}", msg.body);
+        assert!(msg.body.contains("163 邮箱"), "{}", msg.body);
     }
 
     #[test]
