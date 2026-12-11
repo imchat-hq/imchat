@@ -12,6 +12,7 @@
 pub mod account;
 pub mod crypto;
 pub mod demo;
+pub mod encoding_fix;
 pub mod folders;
 pub mod imap_smtp;
 pub mod routes;

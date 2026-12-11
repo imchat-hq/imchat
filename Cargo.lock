@@ -3027,6 +3027,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "common",
+ "encoding_rs",
  "futures-util",
  "http-body-util",
  "lettre",

@@ -12,6 +12,7 @@
 //! - 已读：UID STORE +FLAGS (\Seen)；邮件 id 由 IMAP UID 编码为 UUID（见 `encode_uid`）
 
 use crate::account::{MailAccountService, MailCredentials};
+use crate::encoding_fix::{fix_encoded_words, has_replacement, repair_raw};
 use crate::folders::FolderRoleStore;
 use crate::store::{
     Folder, FolderDiscovery, InboxState, MailAddr, MailAttachment, MailError, MailMessage,
@@ -1952,8 +1953,8 @@ fn parse_message(
     };
 
     let message_id = parsed.message_id().map(str::to_string);
-    let subject = parsed.subject().unwrap_or("（无主题）").to_string();
-    let from = parsed
+    let mut subject = parsed.subject().unwrap_or("（无主题）").to_string();
+    let mut from = parsed
         .from()
         .map(address_list)
         .and_then(|mut list| {
@@ -1967,12 +1968,12 @@ fn parse_message(
             name: String::new(),
             addr: String::new(),
         });
-    let to = parsed.to().map(address_list).unwrap_or_default();
+    let mut to = parsed.to().map(address_list).unwrap_or_default();
     let ts = parsed
         .date()
         .map(|d| d.to_timestamp().saturating_mul(1000))
         .unwrap_or(now);
-    let body = parsed
+    let mut body = parsed
         .body_text(0)
         .map(|text| text.into_owned())
         .filter(|text| !text.trim().is_empty())
@@ -1983,6 +1984,71 @@ fn parse_message(
                 .filter(|text| !text.trim().is_empty())
         })
         .unwrap_or_default();
+
+    // 中文邮件乱码修复：只有解析结果里出现替换字符（U+FFFD）时才介入，正常邮件原样保留
+    let garbled = has_replacement(&subject)
+        || has_replacement(&body)
+        || has_replacement(&from.name)
+        || to.iter().any(|a| has_replacement(&a.name));
+    if garbled {
+        // 主题的编码词被拆段：把相邻同字符集的编码词拼起来重新解码
+        if has_replacement(&subject) {
+            if let Some(raw) = parsed.header_raw("Subject") {
+                if let Some(fixed) = fix_encoded_words(raw).filter(|text| !has_replacement(text)) {
+                    subject = fixed;
+                }
+            }
+        }
+        // 正文 / 地址乱码：修正原文的字符集声明后重新解析，逐个字段只采纳修好的值
+        let still_garbled = has_replacement(&subject)
+            || has_replacement(&body)
+            || has_replacement(&from.name)
+            || to.iter().any(|a| has_replacement(&a.name));
+        if still_garbled {
+            let repaired = repair_raw(raw);
+            if let Some(reparsed) = MessageParser::default().parse(&repaired) {
+                if has_replacement(&subject) {
+                    if let Some(text) = reparsed.subject() {
+                        if !has_replacement(text) {
+                            subject = text.to_string();
+                        }
+                    }
+                }
+                if has_replacement(&body) {
+                    let text = reparsed
+                        .body_text(0)
+                        .map(|t| t.into_owned())
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| reparsed.body_html(0).map(|h| strip_html(&h)))
+                        .unwrap_or_default();
+                    if !has_replacement(&text) && !text.trim().is_empty() {
+                        body = text;
+                    }
+                }
+                if has_replacement(&from.name) {
+                    if let Some(list) = reparsed.from().map(address_list) {
+                        if let Some(first) = list.into_iter().next() {
+                            if !has_replacement(&first.name) {
+                                from.name = first.name;
+                            }
+                        }
+                    }
+                }
+                if to.iter().any(|a| has_replacement(&a.name)) {
+                    let list = reparsed.to().map(address_list).unwrap_or_default();
+                    if !list.iter().any(|a| has_replacement(&a.name)) && !list.is_empty() {
+                        to = list;
+                    }
+                }
+            }
+        }
+        if has_replacement(&subject) || has_replacement(&body) {
+            let head = String::from_utf8_lossy(&raw[..raw.len().min(600)]).replace(['\r', '\n'], " | ");
+            tracing::warn!(subject, head, "邮件解析后仍有乱码，未能自动修复");
+        } else {
+            tracing::info!(subject, "邮件乱码已自动修复");
+        }
+    }
 
     MailMessage {
         id: encode_uid(folder, uidvalidity, uid),
