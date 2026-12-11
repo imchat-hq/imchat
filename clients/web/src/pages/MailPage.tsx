@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useReducer, useRef, useState, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   createLabel,
   deleteMessage,
@@ -43,6 +43,8 @@ import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
 import RichTextEditor from '../components/RichTextEditor';
 import { useOpenSettings } from '../components/SettingsModal';
+import { ContextMenu, copyText, useContextMenu } from '../ui';
+import type { ContextMenuItem } from '../ui';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
 
@@ -172,6 +174,8 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const [revision, refresh] = useState(0);
   const searchRef = useRef<HTMLInputElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  /** 邮件行右键菜单（只挂列表行，不拦截全局 contextmenu） */
+  const { menu, openMenu, closeMenu } = useContextMenu();
   const readerRequest = useRef(0);
   const savingDraft = useRef(false);
   /** 本机加密缓存；未开启或不可用时为 null */
@@ -653,6 +657,40 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
   </>;
 
+  /**
+   * 邮件行右键菜单：只复用已有的移动 / 永久删除 / 剪贴板能力。
+   * 服务端没有「标记未读」接口（已读只由读取邮件时隐式置位），故不提供已读/未读切换。
+   */
+  const openMailMenu = (event: ReactMouseEvent, mail: MailSummary) => {
+    const items: ContextMenuItem[] = [];
+    if (view === 'trash') {
+      items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
+      items.push({ id: 'purge', label: '永久删除', danger: true, disabled: busy, onSelect: () => void permanentlyDelete([mail.id]) });
+    } else if (view === 'archive') {
+      items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
+      items.push({ id: 'trash', label: '移入回收站', danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
+    } else {
+      items.push({ id: 'archive', label: archiveLabel, disabled: busy || !canArchive, onSelect: () => void move([mail.id], 'archive') });
+      items.push({ id: 'trash', label: '移入回收站', danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
+    }
+    // 复制的对象：收到的邮件复制发件人，已发送的邮件复制收件人
+    const outgoing = mail.folder === 'sent';
+    const person = outgoing ? mail.to.map(item => item.addr).join('，') : mail.from.addr;
+    items.push({
+      id: 'copy-subject',
+      label: '复制主题',
+      disabled: !mail.subject,
+      onSelect: () => void copyText(mail.subject).then(ok => flash(ok ? '已复制主题' : '复制失败')),
+    });
+    items.push({
+      id: 'copy-person',
+      label: outgoing ? '复制收件人' : '复制发件人',
+      disabled: !person,
+      onSelect: () => void copyText(person).then(ok => flash(ok ? '已复制' : '复制失败')),
+    });
+    openMenu(event, items);
+  };
+
   const labelForm = <form className="maildesk-label-form" onSubmit={addLabel}>
     <input autoFocus aria-label="标签名称" placeholder="新标签名称" maxLength={10}
       value={labelInput} onChange={event => setLabelInput(event.target.value)} />
@@ -791,7 +829,8 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
               return <section key={group}>
                 <div className="maildesk-group-label"><span>{group}</span><small>{rows.length}</small></div>
                 {rows.map(mail => <div className="maildesk-row" key={mail.id}
-                  data-selected={selected?.id === mail.id || opening === mail.id} data-unread={!mail.read} data-starred={mail.flagged}>
+                  data-selected={selected?.id === mail.id || opening === mail.id} data-unread={!mail.read} data-starred={mail.flagged}
+                  onContextMenu={event => openMailMenu(event, mail)}>
                   <input type="checkbox" aria-label={`选择 ${mail.subject}`} checked={checked.includes(mail.id)}
                     onChange={event => setChecked(current => event.target.checked ? [...current, mail.id] : current.filter(id => id !== mail.id))} />
                   <button className="maildesk-row-content" onClick={() => void open(mail)}>
@@ -928,6 +967,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         </div>
       </div>
     </div>}
+    {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
     {compose && <MailComposer key={compose.id} draft={compose} domain={mailDomain}
       signature={{ name: displayName, addr: address }}
       onDiscard={() => void discardDraft(compose.id)}

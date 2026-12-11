@@ -14,7 +14,7 @@
  * - 单击选中看资料，双击（或卡片「发消息」）发起私聊：createDm → 跳转会话
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { DragEvent, ReactNode } from 'react';
+import type { DragEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { pinyin } from 'pinyin-pro';
 import {
@@ -52,7 +52,8 @@ import { avColor } from '../components/Shell';
 import { usePresence } from '../components/PresenceProvider';
 import { presenceLabel } from '../api/presence';
 import Avatar from '../components/Avatar';
-import { Button, Dialog } from '../ui';
+import { Button, ContextMenu, copyText, Dialog, useContextMenu } from '../ui';
+import type { ContextMenuItem } from '../ui';
 import type { Conversation, ProfileView, UserSummary } from '../types';
 
 const INDEX_LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '#'];
@@ -218,6 +219,8 @@ export default function ContactsPage() {
   const [memberLoading, setMemberLoading] = useState(false);
   const [memberSaving, setMemberSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  /** 联系人 / 资料卡右键菜单（只挂具体元素，不拦截全局 contextmenu） */
+  const { menu, openMenu, closeMenu } = useContextMenu();
 
   // 群聊（我所在的群会话，仅前端读取）
   const [groupChats, setGroupChats] = useState<Conversation[]>([]);
@@ -890,6 +893,36 @@ export default function ContactsPage() {
     }
   };
 
+  /**
+   * 联系人右键菜单：发消息复用双击私聊的 startDm，复制粘贴现有账号 / 邮箱字段，
+   * 不新增后端调用；邮箱只在资料卡已加载出该同事的资料时出现。
+   */
+  const openUserMenu = (event: ReactMouseEvent, u: UserSummary) => {
+    const self = u.id === me?.user_id;
+    const email = selected?.id === u.id ? profile?.email : undefined;
+    const items: ContextMenuItem[] = [
+      {
+        id: 'dm',
+        label: '发消息',
+        disabled: self || busyId === u.id,
+        onSelect: () => void startDm(u),
+      },
+      {
+        id: 'copy-username',
+        label: '复制账号',
+        onSelect: () => void copyText(u.username).then((ok) => showToast(ok ? '已复制账号' : '复制失败')),
+      },
+    ];
+    if (email) {
+      items.push({
+        id: 'copy-email',
+        label: '复制邮箱',
+        onSelect: () => void copyText(email).then((ok) => showToast(ok ? '已复制邮箱' : '复制失败')),
+      });
+    }
+    openMenu(event, items);
+  };
+
   /** 成员行：字母视图、部门成员与分组成员共用（头像/在线状态/选中/双击私聊） */
   const renderUserRow = (
     u: UserSummary,
@@ -903,6 +936,7 @@ export default function ContactsPage() {
         title="双击发起私聊"
         onClick={() => setSelected(u)}
         onDoubleClick={() => startDm(u)}
+        onContextMenu={(e) => openUserMenu(e, u)}
       >
         <Avatar
           name={u.display_name}
@@ -1296,7 +1330,7 @@ export default function ContactsPage() {
             <span>双击列表行可直接发起私聊</span>
           </div>
         ) : (
-          <div className="ct-card">
+          <div className="ct-card" onContextMenu={(e) => openUserMenu(e, selected)}>
             {/* 头部：头像居左，右侧姓名 / 账号 / 性别 */}
             <div className="ct-card-head">
               <Avatar
@@ -1560,6 +1594,8 @@ export default function ContactsPage() {
           )}
         </div>
       </Dialog>
+
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
 
       {toast && (
         <div className="ct-toast" role="alert">

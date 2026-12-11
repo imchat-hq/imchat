@@ -98,15 +98,28 @@
 }
 .ucm-card {
   position: relative;
-  width: min(92vw, 440px);
+  display: flex;
+  flex-direction: column;
+  width: min(92vw, 420px);
   max-height: min(86vh, 720px);
-  overflow: auto;
-  padding: 16px;
+  overflow: hidden;
+  padding: 0;
   border: 1px solid var(--line);
-  border-radius: var(--ui-radius-lg);
+  border-radius: 16px;
   background: var(--panel);
   color: var(--text);
   box-shadow: var(--ui-shadow-lg);
+}
+.ucm-card .ui-dialog__close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+}
+.ucm-card .ui-dialog__footer {
+  flex: none;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
 }
 .ucm-card .ui-dialog__body { padding: 0; }
 .ucm-card .ucm-body { padding: 8px 0 0; }

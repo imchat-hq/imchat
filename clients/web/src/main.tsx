@@ -4,6 +4,7 @@ import { BrowserRouter } from 'react-router-dom';
 import App from './App';
 import ShotOverlayPage from './ShotOverlayPage';
 import { AuthProvider } from './auth/AuthContext';
+import { isDesktopShell } from './api/tauriBridge';
 import { applyTheme, getTheme } from './theme';
 import { loadBrand } from './config/brand';
 import './ui/tokens.css';
@@ -15,6 +16,19 @@ applyTheme(getTheme());
 void loadBrand();
 
 const isShotWindow = (window as unknown as { __EIM_SHOT__?: boolean }).__EIM_SHOT__ === true;
+
+// 桌面壳内屏蔽 WebView 内核默认右键菜单（后退 / 刷新 / 另存为 / 检查元素）。
+// 这些项并非网页元素提供，只有拦在 document 层才能去掉；按元素绑定覆盖不到空白区。
+// 输入框与可编辑区放行，保留粘贴、拼写检查与输入法候选；Web 端不注册，行为不变。
+if (!isShotWindow && isDesktopShell()) {
+  const EDITABLE = 'input, textarea, [contenteditable=""], [contenteditable="true"]';
+  document.addEventListener('contextmenu', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest(EDITABLE)) return;
+    e.preventDefault();
+  });
+}
+
 const root = ReactDOM.createRoot(document.getElementById('root')!);
 if (isShotWindow) {
   root.render(<ShotOverlayPage />);

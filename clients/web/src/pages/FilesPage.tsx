@@ -5,7 +5,7 @@
  * - 文件名搜索 + 上传（进度）+ 下载 + 图片预览
  * - 数据源：GET /api/v1/files（file-service，按上传者过滤）
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import {
   downloadFile,
   fetchFileUrl,
@@ -27,6 +27,8 @@ import {
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
 import { ProgressRing } from '../components/ProgressRing';
+import { ContextMenu, copyText, useContextMenu } from '../ui';
+import type { ContextMenuItem } from '../ui';
 
 function fmtDate(ms: number): string {
   const d = new Date(ms);
@@ -231,6 +233,8 @@ export default function FilesPage() {
   const [uploading, setUploading] = useState<number | null>(null); // 0-100 进度
   const [preview, setPreview] = useState<FileMeta | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  /** 文件行右键菜单（只挂列表行，不拦截全局 contextmenu） */
+  const { menu, openMenu, closeMenu } = useContextMenu();
 
   const flash = useCallback((kind: 'err' | 'ok', text: string) => {
     setNotice({ kind, text });
@@ -281,6 +285,24 @@ export default function FilesPage() {
     } catch (e) {
       flash('err', e instanceof Error ? e.message : '下载失败');
     }
+  };
+
+  /**
+   * 文件行右键菜单：只复用已有的预览 / 下载能力。
+   * 文件服务没有删除接口（只有上传、下载、元数据），因此不提供删除。
+   */
+  const openFileMenu = (event: ReactMouseEvent, m: FileMeta) => {
+    const items: ContextMenuItem[] = [];
+    if (isImage(m.mime)) {
+      items.push({ id: 'preview', label: '预览图片', onSelect: () => setPreview(m) });
+    }
+    items.push({ id: 'download', label: '下载', onSelect: () => void onDownload(m) });
+    items.push({
+      id: 'copy-name',
+      label: '复制文件名',
+      onSelect: () => void copyText(m.name).then((ok) => flash(ok ? 'ok' : 'err', ok ? '已复制文件名' : '复制失败')),
+    });
+    openMenu(event, items);
   };
 
   return (
@@ -341,7 +363,8 @@ export default function FilesPage() {
         )}
         {!loading &&
           files.map((m) => (
-            <div key={m.file_id} className="rowline fl-item">
+            <div key={m.file_id} className="rowline fl-item"
+              onContextMenu={(event) => openFileMenu(event, m)}>
               <button
                 className="fl-thumb-btn"
                 title={isImage(m.mime) ? '预览' : '下载'}
@@ -362,6 +385,8 @@ export default function FilesPage() {
             </div>
           ))}
       </div>
+
+      {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={closeMenu} />}
 
       {preview && (
         <div className="modal-mask" onClick={() => setPreview(null)}>

@@ -1082,20 +1082,52 @@ html.tauri-shell body { background: transparent !important; }
   background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, .5); overflow: hidden;
 }
-.ucm-body { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 18px 8px; }
+.ucm-body { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 18px 6px; }
 .ucm-hero {
-  display: flex; flex-direction: column; align-items: center; gap: 4px;
-  padding-bottom: 14px; border-bottom: 1px solid var(--line); text-align: center;
+  position: relative; flex: none;
+  display: flex; flex-direction: column; align-items: center; gap: 0;
+  padding: 22px 18px 18px; text-align: center;
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(120% 90% at 0% 0%, rgba(79, 140, 255, .22), transparent 62%),
+    radial-gradient(100% 85% at 100% 0%, rgba(139, 92, 246, .20), transparent 58%),
+    linear-gradient(180deg, rgba(255, 255, 255, .04), transparent);
 }
-.ucm-name { font-size: 16px; font-weight: 700; margin-top: 4px; }
-.ucm-sub { color: var(--muted); font-size: 12px; }
-.ucm-rows { padding: 4px 0; }
+.ucm-hero .av {
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, .10), 0 10px 22px rgba(0, 0, 0, .35);
+}
+.ucm-id { min-width: 0; width: 100%; text-align: center; }
+.ucm-name {
+  margin-top: 10px;
+  font-size: 17px; font-weight: 700; letter-spacing: .2px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ucm-sub {
+  color: var(--muted); font-size: 11.5px; margin-top: 3px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ucm-pill {
+  display: inline-flex; align-items: center;
+  margin-top: 9px; padding: 2px 10px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: rgba(255, 255, 255, .05);
+  font-size: 10.5px; color: var(--muted);
+}
+/* 属性块整体居中，标签右对齐贴住取值，避免整列信息偏左 */
+.ucm-rows {
+  width: 100%; max-width: 300px;
+  margin: 0 auto; padding: 6px 0 2px;
+}
 .ucm-row {
-  display: flex; align-items: baseline; gap: 12px;
-  padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px;
+  display: flex; align-items: baseline; gap: 14px;
+  padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 13px;
 }
 .ucm-row:last-child { border-bottom: none; }
-.ucm-row > span { color: var(--muted); font-size: 12px; width: 52px; flex: none; }
+.ucm-row > span {
+  color: var(--muted); font-size: 12px;
+  width: 56px; flex: none; text-align: right;
+}
+.ucm-row > b, .ucm-row > a { flex: 1; min-width: 0; }
 .ucm-row > b { font-weight: 500; min-width: 0; word-break: break-all; }
 .ucm-row > a { color: var(--accent); text-decoration: none; word-break: break-all; }
 .ucm-row > a:hover { text-decoration: underline; }
@@ -2542,8 +2574,8 @@ html.tauri-shell body { background: transparent !important; }
 /* ===== 头像选择器 ===== */
 .avpick-modal { width: 480px; }
 .avpick-tabs {
-  display: flex; gap: 4px; padding: 8px 12px 0;
-  border-bottom: 1px solid var(--line); overflow-x: auto;
+  display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 12px 0;
+  border-bottom: 1px solid var(--line);
 }
 .avpick-tab {
   background: none; border: none; border-bottom: 2px solid transparent;
@@ -4147,6 +4179,58 @@ html.tauri-shell body { background: transparent !important; }
 }
 .conv-menu-item:hover { background: var(--panel2); }
 .conv-menu-item.danger { color: var(--red); }
+
+
+/* ============================================================
+   通用右键菜单（ui/contextMenu.tsx）
+   只挂在具体元素上，不拦截全局 contextmenu
+   ============================================================ */
+
+.ctxmenu {
+  position: fixed;
+  z-index: 70;
+  min-width: 140px;
+  max-width: 240px;
+  padding: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, .5);
+}
+.ctxmenu-item {
+  display: block;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.ctxmenu-item:hover:not(:disabled),
+.ctxmenu-item:focus-visible {
+  background: var(--panel2);
+  outline: none;
+}
+.ctxmenu-item:disabled {
+  color: var(--muted);
+  opacity: .55;
+  cursor: not-allowed;
+}
+.ctxmenu-item.danger { color: var(--red); }
+.ctxmenu-item.danger:disabled { color: var(--muted); }
+
+[data-theme="light"] .ctxmenu {
+  border-color: #e7eaf2;
+  border-radius: 12px;
+  box-shadow: 0 18px 44px -24px rgba(15, 23, 42, .35);
+}
 
 
 /* ===== 消息操作：引用 / 转发 / 撤回 ===== */

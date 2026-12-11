@@ -1,5 +1,5 @@
 /**
- * 头像选择器：默认颜色（色板 + 自动哈希色）/ 系统预置（动漫·美女·帅哥·风景·卡通）/ 自定义上传。
+ * 头像选择器：默认颜色（色板 + 自动哈希色）/ 系统预置（动漫·温柔可爱·美女·魅力·帅哥·强壮·风景·卡通）/ 自定义上传。
  *
  * 选择结果 = { avatar, color }：avatar 为图片 src（'' = 字母头像），
  * color 为底色（'' = 按名字哈希取色）。点击确定回填个人中心表单，随表单一起保存。
@@ -27,8 +27,11 @@ interface Props {
 const TABS = [
   { id: 'color', label: '默认颜色' },
   { id: 'anime', label: '动漫' },
+  { id: 'cute', label: '温柔可爱' },
   { id: 'beauty', label: '美女' },
+  { id: 'glamour', label: '魅力' },
   { id: 'handsome', label: '帅哥' },
+  { id: 'strong', label: '强壮' },
   { id: 'scenery', label: '风景' },
   { id: 'cartoon', label: '卡通' },
   { id: 'upload', label: '上传' },
@@ -36,23 +39,20 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]['id'];
 
-/** 系统预置头像（public/avatars/ 构建产物，共 24 张） */
+/** 按 `前缀-01` 到 `前缀-N` 生成预置头像路径 */
+const preset = (prefix: string, count: number): string[] =>
+  Array.from({ length: count }, (_, i) => `/avatars/${prefix}-${String(i + 1).padStart(2, '0')}.png`);
+
+/** 系统预置头像（public/avatars/ 构建产物，共 59 张） */
 const PRESETS: Record<string, string[]> = {
-  anime: ['anime-01', 'anime-02', 'anime-03', 'anime-04', 'anime-05', 'anime-06'].map(
-    (n) => `/avatars/${n}.png`,
-  ),
-  beauty: ['beauty-01', 'beauty-02', 'beauty-03', 'beauty-04', 'beauty-05'].map(
-    (n) => `/avatars/${n}.png`,
-  ),
-  handsome: ['handsome-01', 'handsome-02', 'handsome-03', 'handsome-04', 'handsome-05'].map(
-    (n) => `/avatars/${n}.png`,
-  ),
-  scenery: ['scenery-01', 'scenery-02', 'scenery-03', 'scenery-04'].map(
-    (n) => `/avatars/${n}.png`,
-  ),
-  cartoon: ['cartoon-01', 'cartoon-02', 'cartoon-03', 'cartoon-04'].map(
-    (n) => `/avatars/${n}.png`,
-  ),
+  anime: preset('anime', 6),
+  cute: preset('cute', 10),
+  beauty: preset('beauty', 5),
+  glamour: preset('glamour', 10),
+  handsome: preset('handsome', 10),
+  strong: preset('strong', 10),
+  scenery: preset('scenery', 4),
+  cartoon: preset('cartoon', 4),
 };
 
 const MAX_UPLOAD = 5 * 1024 * 1024; // 原始文件 ≤5MB（裁剪后 dataURL 远小于服务端上限）

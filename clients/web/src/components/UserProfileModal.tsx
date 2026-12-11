@@ -175,23 +175,24 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
         <button type="button" className="ui-dialog__close" onClick={onClose} aria-label="关闭">
           ×
         </button>
-        <h3 className="ui-dialog__title">个人资料</h3>
-        <div className="ui-dialog__body">
-      <div className="ucm-body">
-          <div className="ucm-hero">
-            <Avatar
-              name={user.display_name}
-              avatar={user.avatar || ''}
-              color={user.avatar_color || avColor(user.username)}
-              size={64}
-              status={status ?? 'offline'}
-            />
+        <div className="ucm-hero">
+          <Avatar
+            name={user.display_name}
+            avatar={user.avatar || ''}
+            color={user.avatar_color || avColor(user.username)}
+            size={64}
+            status={status ?? 'offline'}
+          />
+          <div className="ucm-id">
             <div className="ucm-name">{user.display_name}</div>
             <div className="ucm-sub">
-              {user.username} · {user.department || '未设置部门'} · {presenceLabel(status)}
+              {user.username} · {user.department || '未设置部门'}
             </div>
             {user.title && <div className="ucm-sub">{user.title}</div>}
+            <span className="ucm-pill">{presenceLabel(status)}</span>
           </div>
+        </div>
+        <div className="ucm-body">
           {state === 'loading' && <div className="ucm-note">资料加载中…</div>}
           {state === 'error' && <div className="ucm-note">资料加载失败，请稍后重试</div>}
           {state === 'ok' && profile && (
@@ -217,7 +218,6 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
               </p>
             </>
           )}
-      </div>
         </div>
         <div className="ui-dialog__footer">
           {!isSelf && onMessage && (
