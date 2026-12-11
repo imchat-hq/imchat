@@ -31,6 +31,7 @@ import {
 import { MAIL_NEW_EVENT } from '../api/mail';
 import { flashTitle, showDesktopNotification } from '../alerts/notify';
 import { startMailWatch } from '../alerts/mailWatch';
+import { MAIL_PREFS_CHANGED_EVENT, mailNotifyEnabled } from '../alerts/mailPrefs';
 import { useNavPrefs } from '../config/navPrefs';
 import { useBrand } from '../config/brand';
 import { useMyProfile, loadMyProfile, clearMyProfile } from '../config/myProfile';
@@ -92,8 +93,17 @@ export default function Shell() {
   const [mailNew, setMailNew] = useState(0);
   const onMailPage = location.pathname === '/mail' || location.pathname.startsWith('/mail/');
   useEffect(() => {
-    const stop = startMailWatch();
-    return stop;
+    let stop = startMailWatch();
+    // 设置页改了检查频率 / 提醒方式：按新设置重新开始
+    const onPrefsChanged = () => {
+      stop();
+      stop = startMailWatch();
+    };
+    window.addEventListener(MAIL_PREFS_CHANGED_EVENT, onPrefsChanged);
+    return () => {
+      window.removeEventListener(MAIL_PREFS_CHANGED_EVENT, onPrefsChanged);
+      stop();
+    };
   }, [me?.user_id]);
   useEffect(() => {
     if (onMailPage) setMailNew(0);
@@ -106,6 +116,7 @@ export default function Shell() {
         .detail.fresh;
       if (!fresh?.length) return;
       setMailNew(count => count + fresh.length);
+      if (!mailNotifyEnabled()) return;
       const first = fresh[0];
       const sender = first.from?.name || '新邮件';
       const text =

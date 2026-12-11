@@ -369,5 +369,5 @@ export function getInboxState(after?: number): Promise<InboxState> {
 /** 检测到新邮件后广播，detail = { fresh, unread }；侧栏角标与邮件页据此更新 */
 export const MAIL_NEW_EVENT = 'eim:mail-new';
 
-/** 新邮件检查间隔（秒）的本地覆盖项；不合法或未设置时用默认值 */
+/** 新邮件检查间隔（秒）的本地存储键；取值与含义见 alerts/mailPrefs.ts */
 export const MAIL_POLL_SECS_KEY = 'eim.mail.pollSecs';

@@ -8,6 +8,7 @@
  * - 之后每次带上基线，服务端返回基线之后新到的邮件。
  * - 请求失败时间隔逐步拉长（最长 5 分钟），成功后恢复。
  * - 未绑定邮箱 / 演示邮箱 / 登录失效：停止检查。
+ * - 检查频率可在「个人中心 → 邮件 → 新邮件提醒」里修改，改动后重新开始检查。
  * - 浏览器标签页在后台时不检查；桌面客户端最小化后仍然检查（定时器可能被系统限频）。
  */
 
@@ -16,32 +17,36 @@ import {
   getInboxState,
   MAIL_NEW_EVENT,
   MAIL_NOT_CONFIGURED_CODE,
-  MAIL_POLL_SECS_KEY,
   type InboxState,
 } from '../api/mail';
 import { isDesktopShell } from '../api/tauriBridge';
+import { mailPollPref } from './mailPrefs';
 
 /** 默认检查间隔（秒）：桌面端 30 秒，浏览器 60 秒 */
 const DEFAULT_SECS_DESKTOP = 30;
 const DEFAULT_SECS_BROWSER = 60;
-/** 间隔下限，避免配置成过小的值频繁请求 */
-const MIN_SECS = 10;
 /** 连续失败时的最大间隔 */
 const MAX_BACKOFF_MS = 5 * 60 * 1000;
 
-/** 检查间隔：本地覆盖项优先，否则按运行环境取默认值 */
-export function mailPollIntervalMs(): number {
-  const raw = Number(localStorage.getItem(MAIL_POLL_SECS_KEY));
-  if (Number.isFinite(raw) && raw > 0) return Math.max(MIN_SECS, raw) * 1000;
-  return (isDesktopShell() ? DEFAULT_SECS_DESKTOP : DEFAULT_SECS_BROWSER) * 1000;
+/**
+ * 检查间隔（毫秒）。
+ * 设置页选了具体频率就用它；选“自动”按运行环境取默认值；选“不自动检查”返回 null。
+ */
+export function mailPollIntervalMs(): number | null {
+  const pref = mailPollPref();
+  if (pref === '0') return null;
+  const secs = pref === '' ? (isDesktopShell() ? DEFAULT_SECS_DESKTOP : DEFAULT_SECS_BROWSER) : Number(pref);
+  return secs * 1000;
 }
 
 /**
  * 启动新邮件检查，返回停止函数。
  * 有新邮件时派发 `MAIL_NEW_EVENT`（detail = { fresh, unread }）。
+ * 设置了“不自动检查”时不做任何事。
  */
 export function startMailWatch(): () => void {
   const baseMs = mailPollIntervalMs();
+  if (baseMs === null) return () => {};
   const pauseWhenHidden = !isDesktopShell();
   let timer = 0;
   let stopped = false;
