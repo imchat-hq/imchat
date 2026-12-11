@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>统一配置中心 · 整体架构图</title>
+<style>
+  :root {
+    --bg: #f4f7fb;
+    --card: #ffffff;
+    --line: #dbe3ee;
+    --ink: #0f172a;
+    --muted: #5b6b82;
+    --blue: #1d4ed8;
+    --blue-soft: #e8efff;
+    --teal: #0e7490;
+    --teal-soft: #e2f5f9;
+    --amber: #b45309;
+    --amber-soft: #fdf1de;
+    --grey-soft: #eef1f5;
+    --green: #15803d;
+    --green-soft: #e6f5ea;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 20px 48px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .page { max-width: 1240px; margin: 0 auto; }
+  header.hero {
+    background: linear-gradient(135deg, #0f2557 0%, #17367f 55%, #0e7490 100%);
+    color: #fff;
+    border-radius: 14px;
+    padding: 22px 26px;
+    margin-bottom: 16px;
+  }
+  header.hero h1 { margin: 0 0 6px; font-size: 21px; letter-spacing: .5px; }
+  header.hero p { margin: 0; font-size: 12.5px; color: #c9d8f5; }
+  header.hero .meta { margin-top: 10px; font-size: 11.5px; color: #9fb6e0; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 8px 18px;
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; padding: 10px 14px; margin-bottom: 16px;
+    font-size: 11.5px; color: var(--muted);
+  }
+  .legend b { color: var(--ink); font-weight: 600; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: 1px; }
+
+  .band {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 14px 16px 16px;
+  }
+  .band-title {
+    display: flex; align-items: baseline; gap: 8px;
+    font-size: 13.5px; font-weight: 700; margin-bottom: 12px;
+  }
+  .band-title .no {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 20px; height: 20px; border-radius: 50%;
+    background: var(--blue); color: #fff; font-size: 11px; font-weight: 700;
+  }
+  .band-title small { font-weight: 400; color: var(--muted); font-size: 11.5px; }
+  .band.control { border-color: #b9cdf7; background: linear-gradient(180deg, #fbfdff, #f4f8ff); }
+  .band.data { border-color: #bfe3ea; background: linear-gradient(180deg, #fbfeff, #f3fbfd); }
+
+  .row { display: flex; flex-wrap: wrap; gap: 10px; }
+  .card {
+    flex: 1 1 200px;
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+  .card h3 { margin: 0 0 4px; font-size: 12.5px; font-weight: 700; }
+  .card p { margin: 0; font-size: 11.5px; color: var(--muted); }
+  .card.accent-b { border-left: 3px solid var(--blue); }
+  .card.accent-t { border-left: 3px solid var(--teal); }
+  .card.accent-a { border-left: 3px solid var(--amber); }
+  .card.accent-g { border-left: 3px solid var(--green); }
+  .card.muted { background: var(--grey-soft); border-style: dashed; }
+
+  .pill {
+    display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+    background: var(--blue-soft); color: #1e3a8a; margin: 3px 4px 0 0;
+  }
+  .pill.teal { background: var(--teal-soft); color: #0e5f70; }
+  .pill.amber { background: var(--amber-soft); color: var(--amber); }
+  .pill.grey { background: #e6e9ef; color: #475569; }
+
+  .arrow { display: flex; align-items: center; justify-content: center; height: 26px; color: #9db0c9; font-size: 13px; }
+  .arrow span { position: relative; top: 1px; }
+  .arrow em { font-style: normal; font-size: 10.5px; color: #8fa2ba; margin-left: 8px; }
+
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 16px; }
+  @media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+
+  table.t { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.t th, table.t td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e8eef7; vertical-align: top; }
+  table.t th { color: var(--muted); font-weight: 600; background: #f8fafd; }
+  table.t tr:last-child td { border-bottom: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: #f1f5fb; padding: 1px 4px; border-radius: 4px; }
+
+  .chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .chain .step {
+    background: #fff; border: 1px solid var(--line); border-radius: 7px;
+    padding: 6px 9px; font-size: 11px; color: #334155;
+  }
+  .chain .step b { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; }
+  .chain .sep { color: #9db0c9; font-size: 12px; }
+
+  .apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 8px; }
+  .app {
+    background: #fff; border: 1px solid #cfe6ec; border-radius: 8px; padding: 8px 9px;
+  }
+  .app b { display: block; font-size: 12px; }
+  .app span { font-size: 10.5px; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  .app.platform { border-color: #f0cf9a; background: #fffaf2; }
+
+  .note {
+    margin-top: 12px; padding: 9px 12px; border-radius: 8px;
+    background: var(--amber-soft); border: 1px solid #f0d9b3;
+    font-size: 11.5px; color: #7c4a09;
+  }
+  .note b { color: #6b3d06; }
+  .note.grey { background: var(--grey-soft); border-color: #dfe4ec; color: #475569; }
+  .note.grey b { color: #334155; }
+
+  footer { margin-top: 18px; text-align: center; font-size: 11px; color: #93a4bb; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <h1>EIM · 统一配置中心整体架构</h1>
+    <p>控制面集中（配置的生产、发布、审计），数据面下沉（各应用凭证拉取 + 本地快照）；配置只承载系统服务配置，个人偏好独立存储。</p>
+    <div class="meta">方案 v1.3 · 2026-12-11 · 对应 docs/17-统一配置中心实施方案.md</div>
+  </header>
+
+  <div class="legend">
+    <span><i class="swatch" style="background:#1d4ed8"></i><b>控制面</b> 配置生产与分发</span>
+    <span><i class="swatch" style="background:#0e7490"></i><b>数据面</b> 应用与 SDK</span>
+    <span><i class="swatch" style="background:#b45309"></i><b>bootstrap</b> 不经中心下发</span>
+    <span><i class="swatch" style="background:#15803d"></i><b>前端</b> 只读 public</span>
+    <span><i class="swatch" style="background:#eef1f5;border:1px dashed #c3cbd8"></i><b>灰色虚线</b> 不属于本方案</span>
+  </div>
+
+  <!-- ① 配置来源 -->
+  <section class="band">
+    <div class="band-title"><span class="no">1</span>配置来源 <small>谁生产配置</small></div>
+    <div class="row">
+      <div class="card accent-b">
+        <h3>Git / TOML 基线</h3>
+        <p>各服务 <code>config/&lt;svc&gt;.toml</code>，离线可部署；M3 后仍长期保留，作为回退依据。</p>
+        <span class="pill grey">load_or_default</span>
+      </div>
+      <div class="card accent-a">
+        <h3>环境变量白名单</h3>
+        <p>JWT 密钥、DB / Redis 地址、内部令牌。每次覆盖打 WARN 并记录来源。</p>
+        <span class="pill amber">EIM_*</span>
+        <span class="pill amber">优先最高</span>
+      </div>
+      <div class="card accent-b">
+        <h3>管理后台编辑</h3>
+        <p>安全策略、品牌、菜单、角色、邮箱、LDAP、会议、能力配置，写入编辑台后发布。</p>
+        <span class="pill">admin UI</span>
+      </div>
+    </div>
+    <div class="note grey"><b>硬约束：</b>bootstrap 类配置（端口、DB、Redis、JWT secret、中心地址）禁止由中心下发——中心故障叠加服务重启时，必须仍能独立启动。</div>
+  </section>
+
+  <div class="arrow"><span>▼</span><em>写入 / 发布</em></div>
+
+  <!-- ② 控制面 -->
+  <section class="band control">
+    <div class="band-title"><span class="no">2</span>控制面 · config-service <small>:8088　唯一写入方</small></div>
+    <div class="row">
+      <div class="card accent-b">
+        <h3>应用与凭证</h3>
+        <p>应用注册、环境授权、密钥签发与吊销。</p>
+        <span class="pill">config_app</span>
+        <span class="pill">config_app_env</span>
+        <span class="pill">config_app_credential</span>
+      </div>
+      <div class="card accent-b">
+        <h3>编辑台 → 发布</h3>
+        <p>编辑不影响线上；发布把编辑台快照成不可变版本，可回滚、可按 key 子集发布。</p>
+        <span class="pill">publish</span>
+        <span class="pill">rollback</span>
+        <span class="pill">promote</span>
+      </div>
+      <div class="card accent-b">
+        <h3>审计</h3>
+        <p>append-only；before / after 与查询响应同一套脱敏规则。</p>
+        <span class="pill">config_audit</span>
+      </div>
+      <div class="card accent-b">
+        <h3>快照分发</h3>
+        <p>按应用 + 环境解析覆盖链，输出合成版本号与内容指纹。</p>
+        <span class="pill">composite_revision</span>
+        <span class="pill">ETag</span>
+        <span class="pill">304</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="arrow"><span>▼</span><em>持久化 / 快照</em></div>
+
+  <!-- ③ 存储 -->
+  <section class="band">
+    <div class="band-title"><span class="no">3</span>存储 <small>事实源与本地兜底</small></div>
+    <div class="row">
+      <div class="card accent-b">
+        <h3>PostgreSQL（事实源）</h3>
+        <p>应用、授权、编辑台、发布版本、审计、实例应用状态。</p>
+        <span class="pill">config_entry</span>
+        <span class="pill">config_release</span>
+        <span class="pill">config_instance</span>
+      </div>
+      <div class="card accent-t">
+        <h3>本地 last-known-good</h3>
+        <p>按 <code>env-site-unit</code> 分文件落盘；中心不可达时用于启动与继续运行。</p>
+        <span class="pill teal">data/.config-cache/</span>
+      </div>
+      <div class="card accent-t">
+        <h3>内存快照</h3>
+        <p>进程内原子替换，读取不加锁；单元化后每个单元部署只读副本。</p>
+        <span class="pill teal">RwLock&lt;Arc&lt;T&gt;&gt;</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="arrow"><span>▼</span><em>凭据拉取 · 5s 轮询 + ETag（SSE 二期）</em></div>
+
+  <!-- ④ 数据面 -->
+  <section class="band data">
+    <div class="band-title"><span class="no">4</span>数据面 · 应用与 SDK <small>common::config_center</small></div>
+    <div class="apps">
+      <div class="app"><b>gateway</b><span>app_id: gateway</span></div>
+      <div class="app"><b>auth</b><span>app_id: auth</span></div>
+      <div class="app"><b>im</b><span>app_id: im</span></div>
+      <div class="app"><b>file</b><span>app_id: file</span></div>
+      <div class="app"><b>ai</b><span>app_id: ai</span></div>
+      <div class="app"><b>task</b><span>app_id: task</span></div>
+      <div class="app"><b>mail</b><span>app_id: mail</span></div>
+      <div class="app"><b>meet</b><span>app_id: meet</span></div>
+      <div class="app"><b>admin</b><span>app_id: admin</span></div>
+      <div class="app platform"><b>platform</b><span>公共只读：服务注册表、部署模式</span></div>
+    </div>
+    <div class="note">
+      <b>授权三元组：</b>凭证 → <code>app_id</code> → 允许的环境与可读应用（含 <code>platform</code>）。服务端从凭证推导身份，不信任请求里的 <code>env</code>；密钥按环境签发，跨环境不可复用。
+    </div>
+  </section>
+
+  <div class="arrow"><span>▼</span><em>网关聚合，浏览器不持密钥</em></div>
+
+  <!-- ⑤ 前端 -->
+  <section class="band">
+    <div class="band-title"><span class="no">5</span>前端 <small>只读 public 配置</small></div>
+    <div class="row">
+      <div class="card accent-g">
+        <h3>员工端 Web</h3>
+        <p>品牌、登录前可见的 public 项，经 <code>/api/v1/runtime-config</code> 拉取。</p>
+      </div>
+      <div class="card accent-g">
+        <h3>管理后台</h3>
+        <p>同源相对路径，经 admin-service 代理访问中心管理 API。</p>
+      </div>
+      <div class="card accent-g">
+        <h3>桌面壳（Tauri）</h3>
+        <p>与 Web 同一份 public 配置，不单独持有凭证。</p>
+      </div>
+    </div>
+    <div class="note grey"><b>边界：</b><code>runtime-config</code> 不接受 <code>user_id</code> / <code>role</code> 参数；按角色可见性仍由现有 roles + modules 机制处理。</div>
+  </section>
+
+  <!-- 下半区 -->
+  <div class="split">
+    <section class="band">
+      <div class="band-title">覆盖链与优先级</div>
+      <div class="chain">
+        <div class="step"><b>1 最低</b>内置默认</div>
+        <span class="sep">→</span>
+        <div class="step"><b>2</b>TOML 基线</div>
+        <span class="sep">→</span>
+        <div class="step"><b>3</b>环境级<br><span style="font-size:10px;color:#93a4bb">site=* unit=*</span></div>
+        <span class="sep">→</span>
+        <div class="step"><b>4</b>站点覆盖</div>
+        <span class="sep">→</span>
+        <div class="step"><b>5</b>单元覆盖</div>
+        <span class="sep">→</span>
+        <div class="step"><b>6 最高</b>env 白名单</div>
+      </div>
+      <div class="note grey" style="margin-top:12px">
+        <b>约束：</b>覆盖只能覆盖已存在的 key，不能无中生有；同一应用同一环境下，站点覆盖与单元覆盖二选一，避免「单元在哪个机房」的歧义。
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="band-title">配置维度</div>
+      <table class="t">
+        <tr><th>维度</th><th>取值</th><th>性质</th></tr>
+        <tr><td><code>app</code></td><td>gateway / auth / … / platform</td><td>归属轴，决定授权</td></tr>
+        <tr><td><code>env</code></td><td>dev / uat / prod</td><td>隔离 + 覆盖</td></tr>
+        <tr><td><code>site</code></td><td>* / dc-a / dc-b / dr</td><td>机房覆盖</td></tr>
+        <tr><td><code>unit</code></td><td>* / cell-01 …</td><td>单元覆盖（预留）</td></tr>
+        <tr><td><code>key</code></td><td>security.mfa_force</td><td>应用内点路径</td></tr>
+      </table>
+    </section>
+  </div>
+
+  <div class="split">
+    <section class="band" style="border-style:dashed;background:#fafbfc">
+      <div class="band-title" style="color:#475569">不属于本方案 · 个人用户配置</div>
+      <table class="t">
+        <tr><th>项</th><th>说明</th></tr>
+        <tr><td>存储</td><td><code>user_preferences(user_id, pref_key, pref_value)</code>，auth-service 管理</td></tr>
+        <tr><td>示例</td><td>待办提醒、导航隐藏、通讯录分区排序、主题</td></tr>
+        <tr><td>理由</td><td>按 user_id 隔离、写频次高、随用户数据生命周期清理，与「发布-回滚-审计」模型不同</td></tr>
+      </table>
+      <div class="note grey" style="margin-top:10px">配置中心无用户概念：<code>config_entry</code> 不含 user_id，接口不接受用户维度参数。</div>
+    </section>
+
+    <section class="band">
+      <div class="band-title">关键约束</div>
+      <table class="t">
+        <tr><th>约束</th><th>落地</th></tr>
+        <tr><td>中心不可达仍可启动</td><td>本地快照 + TOML 基线；首次启动缺必需项则拒绝启动</td></tr>
+        <tr><td>变更按 key 判定</td><td>热更 / 待重启按 key diff，不按整体版本号</td></tr>
+        <tr><td>非法配置不生效</td><td>整份快照校验，失败整体保留旧值</td></tr>
+        <tr><td>跨环境不可复制</td><td>只走 promote + Diff；prod 发布需二次确认</td></tr>
+        <tr><td>发布可回收</td><td>不可变版本 + 一键回滚，历史不删</td></tr>
+      </table>
+    </section>
+  </div>
+
+  <footer>EIM 统一配置中心 · 整体架构图 · 与 docs/17-统一配置中心实施方案.md 同步</footer>
+</div>
+</body>
+</html>
