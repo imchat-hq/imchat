@@ -9,6 +9,7 @@ import {
   isDesktopShell,
   windowClose,
   windowMinimize,
+  windowStartDrag,
   windowToggleMaximize,
 } from '../api/tauriBridge';
 
@@ -49,8 +50,20 @@ export default function TitleBar({ title }: { title: string }) {
     windowToggleMaximize();
   }
 
+  // Windows 透明无边框窗口下 data-tauri-drag-region 不可靠，这里显式兜底一次
+  function onMouseDown(event: MouseEvent<HTMLDivElement>) {
+    if (event.button !== 0) return;
+    if ((event.target as HTMLElement).closest('button')) return;
+    windowStartDrag();
+  }
+
   return (
-    <div className="titlebar titlebar-win" data-tauri-drag-region onDoubleClick={onDoubleClick}>
+    <div
+      className="titlebar titlebar-win"
+      data-tauri-drag-region
+      onMouseDown={onMouseDown}
+      onDoubleClick={onDoubleClick}
+    >
       <span className="titlebar-title" data-tauri-drag-region>{title}</span>
       <div className="titlebar-controls">
         <button className="titlebar-win-btn" title="最小化" aria-label="最小化" onClick={windowMinimize}>

@@ -72,8 +72,6 @@ export default function TodoReminder() {
         if (start && lead > 0 && now >= start - lead && now < start + 5 * 60_000) {
           const key = firedKey(task, 'start', start);
           if (!fired.current.has(key) && !localStorage.getItem(key)) {
-            fired.current.add(key);
-            localStorage.setItem(key, '1');
             add.push({
               key,
               taskId: task.id,
@@ -92,8 +90,6 @@ export default function TodoReminder() {
         ) {
           const key = firedKey(task, 'end', end);
           if (!fired.current.has(key) && !localStorage.getItem(key)) {
-            fired.current.add(key);
-            localStorage.setItem(key, '1');
             add.push({
               key,
               taskId: task.id,
@@ -106,8 +102,14 @@ export default function TodoReminder() {
         }
       }
       if (add.length > 0) {
-        // 最多同时展示 3 张，避免刷屏
+        // 最多同时展示 3 张，避免刷屏。
+        // 只有真正展示出来的才记为"已提醒"：之前是先标记后弹窗，一旦浮窗弹出失败
+        // （或同一批超过 3 条被截断），这些任务就永久去重、再也不提醒了。
         const batch = add.slice(-3);
+        const mark = (s: Sticky) => {
+          fired.current.add(s.key);
+          localStorage.setItem(s.key, '1');
+        };
         if (isDesktopShell()) {
           // 桌面端：弹出系统级置顶便利贴（切到其他应用也可见）
           batch.forEach((s, slot) => {
@@ -118,10 +120,12 @@ export default function TodoReminder() {
               seconds: s.kind === 'start' ? startSeconds : endSeconds,
               slot,
             }).then((ok) => {
+              mark(s);
               if (!ok) setStickies((prev) => [...prev, s].slice(-3));
             });
           });
         } else {
+          batch.forEach(mark);
           // 浏览器无法做置顶浮窗：标签页在后台时发系统通知 + 标题闪烁，
           // 页面内再贴便利贴（切回来能看到，无需系统通知重复打扰）
           if (document.hidden && prefs.systemNotify) {

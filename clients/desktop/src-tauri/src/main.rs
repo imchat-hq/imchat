@@ -458,8 +458,10 @@ fn sticky_payloads() -> &'static Mutex<HashMap<String, String>> {
 ///
 /// - `kind`：start（即将开始，默认 30 秒）/ end（已到期，默认 60 秒）
 /// - `slot`：同屏最多 3 张，按序号纵向堆叠
+/// 注意：创建窗口的命令必须是 async——同步命令在主线程的 IPC 回调里执行，
+/// 其中 `build()` 在 Windows 上不会返回，会连带卡死整个 UI 线程。
 #[tauri::command]
-fn show_todo_sticky(
+async fn show_todo_sticky(
     app: AppHandle,
     kind: String,
     title: String,
@@ -524,6 +526,7 @@ fn show_todo_sticky(
         ));
     }
     win.show().map_err(|e| e.to_string())?;
+    tracing::info!("待办提醒已弹出 label={label} seconds={seconds}");
 
     // 兜底：页面脚本异常时也按时关闭，避免便利贴常驻
     let app2 = app.clone();
@@ -1474,9 +1477,31 @@ fn window_close(win: tauri::WebviewWindow) {
 }
 
 /// 自定义标题栏：拖动窗口（页面头部 / 侧栏拖拽区调用）
+///
+/// Windows 下不走 `start_dragging()`（内部是 PostMessage(WM_NCLBUTTONDOWN)，在 WebView2
+/// 透明无边框窗口上不生效），改为在 UI 主线程 `ReleaseCapture` 后同步发送
+/// `WM_SYSCOMMAND(SC_MOVE | HTCAPTION)`，交给系统移动循环处理。
 #[tauri::command]
-fn window_start_drag(win: tauri::WebviewWindow) {
-    let _ = win.start_dragging();
+fn window_start_drag(app: AppHandle, win: tauri::WebviewWindow) {
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        let _ = win.start_dragging();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SYSCOMMAND};
+        const SC_MOVE: usize = 0xF010;
+        const HTCAPTION: usize = 0x0002;
+        let _ = app.run_on_main_thread(move || {
+            let Ok(hwnd) = win.hwnd() else { return };
+            unsafe {
+                ReleaseCapture();
+                SendMessageW(hwnd.0 as *mut core::ffi::c_void, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0);
+            }
+        });
+    }
 }
 
 /// 登录页 / 主界面窗口尺寸切换：登录页用小窗（微信风格），登录后恢复主窗口尺寸。
