@@ -216,17 +216,36 @@ impl Notifier {
         }
         let body = extract_body(frame);
         tracing::debug!("桌面客户端：新消息通知「{body}」");
-        show_notification(app, &body);
+        show_notification(app, "新消息", &body);
     }
 }
+
+/// 页面侧检测到新邮件：弹系统原生通知（WebView2 不支持网页的 Notification API）。
+/// 正文超长时截断，避免通知横幅占满屏幕。
+pub fn notify_mail(app: &AppHandle, title: &str, body: &str) {
+    let one_line: String = body
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let text = if one_line.chars().count() > MAIL_BODY_MAX {
+        let cut: String = one_line.chars().take(MAIL_BODY_MAX).collect();
+        format!("{cut}…")
+    } else {
+        one_line
+    };
+    show_notification(app, title, &text);
+}
+
+/// 邮件通知正文最大长度
+const MAIL_BODY_MAX: usize = 120;
 
 /// Windows 使用自定义 AppUserModelID 的 Toast，避免系统把通知归属为
 /// 「Windows PowerShell」；AUMID 在启动时已注册显示名与图标。
 #[cfg(windows)]
-fn show_notification(_app: &AppHandle, body: &str) {
+fn show_notification(_app: &AppHandle, title: &str, body: &str) {
     use tauri_winrt_notification::Toast;
     if let Err(e) = Toast::new("com.enterpriseim.desktop")
-        .title("新消息")
+        .title(title)
         .text1(body)
         .show()
     {
@@ -235,11 +254,11 @@ fn show_notification(_app: &AppHandle, body: &str) {
 }
 
 #[cfg(not(windows))]
-fn show_notification(app: &AppHandle, body: &str) {
+fn show_notification(app: &AppHandle, title: &str, body: &str) {
     if let Err(e) = app
         .notification()
         .builder()
-        .title("新消息")
+        .title(title)
         .body(body)
         .show()
     {

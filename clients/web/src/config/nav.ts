@@ -37,3 +37,6 @@ export const NAV_REGISTRY: NavItem[] = [
 
 /** 未读消息角标绑定到哪个导航项（按 id，不随路由变化） */
 export const BADGE_ITEM_ID = 'chat';
+
+/** 新邮件数角标绑定到哪个导航项（进入邮件页后清零） */
+export const MAIL_BADGE_ITEM_ID = 'mail';

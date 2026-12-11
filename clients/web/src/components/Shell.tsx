@@ -20,9 +20,17 @@ import Avatar from './Avatar';
 import NavSettingsModal from './NavSettingsModal';
 import SettingsModal, { SettingsOpenContext } from './SettingsModal';
 import TodoReminder from './TodoReminder';
-import { BADGE_ITEM_ID, NAV_REGISTRY, type NavItem } from '../config/nav';
+import { BADGE_ITEM_ID, MAIL_BADGE_ITEM_ID, NAV_REGISTRY, type NavItem } from '../config/nav';
 import TitleBar, { MacTrafficLights, isMacDesktopShell } from './TitleBar';
-import { isDesktopShell, setAuthWindowMode, windowStartDrag } from '../api/tauriBridge';
+import {
+  isDesktopShell,
+  setAuthWindowMode,
+  showNativeNotification,
+  windowStartDrag,
+} from '../api/tauriBridge';
+import { MAIL_NEW_EVENT } from '../api/mail';
+import { flashTitle, showDesktopNotification } from '../alerts/notify';
+import { startMailWatch } from '../alerts/mailWatch';
 import { useNavPrefs } from '../config/navPrefs';
 import { useBrand } from '../config/brand';
 import { useMyProfile, loadMyProfile, clearMyProfile } from '../config/myProfile';
@@ -79,6 +87,42 @@ export default function Shell() {
     if (location.pathname === '/settings') navigate('/chat', { replace: true });
   };
   const settingsCtx = { open: openSettings };
+
+  // 新邮件：后台定时向服务端查询（只读服务端内存），有新邮件时更新"邮件"角标并提醒
+  const [mailNew, setMailNew] = useState(0);
+  const onMailPage = location.pathname === '/mail' || location.pathname.startsWith('/mail/');
+  useEffect(() => {
+    const stop = startMailWatch();
+    return stop;
+  }, [me?.user_id]);
+  useEffect(() => {
+    if (onMailPage) setMailNew(0);
+  }, [onMailPage]);
+  useEffect(() => {
+    // 正在看邮件页：列表自己更新，不再弹通知、不计角标
+    const onNewMail = (event: Event) => {
+      if (onMailPage) return;
+      const fresh = (event as CustomEvent<{ fresh: { subject: string; from?: { name?: string } }[] }>)
+        .detail.fresh;
+      if (!fresh?.length) return;
+      setMailNew(count => count + fresh.length);
+      const first = fresh[0];
+      const sender = first.from?.name || '新邮件';
+      const text =
+        fresh.length > 1 ? `${first.subject} 等 ${fresh.length} 封新邮件` : first.subject;
+      if (document.hidden) flashTitle('新邮件');
+      const notify = () =>
+        showDesktopNotification('新邮件', `${sender}：${text}`, 'mail-new', () =>
+          navigate('/mail'),
+        );
+      // 桌面壳用系统原生通知；浏览器用网页通知（需已授权）
+      void showNativeNotification('新邮件', `${sender}：${text}`).then(ok => {
+        if (!ok) notify();
+      });
+    };
+    window.addEventListener(MAIL_NEW_EVENT, onNewMail);
+    return () => window.removeEventListener(MAIL_NEW_EVENT, onNewMail);
+  }, [onMailPage, navigate]);
 
   // 桌面端系统便利贴被点击：主窗口由原生层唤起后，路由跳到待办页
   useEffect(() => {
@@ -286,6 +330,9 @@ export default function Shell() {
               <Icon name={item.icon} />
               {item.id === BADGE_ITEM_ID && badge > 0 && (
                 <span className="badge">{badge > 99 ? '99+' : badge}</span>
+              )}
+              {item.id === MAIL_BADGE_ITEM_ID && mailNew > 0 && (
+                <span className="badge">{mailNew > 99 ? '99+' : mailNew}</span>
               )}
             </NavLink>
           ))}

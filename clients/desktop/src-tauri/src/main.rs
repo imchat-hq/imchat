@@ -55,7 +55,8 @@ const TAURI_BRIDGE: &str = r#"
     open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1,
     window_minimize: 1, window_toggle_maximize: 1, window_close: 1, window_start_drag: 1,
     window_set_auth_mode: 1,
-    show_todo_sticky: 1, get_todo_sticky: 1, close_todo_sticky: 1, open_todo_page: 1
+    show_todo_sticky: 1, get_todo_sticky: 1, close_todo_sticky: 1, open_todo_page: 1,
+    show_notification: 1
   };
   window.__TAURI__ = {
     core: {
@@ -318,7 +319,8 @@ fn main() {
             get_shot_token,
             finish_shot,
             cancel_shot,
-            take_shot_result
+            take_shot_result,
+            show_notification
         ])
         .run(tauri::generate_context!())
         .expect("桌面客户端启动失败");
@@ -1256,6 +1258,14 @@ fn set_session(
 #[tauri::command]
 fn clear_session(state: tauri::State<'_, DesktopState>) {
     state.notifier.clear_session();
+}
+
+/// Web 端检测到新邮件：弹系统原生通知（标题与正文由页面传入，长度已限制）
+#[tauri::command]
+fn show_notification(app: AppHandle, title: String, body: Option<String>) {
+    let title: String = title.chars().take(60).collect();
+    let body: String = body.unwrap_or_default().chars().take(300).collect();
+    eim_desktop_lib::notifier::notify_mail(&app, &title, &body);
 }
 
 #[cfg(target_os = "macos")]

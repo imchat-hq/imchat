@@ -257,6 +257,21 @@ export function clearDesktopSession(): void {
 }
 
 /**
+ * 桌面壳内弹系统原生通知（WebView2 不支持网页的 Notification API）。
+ * 返回 false 表示不在桌面壳内或调用失败，调用方应回退为网页通知。
+ */
+export async function showNativeNotification(title: string, body: string): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('show_notification', { title, body });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 系统级待办便利贴：在屏幕右侧弹出独立置顶小窗（跨应用可见、不抢焦点）。
  * 返回 false 表示不在桌面壳内或调用失败，调用方应回退为应用内提醒。
  */

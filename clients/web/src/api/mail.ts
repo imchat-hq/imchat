@@ -345,3 +345,29 @@ export const MAIL_TEST_KIND_LABEL: Record<MailTestErrorKind, string> = {
   timeout: '连接超时',
   other: '连接失败',
 };
+
+// ==================== 新邮件检测（客户端轮询）====================
+
+/** 收件箱状态：服务端只读内存返回，不触发邮件服务器连接 */
+export interface InboxState {
+  /** UIDVALIDITY：变化说明服务器重建了收件箱，之前的 uid 基线作废 */
+  uid_validity: number;
+  /** 收件箱下一个 uid；演示邮箱为 0（不支持检测） */
+  uid_next: number;
+  /** 收件箱未读总数 */
+  unread: number;
+  /** uid 大于 `after` 的邮件（第一次检查不传 after，返回空） */
+  fresh: MailSummary[];
+}
+
+/** 查询收件箱状态；`after` 传上一次的 uid_next，即可拿到期间新到的邮件 */
+export function getInboxState(after?: number): Promise<InboxState> {
+  const query = after === undefined ? '' : `?after=${after}`;
+  return api<InboxState>(`/api/v1/mail/inbox/state${query}`);
+}
+
+/** 检测到新邮件后广播，detail = { fresh, unread }；侧栏角标与邮件页据此更新 */
+export const MAIL_NEW_EVENT = 'eim:mail-new';
+
+/** 新邮件检查间隔（秒）的本地覆盖项；不合法或未设置时用默认值 */
+export const MAIL_POLL_SECS_KEY = 'eim.mail.pollSecs';

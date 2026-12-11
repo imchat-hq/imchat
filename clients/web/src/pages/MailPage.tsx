@@ -19,6 +19,7 @@ import {
   setMessageLabel,
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
+  MAIL_NEW_EVENT,
   MAIL_TEST_KIND_LABEL,
   type LabelTone,
   type MailAccount,
@@ -226,6 +227,19 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const handler = () => refresh(value => value + 1);
     window.addEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
     return () => window.removeEventListener(MAIL_ACCOUNT_UPDATED_EVENT, handler);
+  }, []);
+
+  // 停留在邮件页时收到新邮件：直接插到列表顶部，不重新拉取所有文件夹
+  useEffect(() => {
+    const handler = (event: Event) => {
+      const fresh = (event as CustomEvent<{ fresh: MailSummary[] }>).detail?.fresh ?? [];
+      if (!fresh.length) return;
+      const ids = new Set(fresh.map(mail => mail.id));
+      setMessages(current => [...fresh, ...current.filter(mail => !ids.has(mail.id))]);
+      flash(`收到 ${fresh.length} 封新邮件`);
+    };
+    window.addEventListener(MAIL_NEW_EVENT, handler);
+    return () => window.removeEventListener(MAIL_NEW_EVENT, handler);
   }, []);
 
   // 能力单独探测：只影响归档按钮的可用态，不阻塞列表
