@@ -1,7 +1,8 @@
 //! 内存版任务存储（开发/测试；重启丢数据）
 
 use crate::store::{
-    StoreError, StoreResult, Task, TaskFilter, TaskPatch, TaskScope, TaskStatus, TaskStore,
+    StoreError, StoreResult, Task, TaskCursor, TaskFilter, TaskPatch, TaskScope, TaskStatus,
+    TaskStore,
 };
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -16,24 +17,6 @@ impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
-}
-
-/// 排序：未完成在前 → 截止时间近在前（无截止最后）→ 创建时间新在前
-fn sort_tasks(v: &mut [Task]) {
-    v.sort_by(|a, b| {
-        a.status
-            .as_str()
-            .cmp(b.status.as_str()) // "done" < "open"，故反转
-            .reverse()
-            .then_with(|| match (a.due_at, b.due_at) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| b.created_at.cmp(&a.created_at))
-            .then_with(|| a.id.cmp(&b.id))
-    });
 }
 
 #[async_trait]
@@ -76,7 +59,10 @@ impl TaskStore for MemoryStore {
             .cloned()
             .collect();
         let total = all.len() as u64;
-        sort_tasks(&mut all);
+        if let Some(cursor) = filter.cursor {
+            all.retain(|t| TaskCursor::from(t).key() > cursor.key());
+        }
+        all.sort_by_key(|t| TaskCursor::from(t).key());
         let page: Vec<Task> = all
             .into_iter()
             .skip(filter.offset as usize)
@@ -411,5 +397,34 @@ mod tests {
             actual.extend(items.into_iter().map(|t| t.id));
         }
         assert_eq!(actual, expected);
+        let first = db
+            .list(
+                user,
+                &TaskFilter {
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .0;
+        let cursor = TaskCursor::from(first.last().unwrap());
+        db.create(task("new", user, user, 301)).await.unwrap();
+        let (second, total) = db
+            .list(
+                user,
+                &TaskFilter {
+                    cursor: Some(cursor),
+                    limit: 20,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(total, 102);
+        assert_eq!(
+            second.iter().map(|t| t.id).collect::<Vec<_>>(),
+            expected[20..40]
+        );
     }
 }

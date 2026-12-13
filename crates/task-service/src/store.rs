@@ -194,6 +194,36 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// 与 PostgreSQL 的排序字段一致。游标只用于分页，查询范围仍由当前用户决定。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TaskCursor {
+    pub done: bool,
+    pub due: Option<i64>,
+    pub created: i64,
+    pub id: Uuid,
+}
+impl From<&Task> for TaskCursor {
+    fn from(t: &Task) -> Self {
+        Self {
+            done: !t.status.is_open(),
+            due: t.due_at,
+            created: t.created_at,
+            id: t.id,
+        }
+    }
+}
+impl TaskCursor {
+    pub fn key(self) -> impl Ord {
+        (
+            self.done,
+            self.due.is_none(),
+            self.due,
+            std::cmp::Reverse(self.created),
+            self.id,
+        )
+    }
+}
+
 /// 列表过滤条件
 #[derive(Debug, Clone, Default)]
 pub struct TaskFilter {
@@ -203,6 +233,7 @@ pub struct TaskFilter {
     pub query: Option<String>,
     pub limit: u32,
     pub offset: u32,
+    pub cursor: Option<TaskCursor>,
 }
 
 #[async_trait]

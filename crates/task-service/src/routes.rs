@@ -260,11 +260,13 @@ pub struct ListQuery {
     pub limit: Option<u32>,
     #[serde(default)]
     pub offset: Option<u32>,
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct TaskListView {
     pub tasks: Vec<Task>,
+    pub next_cursor: Option<String>,
     pub total: u64,
 }
 
@@ -469,15 +471,37 @@ async fn list_tasks(
             .filter(|s| !s.is_empty())
             .map(str::to_string);
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    let cursor = q
+        .cursor
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| bad_request("cursor 无效"))?;
+    if cursor.is_some() && q.offset.unwrap_or(0) != 0 {
+        return Err(bad_request("cursor 与 offset 不能同时指定"));
+    }
     let filter = TaskFilter {
+        cursor,
         scope,
         status,
         query,
-        limit,
+        limit: limit + 1,
         offset: q.offset.unwrap_or(0),
     };
-    let (tasks, total) = state.store.list(me, &filter).await.map_err(store_err)?;
-    Ok(Json(TaskListView { tasks, total }))
+    let (mut tasks, total) = state.store.list(me, &filter).await.map_err(store_err)?;
+    let next_cursor = if tasks.len() > limit as usize {
+        tasks.truncate(limit as usize);
+        tasks.last().map(|t| {
+            serde_json::to_string(&crate::store::TaskCursor::from(t)).expect("serializable cursor")
+        })
+    } else {
+        None
+    };
+    Ok(Json(TaskListView {
+        tasks,
+        total,
+        next_cursor,
+    }))
 }
 
 /// POST /api/v1/tasks — 创建待办（可指派他人）

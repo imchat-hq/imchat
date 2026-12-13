@@ -224,8 +224,14 @@ impl TaskStore for PgStore {
                 .map_err(Self::db_err)?
         };
 
+        // total 始终是过滤后的完整数量。用按位取反表达创建时间倒序，避免负数溢出。
+        let after = if filter.cursor.is_some() {
+            format!(" AND ((status='done'),due_at IS NULL,COALESCE(due_at,0),~created_at,id) > (${},${},${},${},${})",idx+1,idx+2,idx+3,idx+4,idx+5)
+        } else {
+            String::new()
+        };
         let page_sql = format!(
-            "SELECT {COLS} FROM eim_tasks {where_sql} \
+            "SELECT {COLS} FROM eim_tasks {where_sql}{after} \
              ORDER BY (status = 'done') ASC, \
                       (due_at IS NULL) ASC, due_at ASC, \
                       created_at DESC, id ASC \
@@ -236,6 +242,14 @@ impl TaskStore for PgStore {
             let mut q = sqlx::query(&page_sql);
             for a in &args {
                 q = q.bind(a.clone());
+            }
+            if let Some(c) = filter.cursor {
+                q = q
+                    .bind(c.done)
+                    .bind(c.due.is_none())
+                    .bind(c.due.unwrap_or_default())
+                    .bind(!c.created)
+                    .bind(c.id);
             }
             q.fetch_all(&mut *tx).await.map_err(Self::db_err)?
         };

@@ -348,3 +348,37 @@ async fn delete_flow() {
     let (status, _) = call("GET", &format!("/api/v1/tasks/{id}"), Some(&t), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn cursor_round_trip() {
+    let token = token_for(Uuid::new_v4(), "cursor");
+    for title in ["one", "two"] {
+        call(
+            "POST",
+            "/api/v1/tasks",
+            Some(&token),
+            json!({"title":title}),
+        )
+        .await;
+    }
+    let (_, first) = call("GET", "/api/v1/tasks?limit=1", Some(&token), None).await;
+    let encoded: String = first["next_cursor"]
+        .as_str()
+        .unwrap()
+        .bytes()
+        .map(|b| format!("%{b:02X}"))
+        .collect();
+    let uri = format!("/api/v1/tasks?limit=1&cursor={encoded}");
+    let (status, last) = call("GET", &uri, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(last["total"], 2);
+    assert_eq!(last["tasks"].as_array().unwrap().len(), 1);
+    assert_ne!(first["tasks"][0]["id"], last["tasks"][0]["id"]);
+    assert!(last["next_cursor"].is_null());
+    for invalid in [format!("{uri}&offset=1"), "/api/v1/tasks?cursor=bad".into()] {
+        assert_eq!(
+            call("GET", &invalid, Some(&token), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
