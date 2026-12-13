@@ -5,7 +5,7 @@
 //! 多副本部署必须用 PostgreSQL（文件无法跨节点共享）。
 //!
 //! 写入策略（审计 P-01：避免每条消息全量重写）：
-//! - `im.json` 只保存会话与序号等元数据（原子替换）
+//! - `im.json` 保存完整快照，会话变更时保留已归档消息（原子替换）
 //! - `im.messages.jsonl` 追加写消息（每条一行，fsync），发送延迟不随历史增长
 //! - `im.reads.jsonl` 追加写已读位点，与消息日志解耦
 //! - 每 `COMPACT_EVERY` 次追加执行一次压缩：元数据 + 全部消息/已读合并写回
@@ -35,8 +35,8 @@ pub struct FileStore {
     msgs_path: PathBuf,
     /// 已读位点追加日志
     reads_path: PathBuf,
-    /// 串行化落盘，避免并发请求写出交叉内容
-    write_lock: tokio::sync::Mutex<()>,
+    /// 串行化内存变更和落盘。写入失败后停止写入，防止后续快照提交未确认变更。
+    write_lock: tokio::sync::Mutex<bool>,
     /// 自上次压缩以来的追加计数
     appended: AtomicU64,
     read_marks: AtomicU64,
@@ -144,24 +144,40 @@ impl FileStore {
             path,
             msgs_path,
             reads_path,
-            write_lock: tokio::sync::Mutex::new(()),
+            write_lock: tokio::sync::Mutex::new(false),
             appended: AtomicU64::new(0),
             read_marks: AtomicU64::new(0),
         }
     }
 
-    async fn write_json(&self, snapshot: &ImSnapshot) -> Result<(), StoreError> {
-        let text =
-            serde_json::to_string_pretty(snapshot).map_err(|e| StoreError::Backend(Box::new(e)))?;
-        common::fsutil::write_private(&self.path, text.as_bytes())
-            .map_err(|e| StoreError::Backend(Box::new(e)))
+    async fn begin_write(&self) -> Result<tokio::sync::MutexGuard<'_, bool>, StoreError> {
+        let failed = self.write_lock.lock().await;
+        if *failed {
+            return Err(StoreError::Backend(
+                "IM 存储写入已暂停，请检查磁盘并重载".into(),
+            ));
+        }
+        Ok(failed)
     }
 
-    /// 元数据落盘（会话/序号；不包含消息与已读位点）
-    async fn persist_meta(&self) -> Result<(), StoreError> {
-        let _guard = self.write_lock.lock().await;
-        let snapshot = self.inner.meta_snapshot().await;
-        self.write_json(&snapshot).await
+    fn check_write(
+        &self,
+        failed: &mut bool,
+        result: Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        if let Err(e) = &result {
+            *failed = true;
+            tracing::error!(path = %self.path.display(), error = ?e, "IM 落盘失败，暂停后续写入");
+        }
+        result
+    }
+
+    // im.json 可能包含已从 JSONL 截断的唯一消息副本。所有替换都必须保留完整历史。
+    async fn save_snapshot(&self) -> Result<(), StoreError> {
+        let snapshot = self.inner.snapshot().await;
+        let text = serde_json::to_vec(&snapshot).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        common::fsutil::write_private(&self.path, &text)
+            .map_err(|e| StoreError::Backend(Box::new(e)))
     }
 
     /// 压缩：全量快照写回 im.json，清空 JSONL（崩溃安全：先写快照再截断）
@@ -172,42 +188,16 @@ impl FileStore {
     }
 
     async fn compact_locked(&self) -> Result<(), StoreError> {
-        let snapshot = self.inner.snapshot().await;
-        self.write_json(&snapshot).await?;
+        self.save_snapshot().await?;
         truncate_file(&self.msgs_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
         truncate_file(&self.reads_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.appended.store(0, Ordering::Relaxed);
         self.read_marks.store(0, Ordering::Relaxed);
         tracing::info!(
             path = %self.path.display(),
-            conversations = snapshot.convs.len(),
             "IM 文件存储已压缩（JSONL 归档进快照）"
         );
         Ok(())
-    }
-
-    /// 已读位点单独压缩（避免消息历史被反复重写）
-    async fn compact_reads(&self) -> Result<(), StoreError> {
-        let _guard = self.write_lock.lock().await;
-        let full = self.inner.snapshot().await;
-        // 先写含 last_read 的元数据快照，再清空位点日志（崩溃不会丢位点）
-        let meta = ImSnapshot {
-            convs: full.convs,
-            messages: Vec::new(),
-            seqs: full.seqs,
-            last_read: full.last_read,
-        };
-        self.write_json(&meta).await?;
-        truncate_file(&self.reads_path).map_err(|e| StoreError::Backend(Box::new(e)))?;
-        self.read_marks.store(0, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// 变更后元数据落盘；失败只告警（读请求仍可继续，避免把磁盘故障放大成业务失败）
-    async fn persist_request(&self, action: &str) {
-        if let Err(e) = self.persist_meta().await {
-            tracing::warn!(path = %self.path.display(), action, error = %e, "IM 数据落盘失败");
-        }
     }
 }
 
@@ -268,8 +258,12 @@ fn merge_reads(snapshot: &mut ImSnapshot, incoming: Vec<SnapshotRead>) {
 #[async_trait]
 impl ImStore for FileStore {
     async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError> {
+        let mut failed = self.begin_write().await?;
+        if let Some(conv) = self.inner.find_dm(a, b).await {
+            return Ok(conv);
+        }
         let conv = self.inner.open_dm(a, b).await?;
-        self.persist_request("open_dm").await;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
         Ok(conv)
     }
 
@@ -279,8 +273,9 @@ impl ImStore for FileStore {
         creator: Uuid,
         member_ids: Vec<Uuid>,
     ) -> Result<Conversation, StoreError> {
+        let mut failed = self.begin_write().await?;
         let conv = self.inner.create_group(title, creator, member_ids).await?;
-        self.persist_request("create_group").await;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
         Ok(conv)
     }
 
@@ -307,16 +302,19 @@ impl ImStore for FileStore {
         client_msg_id: Uuid,
         payload: serde_json::Value,
     ) -> Result<StoredMessage, StoreError> {
+        let mut failed = self.begin_write().await?;
         let msg = self
             .inner
             .append(conv_id, sender, client_msg_id, payload)
             .await?;
         // 只追加一行（不再全量重写历史）
-        let _guard = self.write_lock.lock().await;
-        append_line(&self.msgs_path, &msg).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        self.check_write(
+            &mut failed,
+            append_line(&self.msgs_path, &msg).map_err(|e| StoreError::Backend(Box::new(e))),
+        )?;
         let n = self.appended.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(COMPACT_EVERY) {
-            self.compact_locked().await?;
+            self.check_write(&mut failed, self.compact_locked().await)?;
         }
         Ok(msg)
     }
@@ -348,13 +346,15 @@ impl ImStore for FileStore {
     }
 
     async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
         self.inner.remove_member(conv_id, user).await?;
         // 成员变化需要落盘（会话元数据快照）
-        self.persist_request("remove_member").await;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
         Ok(())
     }
 
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
         self.inner.mark_read(conv_id, user, seq).await?;
         // 已读位点独立日志：不触发消息历史全量重写
         let read = SnapshotRead {
@@ -362,13 +362,12 @@ impl ImStore for FileStore {
             user_id: user,
             seq,
         };
-        let compact = {
-            let _guard = self.write_lock.lock().await;
-            append_line(&self.reads_path, &read).map_err(|e| StoreError::Backend(Box::new(e)))?;
-            (self.read_marks.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(COMPACT_EVERY)
-        };
-        if compact {
-            self.compact_reads().await?;
+        self.check_write(
+            &mut failed,
+            append_line(&self.reads_path, &read).map_err(|e| StoreError::Backend(Box::new(e))),
+        )?;
+        if (self.read_marks.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(COMPACT_EVERY) {
+            self.check_write(&mut failed, self.compact_locked().await)?;
         }
         Ok(())
     }
@@ -480,6 +479,87 @@ mod tests {
     }
 
     /// 压缩后数据仍完整，JSONL 清空，之后继续追加可正常加载
+    #[tokio::test]
+    async fn reopening_dm_does_not_overwrite_archive() {
+        let path = temp_path("reopen");
+        let store = FileStore::load(&path);
+        let (c, a) = seed(&store, 3).await;
+        let b = store.members(c).await.unwrap()[1];
+        store.compact().await.unwrap();
+        store.append(c, a, Uuid::new_v4(), json!({})).await.unwrap();
+        let archived = std::fs::read(&path).unwrap();
+        drop(store);
+        let store = FileStore::load(&path);
+        assert_eq!(store.open_dm(b, a).await.unwrap().id, c);
+        assert_eq!(std::fs::read(&path).unwrap(), archived);
+        drop(store);
+        let store = FileStore::load(&path);
+        assert_eq!(store.history(c, a, None, None, 10).await.unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn archived_history_survives_membership_and_read_compaction() {
+        let path = temp_path("membership");
+        let store = FileStore::load(&path);
+        let (c, a) = seed(&store, 4).await;
+        let before = store.history(c, a, None, None, 10).await.unwrap();
+        store.compact().await.unwrap();
+        let b = Uuid::new_v4();
+        let group = store.create_group("test".into(), a, vec![b]).await.unwrap();
+        store.remove_member(group.id, b).await.unwrap();
+        drop(store);
+        let store = FileStore::load(&path);
+        assert_eq!(store.members(group.id).await.unwrap(), vec![a]);
+        assert_eq!(store.history(c, a, None, None, 10).await.unwrap().len(), 4);
+        store.read_marks.store(COMPACT_EVERY - 1, Ordering::Relaxed);
+        store.mark_read(c, a, 3).await.unwrap();
+        drop(store);
+        let store = FileStore::load(&path);
+        let unread = store.catch_up(c, a).await.unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].msg_id, before[3].msg_id);
+        let retry = store
+            .append(c, a, before[0].client_msg_id, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(retry.msg_id, before[0].msg_id);
+        assert_eq!(
+            store
+                .append(c, a, Uuid::new_v4(), json!({}))
+                .await
+                .unwrap()
+                .seq,
+            5
+        );
+        drop(store);
+        let store = FileStore::load(&path);
+        assert_eq!(store.history(c, a, None, None, 10).await.unwrap().len(), 5);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_preserves_logs_and_stops_writes() {
+        let path = temp_path("failure");
+        let mut store = FileStore::load(&path);
+        let (c, a) = seed(&store, 2).await;
+        // 用已存在的目录作为 rename 目标，模拟快照替换失败。
+        store.path = path.with_extension("blocked");
+        std::fs::create_dir(&store.path).unwrap();
+        store.read_marks.store(COMPACT_EVERY - 1, Ordering::Relaxed);
+        assert!(store.mark_read(c, a, 1).await.is_err());
+        store.path = path.clone();
+        assert!(store
+            .create_group("blocked".into(), a, vec![Uuid::new_v4()])
+            .await
+            .is_err());
+        drop(store);
+        let store = FileStore::load(&path);
+        assert_eq!(store.history(c, a, None, None, 10).await.unwrap().len(), 2);
+        assert_eq!(store.catch_up(c, a).await.unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[tokio::test]
     async fn compaction_keeps_data_and_clears_jsonl() {
         let path = temp_path("compact");

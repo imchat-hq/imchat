@@ -107,38 +107,10 @@ impl MemoryStore {
         }
     }
 
-    /// 元数据快照（会话 + 序号 + 已读位点；不含消息正文）。
-    /// 文件存储用它做元数据落盘，避免把历史消息一起重写。
-    pub async fn meta_snapshot(&self) -> ImSnapshot {
-        let convs: Vec<Conversation> = self.convs.read().await.values().cloned().collect();
-        let seqs: Vec<SnapshotSeq> = self
-            .seqs
-            .read()
-            .await
-            .iter()
-            .map(|(conv_id, seq)| SnapshotSeq {
-                conv_id: *conv_id,
-                seq: *seq,
-            })
-            .collect();
-        // 已读位点体积小且不随消息增长；写进元数据避免清空 JSONL 后丢失
-        let last_read: Vec<SnapshotRead> = self
-            .last_read
-            .read()
-            .await
-            .iter()
-            .map(|((conv_id, user_id), seq)| SnapshotRead {
-                conv_id: *conv_id,
-                user_id: *user_id,
-                seq: *seq,
-            })
-            .collect();
-        ImSnapshot {
-            convs,
-            messages: Vec::new(),
-            seqs,
-            last_read,
-        }
+    pub(crate) async fn find_dm(&self, a: Uuid, b: Uuid) -> Option<Conversation> {
+        let key = if a < b { (a, b) } else { (b, a) };
+        let id = self.dm_index.read().await.get(&key).copied()?;
+        self.convs.read().await.get(&id).cloned()
     }
 
     /// 从快照恢复（重建单聊索引与幂等表）
@@ -190,10 +162,8 @@ impl MemoryStore {
 impl ImStore for MemoryStore {
     async fn open_dm(&self, a: Uuid, b: Uuid) -> Result<Conversation, StoreError> {
         let key = if a < b { (a, b) } else { (b, a) };
-        if let Some(id) = self.dm_index.read().await.get(&key).copied() {
-            if let Some(c) = self.convs.read().await.get(&id) {
-                return Ok(c.clone());
-            }
+        if let Some(c) = self.find_dm(a, b).await {
+            return Ok(c);
         }
         let conv = Conversation {
             id: Uuid::new_v4(),
