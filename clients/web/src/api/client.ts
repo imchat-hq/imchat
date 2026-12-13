@@ -5,6 +5,7 @@
  *   生产时由网关托管 SPA 并反向代理，浏览器无跨域。
  * - token 存 localStorage；401 时广播事件，AuthContext 负责登出。
  */
+import { scopedKey } from './sessionScope';
 import { ErrCode } from '../types';
 
 export const TOKEN_REFRESHED_EVENT = 'eim:token-refreshed';
@@ -13,25 +14,25 @@ const TOKEN_KEY = 'eim_token';
 const REFRESH_KEY = 'eim_refresh_token';
 
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  return localStorage.getItem(scopedKey(TOKEN_KEY));
 }
 
 export function setToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(scopedKey(TOKEN_KEY), token);
 }
 
 export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_KEY);
+  return localStorage.getItem(scopedKey(REFRESH_KEY));
 }
 
 export function setRefreshToken(token: string | null | undefined): void {
-  if (token) localStorage.setItem(REFRESH_KEY, token);
-  else localStorage.removeItem(REFRESH_KEY);
+  if (token) localStorage.setItem(scopedKey(REFRESH_KEY), token);
+  else localStorage.removeItem(scopedKey(REFRESH_KEY));
 }
 
 export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(REFRESH_KEY);
+  localStorage.removeItem(scopedKey(TOKEN_KEY));
+  localStorage.removeItem(scopedKey(REFRESH_KEY));
 }
 
 export class ApiError extends Error {

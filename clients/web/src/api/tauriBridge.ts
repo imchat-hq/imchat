@@ -6,6 +6,8 @@
  * 纯浏览器环境检测不到 __TAURI__，所有调用静默跳过（零副作用）。
  */
 
+import { scopedKey, sessionScope } from './sessionScope';
+
 type TauriCore = {
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
 };
@@ -82,14 +84,14 @@ export function setAuthWindowMode(login: boolean): void {
 }
 
 /** 读取桌面壳保存的服务器地址 */
-export type ServerState = { server_url: string; ws_url: string };
+export type ServerState = { server_url: string; ws_url: string; session_scope: string };
 
 export async function getServerState(): Promise<ServerState | null> {
   const core = tauriCore();
   if (!core) return null;
   try {
     const st = (await core.invoke('get_server_state')) as Partial<ServerState> | null;
-    return st ? { server_url: st.server_url ?? '', ws_url: st.ws_url ?? '' } : null;
+    return st ? { server_url: st.server_url ?? '', ws_url: st.ws_url ?? '', session_scope: st.session_scope ?? '' } : null;
   } catch {
     return null;
   }
@@ -115,11 +117,11 @@ const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';
 
 /** 后台登录态属于高权限能力：首次使用需用户确认一次（审计 S-04），之后记住选择 */
 function confirmSessionOnce(): boolean {
-  if (localStorage.getItem(SESSION_CONFIRM_KEY) === '1') return true;
+  if (localStorage.getItem(scopedKey(SESSION_CONFIRM_KEY)) === '1') return true;
   const ok = window.confirm(
     '允许桌面客户端在后台保持登录并接收系统通知吗？\n（可随时在设置中退出登录）',
   );
-  if (ok) localStorage.setItem(SESSION_CONFIRM_KEY, '1');
+  if (ok) localStorage.setItem(scopedKey(SESSION_CONFIRM_KEY), '1');
   return ok;
 }
 
@@ -127,7 +129,7 @@ function confirmSessionOnce(): boolean {
 export function pushSession(token: string, userId?: string): void {
   if (!tauriCore() || !confirmSessionOnce()) return;
   tauriCore()
-    ?.invoke('set_session', { token, userId: userId ?? null, confirmed: true })
+    ?.invoke('set_session', { sessionScope: sessionScope(), token, userId: userId ?? null, confirmed: true })
     .catch(() => {
       /* 原生层未就绪等场景忽略 */
     });
@@ -306,7 +308,7 @@ export async function revealDownloadedFile(path: string): Promise<void> {
 /** 登出 / 401：停止原生后台监听 */
 export function clearDesktopSession(): void {
   tauriCore()
-    ?.invoke('clear_session')
+    ?.invoke('clear_session', { sessionScope: sessionScope() })
     .catch(() => {});
 }
 

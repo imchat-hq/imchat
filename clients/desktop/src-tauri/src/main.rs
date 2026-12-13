@@ -72,6 +72,7 @@ const TAURI_BRIDGE: &str = r#"
 
 /// 应用托管状态
 struct DesktopState {
+    session_lock: tokio::sync::Mutex<()>,
     settings: Arc<SettingsStore>,
     notifier: Notifier,
     /// 托盘「服务器设置…」置位：启动页下次读取后清零，并停留在配置表单
@@ -89,6 +90,7 @@ struct ProfileContext {
 /// get_server_state 返回结构
 #[derive(Serialize)]
 struct ServerState {
+    session_scope: String,
     server_url: String,
     ws_url: String,
     has_url: bool,
@@ -149,7 +151,7 @@ fn main() {
                     if !url.trim().is_empty() {
                         match validate_server_url(&url) {
                             Ok(valid) => {
-                                settings.set_server(valid, None);
+                                settings.set_server(valid, None)?;
                             }
                             Err(e) => tracing::warn!(err = %e, "EIM_SERVER_URL 未通过校验，忽略"),
                         }
@@ -159,6 +161,7 @@ fn main() {
             let settings = Arc::new(settings);
             let notifier = Notifier::new(settings.clone());
             app.manage(DesktopState {
+                session_lock: tokio::sync::Mutex::new(()),
                 settings: settings.clone(),
                 notifier: notifier.clone(),
                 open_setup: std::sync::atomic::AtomicBool::new(false),
@@ -1270,6 +1273,7 @@ fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
     let cfg = state.settings.get();
     ServerState {
         has_url: !cfg.server_url.trim().is_empty(),
+        session_scope: cfg.session_scope,
         server_url: cfg.server_url,
         ws_url: cfg.ws_url,
         open_setup: state
@@ -1305,7 +1309,7 @@ async fn probe_server(url: String) -> Result<bool, String> {
     }
 }
 
-/// 保存服务器配置：持久化 + 通知后台监听重连 + 主窗口跳转新地址
+/// 切换环境前结束原生会话，保存成功后导航到登录页
 #[tauri::command]
 async fn set_server_urls(
     app: AppHandle,
@@ -1315,30 +1319,29 @@ async fn set_server_urls(
 ) -> Result<ServerState, String> {
     let url = server_url.trim().to_string();
     let url = validate_server_url(&url)?;
-    let cfg = state.settings.set_server(url, ws_url);
-
-    // 已有登录态 → 用新地址重启后台监听
-    let token = state.notifier.current_token();
-    let user_id = state.notifier.current_user_id();
-    if let Some(t) = token {
-        state.notifier.set_session(app.clone(), t, user_id);
-    }
-
-    // 主窗口跳转新网关（SPA 路由兜底 /chat）
-    if let Some(win) = app.get_webview_window("main") {
-        if let Ok(url) =
-            tauri::Url::parse(&format!("{}/chat", cfg.server_url.trim_end_matches('/')))
-        {
-            let _ = win.navigate(url);
+    let _guard = state.session_lock.lock().await;
+    state.notifier.clear_session().await;
+    for slot in [&SHOT_TOKEN, &SHOT_CONV] {
+        if let Some(value) = slot.get() {
+            *value.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
-        let _ = win.show();
-        let _ = win.set_focus();
     }
+    let cfg = state
+        .settings
+        .set_server(url, ws_url)
+        .map_err(|e| format!("保存服务器设置失败：{e}"))?;
+    let win = app.get_webview_window("main").ok_or("主窗口不存在")?;
+    let target = tauri::Url::parse(&format!("{}/login", cfg.server_url.trim_end_matches('/')))
+        .map_err(|e| e.to_string())?;
+    win.navigate(target).map_err(|e| e.to_string())?;
+    let _ = win.show();
+    let _ = win.set_focus();
     // 广播给其他窗口（设置窗口自行关闭）
     let _ = app.emit("server-changed", &cfg);
 
     Ok(ServerState {
         has_url: true,
+        session_scope: cfg.session_scope,
         server_url: cfg.server_url,
         ws_url: cfg.ws_url,
         open_setup: false,
@@ -1347,7 +1350,8 @@ async fn set_server_urls(
 
 /// Web 端登录态推送：启动后台消息监听（需调用方二次确认）
 #[tauri::command]
-fn set_session(
+async fn set_session(
+    session_scope: Option<String>,
     app: AppHandle,
     state: tauri::State<'_, DesktopState>,
     token: String,
@@ -1358,14 +1362,25 @@ fn set_session(
         return Err("set_session 需要用户二次确认".into());
     }
     let uid = user_id.and_then(|s| uuid::Uuid::parse_str(&s).ok());
+    let _guard = state.session_lock.lock().await;
+    if session_scope.unwrap_or_default() != state.settings.get().session_scope {
+        return Err("服务器已切换，请重新登录".into());
+    }
     state.notifier.set_session(app, token, uid);
     Ok(())
 }
 
 /// Web 端登出：停止后台监听
 #[tauri::command]
-fn clear_session(state: tauri::State<'_, DesktopState>) {
-    state.notifier.clear_session();
+async fn clear_session(
+    state: tauri::State<'_, DesktopState>,
+    session_scope: Option<String>,
+) -> Result<(), String> {
+    let _guard = state.session_lock.lock().await;
+    if session_scope.unwrap_or_default() == state.settings.get().session_scope {
+        state.notifier.clear_session().await;
+    }
+    Ok(())
 }
 
 /// Web 端检测到新邮件：弹系统原生通知（标题与正文由页面传入，长度已限制）

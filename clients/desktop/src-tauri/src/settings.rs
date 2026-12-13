@@ -7,6 +7,9 @@ use std::sync::Mutex;
 /// 客户端设置
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct DesktopSettings {
+    /// 每次切换网关或 WS 时轮换，旧页面不能把会话推送给新环境。
+    #[serde(default)]
+    pub session_scope: String,
     /// 网关地址（如 http://127.0.0.1:8080）；空 = 未配置（显示设置页）
     pub server_url: String,
     /// IM WebSocket 地址（如 ws://127.0.0.1:8080/ws，经网关代理）；空 = 按网关地址推导
@@ -107,26 +110,33 @@ impl SettingsStore {
     }
 
     /// 更新服务器地址并持久化；ws_url 为空时按网关地址推导
-    pub fn set_server(&self, server_url: String, ws_url: Option<String>) -> DesktopSettings {
+    pub fn set_server(
+        &self,
+        server_url: String,
+        ws_url: Option<String>,
+    ) -> std::io::Result<DesktopSettings> {
         let derived = ws_url
             .map(|w| w.trim().to_string())
             .filter(|w| !w.is_empty())
             .unwrap_or_else(|| derive_ws_url(&server_url));
+        let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        let server_url = server_url.trim().to_string();
+        if guard.server_url == server_url && guard.ws_url == derived {
+            return Ok(guard.clone());
+        }
         let next = DesktopSettings {
-            server_url: server_url.trim().to_string(),
+            server_url,
             ws_url: derived,
+            session_scope: uuid::Uuid::new_v4().to_string(),
         };
-        {
-            let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = next.clone();
-        }
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(text) = serde_json::to_string_pretty(&next) {
-            let _ = std::fs::write(&self.path, text);
-        }
-        next
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
+        std::fs::rename(tmp, &self.path)?;
+        *guard = next.clone();
+        Ok(next)
     }
 
     /// 默认设置文件路径（由调用方传入应用配置目录）
@@ -173,7 +183,9 @@ mod tests {
         let store = SettingsStore::load(path.clone());
         assert_eq!(store.get(), DesktopSettings::default());
 
-        let next = store.set_server("http://127.0.0.1:8080".into(), None);
+        let next = store
+            .set_server("http://127.0.0.1:8080".into(), None)
+            .unwrap();
         assert_eq!(next.server_url, "http://127.0.0.1:8080");
         assert_eq!(next.ws_url, "ws://127.0.0.1:8080/ws");
 
@@ -182,13 +194,40 @@ mod tests {
         assert_eq!(store2.get(), next);
 
         // 显式 ws_url 覆盖推导
-        let next2 = store2.set_server(
-            "http://127.0.0.1:8080".into(),
-            Some("ws://custom:9000/ws".into()),
-        );
+        let next2 = store2
+            .set_server(
+                "http://127.0.0.1:8080".into(),
+                Some("ws://custom:9000/ws".into()),
+            )
+            .unwrap();
+        assert_ne!(next.session_scope, next2.session_scope);
+        let again = store2
+            .set_server(next2.server_url.clone(), Some(next2.ws_url.clone()))
+            .unwrap();
+        assert_eq!(again, next2);
+        let other = store2
+            .set_server("https://other.example".into(), None)
+            .unwrap();
+        assert_ne!(other.session_scope, next2.session_scope);
+        let back = store2.set_server(next.server_url.clone(), None).unwrap();
+        assert_ne!(back.session_scope, next.session_scope);
         assert_eq!(next2.ws_url, "ws://custom:9000/ws");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_switch_preserves_previous_settings() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&path).unwrap();
+        let store = SettingsStore::load(path.clone());
+        let before = store.get();
+        assert!(store
+            .set_server("https://other.example".into(), None)
+            .is_err());
+        assert_eq!(store.get(), before);
+        std::fs::remove_file(path.with_extension("json.tmp")).unwrap();
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]

@@ -259,7 +259,10 @@ export default function LoginPage() {
                       <Icon name="building" size="sm" />
                       <input
                         value={serverUrl}
-                        onChange={(e) => setServerUrl(e.target.value)}
+                        onChange={(e) => {
+                          setServerUrl(e.target.value);
+                          setWsUrl('');
+                        }}
                         placeholder="网关地址，如 http://192.168.1.10:8180"
                         autoComplete="off"
                         autoFocus

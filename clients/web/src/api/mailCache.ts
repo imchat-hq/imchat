@@ -16,6 +16,7 @@
  * 依赖 WebCrypto，仅在安全上下文（HTTPS 或本机 127.0.0.1）可用；不可用时不缓存。
  */
 
+import { scopedKey } from './sessionScope';
 import { getCacheKey, type MailMessage, type MailSummary } from './mail';
 
 const DB_NAME = 'eim-mail-cache';
@@ -137,7 +138,7 @@ export async function accountCacheKey(userId: string): Promise<CryptoKey | null>
         name: 'HKDF',
         hash: 'SHA-256',
         salt: new TextEncoder().encode('imchat-mail-cache-v1'),
-        info: new TextEncoder().encode(userId),
+        info: new TextEncoder().encode(scopedKey(userId)),
       },
       material,
       { name: 'AES-GCM', length: 256 },

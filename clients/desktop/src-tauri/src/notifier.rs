@@ -29,7 +29,6 @@ const RECONNECT_SECS: u64 = 3;
 
 struct NotifierInner {
     token: Option<String>,
-    user_id: Option<Uuid>,
     task: Option<tauri::async_runtime::JoinHandle<()>>,
     /// 停止信号发送端（重启/登出时广播停止）
     stop_tx: Option<watch::Sender<bool>>,
@@ -47,7 +46,6 @@ impl Notifier {
         Self {
             inner: Arc::new(Mutex::new(NotifierInner {
                 token: None,
-                user_id: None,
                 task: None,
                 stop_tx: None,
             })),
@@ -61,34 +59,37 @@ impl Notifier {
         {
             let mut inner = self.lock();
             inner.token = Some(token.clone());
-            inner.user_id = user_id;
             if let Some(old) = inner.task.take() {
                 old.abort();
             }
             inner.stop_tx = Some(stop_tx);
         }
+        // 固定本次登录的目标，重连时也不重新读取其他环境的设置。
+        let ws_url = resolve_ws_url(&self.settings.get());
         let notifier = self.clone();
         // 命令层可能运行在非 Tokio 上下文（Tauri IPC 主线程），
         // 必须用 Tauri 管理的运行时 spawn，直接 tokio::spawn 会 panic。
         let task = tauri::async_runtime::spawn(async move {
-            notifier.ws_loop(app, token, user_id, stop_rx).await;
+            notifier.ws_loop(app, token, user_id, ws_url, stop_rx).await;
         });
         self.lock().task = Some(task);
         tracing::debug!("桌面客户端：后台消息监听已启动");
     }
 
     /// Web 端登出：停止监听
-    pub fn clear_session(&self) {
-        let mut inner = self.lock();
-        if let Some(tx) = inner.stop_tx.take() {
-            let _ = tx.send(true);
-        }
-        if let Some(task) = inner.task.take() {
+    pub async fn clear_session(&self) {
+        let task = {
+            let mut inner = self.lock();
+            if let Some(tx) = inner.stop_tx.take() {
+                let _ = tx.send(true);
+            }
+            inner.token = None;
+            inner.task.take()
+        };
+        if let Some(task) = task {
             task.abort();
+            let _ = task.await;
         }
-        inner.token = None;
-        inner.user_id = None;
-        tracing::debug!("桌面客户端：后台消息监听已停止");
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, NotifierInner> {
@@ -101,22 +102,13 @@ impl Notifier {
         self.lock().token.is_some()
     }
 
-    /// 当前会话 token（服务器地址变更时重启监听用）
-    pub fn current_token(&self) -> Option<String> {
-        self.lock().token.clone()
-    }
-
-    /// 当前会话用户 id
-    pub fn current_user_id(&self) -> Option<Uuid> {
-        self.lock().user_id
-    }
-
     /// WS 主循环：连接 → 收帧 → 断线重连（token 被清除时退出）
     async fn ws_loop(
         &self,
         app: AppHandle,
         token: String,
         user_id: Option<Uuid>,
+        ws_url: String,
         mut stop_rx: watch::Receiver<bool>,
     ) {
         loop {
@@ -124,8 +116,6 @@ impl Notifier {
             if *stop_rx.borrow() || self.lock().token.as_deref() != Some(token.as_str()) {
                 return;
             }
-            let cfg = self.settings.get();
-            let ws_url = resolve_ws_url(&cfg);
             if ws_url.is_empty() {
                 tracing::warn!("桌面客户端：未配置 IM WS 地址，监听暂停");
                 return;
@@ -343,12 +333,14 @@ mod tests {
     #[test]
     fn resolve_ws_prefers_explicit() {
         let cfg = DesktopSettings {
+            session_scope: String::new(),
             server_url: "http://127.0.0.1:8080".into(),
             ws_url: "ws://custom:9000/ws".into(),
         };
         assert_eq!(resolve_ws_url(&cfg), "ws://custom:9000/ws");
 
         let cfg2 = DesktopSettings {
+            session_scope: String::new(),
             server_url: "http://127.0.0.1:8080".into(),
             ws_url: "  ".into(),
         };

@@ -1,5 +1,6 @@
 /** 独立截图覆盖窗口页面：显示冻结桌面 + 选区/标注工具条 */
 import { useEffect, useState } from 'react';
+import { setToken } from './api/client';
 import { uploadFile } from './api/files';
 import { sendMessage } from './api/im';
 import { cancelShot, finishShot, getShotConv, getShotPayload, getShotToken, showShotWindow } from './api/tauriBridge';
@@ -19,7 +20,7 @@ export default function ShotOverlayPage() {
   useEffect(() => {
     void (async () => {
       const token = await getShotToken();
-      if (token) localStorage.setItem('eim_token', token);
+      if (token) setToken(token);
       setSrc(await getShotPayload());
     })();
   }, []);
