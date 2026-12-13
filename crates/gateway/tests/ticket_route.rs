@@ -73,3 +73,40 @@ async fn ticket_download_passes_gateway_without_bearer() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&bytes[..], b"ticketed");
 }
+
+#[tokio::test]
+async fn disabled_static_file_server_is_never_retried() {
+    let a = spawn_upstream().await;
+    let b = spawn_upstream().await;
+    let state = state(a.clone());
+    let registry = state.registry.clone();
+    let app = routes::router(state);
+    let request = || {
+        app.clone().oneshot(
+            Request::get(format!(
+                "/api/v1/files/{}?ticket=deadbeef",
+                uuid::Uuid::new_v4()
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+    };
+    assert_eq!(request().await.unwrap().status(), StatusCode::OK);
+    registry.update(vec![
+        ("file-service".into(), a),
+        ("file-service".into(), b.clone()),
+    ]);
+    registry.update(vec![("file-service".into(), b.clone())]);
+    for _ in 0..3 {
+        registry.record_failure(&b);
+    }
+    assert_eq!(
+        request().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    registry.update(vec![]);
+    assert_eq!(
+        request().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

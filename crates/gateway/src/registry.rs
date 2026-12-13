@@ -233,7 +233,7 @@ mod tests {
         c.update(vec![("file-service".into(), "http://z:9000".into())]);
         assert_eq!(c.pick("file-service").unwrap(), "http://z:9000");
         assert_eq!(c.len(), 1);
-        // 清空（全部停用）→ 回退静态配置
+        // 清空（全部停用）→ 无可用实例
         c.update(vec![]);
         assert_eq!(c.pick("file-service"), None);
     }

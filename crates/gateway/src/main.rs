@@ -109,7 +109,7 @@ async fn main() -> anyhow::Result<()> {
                         } else if changed {
                             tracing::warn!(
                                 err = %e,
-                                "服务注册表拉取失败（保留旧缓存；缓存为空时回退静态配置上游）"
+                                "服务注册表拉取失败（保留旧缓存；首次同步成功前可使用静态配置）"
                             );
                         }
                         last_err = Some(e);

@@ -261,7 +261,7 @@ impl PresenceTracker {
 #[derive(Clone)]
 pub struct GatewayState {
     pub settings: Arc<GatewaySettings>,
-    /// 服务实例注册表缓存（admin-service 轮询更新；空时回退静态配置）
+    /// 服务实例注册表缓存（admin-service 轮询更新；空快照返回 503）
     pub registry: Arc<RegistryCache>,
     /// 在线状态（前端心跳 + JWT 请求自动续期）
     pub presence: PresenceTracker,
