@@ -1,8 +1,10 @@
 //! config-client（SDK 逻辑层）：拉取中心快照 → 合并 → 热更句柄。
 //!
 //! 降级保证：
-//! - 启动：中心不可达 → 本地 last-known-good 缓存（≤7 天）→ TOML 基线，绝不阻断启动
-//! - 运行：值常驻内存（ConfigCenter.get 无 IO）；轮询失败指数退避（5s→60s）
+//! - 启动：中心不可达 → 本地 last-known-good 缓存（≤7 天）→ TOML 基线，绝不阻断启动；
+//!   生产无缓存回落基线时打 ERROR 告警（监控应据此报警）
+//! - 运行：值常驻内存（ConfigCenter.get 无 IO）；轮询失败指数退避（5s→60s），
+//!   生产期间失败按 warn 持续可见
 //! - 校验失败：保留旧值并上报 applied_ok=false
 //! - restart 类 key：只进 pending_restart，重启后才生效
 //!
@@ -129,7 +131,7 @@ impl ConfigCenter {
                 tracing::info!(app = %center.opts.app_id, "中心尚无发布版本，使用本地配置");
             }
             Err(e) => {
-                tracing::warn!(app = %center.opts.app_id, "配置中心不可达（{e}），尝试本地缓存");
+                let prod = center.opts.env == "prod";
                 if let Some(c) = cache::load(
                     &center.opts.cache_dir,
                     &center.opts.app_id,
@@ -141,9 +143,27 @@ impl ConfigCenter {
                         reload: c.reload,
                     };
                     center.apply(snap, true);
-                    tracing::info!(
-                        revision = c.revision,
-                        "使用本地缓存配置启动（last-known-good）"
+                    if prod {
+                        tracing::warn!(
+                            app = %center.opts.app_id, revision = c.revision,
+                            "配置中心不可达（{e}），生产以本地缓存启动（last-known-good）"
+                        );
+                    } else {
+                        tracing::info!(
+                            revision = c.revision,
+                            "配置中心不可达（{e}），使用本地缓存配置启动（last-known-good）"
+                        );
+                    }
+                } else if prod {
+                    tracing::error!(
+                        app = %center.opts.app_id,
+                        "配置中心不可达（{e}）且无本地缓存：生产以 TOML 基线启动。\
+                         请检查 config-service 与 EIM_CONFIG_URL；中心恢复后轮询会自动追平"
+                    );
+                } else {
+                    tracing::warn!(
+                        app = %center.opts.app_id,
+                        "配置中心不可达（{e}）且无本地缓存，使用 TOML 基线启动"
                     );
                 }
             }
@@ -225,7 +245,13 @@ impl ConfigCenter {
                     Ok(None) => interval = center.opts.poll_secs,
                     Err(e) => {
                         interval = (interval * 2).min(60);
-                        tracing::debug!("配置轮询失败（{e}），退避 {interval}s");
+                        if center.opts.env == "prod" {
+                            tracing::warn!(
+                                "配置中心轮询失败（{e}），退避 {interval}s（当前使用内存/缓存值）"
+                            );
+                        } else {
+                            tracing::debug!("配置轮询失败（{e}），退避 {interval}s");
+                        }
                     }
                 }
             }

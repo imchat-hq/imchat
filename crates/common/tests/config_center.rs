@@ -124,6 +124,19 @@ async fn no_cache_no_center_falls_back_to_local() {
 }
 
 #[tokio::test]
+async fn prod_no_cache_still_starts_on_local_baseline() {
+    let dir = tmp_dir();
+    let local = json!({"security": {"mfa_force": false}});
+    let mut o = opts("http://127.0.0.1:1", &dir);
+    o.env = "prod".into();
+    // 生产无缓存：告警但不阻断启动，值 = TOML 基线
+    let center = ConfigCenter::start(o, local.clone()).await;
+    assert_eq!(center.revision(), 0);
+    assert_eq!(center.get(), Arc::new(local));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn overlay_and_spawn_apply_follow_publishes() {
     let dir = tmp_dir();
     let st = MockState {
