@@ -1,6 +1,6 @@
 # 方案 A：单集群多副本（Docker Compose 版）
 #
-# 用途：在没有 K8s 的机器上用一套 compose 起完整栈（PG + Redis + LiveKit + 9 个服务），
+# 用途：在没有 K8s 的机器上用一套 compose 起完整栈（PG + Redis + LiveKit + 10 个服务），
 #       验证多副本/WS 网关代理/消息总线接线；K8s 生产清单见 deploy/k8s/。
 #
 # 启动：
@@ -201,6 +201,19 @@ services:
         condition: service_completed_successfully
     ports:
       - "8090:8090"
+
+  config-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: config-service }
+    environment:
+      <<: *common-env
+      EIM_CONFIG_SERVICE_CONFIG: /app/config/config-service.toml
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # secret 信封加密主密钥（Base64 32 字节）；生产必须注入并随备份保存
+      EIM_CONFIG_MASTER_KEY: ${EIM_CONFIG_MASTER_KEY:-}
 
   gateway:
     <<: *service

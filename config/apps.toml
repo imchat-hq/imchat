@@ -1,0 +1,47 @@
+# 配置中心应用清单（归属轴种子；首次启动写入存储，之后以存储为准）
+# M1 不开放自助创建应用；新增服务时在此追加后重启 config-service 即可补种。
+
+[[apps]]
+app_id = "gateway"
+name = "API 网关"
+
+[[apps]]
+app_id = "auth"
+name = "认证中心"
+
+[[apps]]
+app_id = "im"
+name = "IM 消息"
+
+[[apps]]
+app_id = "file"
+name = "文件传输"
+
+[[apps]]
+app_id = "ai"
+name = "AI 助手"
+
+[[apps]]
+app_id = "task"
+name = "待办任务"
+
+[[apps]]
+app_id = "mail"
+name = "邮件桥接"
+
+[[apps]]
+app_id = "meet"
+name = "会议服务"
+
+[[apps]]
+app_id = "admin"
+name = "管理后台"
+
+[[apps]]
+app_id = "config-service"
+name = "配置中心"
+
+[[apps]]
+app_id = "platform"
+name = "公共配置"
+description = "跨服务共享：品牌 / 全局开关等"

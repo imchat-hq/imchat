@@ -1,0 +1,149 @@
+//! SDK 集成测试（验收标准 4）：缓存兜底启动 / 热更 / restart 只进 pending / 校验失败保留旧值。
+
+use axum::extract::State;
+use axum::routing::get;
+use axum::{Json, Router};
+use common::config_center::{cache, CenterOptions, ConfigCenter};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone)]
+struct MockState {
+    body: Arc<Mutex<Value>>,
+    revision: Arc<Mutex<i64>>,
+}
+
+async fn snap(State(st): State<MockState>) -> Json<Value> {
+    Json(json!({
+        "app_id": "auth", "env": "dev",
+        "revision": *st.revision.lock().unwrap(),
+        "values": *st.body.lock().unwrap(),
+        "reload": {"security.mfa_force": "hot", "server.addr": "restart"},
+    }))
+}
+
+async fn spawn_mock(st: MockState) -> String {
+    let app = Router::new()
+        .route("/internal/v1/snapshot", get(snap))
+        .route(
+            "/internal/v1/instances/applied",
+            axum::routing::post(|| async { Json(json!({"ok": true})) }),
+        )
+        .with_state(st);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+fn opts(url: &str, dir: &std::path::Path) -> CenterOptions {
+    CenterOptions {
+        url: url.into(),
+        app_id: "auth".into(),
+        env: "dev".into(),
+        internal_token: "t".into(),
+        instance_id: "test-1".into(),
+        cache_dir: dir.into(),
+        poll_secs: 1,
+    }
+}
+
+fn tmp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("cc-sdk-{}", uuid::Uuid::new_v4()))
+}
+
+#[tokio::test]
+async fn startup_fetch_merge_and_hot_update() {
+    let dir = tmp_dir();
+    let st = MockState {
+        body: Arc::new(Mutex::new(json!({"security.mfa_force": true}))),
+        revision: Arc::new(Mutex::new(1)),
+    };
+    let url = spawn_mock(st.clone()).await;
+    let local =
+        json!({"security": {"mfa_force": false, "other": 1}, "server": {"addr": "0.0.0.0:8081"}});
+    let center = ConfigCenter::start(opts(&url, &dir), local).await;
+    let v = center.get();
+    assert_eq!(v["security"]["mfa_force"], json!(true));
+    assert_eq!(v["security"]["other"], json!(1)); // 基线字段保留
+    assert_eq!(center.revision(), 1);
+
+    // 热更：mfa_force 变化 + restart key 只进 pending
+    *st.body.lock().unwrap() = json!({"security.mfa_force": false, "server.addr": "0.0.0.0:9999"});
+    *st.revision.lock().unwrap() = 2;
+    center.spawn_poll();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while center.revision() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(center.revision(), 2);
+    let v = center.get();
+    assert_eq!(v["security"]["mfa_force"], json!(false));
+    assert_eq!(v["server"]["addr"], "0.0.0.0:8081"); // restart 不改运行值
+    assert_eq!(
+        center.pending_restart()["server.addr"],
+        json!("0.0.0.0:9999")
+    );
+    // 缓存已落盘
+    assert!(cache::load(&dir, "auth", "dev").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn cache_fallback_when_center_down() {
+    let dir = tmp_dir();
+    cache::save(
+        &dir,
+        &cache::CacheFile {
+            app_id: "auth".into(),
+            env: "dev".into(),
+            revision: 9,
+            saved_at: chrono::Utc::now().timestamp(),
+            values: [("security.mfa_force".to_string(), json!(true))].into(),
+            reload: [("security.mfa_force".to_string(), "hot".to_string())].into(),
+        },
+    );
+    // 不可达地址（保留端口）
+    let local = json!({"security": {"mfa_force": false}});
+    let center = ConfigCenter::start(opts("http://127.0.0.1:1", &dir), local).await;
+    assert_eq!(center.revision(), 9);
+    assert_eq!(center.get()["security"]["mfa_force"], json!(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn no_cache_no_center_falls_back_to_local() {
+    let dir = tmp_dir();
+    let local = json!({"security": {"mfa_force": false}});
+    let center = ConfigCenter::start(opts("http://127.0.0.1:1", &dir), local.clone()).await;
+    assert_eq!(center.revision(), 0);
+    assert_eq!(center.get(), Arc::new(local));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn validation_failure_keeps_old_value() {
+    let dir = tmp_dir();
+    let st = MockState {
+        body: Arc::new(Mutex::new(json!({"security.mfa_force": "not-a-bool"}))),
+        revision: Arc::new(Mutex::new(1)),
+    };
+    let url = spawn_mock(st).await;
+    #[derive(serde::Deserialize)]
+    struct Sec {
+        #[allow(dead_code)]
+        mfa_force: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Cfg {
+        #[allow(dead_code)]
+        security: Sec,
+    }
+    let local = json!({"security": {"mfa_force": false}});
+    let center = ConfigCenter::start_typed::<Cfg>(opts(&url, &dir), local.clone()).await;
+    assert_eq!(center.revision(), 0); // 校验失败不应用
+    assert_eq!(center.get(), Arc::new(local));
+    let _ = std::fs::remove_dir_all(&dir);
+}

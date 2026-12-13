@@ -12,6 +12,7 @@ members = [
     "crates/task-service",
     "crates/mail-service",
     "crates/meet-service",
+    "crates/config-service",
     "clients/desktop/src-tauri",
 ]
 

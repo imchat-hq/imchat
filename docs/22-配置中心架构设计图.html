@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EIM 统一配置中心架构设计图（裁剪版 M1）</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2128; --line:#30363d;
+    --text:#e6edf3; --muted:#8b949e;
+    --blue:#4f8cff; --cyan:#2bb3a3; --purple:#a371f7; --orange:#d29922;
+    --red:#f85149; --green:#3fb950; --pink:#db61a2;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.6;font-size:14px}
+  code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  header{padding:36px 32px 22px;border-bottom:1px solid var(--line)}
+  header h1{margin:0 0 6px;font-size:23px;letter-spacing:.5px}
+  header p{margin:0;color:var(--muted);font-size:13px}
+  .legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:16px;font-size:12px;color:var(--muted)}
+  .legend span{display:inline-flex;align-items:center;gap:6px}
+  .dot{width:10px;height:10px;border-radius:3px;display:inline-block}
+  .layout{display:flex;align-items:flex-start}
+  nav{position:sticky;top:0;width:210px;flex:0 0 210px;padding:22px 10px 22px 18px;
+    border-right:1px solid var(--line);max-height:100vh;overflow-y:auto;font-size:12.5px}
+  nav a{display:block;padding:5px 8px;border-radius:6px;color:var(--muted);text-decoration:none}
+  nav a:hover{background:var(--panel2);color:var(--text)}
+  main{flex:1;min-width:0;padding:22px 32px 90px}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:22px 24px;margin-bottom:22px}
+  section>h2{margin:0 0 4px;font-size:17px}
+  section>.sub{margin:0 0 18px;color:var(--muted);font-size:12.5px}
+  h3{margin:22px 0 10px;font-size:14px;color:var(--muted);font-weight:600;letter-spacing:.3px}
+
+  .layer{border:1px solid var(--line);border-radius:10px;padding:12px 14px 14px;
+    background:var(--panel2);position:relative}
+  .layer>.lh{display:flex;align-items:baseline;gap:10px;margin-bottom:10px;flex-wrap:wrap}
+  .layer>.lh b{font-size:13px}
+  .layer>.lh i{font-style:normal;color:var(--muted);font-size:11.5px}
+  .layer.src{border-left:3px solid var(--pink)}
+  .layer.ctrl{border-left:3px solid var(--purple)}
+  .layer.store{border-left:3px solid var(--orange)}
+  .layer.data{border-left:3px solid var(--cyan)}
+  .layer.edge{border-left:3px solid var(--blue)}
+  .layer.sec{border-left:3px solid var(--red)}
+  .row{display:flex;flex-wrap:wrap;gap:8px}
+  .box{border:1px solid var(--line);border-radius:8px;background:#0f141b;
+    padding:8px 10px;min-width:0;flex:1 1 150px}
+  .box b{display:block;font-size:12.5px;font-weight:600}
+  .box small{display:block;color:var(--muted);font-size:11px;line-height:1.45;margin-top:2px}
+  .box.w2{flex:2 1 300px}
+  .box.w3{flex:3 1 460px}
+  .box.hl{border-color:#2ea04366;box-shadow:0 0 0 1px #2ea04333 inset}
+  .box.dim{opacity:.62;border-style:dashed}
+  .tag{display:inline-block;margin:3px 4px 0 0;padding:1px 6px;border-radius:20px;
+    font-size:10.5px;border:1px solid var(--line);color:var(--muted);background:#11161d}
+  .tag.b{color:var(--blue);border-color:#26406e}
+  .tag.c{color:var(--cyan);border-color:#1d5a52}
+  .tag.p{color:var(--purple);border-color:#4a3a6e}
+  .tag.o{color:var(--orange);border-color:#6e5626}
+  .tag.g{color:var(--green);border-color:#2a5a34}
+  .tag.r{color:var(--red);border-color:#6e2a26}
+  .tag.k{color:var(--pink);border-color:#6e2a4a}
+  .arrow{ text-align:center;color:var(--muted);font-size:12px;padding:6px 0;
+    display:flex;align-items:center;justify-content:center;gap:10px}
+  .arrow::before,.arrow::after{content:"";flex:1;border-top:1px dashed var(--line)}
+  .arrow b{color:var(--text);font-weight:600}
+
+  table{width:100%;border-collapse:collapse;font-size:12.5px;margin:8px 0}
+  th,td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);color:var(--muted);font-weight:600;white-space:nowrap}
+  td code{white-space:nowrap}
+  .ok{color:var(--green)} .warn{color:var(--orange)} .bad{color:var(--red)} .info{color:var(--blue)}
+  .note{border:1px solid var(--line);border-left:3px solid var(--orange);border-radius:8px;
+    background:#161b22;padding:10px 14px;font-size:12.5px;color:var(--muted);margin:12px 0}
+  .note b{color:var(--text)}
+  .flow{display:flex;flex-wrap:wrap;gap:8px;align-items:stretch}
+  .step{flex:1 1 160px;border:1px solid var(--line);border-radius:8px;background:#0f141b;padding:8px 10px}
+  .step b{display:block;font-size:12px;color:var(--cyan)}
+  .step small{display:block;color:var(--muted);font-size:11px;margin-top:2px}
+  .stepnum{display:inline-block;width:16px;height:16px;border-radius:50%;background:#1d5a52;
+    color:#7ee2d6;font-size:10px;text-align:center;line-height:16px;margin-right:5px}
+  footer{padding:20px 32px;color:var(--muted);font-size:12px;border-top:1px solid var(--line)}
+  @media (max-width:900px){nav{display:none}.layout{display:block}}
+</style>
+</head>
+<body>
+<header>
+  <h1>EIM 统一配置中心 · 完整架构设计图</h1>
+  <p>裁剪版 M1 · 逻辑三层 / 物理两层 · 2026-12-13 · 上游：<code>docs/17-统一配置中心实施方案.md</code>（v2.1 待评估）· 本图为评审对齐后的实施口径</p>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--pink)"></i>配置来源</span>
+    <span><i class="dot" style="background:var(--purple)"></i>控制面（唯一写入方）</span>
+    <span><i class="dot" style="background:var(--orange)"></i>存储</span>
+    <span><i class="dot" style="background:var(--cyan)"></i>数据面（SDK）</span>
+    <span><i class="dot" style="background:var(--blue)"></i>网关 / 前端</span>
+    <span><i class="dot" style="background:var(--red)"></i>安全横切</span>
+    <span><i class="dot" style="background:var(--green)"></i>本期落地</span>
+    <span style="opacity:.62">虚线框 = 预留 / 后置</span>
+  </div>
+</header>
+<div class="layout">
+<nav>
+  <a href="#s1">1. 总体分层</a>
+  <a href="#s2">2. 逻辑三层 / 物理两层</a>
+  <a href="#s3">3. 配置分类与生效策略</a>
+  <a href="#s4">4. 覆盖链与合并优先级</a>
+  <a href="#s5">5. 关键数据流</a>
+  <a href="#s6">6. 故障降级矩阵</a>
+  <a href="#s7">7. 安全与授权</a>
+  <a href="#s8">8. 现有 Store 迁移映射</a>
+  <a href="#s9">9. 分期计划（裁剪版）</a>
+  <a href="#s10">10. 部署形态</a>
+  <a href="#s11">11. 立即修复项</a>
+</nav>
+<main>
+
+<section id="s1">
+  <h2>1. 总体分层</h2>
+  <p class="sub">控制面 / 数据面分离：config-service 是唯一写入方与事实源持有者；各服务经 SDK 只读消费；前端不持有任何密钥。</p>
+
+  <div class="layer src">
+    <div class="lh"><b>配置来源层</b><i>三类入口，权威源由部署模式决定（私有化默认：面板）</i></div>
+    <div class="row">
+      <div class="box"><b>管理后台面板（主通道）</b><small>按业务域分组 · schema 元数据驱动控件 · 保存即发布 · prod 二次确认</small><span class="tag g">M1</span><span class="tag k">source=ui</span></div>
+      <div class="box"><b>Git / TOML 基线</b><small>初始种子 · 升级默认值 · 批量导入（CI 调 import 接口）</small><span class="tag g">M1 导入</span><span class="tag k">source=git</span></div>
+      <div class="box"><b>环境变量白名单</b><small>仅 bootstrap 类：DB/Redis/密钥/端口/中心地址 · 不参与中心下发</small><span class="tag o">部署注入</span></div>
+    </div>
+  </div>
+  <div class="arrow"><b>导入 / 发布（写编辑台 → 生成不可变快照）</b></div>
+
+  <div class="layer ctrl">
+    <div class="lh"><b>控制面 · crates/config-service（:8088，新增二进制）</b><i>唯一写入方；admin-service 退化为管理入口与代理</i></div>
+    <div class="row">
+      <div class="box hl"><b>发布 / 回滚 / 版本</b><small>编辑台 config_entry + 不可变快照 config_release · base_revision 乐观锁（409）· 回滚 = 快照写回 + revision+1</small><span class="tag g">M1</span></div>
+      <div class="box hl"><b>审计（append-only）</b><small>before/after 脱敏 · source=ui/git/import/rollback · 保留 180 天</small><span class="tag g">M1</span></div>
+      <div class="box hl"><b>快照解析（覆盖链合并）</b><small>服务端解析，客户端只取合并结果 · 输出来源标记与 revision</small><span class="tag g">M1</span></div>
+      <div class="box hl"><b>schema 注册中心</b><small>配置项元数据（title/type/default/reload/secret…）代码内嵌，启动注册进库</small><span class="tag g">M1</span></div>
+      <div class="box dim"><b>应用凭证 / grant</b><small>每 app×env 一把 · 吊销轮换</small><span class="tag p">M3</span></div>
+      <div class="box dim"><b>漂移检测 / promote / bundle</b><small>Git 期望值比对 · 跨环境晋升 · 配置包导出导入</small><span class="tag p">后置</span></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div class="box w2"><b>admin-service（现有，收敛职责）</b><small>管理入口 + RBAC + 代理转发；不再持有 data/*.json 写权；监控/代理职责保留</small><span class="tag c">M2 收敛</span></div>
+      <div class="box w2"><b>内部 API</b><small><code>GET /internal/v1/snapshot</code>（ETag/304）· <code>POST /internal/v1/instances/applied</code> · <code>POST /internal/v1/import</code></small></div>
+    </div>
+  </div>
+  <div class="arrow"><b>持久化</b></div>
+
+  <div class="layer store">
+    <div class="lh"><b>存储层</b><i>事实源 + 两级兜底</i></div>
+    <div class="row">
+      <div class="box hl"><b>PostgreSQL（事实源）</b><small>config_app / config_entry / config_release / config_audit / config_instance · Secret AES-GCM 加密落库</small><span class="tag g">M1</span></div>
+      <div class="box"><b>data/*.json（降级）</b><small>dev 无 PG 时的内存/文件 store · 迁移期作为导入种子 · M2 双写兼容</small><span class="tag o">种子/兜底</span></div>
+      <div class="box"><b>本地 last-known-good 缓存</b><small><code>data/.config-cache/&lt;app&gt;-&lt;env&gt;.json</code> · 每实例独立 · 保留 7 天 · 中心不可达时兜底启动</small><span class="tag g">M1</span></div>
+    </div>
+  </div>
+  <div class="arrow"><b>5s 轮询 + If-None-Match（多数 304）· 凭证鉴权 · 上报 applied</b></div>
+
+  <div class="layer data">
+    <div class="lh"><b>数据面 · common::config_center（SDK 模块，物理不拆 crate）</b><i>9 个服务统一接入；替代全部 mtime 跨进程读取</i></div>
+    <div class="row">
+      <div class="box"><b>gateway</b><small>+ public 聚合下发</small></div>
+      <div class="box"><b>auth</b><small>安全策略 / 角色</small></div>
+      <div class="box"><b>im</b><small>能力 / 总线</small></div>
+      <div class="box"><b>file</b></div>
+      <div class="box"><b>ai</b><small>LLM / KB</small></div>
+      <div class="box"><b>task</b></div>
+      <div class="box"><b>mail</b></div>
+      <div class="box"><b>meet</b><small>LiveKit</small></div>
+      <div class="box"><b>admin</b></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div class="box w3"><b>SDK 职责</b><small>bootstrap（仅 env）→ 读本地缓存 → 拉快照 → 整份反序列化校验（失败保留旧值并上报）→ <code>ConfigHandle&lt;T&gt;</code>（RwLock&lt;Arc&lt;T&gt;&gt;）原子替换 → 逐 key diff 按 reload 策略生效 → 心跳上报</small></div>
+    </div>
+  </div>
+  <div class="arrow"><b>GET /api/v1/runtime-config（网关聚合 public 项，登录前可读品牌白名单）</b></div>
+
+  <div class="layer edge">
+    <div class="lh"><b>前端层</b><i>浏览器不持有任何密钥；modules 仍按角色过滤，不进 public</i></div>
+    <div class="row">
+      <div class="box"><b>员工端 Web</b><small>品牌 / 开关单入口</small><span class="tag b">M4</span></div>
+      <div class="box"><b>管理后台</b><small>配置中心页：当前值 / 默认值 / 来源 / 生效状态 / 恢复默认</small><span class="tag b">M5</span></div>
+      <div class="box"><b>桌面壳（Tauri）</b><small>同 Web，经网关</small></div>
+    </div>
+  </div>
+
+  <div class="note"><b>边界（不进配置中心）：</b>个人偏好走 <code>user_preferences</code>；部署参数（DB/Redis/副本数/安装路径）走安装向导 / Helm / K8s Secret，面板只读展示；用户数据、业务数据、文件、消息一律不承载。</div>
+</section>
+
+<section id="s2">
+  <h2>2. 逻辑三层 / 物理两层</h2>
+  <p class="sub">模块边界按三层划死，物理上两个交付物；拆 crate 是未来的机械操作，不是现在的架构债。</p>
+  <table>
+    <tr><th>逻辑层</th><th>职责</th><th>物理位置（现在）</th><th>依赖约束</th></tr>
+    <tr>
+      <td><b>config-core</b></td>
+      <td>类型定义 · schema 元数据 · 覆盖链合并 · 校验 · 掩码函数</td>
+      <td><code>common::config_center::{types, schema, merge, mask}</code></td>
+      <td><span class="ok">无 IO</span>：不出现 HTTP 客户端、不出现 sqlx</td>
+    </tr>
+    <tr>
+      <td><b>config-client</b></td>
+      <td>bootstrap · 拉取（ETag）· 本地缓存 · ConfigHandle 原子替换 · 心跳上报</td>
+      <td><code>common::config_center::{mod, source, snapshot}</code></td>
+      <td>只依赖 core + HTTP；不感知业务语义</td>
+    </tr>
+    <tr>
+      <td><b>config-service</b></td>
+      <td>事实源 · 发布/回滚/审计 · 服务端快照解析 · 凭证（M3）</td>
+      <td><code>crates/config-service</code>（独立二进制 :8088）</td>
+      <td>依赖 core + 存储；routes 不出现 sqlx（store 层隔离）</td>
+    </tr>
+  </table>
+  <h3>何时升级为物理三层（独立 config-core / config-client crate）</h3>
+  <div class="row">
+    <div class="box"><b>开放 SDK 给客户二开</b><small>client 成为对外契约，需独立版本与兼容承诺</small></div>
+    <div class="box"><b>多语言客户端接入</b><small>Java/Go 服务消费，类型与协议需语言中立化</small></div>
+    <div class="box"><b>复用到其他产品线</b><small>core/client 脱离本仓库独立发版</small></div>
+    <div class="box dim"><b>其余企业级需求</b><small>多环境/多站点/多租户/高可用/审计合规 → 落在数据模型与 service 能力，不触发拆 crate</small></div>
+  </div>
+</section>
+
+<section id="s3">
+  <h2>3. 配置分类与生效策略</h2>
+  <p class="sub">只有「运行期可调」归配置中心；生效策略按 key 判定，不按整体版本号。</p>
+  <table>
+    <tr><th>类别</th><th>示例</th><th>reload</th><th>来源约束</th><th>面板行为</th></tr>
+    <tr><td>随代码固定</td><td>路由、常量、默认值</td><td>—</td><td>Git</td><td>不可见</td></tr>
+    <tr><td><b>bootstrap</b></td><td>端口、DB/Redis、JWT secret、中心地址</td><td><span class="bad">restart</span></td><td><b>禁止中心下发</b>，仅 env/TOML；快照中出现则 SDK 忽略并告警</td><td>只读展示</td></tr>
+    <tr><td>启动静态</td><td>上游地址、存储路径</td><td><span class="warn">restart</span></td><td>可中心下发</td><td>保存后标记 pending，/healthz 暴露 diff，提示「需重启生效」</td></tr>
+    <tr><td>运行热更</td><td>限流、开关、日志级别、安全策略、菜单、品牌</td><td><span class="ok">hot</span></td><td>中心</td><td>原子替换，≤5s 生效，状态「已生效」</td></tr>
+    <tr><td>会话快照</td><td>分片大小、配额</td><td><span class="info">snapshot</span></td><td>中心</td><td>新会话生效，存量沿用旧值</td></tr>
+    <tr><td>Secret</td><td>SMTP 密码、LDAP 绑定密码、LiveKit 密钥、Redis 密码</td><td><span class="ok">hot</span></td><td>AES-GCM 加密落库</td><td>「已设置/未设置」不回显；GET/审计/日志三处统一掩码</td></tr>
+  </table>
+</section>
+
+<section id="s4">
+  <h2>4. 覆盖链与合并优先级</h2>
+  <p class="sub">M1 只实现 app + env 两层；site / unit 留字段不实现，真有多机房需求再启用（加一层 overlay，不改合并算法）。</p>
+  <div class="flow">
+    <div class="step"><b><span class="stepnum">1</span>内置默认值</b><small>代码内嵌，必须提供（恢复默认的依据）</small></div>
+    <div class="step"><b><span class="stepnum">2</span>TOML 基线</b><small>config/&lt;svc&gt;.toml · 种子与回退通道</small></div>
+    <div class="step"><b><span class="stepnum">3</span>应用·环境级</b><small>中心 active 快照（app, env）</small></div>
+    <div class="step dim" style="opacity:.62;border-style:dashed"><b><span class="stepnum">4</span>站点覆盖</b><small>site=dc-a/dc-b/dr · 预留</small></div>
+    <div class="step dim" style="opacity:.62;border-style:dashed"><b><span class="stepnum">5</span>单元覆盖</b><small>unit=cell-* · 预留</small></div>
+    <div class="step"><b><span class="stepnum">6</span>env 白名单</b><small>仅 bootstrap 类，最高优先级</small></div>
+  </div>
+  <div class="note"><b>规则：</b>覆盖只能覆盖已存在的 key（不能无中生有）；环境级 key 删除时级联处理覆盖项；每次解析输出来源标记，启动打印 <code>app=gateway env=prod revision=… sources=[default,toml,env]</code>，解决「改了没生效」的排查成本。</div>
+</section>
+
+<section id="s5">
+  <h2>5. 关键数据流</h2>
+  <h3>5.1 服务启动</h3>
+  <div class="flow">
+    <div class="step"><b><span class="stepnum">1</span>读 bootstrap</b><small>仅 env/TOML · prod/uat 缺必需项即拒绝启动</small></div>
+    <div class="step"><b><span class="stepnum">2</span>读本地缓存</b><small>last-known-good</small></div>
+    <div class="step"><b><span class="stepnum">3</span>拉快照</b><small>凭证鉴权 · If-None-Match</small></div>
+    <div class="step"><b><span class="stepnum">4</span>合并 + 整份校验</b><small>失败 → 保留缓存值，上报 applied_ok=false</small></div>
+    <div class="step"><b><span class="stepnum">5</span>发布 ConfigHandle</b><small>原子替换 · /healthz 标记 degraded（若用缓存）</small></div>
+  </div>
+  <h3>5.2 面板保存即发布（主通道）</h3>
+  <div class="flow">
+    <div class="step"><b><span class="stepnum">1</span>面板改一项</b><small>按业务域，不感知 app_id</small></div>
+    <div class="step"><b><span class="stepnum">2</span>前后端双重校验</b><small>schema：类型/范围/格式</small></div>
+    <div class="step"><b><span class="stepnum">3</span>prod 二次确认</b><small>输入环境名 + 变更摘要；Secret 类双人复核</small></div>
+    <div class="step"><b><span class="stepnum">4</span>写编辑台 + 立即发布</b><small>base_revision 乐观锁 · 旧 release 置非 active · 写审计</small></div>
+    <div class="step"><b><span class="stepnum">5</span>实例 ≤5s 拉取上报</b><small>全部上报 → 「已生效」；restart 项 → 「需重启」</small></div>
+  </div>
+  <h3>5.3 运行期热更（SDK 循环）</h3>
+  <div class="flow">
+    <div class="step"><b>5s 轮询</b><small>etag 未变 → 304，零开销</small></div>
+    <div class="step"><b>逐 key diff</b><small>不按整体版本号</small></div>
+    <div class="step"><b>hot → 立即替换</b><small>原子</small></div>
+    <div class="step"><b>restart → pending</b><small>/healthz 暴露 config_pending + diff 摘要</small></div>
+    <div class="step"><b>snapshot → 新会话</b><small>存量沿用</small></div>
+    <div class="step"><b>上报 applied</b><small>revision + 结果 → 漂移/落后节点可见</small></div>
+  </div>
+</section>
+
+<section id="s6">
+  <h2>6. 故障降级矩阵</h2>
+  <p class="sub">中心故障不阻断业务：启动不依赖中心在线，运行靠本地快照。</p>
+  <table>
+    <tr><th>场景</th><th>行为</th></tr>
+    <tr><td>中心不可达，有缓存</td><td class="ok">继续运行 · 轮询指数退避（至 60s）· 指标告警</td></tr>
+    <tr><td>中心不可达，无缓存，dev</td><td class="warn">默认 + TOML 启动并告警</td></tr>
+    <tr><td>中心不可达，无缓存，prod/uat</td><td class="bad">拒绝启动（不允许静默跑默认值上线）</td></tr>
+    <tr><td>PG 不可用</td><td>中心只读：返回最近 active 快照的内存副本</td></tr>
+    <tr><td>凭证失效</td><td>沿用缓存 · 指数退避不轰炸 · 暴露 <code>config_auth_failed</code> 指标</td></tr>
+    <tr><td>配置校验失败</td><td>丢弃本次下发，保留旧值，上报 applied_ok=false（非法值不进入运行态）</td></tr>
+    <tr><td>整体回退</td><td>置空 <code>EIM_CONFIG_URL</code> → 回到 TOML + env + 本地文件；缓存保留 7 天供对照</td></tr>
+  </table>
+</section>
+
+<section id="s7">
+  <h2>7. 安全与授权</h2>
+  <div class="layer sec">
+    <div class="lh"><b>安全横切</b><i>分两阶段：先修断点，再做隔离</i></div>
+    <div class="row">
+      <div class="box hl"><b>M1：部署级内部令牌</b><small>部署脚本生成一次，admin/gateway/im/config-service 共用 · 修复当前「未配置 → 内部端点全拒 → 轮询永远 401」的断点</small><span class="tag g">M1</span></div>
+      <div class="box dim"><b>M3：按应用凭证</b><small>app×env 一把 · 服务端从凭证推导身份，不信任请求 env · 读 platform 需 grant · 吊销/轮换双密钥窗口 7 天</small><span class="tag p">M3</span></div>
+      <div class="box hl"><b>Secret 加密落库</b><small>AES-GCM · 主密钥 <code>EIM_CONFIG_MASTER_KEY</code> 不入库 · prod 缺失拒启 · <b>备份必须含主密钥</b>（安装/升级文档显式提示）</small><span class="tag g">M1</span></div>
+      <div class="box hl"><b>三处统一掩码</b><small>GET 响应 / 审计 before-after / 日志，同一套 mask 函数（core 层）</small><span class="tag g">M1</span></div>
+      <div class="box hl"><b>管理端 RBAC</b><small>查看/编辑/发布/回滚四权分立 · M1 先 admin 全权 · 鉴权中间件上移 common（M0）</small><span class="tag c">M0/M1</span></div>
+      <div class="box hl"><b>前端零密钥</b><small>runtime-config 只出 public 且不含用户维度 · 浏览器不持有 app secret</small><span class="tag b">M4</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="s8">
+  <h2>8. 现有 Store 迁移映射</h2>
+  <p class="sub">9 个 JSON Store 全部收敛到中心；M2 拆两批，双写期兼容未切 SDK 的消费者。</p>
+  <table>
+    <tr><th>现有 Store / 文件</th><th>当前消费方</th><th>迁移处置</th><th>批次</th></tr>
+    <tr><td><code>security-policy.json</code></td><td>auth 按 mtime 热加载</td><td>迁中心 hot；<b>收敛 MFA 双源</b>（TOML 仅种子，面板为唯一运行期入口）</td><td class="ok">第一批</td></tr>
+    <tr><td><code>roles.json</code></td><td>auth 登录读文件</td><td>迁中心 hot</td><td class="ok">第一批</td></tr>
+    <tr><td><code>meet-config.json</code></td><td>meet 按 mtime 热加载</td><td>迁中心 hot（LiveKit secret 加密）</td><td>第二批</td></tr>
+    <tr><td><code>modules.json</code></td><td>员工端经网关读取</td><td>迁中心 hot；仍按角色过滤，不进 public</td><td>第二批</td></tr>
+    <tr><td><code>brand.json</code></td><td>登录前公开读取</td><td>迁中心 public，经 runtime-config 下发</td><td>第二批</td></tr>
+    <tr><td><code>capabilities/*.json</code></td><td>im 5s 轮询</td><td>迁中心 hot；Redis 密码标 secret 掩码</td><td>第二批</td></tr>
+    <tr><td><code>service-registry.json</code></td><td>gateway 3s 轮询</td><td>迁中心；网关轮询改 SDK 统一通道</td><td>第二批</td></tr>
+    <tr><td><code>ldap-config.json</code></td><td>仅 admin 持有（预留）</td><td>迁中心；绑定密码 secret</td><td>第二批</td></tr>
+    <tr><td><code>mail-config.json</code></td><td class="bad">死配置：mail-service 实际用按用户账号表，不读此文件</td><td class="bad">先决策：删除面板页，或接通 mail-service 消费；不带着死配置迁移</td><td class="warn">前置决策</td></tr>
+  </table>
+  <div class="note"><b>双写期规则：</b>M2 期间 admin 写中心同时写原文件（兼容未切 SDK 的 auth/meet）；以中心为准，文件写失败只告警，连续 3 次失败转只读。最后一个消费者切 SDK 后才停写文件。TOML 长期保留不删项，只标「已由中心接管」，保证一键回退。</div>
+</section>
+
+<section id="s9">
+  <h2>9. 分期计划（裁剪版）</h2>
+  <p class="sub">相对 docs/17 v2.1 的裁剪：site/unit、按应用凭证、漂移检测、promote、bundle 全部后置；先解决「双事实源、mtime 单机假设、无审计」三个真问题。</p>
+  <table>
+    <tr><th>阶段</th><th>范围</th><th>验收</th></tr>
+    <tr><td><b>M0 前置</b></td><td>鉴权中间件上移 common；内部令牌统一部署注入；mail-config 死配置决策；MFA 双源收敛</td><td>admin 测试全绿；gateway 轮询不再 401</td></tr>
+    <tr><td><b>M1 中心骨架</b></td><td>config-service + 表 + 内部/管理 API + schema 注册 + 导入 + SDK 只读；<b>app+env 两层</b>；版本/审计/回滚三件套</td><td>导入一条即生成版本；凭证鉴权生效；新增 overlay 维度不改合并算法（单测）；中心挂掉有缓存仍能启动</td></tr>
+    <tr><td><b>M2 admin 收敛</b></td><td>拆两批：先 security/roles，验证双写期后再迁其余 7 个 Store；原 API 响应结构不变</td><td>管理页功能不变；data/*.json 只读不写（双写期除外）</td></tr>
+    <tr><td><b>M3 服务切 SDK</b></td><td>auth / gateway / admin 先切；<b>此时才引入按应用凭证</b>与轮换工具</td><td>热更 ≤5s；restart 项只标 pending；凭证 dev 读不到 prod</td></tr>
+    <tr><td><b>M4 前端统一入口</b></td><td><code>/api/v1/runtime-config</code> 网关聚合 public</td><td>品牌与开关单入口；modules 不进 public</td></tr>
+    <tr><td><b>M5 全量</b></td><td>其余 6 服务 + 管理端配置中心页 + 实例版本视图</td><td>6 服务无 TOML 也能启动；落后节点可见</td></tr>
+    <tr><td class="dim" style="opacity:.62"><b>后置</b></td><td style="opacity:.62">site/unit 覆盖 · 漂移检测 · promote · bundle · 灰度到单实例 · 自动轮换</td><td style="opacity:.62">出现真实多机房/多产品需求再启用</td></tr>
+  </table>
+  <div class="note"><b>M1 边界：</b>不修改任何现有服务的启动路径；<code>EIM_CONFIG_URL</code> 未配置时中心完全旁路。</div>
+</section>
+
+<section id="s10">
+  <h2>10. 部署形态</h2>
+  <table>
+    <tr><th>形态</th><th>env</th><th>存储</th><th>说明</th></tr>
+    <tr><td>本地开发</td><td>dev</td><td>内存 / JSON 文件</td><td>无 PG 可跑；中心可完全旁路（今天本地运行即此形态）</td></tr>
+    <tr><td>验收</td><td>uat</td><td>PG（可重置）</td><td>与生产同结构；<b>同样启用严格安全校验</b>，暴露弱密钥问题</td></tr>
+    <tr><td>生产·单机</td><td>prod</td><td>PG</td><td>环境级配置直接生效；面板可改 + 二次确认 + 回滚</td></tr>
+    <tr><td style="opacity:.62">生产·同城/灾备/单元化</td><td style="opacity:.62">prod + site/unit</td><td style="opacity:.62">PG 主从 + 单元只读副本</td><td style="opacity:.62">预留：覆盖层字段已留，启用时只加 overlay</td></tr>
+  </table>
+  <div class="note"><b>EIM_ENV 三值：</b>dev / uat / prod（production 为别名），未知值拒绝启动；prod 与 uat 均触发严格校验（弱密钥/默认值拒启）。</div>
+</section>
+
+<section id="s11">
+  <h2>11. 立即修复项（不依赖大改造，半天量级）</h2>
+  <div class="row">
+    <div class="box hl"><b>① fail-fast</b><small><code>load_or_default</code> 与 JSON store 在 prod/uat 下：文件缺失/损坏拒绝启动，不再静默用开发默认值</small></div>
+    <div class="box hl"><b>② 内部令牌统一注入</b><small>部署脚本生成一次，admin/gateway/im 共用，消除注册表轮询 401</small></div>
+    <div class="box hl"><b>③ 启动打印配置来源</b><small>每个配置项最终值 + 来源链（default/toml/env/json），P1 的最小实现</small></div>
+  </div>
+</section>
+
+</main>
+</div>
+<footer>
+  EIM 统一配置中心架构设计图 · 裁剪版 M1 · 生成于 2026-12-13 ·
+  依据：docs/17-统一配置中心实施方案.md（v2.1）+ 评审对齐结论（逻辑三层/物理两层、M1 裁剪范围）·
+  代码证据：crates/common/src/config.rs、runtime_config.rs、modules.rs、capability.rs；crates/admin-service/src/routes.rs；crates/gateway/src/main.rs
+</footer>
+</body>
+</html>

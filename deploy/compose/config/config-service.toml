@@ -1,0 +1,16 @@
+# Docker Compose 环境配置：config-service（统一配置中心）
+[server]
+addr = "0.0.0.0:8088"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[database]
+url = "postgres://eim:eim@postgres:5432/eim"
+max_connections = 5
+
+data_dir = "data"
+internal_token = "dev-internal-token"
+apps_config = "config/apps.toml"

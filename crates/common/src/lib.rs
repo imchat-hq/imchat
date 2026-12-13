@@ -3,6 +3,7 @@
 pub mod capability;
 pub mod client_ip;
 pub mod config;
+pub mod config_center;
 pub mod fsutil;
 pub mod http;
 pub mod jwt;

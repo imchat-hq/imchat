@@ -26,5 +26,5 @@ COPY --from=build /src/target/release/${SERVICE} /app/service
 # 配置由 ConfigMap / 挂载提供到 /app/config/<name>.toml，运行时数据在 /app/data
 # 非 root 运行；bind mount 场景需保证 /app/data 对 10001 可写
 USER 10001:10001
-EXPOSE 8081 8082 8083 8084 8085 8086 8087 8090
+EXPOSE 8081 8082 8083 8084 8085 8086 8087 8088 8090
 ENTRYPOINT ["/app/service"]
