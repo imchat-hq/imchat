@@ -751,9 +751,13 @@ async fn list_files(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-    let (files, total) = state
-        .store
-        .list_metas(me, query.as_deref(), limit, q.offset.unwrap_or(0));
+    let store = state.store.clone();
+    let (files, total) = tokio::task::spawn_blocking(move || {
+        store.list_metas(me, query.as_deref(), limit, q.offset.unwrap_or(0))
+    })
+    .await
+    .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    .map_err(|_| ApiError::new(ErrorCode::Internal))?;
     Ok(Json(FileListView { files, total }))
 }
 

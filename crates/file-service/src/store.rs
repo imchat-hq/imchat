@@ -36,6 +36,8 @@ pub struct FileMeta {
 }
 
 pub struct DiskStore {
+    // 只缓存不可变 sidecar，列表成员始终来自共享目录，跨副本新增文件立即可见。
+    meta_cache: std::sync::RwLock<std::collections::HashMap<Uuid, FileMeta>>,
     root: PathBuf,
     max_size: u64,
     blocked_exts: Vec<String>,
@@ -53,7 +55,15 @@ impl DiskStore {
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("meta"))?;
         std::fs::create_dir_all(root.join(".tmp"))?;
+        let index = root.join("by-uploader");
+        let ready = index.join(".ready");
+        if !ready.try_exists()? {
+            std::fs::create_dir_all(&index)?;
+            Self::rebuild_index(&root)?;
+            std::fs::write(ready, b"1")?;
+        }
         Ok(Self {
+            meta_cache: Default::default(),
             root,
             max_size: max_size_mb.saturating_mul(1024 * 1024),
             blocked_exts,
@@ -175,9 +185,21 @@ impl DiskStore {
         };
         let meta_path = self.meta_path(meta.file_id);
         let text = serde_json::to_string(&meta).map_err(|_| ErrorCode::Internal)?;
-        tokio::fs::write(&meta_path, text)
-            .await
-            .map_err(|_| ErrorCode::Internal)?;
+        let root = self.root.clone();
+        let tmp = self.tmp_path();
+        let entry = meta.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            std::fs::write(&tmp, text)?;
+            std::fs::rename(tmp, &meta_path)?;
+            if let Err(e) = Self::index_entry(&root, &entry) {
+                let _ = std::fs::remove_file(meta_path);
+                return Err(e);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| ErrorCode::Internal)?
+        .map_err(|_| ErrorCode::Internal)?;
         Ok(meta)
     }
 
@@ -185,32 +207,102 @@ impl DiskStore {
         self.root.join("meta").join(format!("{file_id}.json"))
     }
 
-    /// 读元数据；file_id 非法（路径注入）或不存在返回 None
-    /// 列出指定上传者的文件元数据（文件名模糊匹配；创建时间新→旧；分页）。
-    /// 开发版扫描 meta/ sidecar；生产切 MinIO+PG 后改为索引查询。
+    fn index_entry(root: &Path, meta: &FileMeta) -> std::io::Result<()> {
+        let dir = root.join("by-uploader").join(meta.uploader.to_string());
+        std::fs::create_dir_all(&dir)?;
+        // sidecar 不可变，硬链接让列表无需访问全局目录。
+        let source = root.join("meta").join(format!("{}.json", meta.file_id));
+        let target = dir.join(format!("{}_{}", meta.created_at, meta.file_id));
+        match std::fs::hard_link(&source, &target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => {
+                // 不支持硬链接的卷使用原子副本。
+                let tmp = root.join(".tmp").join(Uuid::new_v4().to_string());
+                std::fs::copy(source, &tmp)?;
+                std::fs::rename(tmp, target)
+            }
+        }
+    }
+
+    /// 停服后移走 by-uploader 目录，重启即从原始 sidecar 重建。
+    pub fn rebuild_index(root: &Path) -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(root.join("meta"))? {
+            let path = entry?.path();
+            if path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            match serde_json::from_slice::<FileMeta>(&bytes) {
+                Ok(meta)
+                    if path
+                        .file_stem()
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| Uuid::parse_str(v).ok())
+                        == Some(meta.file_id) =>
+                {
+                    Self::index_entry(root, &meta)?
+                }
+                Ok(_) => tracing::warn!(?path, "文件 ID 不匹配"),
+                Err(e) => tracing::warn!(?path,%e,"跳过损坏的文件元数据"),
+            }
+        }
+        Ok(())
+    }
+
     pub fn list_metas(
         &self,
         uploader: Uuid,
         query: Option<&str>,
         limit: u32,
         offset: u32,
-    ) -> (Vec<FileMeta>, u64) {
-        let meta_dir = self.root.join("meta");
-        let Ok(entries) = std::fs::read_dir(&meta_dir) else {
-            return (Vec::new(), 0);
+    ) -> std::io::Result<(Vec<FileMeta>, u64)> {
+        let dir = self.root.join("by-uploader").join(uploader.to_string());
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], 0)),
+            Err(e) => return Err(e),
         };
-        let q = query.map(|s| s.to_lowercase());
-        let mut metas: Vec<FileMeta> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
+        let q = query.map(str::to_lowercase);
+        let mut metas = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.split_once('_'))
+                .and_then(|(_, id)| Uuid::parse_str(id).ok())
+            else {
                 continue;
             };
-            let Ok(meta) = serde_json::from_str::<FileMeta>(&text) else {
-                continue;
+            let cached = self
+                .meta_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&id)
+                .cloned();
+            let meta = if let Some(meta) = cached {
+                meta
+            } else {
+                let bytes = match std::fs::read(entry.path()) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                let Ok(meta) = serde_json::from_slice::<FileMeta>(&bytes) else {
+                    continue;
+                };
+                if meta.file_id != id {
+                    continue;
+                }
+                let mut cache = self.meta_cache.write().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 4096 {
+                    if let Some(key) = cache.keys().next().copied() {
+                        cache.remove(&key);
+                    }
+                }
+                cache.insert(id, meta.clone());
+                meta
             };
             if meta.uploader != uploader {
                 continue;
@@ -222,14 +314,18 @@ impl DiskStore {
             }
             metas.push(meta);
         }
-        metas.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        metas.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then(a.file_id.cmp(&b.file_id))
+        });
         let total = metas.len() as u64;
         let page: Vec<FileMeta> = metas
             .into_iter()
             .skip(offset as usize)
             .take(limit as usize)
             .collect();
-        (page, total)
+        Ok((page, total))
     }
 
     pub async fn get_meta(&self, file_id: Uuid) -> Option<FileMeta> {
@@ -369,6 +465,15 @@ mod tests {
         // 元数据可读
         let got = store.get_meta(m1.file_id).await.unwrap();
         assert_eq!(got.sha256, sha);
+        assert_eq!(store.list_metas(uploader, None, 1, 1).unwrap().1, 2);
+        assert_eq!(
+            store.list_metas(uploader, Some("COPY"), 10, 0).unwrap().0[0].file_id,
+            m2.file_id
+        );
+        assert_eq!(store.list_metas(Uuid::new_v4(), None, 10, 0).unwrap().1, 0);
+        std::fs::rename(dir.path().join("by-uploader"), dir.path().join("old")).unwrap();
+        let reopened = DiskStore::new(dir.path(), 1, vec![], true).unwrap();
+        assert_eq!(reopened.list_metas(uploader, None, 10, 0).unwrap().1, 2);
     }
 
     #[tokio::test]
@@ -457,5 +562,60 @@ mod tests {
         let dir = tempdir_helper::TempDir::new("meta");
         let store = store(&dir);
         assert!(store.get_meta(Uuid::new_v4()).await.is_none());
+    }
+
+    #[test]
+    #[ignore = "creates 100k temporary metadata records"]
+    fn list_scale() {
+        let dir = tempdir_helper::TempDir::new("scale");
+        let store = store(&dir);
+        let me = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut ids = vec![];
+        for i in 1..=100_000 {
+            let meta = FileMeta {
+                file_id: Uuid::new_v4(),
+                name: format!("report-{i}"),
+                mime: "text/plain".into(),
+                size: 1,
+                sha256: "0".repeat(64),
+                uploader: if i <= 50 { me } else { other },
+                conversation_id: None,
+                meeting_id: None,
+                created_at: 1,
+            };
+            if i <= 50 {
+                ids.push(meta.file_id)
+            }
+            std::fs::write(
+                store.meta_path(meta.file_id),
+                serde_json::to_vec(&meta).unwrap(),
+            )
+            .unwrap();
+            DiskStore::index_entry(dir.path(), &meta).unwrap();
+            if i == 10000 || i == 100000 {
+                ids.sort();
+                for _ in 0..3 {
+                    store.meta_cache.write().unwrap().clear();
+                    let start = std::time::Instant::now();
+                    let (_, total) = store.list_metas(me, Some("REPORT"), 20, 20).unwrap();
+                    assert_eq!(total, 50);
+                    let cold = start.elapsed();
+                    let mut samples = vec![];
+                    for _ in 0..200 {
+                        let start = std::time::Instant::now();
+                        let (page, total) = store.list_metas(me, Some("REPORT"), 20, 20).unwrap();
+                        samples.push(start.elapsed());
+                        assert_eq!(total, 50);
+                        assert_eq!(
+                            page.iter().map(|m| m.file_id).collect::<Vec<_>>(),
+                            ids[20..40]
+                        );
+                    }
+                    samples.sort();
+                    println!("records={i} cold={cold:?} p95={:?}", samples[189]);
+                }
+            }
+        }
     }
 }
