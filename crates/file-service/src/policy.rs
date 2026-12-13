@@ -69,7 +69,7 @@ impl FilePolicyProvider for ConfigFilePolicyProvider {
     }
 }
 
-/// 配置中心驱动实现：基线取启动合并后的 storage 配置，
+/// 配置中心驱动实现：基线取中心合并前的本地 storage 配置，
 /// 中心每次发布（overlay）覆盖 5 个热更字段后重建快照；非法字段回退默认并告警。
 pub struct CenterFilePolicyProvider {
     base: FileStorageConfig,

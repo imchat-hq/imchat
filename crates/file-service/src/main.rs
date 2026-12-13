@@ -26,6 +26,7 @@ async fn main() -> anyhow::Result<()> {
     )?;
 
     // 配置中心（可选）：启动合并 restart 项（大小上限/类型管控），热更项经策略提供者应用
+    let baseline = settings.clone();
     let mut center = None;
     if let Some(opts) = common::config_center::CenterOptions::from_env() {
         let c = common::config_center::ConfigCenter::start_typed::<FileSettings>(
@@ -52,7 +53,8 @@ async fn main() -> anyhow::Result<()> {
     let policy: Arc<dyn file_service::policy::FilePolicyProvider> = match &center {
         Some(c) => {
             let p =
-                Arc::new(file_service::policy::CenterFilePolicyProvider::from_settings(&settings));
+                Arc::new(file_service::policy::CenterFilePolicyProvider::from_settings(&baseline));
+            p.apply_overlay(&c.overlay());
             let sink = p.clone();
             c.spawn_apply(move |ov| sink.apply_overlay(&ov));
             p

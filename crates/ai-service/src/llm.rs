@@ -38,6 +38,7 @@ impl ChatMsg {
 }
 
 pub struct LlmGateway {
+    baseline: common::config::LlmConfig,
     cfg: std::sync::RwLock<common::config::LlmConfig>,
     http: reqwest::Client,
 }
@@ -49,6 +50,7 @@ impl LlmGateway {
             .build()
             .unwrap_or_default();
         Self {
+            baseline: cfg.clone(),
             cfg: std::sync::RwLock::new(cfg),
             http,
         }
@@ -70,7 +72,7 @@ impl LlmGateway {
     /// 配置中心热更：enabled / base_url / api_key / model 即时生效；
     /// 超时与向量化参数为重启项（HTTP 客户端与 embedder 构造时冻结）
     pub fn apply_overlay(&self, overlay: &std::collections::BTreeMap<String, serde_json::Value>) {
-        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = self.baseline.clone();
         if let Some(v) = overlay.get("llm.enabled").and_then(|v| v.as_bool()) {
             cfg.enabled = v;
         }
@@ -84,6 +86,7 @@ impl LlmGateway {
             cfg.model = v.to_string();
         }
         tracing::info!(enabled = cfg.enabled, model = %cfg.model, "LLM 配置已按配置中心发布热更");
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
     }
 
     /// 流式对话。Err 表示请求失败（调用方决定降级）。
@@ -223,11 +226,15 @@ mod tests {
         g.apply_overlay(&ov);
         assert!(g.enabled());
         assert_eq!(g.model(), "qwen2.5:14b");
-        // 部分 overlay：未下发字段保持现值
+        // 完整快照中撤销的字段恢复本地基线
         let mut partial = std::collections::BTreeMap::new();
         partial.insert("llm.enabled".into(), serde_json::json!(false));
         g.apply_overlay(&partial);
         assert!(!g.enabled());
-        assert_eq!(g.model(), "qwen2.5:14b");
+        assert_eq!(g.model(), common::config::LlmConfig::default().model);
+        assert_eq!(
+            g.cfg.read().unwrap().api_key,
+            common::config::LlmConfig::default().api_key
+        );
     }
 }

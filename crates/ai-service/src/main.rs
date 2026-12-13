@@ -20,6 +20,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(path = %config_path, llm_enabled = settings.llm.enabled, "ai-service 配置加载");
 
     // 配置中心（可选）：启动合并 restart 项（向量化/知识库/超时），LLM 开关等 4 项热更
+    let baseline = settings.llm.clone();
     let mut center = None;
     if let Some(opts) = common::config_center::CenterOptions::from_env() {
         let c = common::config_center::ConfigCenter::start_typed::<AiSettings>(
@@ -46,8 +47,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let store = Arc::new(KbStore::new(&settings.kb.dir, embedder, settings.kb.clone()).await?);
-    let gateway = Arc::new(LlmGateway::new(settings.llm.clone()));
+    let mut runtime = settings.llm.clone();
+    runtime.enabled = baseline.enabled;
+    runtime.model = baseline.model;
+    runtime.base_url = baseline.base_url;
+    runtime.api_key = baseline.api_key;
+    let gateway = Arc::new(LlmGateway::new(runtime));
     if let Some(c) = &center {
+        gateway.apply_overlay(&c.overlay());
         let sink = gateway.clone();
         c.spawn_apply(move |ov| sink.apply_overlay(&ov));
     }
