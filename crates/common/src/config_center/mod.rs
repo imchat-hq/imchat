@@ -1,8 +1,8 @@
 //! config-client（SDK 逻辑层）：拉取中心快照 → 合并 → 热更句柄。
 //!
 //! 降级保证：
-//! - 启动：中心不可达 → 本地 last-known-good 缓存（≤7 天）→ TOML 基线，绝不阻断启动；
-//!   生产无缓存回落基线时打 ERROR 告警（监控应据此报警）
+//! - 启动：中心不可达 → 本地 last-known-good 缓存→ TOML 基线，绝不阻断启动；
+//!   无缓存回落基线时打 WARN 告警（监控应据此报警）
 //! - 运行：值常驻内存（ConfigCenter.get 无 IO）；轮询失败指数退避（5s→60s），
 //!   生产期间失败按 warn 持续可见
 //! - 校验失败：保留旧值并上报 applied_ok=false
@@ -14,11 +14,10 @@ pub mod cache;
 pub mod merge;
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -64,7 +63,72 @@ impl CenterOptions {
     }
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeStatus {
+    pub source: &'static str,
+    pub connection: &'static str,
+    pub revision: i64,
+    pub backup_revision: i64,
+    pub backup_at: i64,
+    pub backup_failed: bool,
+    pub apply_failed: bool,
+    pub pending_restart: usize,
+}
+impl Default for RuntimeStatus {
+    fn default() -> Self {
+        Self {
+            source: "DEFAULT",
+            connection: "DISCONNECTED",
+            revision: 0,
+            backup_revision: 0,
+            backup_at: 0,
+            backup_failed: false,
+            apply_failed: false,
+            pending_restart: 0,
+        }
+    }
+}
+
+// 每个进程只有一个服务主配置。监控只读内存，不依赖配置中心的心跳链路。
+static ACTIVE: Mutex<Option<std::sync::Weak<ConfigCenter>>> = Mutex::new(None);
+static BASE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+pub fn register_baseline(path: &str) {
+    let _ = BASE.set(if std::path::Path::new(path).is_file() {
+        "TOML"
+    } else {
+        "BUILTIN"
+    });
+}
+pub(crate) fn append_stats(details: &mut BTreeMap<String, String>) {
+    let center = ACTIVE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    let base = BASE.get().copied().unwrap_or("BUILTIN");
+    details.insert("config_base".into(), base.into());
+    let status = if let Some(center) = center {
+        details.insert("config_env".into(), center.opts.env.clone());
+        center.status()
+    } else {
+        RuntimeStatus {
+            source: if base == "TOML" { "LOCAL" } else { "DEFAULT" },
+            connection: "DISABLED",
+            ..Default::default()
+        }
+    };
+    for (key, value) in serde_json::to_value(status).unwrap().as_object().unwrap() {
+        details.insert(
+            format!("config_{key}"),
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string()),
+        );
+    }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
 struct SnapshotResp {
     revision: i64,
     values: BTreeMap<String, Value>,
@@ -78,7 +142,8 @@ struct Delivery {
     from_cache: bool,
     snap: SnapshotResp,
     overlay: BTreeMap<String, Value>,
-    pending: Vec<String>,
+    pending: BTreeMap<String, Value>,
+    merged: Arc<Value>,
     valid: bool,
 }
 
@@ -87,13 +152,11 @@ pub struct ConfigCenter {
     boot_restart: Mutex<BTreeMap<String, Value>>,
     opts: CenterOptions,
     http: reqwest::Client,
-    local: Value,
-    values: RwLock<Arc<Value>>,
-    /// 最近一次成功应用的中心快照原始 key（点路径）；不含本地基线字段
-    overlay: RwLock<BTreeMap<String, Value>>,
-    revision: AtomicI64,
+    local: Arc<Value>,
+    effective: RwLock<Option<Arc<Delivery>>>,
+    backup: Mutex<Option<cache::CacheFile>>,
     etag: Mutex<Option<String>>,
-    pending: RwLock<BTreeMap<String, Value>>,
+    status: Mutex<RuntimeStatus>,
     validate: Validator,
 }
 
@@ -124,71 +187,68 @@ impl ConfigCenter {
         let center = Arc::new(Self {
             delivery: tokio::sync::watch::channel(None).0,
             boot_restart: Mutex::new(BTreeMap::new()),
-            values: RwLock::new(Arc::new(local.clone())),
-            overlay: RwLock::new(BTreeMap::new()),
             opts,
             http,
-            local,
-            revision: AtomicI64::new(0),
+            local: Arc::new(local),
+            effective: RwLock::new(None),
+            backup: Mutex::new(None),
             etag: Mutex::new(None),
-            pending: RwLock::new(BTreeMap::new()),
+            status: Mutex::new(RuntimeStatus::default()),
             validate,
         });
-        // 启动拉取：失败 → 缓存 → 基线（逐级降级，不阻断）
-        match center.fetch_snapshot().await {
-            Ok(Some(snap)) => {
-                center.apply(snap, true, false);
-            }
-            Ok(None) => {
-                tracing::info!(app = %center.opts.app_id, "中心尚无发布版本，使用本地配置");
-            }
+        // 只有冷启动允许从磁盘恢复。404 表示尚未发布，不能复活已撤销的配置。
+        let recover = match center.fetch_snapshot().await {
+            Ok(Some(snap)) => !center.apply(snap, true, false),
+            Ok(None) => false,
             Err(e) => {
-                let prod = center.opts.env == "prod";
-                if let Some(c) = cache::load(
-                    &center.opts.cache_dir,
-                    &center.opts.app_id,
-                    &center.opts.env,
-                ) {
-                    let snap = SnapshotResp {
-                        revision: c.revision,
-                        values: c.values,
-                        reload: c.reload,
-                    };
-                    center.apply(snap, true, true);
-                    if prod {
-                        tracing::warn!(
-                            app = %center.opts.app_id, revision = c.revision,
-                            "配置中心不可达（{e}），生产以本地缓存启动（last-known-good）"
-                        );
-                    } else {
-                        tracing::info!(
-                            revision = c.revision,
-                            "配置中心不可达（{e}），使用本地缓存配置启动（last-known-good）"
-                        );
-                    }
-                } else if prod {
-                    tracing::error!(
-                        app = %center.opts.app_id,
-                        "配置中心不可达（{e}）且无本地缓存：生产以 TOML 基线启动。\
-                         请检查 config-service 与 EIM_CONFIG_URL；中心恢复后轮询会自动追平"
-                    );
-                } else {
-                    tracing::warn!(
-                        app = %center.opts.app_id,
-                        "配置中心不可达（{e}）且无本地缓存，使用 TOML 基线启动"
-                    );
-                }
+                tracing::warn!(app=%center.opts.app_id,error=%e,"启动时配置中心不可用");
+                true
             }
+        };
+        // 启动时核验备份以便后续轮换；只有中心异常时才将备份作为运行配置。
+        for c in cache::candidates(
+            &center.opts.cache_dir,
+            &center.opts.app_id,
+            &center.opts.env,
+        ) {
+            if recover {
+                let snap = SnapshotResp {
+                    revision: c.revision,
+                    values: c.values.clone(),
+                    reload: c.reload.clone(),
+                };
+                if !center.apply(snap, true, true) {
+                    continue;
+                }
+                tracing::warn!(app=%center.opts.app_id,revision=c.revision,"已加载本地配置备份");
+            }
+            let mut st = center.status.lock().unwrap();
+            st.backup_at = c.saved_at;
+            st.backup_revision = c.revision;
+            *center.backup.lock().unwrap() = Some(c);
+            break;
+        }
+        if recover {
+            if center.revision() == 0 {
+                tracing::warn!(app=%center.opts.app_id,"无有效备份，使用本地默认配置");
+            }
+            *center.etag.lock().unwrap() = None;
         }
         center
     }
 
+    pub fn status(&self) -> RuntimeStatus {
+        self.status.lock().unwrap().clone()
+    }
+
     /// 当前生效值（内存读取，无 IO）
     pub fn get(&self) -> Arc<Value> {
-        self.values
+        self.effective
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.merged.clone())
+            .unwrap_or_else(|| self.local.clone())
     }
 
     pub fn typed<T: DeserializeOwned>(&self) -> Option<T> {
@@ -196,16 +256,22 @@ impl ConfigCenter {
     }
 
     pub fn revision(&self) -> i64 {
-        self.revision.load(Ordering::Relaxed)
+        self.effective
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |d| d.snap.revision)
     }
 
     /// 最近一次成功应用的中心快照原始 key（点路径 → 值），不含本地基线字段。
     /// 服务据此只覆盖中心真正下发的项，避免把本地基线误当作中心值回写。
     pub fn overlay(&self) -> BTreeMap<String, Value> {
-        self.overlay
+        self.effective
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.overlay.clone())
+            .unwrap_or_default()
     }
 
     /// 首次同步应用，后续由单个任务按序确认。失败时保留候选，即使 HTTP 304 也会重试。
@@ -213,9 +279,12 @@ impl ConfigCenter {
     where
         F: FnMut(BTreeMap<String, Value>) -> anyhow::Result<()> + Send + 'static,
     {
+        *ACTIVE.lock().unwrap() = Some(Arc::downgrade(self));
         let mut rx = self.delivery.subscribe();
         let center = self.clone();
         let mut running = 0;
+        let mut applied: Option<Arc<Delivery>> = None;
+        let mut dirty = false;
         let mut process = move |item: Option<Arc<Delivery>>| {
             let Some(d) = item else {
                 return (0, 0, Vec::new(), None);
@@ -223,24 +292,40 @@ impl ConfigCenter {
             let rev = d.snap.revision;
             let error = if !d.valid {
                 Some("配置校验失败，保留旧值")
-            } else if running != rev {
+            } else if applied.as_ref().is_some_and(|old| old.snap == d.snap) {
+                // 从冷备恢复后，中心确认同一版本时仅更新来源，避免二次执行业务回调。
+                if !d.from_cache {
+                    center.status.lock().unwrap().source = "CENTER";
+                }
+                None
+            } else {
                 match apply(d.overlay.clone()) {
                     Ok(()) => {
+                        *center.effective.write().unwrap() = Some(d.clone());
                         running = rev;
-                        if !d.from_cache {
-                            center.save_cache(&d.snap);
-                        }
+                        applied = Some(d.clone());
+                        dirty = !d.from_cache;
+                        let mut st = center.status.lock().unwrap();
+                        st.source = if d.from_cache { "BACKUP" } else { "CENTER" };
+                        st.revision = rev;
+                        st.pending_restart = d.pending.len();
                         None
                     }
                     Err(e) => {
+                        *center.effective.write().unwrap() = applied.clone();
                         tracing::warn!(revision=rev,error=%e,"业务配置应用失败，将重试");
                         Some("业务配置应用失败，等待重试")
                     }
                 }
-            } else {
-                None
             };
-            (rev, running, d.pending.clone(), error)
+            center.status.lock().unwrap().apply_failed = error.is_some();
+            // 写入失败只重试已经确认的快照，不能用本次失败的候选值覆盖备份。
+            if dirty {
+                if let Some(current) = &applied {
+                    dirty = !center.save_cache(&current.snap);
+                }
+            }
+            (rev, running, d.pending.keys().cloned().collect(), error)
         };
         let first = rx.borrow_and_update().clone();
         let mut report = process(first);
@@ -250,7 +335,11 @@ impl ConfigCenter {
                 center
                     .report_applied(report.0, report.1, &report.2, report.3)
                     .await;
-                let delay = if report.3.is_some() { 5 } else { 15 };
+                let delay = if report.3.is_some() || center.status().backup_failed {
+                    5
+                } else {
+                    15
+                };
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
                     res = rx.changed() => if res.is_err() {break},
@@ -263,10 +352,12 @@ impl ConfigCenter {
 
     /// restart 类 key 的待生效值（重启后由新进程按启动快照应用）
     pub fn pending_restart(&self) -> BTreeMap<String, Value> {
-        self.pending
+        self.effective
             .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .unwrap()
+            .as_ref()
+            .map(|d| d.pending.clone())
+            .unwrap_or_default()
     }
 
     /// 后台轮询（5s，失败退避至 60s）。返回的 JoinHandle 可随进程生命周期忽略。
@@ -299,6 +390,16 @@ impl ConfigCenter {
 
     /// Ok(None) = 304 未变化或中心无版本
     async fn fetch_snapshot(&self) -> anyhow::Result<Option<SnapshotResp>> {
+        let result = self.request_snapshot().await;
+        self.status.lock().unwrap().connection = if result.is_ok() {
+            "CONNECTED"
+        } else {
+            "DISCONNECTED"
+        };
+        result
+    }
+
+    async fn request_snapshot(&self) -> anyhow::Result<Option<SnapshotResp>> {
         let mut req = self
             .http
             .get(format!("{}/internal/v1/snapshot", self.opts.url))
@@ -317,7 +418,14 @@ impl ConfigCenter {
                     .get(reqwest::header::ETAG)
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.to_string());
-                let snap: SnapshotResp = resp.json().await?;
+                let body: Value = resp.json().await?;
+                anyhow::ensure!(
+                    body.get("app_id").is_none_or(|v| v == &self.opts.app_id)
+                        && body.get("env").is_none_or(|v| v == &self.opts.env),
+                    "配置归属不符"
+                );
+                let snap: SnapshotResp = serde_json::from_value(body)?;
+                anyhow::ensure!(snap.revision > 0, "无效配置版本");
                 *self.etag.lock().unwrap() = etag;
                 Ok(Some(snap))
             }
@@ -327,7 +435,7 @@ impl ConfigCenter {
 
     /// 应用快照：startup 时全部 key 生效；轮询时 restart key 只进 pending。
     /// 校验失败保留旧值并上报 applied_ok=false。
-    fn apply(&self, snap: SnapshotResp, startup: bool, from_cache: bool) {
+    fn apply(&self, snap: SnapshotResp, startup: bool, from_cache: bool) -> bool {
         let mut live = BTreeMap::new();
         let mut pending = BTreeMap::new();
         let mut boot = self.boot_restart.lock().unwrap();
@@ -360,7 +468,7 @@ impl ConfigCenter {
         }
         let overlay = live.clone();
         let merged = merge::deep_merge(
-            &self.local,
+            self.local.as_ref(),
             &merge::expand_dot_paths(&Value::Object(live.into_iter().collect())),
         );
         let ok = (self.validate)(&merged);
@@ -373,10 +481,6 @@ impl ConfigCenter {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
             }
-            *self.values.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(merged);
-            *self.overlay.write().unwrap_or_else(|e| e.into_inner()) = overlay.clone();
-            *self.pending.write().unwrap_or_else(|e| e.into_inner()) = pending.clone();
-            self.revision.store(snap.revision, Ordering::Release);
         } else {
             tracing::error!(app = %self.opts.app_id, revision = snap.revision, "配置快照校验失败，保留旧值");
         }
@@ -384,31 +488,48 @@ impl ConfigCenter {
             .delivery
             .borrow()
             .as_ref()
-            .is_some_and(|d| d.snap.revision == snap.revision && d.valid == ok)
+            .is_some_and(|d| d.snap == snap && d.valid == ok && d.from_cache == from_cache)
         {
-            return;
+            return ok;
         }
-        self.delivery.send_replace(Some(Arc::new(Delivery {
+        let candidate = Arc::new(Delivery {
             from_cache,
             snap,
             overlay,
-            pending: pending.into_keys().collect(),
+            pending,
+            merged: Arc::new(merged),
             valid: ok,
-        })));
+        });
+        // 未注册回调的纯读取服务直接应用；热更订阅者必须先通过业务确认。
+        if ok && (startup || self.delivery.receiver_count() == 0) {
+            *self.effective.write().unwrap() = Some(candidate.clone());
+        }
+        self.delivery.send_replace(Some(candidate));
+        ok
     }
 
-    fn save_cache(&self, snap: &SnapshotResp) {
-        cache::save(
-            &self.opts.cache_dir,
-            &cache::CacheFile {
-                app_id: self.opts.app_id.clone(),
-                env: self.opts.env.clone(),
-                revision: snap.revision,
-                saved_at: chrono::Utc::now().timestamp(),
-                values: snap.values.clone(),
-                reload: snap.reload.clone(),
-            },
-        );
+    fn save_cache(&self, snap: &SnapshotResp) -> bool {
+        let saved_at = chrono::Utc::now().timestamp();
+        let c = cache::CacheFile {
+            app_id: self.opts.app_id.clone(),
+            env: self.opts.env.clone(),
+            revision: snap.revision,
+            saved_at,
+            values: snap.values.clone(),
+            reload: snap.reload.clone(),
+        };
+        let mut backup = self.backup.lock().unwrap();
+        let result = cache::write_backup(&self.opts.cache_dir, &c, backup.as_ref());
+        let mut st = self.status.lock().unwrap();
+        st.backup_failed = result.is_err();
+        if let Err(e) = result {
+            tracing::warn!(error=%e,revision=snap.revision,"配置备份失败，稍后重试");
+            return false;
+        }
+        *backup = Some(c);
+        st.backup_at = saved_at;
+        st.backup_revision = snap.revision;
+        true
     }
 
     async fn report_applied(
@@ -425,7 +546,7 @@ impl ConfigCenter {
             "revision": running.to_string(),
             "applied_ok": error.is_none() && pending.is_empty() && running>0,
             "last_error": error,
-            "delivery": {"received": received.to_string(), "pending_restart":pending},
+            "delivery": {"received": received.to_string(), "pending_restart":pending,"runtime":self.status()},
         });
         let r = self
             .http

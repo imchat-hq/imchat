@@ -1,12 +1,12 @@
-//! 本地 last-known-good 缓存：data/.config-cache/<app>-<env>.json。
-//! 中心不可达时兜底启动；超过 7 天视为过期（宁可回退本地基线也不用陈旧值）。
-
+//! 启动容灾副本。只有启动时读取；静态配置不会因长时间没有发布而过期。
+use aes_gcm::{
+    aead::{Aead, AeadCore, OsRng, Payload},
+    Aes256Gcm, KeyInit, Nonce,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-const MAX_AGE_SECS: i64 = 7 * 24 * 3600;
 
 #[derive(Serialize, Deserialize)]
 pub struct CacheFile {
@@ -23,27 +23,120 @@ pub fn cache_path(cache_dir: &Path, app: &str, env: &str) -> PathBuf {
     cache_dir.join(format!("{app}-{env}.json"))
 }
 
-pub fn load(cache_dir: &Path, app: &str, env: &str) -> Option<CacheFile> {
-    let text = std::fs::read_to_string(cache_path(cache_dir, app, env)).ok()?;
-    let c: CacheFile = serde_json::from_str(&text).ok()?;
-    let age = chrono::Utc::now().timestamp() - c.saved_at;
-    if !(0..=MAX_AGE_SECS).contains(&age) {
-        tracing::warn!(app, env, age_secs = age, "配置缓存过期，忽略");
-        return None;
-    }
-    Some(c)
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && s != "."
+        && s != ".."
 }
 
-pub fn save(cache_dir: &Path, c: &CacheFile) {
-    let path = cache_path(cache_dir, &c.app_id, &c.env);
-    match serde_json::to_vec(c) {
-        Ok(bytes) => {
-            if let Err(e) = crate::fsutil::write_private(&path, &bytes) {
-                tracing::warn!(path = %path.display(), "配置缓存落盘失败: {e}");
+// 使用独立密钥而非中心主密钥。首次写入以原子方式创建，避免同机实例覆盖彼此的密钥。
+fn cipher(dir: &Path, create: bool) -> anyhow::Result<Aes256Gcm> {
+    let path = dir.join(".backup-key");
+    if create && !path.try_exists()? {
+        let tmp = dir.join(format!(".key-{}", uuid::Uuid::new_v4()));
+        crate::fsutil::write_private(&tmp, &Aes256Gcm::generate_key(&mut OsRng))?;
+        let result = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(tmp);
+        if let Err(e) = result {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
             }
         }
-        Err(e) => tracing::warn!("配置缓存序列化失败: {e}"),
     }
+    let key = std::fs::read(path)?;
+    Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("备份密钥无效"))
+}
+
+fn read_one(path: &Path, app: &str, env: &str) -> Option<CacheFile> {
+    let bytes = std::fs::read(path).ok()?;
+    let c: CacheFile = if let Some(data) = bytes.strip_prefix(b"EIM1") {
+        let (nonce, body) = data.split_at_checked(12)?;
+        let clear = cipher(path.parent()?, false)
+            .ok()?
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: body,
+                    aad: format!("{app}|{env}").as_bytes(),
+                },
+            )
+            .ok()?;
+        serde_json::from_slice(&clear).ok()?
+    } else {
+        // 兼容旧版 0600 JSON，沿用原七天期限。
+        let old: CacheFile = serde_json::from_slice(&bytes).ok()?;
+        if chrono::Utc::now().timestamp().saturating_sub(old.saved_at) > 604800 {
+            return None;
+        }
+        old
+    };
+    (c.app_id == app
+        && c.env == env
+        && c.revision > 0
+        && c.saved_at > 0
+        && c.saved_at <= chrono::Utc::now().timestamp())
+    .then_some(c)
+}
+
+pub(super) fn candidates<'a>(
+    dir: &Path,
+    app: &'a str,
+    env: &'a str,
+) -> impl Iterator<Item = CacheFile> + 'a {
+    let path = cache_path(dir, app, env);
+    [path.clone(), path.with_extension("previous")]
+        .into_iter()
+        .filter_map(move |p| {
+            if !valid_name(app) || !valid_name(env) {
+                return None;
+            }
+            read_one(&p, app, env)
+        })
+}
+pub fn load(dir: &Path, app: &str, env: &str) -> Option<CacheFile> {
+    candidates(dir, app, env).next()
+}
+
+pub fn save(dir: &Path, c: &CacheFile) {
+    let previous = load(dir, &c.app_id, &c.env);
+    if let Err(e) = write_backup(dir, c, previous.as_ref()) {
+        tracing::warn!(%e,"配置备份失败");
+    }
+}
+
+pub(super) fn write_backup(
+    dir: &Path,
+    c: &CacheFile,
+    previous: Option<&CacheFile>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_name(&c.app_id) && valid_name(&c.env) && c.revision > 0,
+        "配置备份标识无效"
+    );
+    let key = cipher(dir, true)?;
+    let path = cache_path(dir, &c.app_id, &c.env);
+    // 仅使用进程内已验证的旧快照，即使最新文件被损坏也不会覆盖有效的上一版。
+    if let Some(old) = previous.filter(|old| old.revision != c.revision) {
+        crate::fsutil::write_private(&path.with_extension("previous"), &encrypt(&key, old)?)?;
+    }
+    crate::fsutil::write_private(&path, &encrypt(&key, c)?)?;
+    Ok(())
+}
+
+fn encrypt(key: &Aes256Gcm, c: &CacheFile) -> anyhow::Result<Vec<u8>> {
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let body = key
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &serde_json::to_vec(c)?,
+                aad: format!("{}|{}", c.app_id, c.env).as_bytes(),
+            },
+        )
+        .map_err(|_| anyhow::anyhow!("配置备份加密失败"))?;
+    Ok([b"EIM1".as_slice(), nonce.as_slice(), &body].concat())
 }
 
 #[cfg(test)]
@@ -52,7 +145,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn roundtrip_and_expiry() {
+    fn roundtrip_and_previous() {
         let dir = std::env::temp_dir().join(format!("cc-test-{}", uuid::Uuid::new_v4()));
         let c = CacheFile {
             app_id: "auth".into(),
@@ -65,11 +158,27 @@ mod tests {
         save(&dir, &c);
         let loaded = load(&dir, "auth", "dev").unwrap();
         assert_eq!(loaded.revision, 3);
-        let stale = CacheFile {
-            saved_at: chrono::Utc::now().timestamp() - MAX_AGE_SECS - 10,
+        let next = CacheFile {
+            revision: 4,
+            saved_at: chrono::Utc::now().timestamp() - 10 * 86400 - 10,
             ..c
         };
-        save(&dir, &stale);
+        save(&dir, &next);
+        assert_eq!(load(&dir, "auth", "dev").unwrap().revision, 4);
+        let path = cache_path(&dir, "auth", "dev");
+        write_backup(&dir, &next, Some(&next)).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("mfa_force"));
+        bytes[18] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load(&dir, "auth", "dev").unwrap().revision, 3);
+        std::fs::copy(
+            path.with_extension("previous"),
+            cache_path(&dir, "auth", "prod"),
+        )
+        .unwrap();
+        assert!(load(&dir, "auth", "prod").is_none());
+        std::fs::remove_file(path.with_extension("previous")).unwrap();
         assert!(load(&dir, "auth", "dev").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

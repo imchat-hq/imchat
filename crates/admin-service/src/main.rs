@@ -23,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
     let config_path =
         std::env::var("EIM_ADMIN_CONFIG").unwrap_or_else(|_| "config/admin.toml".into());
     let mut settings = AdminSettings::load_or_default(&config_path)?;
+    common::config_center::register_baseline(&config_path);
     if let Some(secret) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = secret;
     }
@@ -75,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
         let center = common::config_center::ConfigCenter::start(opts, serde_json::json!({})).await;
         center.spawn_poll();
         let brand_cc = brand.clone();
+        let baseline = brand.get();
         center.spawn_apply(move |ov| {
             let app_name = ov
                 .get("brand.app_name")
@@ -84,24 +86,12 @@ async fn main() -> anyhow::Result<()> {
                 .get("brand.company_name")
                 .and_then(|v| v.as_str())
                 .map(|v| v.trim().to_string());
-            if app_name.is_none() && company_name.is_none() {
-                return Ok(());
-            }
-            let cur = brand_cc.get();
-            let changed = app_name.as_deref().is_some_and(|v| v != cur.app_name)
-                || company_name
-                    .as_deref()
-                    .is_some_and(|v| v != cur.company_name);
-            if !changed {
-                return Ok(());
-            }
             let patch = BrandConfigPatch {
                 app_name,
                 company_name,
                 logo: None,
             };
-            brand_cc.apply_patch(&patch)?;
-            Ok(())
+            brand_cc.apply_center(&baseline, &patch)
         });
     }
 

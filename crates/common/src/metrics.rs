@@ -222,6 +222,8 @@ pub fn snapshot(
     listen: &str,
     details: BTreeMap<String, String>,
 ) -> SystemStatsResponse {
+    let mut details = details;
+    crate::config_center::append_stats(&mut details);
     let m = global();
     SystemStatsResponse {
         service: service.to_string(),

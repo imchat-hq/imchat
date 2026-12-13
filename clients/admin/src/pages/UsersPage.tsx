@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Button, Card, Col, Form, Input, Row, Select, Space, Table, Tag, TreeSelect } from 'antd';
+import { Button, Card, Col, Form, Input, QRCode, Row, Segmented, Select, Space, Table, Tag, TreeSelect } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   adminTotpBind,
@@ -122,6 +122,7 @@ export default function UsersPage() {
   // 动码令：管理员下发绑定信息 / 重置
   const [totpResult, setTotpResult] = useState<TotpSetupResult | null>(null);
   const [totpBusy, setTotpBusy] = useState(false);
+  const [totpMode, setTotpMode] = useState<string>('扫码绑定');
   const [totpNotice, setTotpNotice] = useState('');
 
   function reload() {
@@ -205,11 +206,13 @@ export default function UsersPage() {
 
   async function doTotpBind() {
     if (modal?.kind !== 'totp' || totpBusy) return;
+    if (totpResult && !window.confirm('重新生成会让当前二维码和密钥立即失效，确定继续？')) return;
     setTotpBusy(true);
     setError('');
     try {
       setTotpResult(await adminTotpBind(modal.user.id));
-      setTotpNotice('已生成新的绑定信息（旧绑定立即失效）。请将密钥/URI 发送给用户，用户用手机验证器录入后即可用验证码登录。');
+      setTotpMode('扫码绑定');
+      setTotpNotice('绑定信息已生成。请仅向已核实身份的本人展示，不要截图或转发。');
     } catch (e) {
       setError(e instanceof Error ? e.message : '生成绑定信息失败');
     } finally {
@@ -651,7 +654,7 @@ export default function UsersPage() {
                 重置绑定
               </Button>
               <Button type="primary" onClick={() => void doTotpBind()} disabled={totpBusy}>
-                {totpBusy ? '生成中…' : '生成绑定信息'}
+                {totpBusy ? '生成中…' : totpResult ? '重新生成' : '生成绑定信息'}
               </Button>
             </Space>
           }
@@ -659,28 +662,39 @@ export default function UsersPage() {
           {error && <div className="form-error">{error}</div>}
           {totpNotice && <div className="form-notice">{totpNotice}</div>}
           <div className="cell-sub" style={{ marginBottom: 10 }}>
-            用于用户未绑定或需要重新绑定动码令：生成后把密钥 / otpauth URI 发给用户，
-            用户在手机验证器中录入后即可用 6 位验证码登录。生成新种子会使旧绑定立即失效。
+            生成绑定信息会立即替换旧密钥。切换扫码和手动录入不会更换密钥。
           </div>
           {totpResult && (
-            <Form layout="vertical">
-              <Form.Item label="密钥（Base32）">
-                <Input
-                  readOnly
-                  className="mono"
-                  value={totpResult.secret}
-                  onFocus={(e) => e.currentTarget.select()}
-                />
-              </Form.Item>
-              <Form.Item label="otpauth URI（可导入/粘贴到验证器）">
-                <Input
-                  readOnly
-                  className="mono"
-                  value={totpResult.otpauth_uri}
-                  onFocus={(e) => e.currentTarget.select()}
-                />
-              </Form.Item>
-            </Form>
+            <>
+              <Segmented options={['扫码绑定', '手动录入']} value={totpMode} onChange={setTotpMode}
+                block style={{ marginBottom: 16 }} />
+              {totpMode === '扫码绑定' ? (
+                <div style={{ textAlign: 'center' }}>
+                  <QRCode type="svg" value={totpResult.otpauth_uri} size={224} color="#000" bgColor="#fff"
+                    errorLevel="M" style={{ margin: '0 auto 12px', padding: 20 }} />
+                  请用手机验证器添加账号并扫描二维码。
+                </div>
+              ) : (
+                <Form layout="vertical">
+                  <Form.Item label="密钥（Base32）">
+                    <Input
+                      readOnly
+                      className="mono"
+                      value={totpResult.secret}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                  </Form.Item>
+                  <Form.Item label="otpauth URI（可导入/粘贴到验证器）">
+                    <Input
+                      readOnly
+                      className="mono"
+                      value={totpResult.otpauth_uri}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                  </Form.Item>
+                </Form>
+              )}
+            </>
           )}
         </Modal>
       )}

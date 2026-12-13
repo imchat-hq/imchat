@@ -144,7 +144,9 @@ export default function LoginPage() {
           setError('动码令绑定提醒次数已用完，请联系管理员下发绑定信息后再登录');
           setMode('password');
         } else if (err.code === ErrCode.InvalidMfaCode) {
-          setError('动态口令无效或已过期，请重新输入');
+          // 首次密码登录未携带口令时，1004 仅表示需要二次验证。
+          setTotpCode('');
+          if (code) setError('动态口令无效或已过期，请重新输入');
           setMode('verify');
         } else {
           setError(err.message);
@@ -164,8 +166,8 @@ export default function LoginPage() {
       void doLogin();
     } else if (mode === 'register') {
       void doRegister();
-    } else {
-      void doLogin(totpCode.trim());
+    } else if (totpCode.length === 6) {
+      void doLogin(totpCode);
     }
   };
 
@@ -196,8 +198,10 @@ export default function LoginPage() {
     }
   };
 
-  const onCodeChange = (e: ChangeEvent<HTMLInputElement>) =>
+  const onCodeChange = (e: ChangeEvent<HTMLInputElement>) => {
+    setError(null);
     setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+  };
 
   // 桌面壳：窗口顶部 60px 与左侧品牌区（无交互控件）都可拖动窗口
   function onLoginMouseDown(event: ReactMouseEvent<HTMLDivElement>) {

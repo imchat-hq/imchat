@@ -349,7 +349,14 @@ impl AuthService {
                 mfa_bind_required = true;
                 tracing::info!(user = %profile.username, remaining = mfa_bind_prompts_remaining, "已要求动码令但未绑定：放行登录并提示绑定");
             } else {
-                match &req.totp_code {
+                // 密码通过后客户端才展示动态口令输入框；未提交口令时仍拒绝登录，但不计为猜错。
+                match req
+                    .totp_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    None => return Err(AuthError::InvalidMfaCode),
                     Some(code) if self.totp.verify(&profile.id, code).await? => {}
                     _ => {
                         self.lockouts.record_failure(&key).await;
@@ -843,6 +850,14 @@ mod tests {
             .unwrap();
         assert!(setup.otpauth_uri.starts_with("otpauth://totp/TestIM:admin"));
 
+        // 反复进入验证码步骤不能消耗账号的三次失败额度。
+        for code in [None, Some(""), Some("  "), None] {
+            assert!(matches!(
+                svc.login(&login_req("admin", "admin123", code)).await,
+                Err(AuthError::InvalidMfaCode)
+            ));
+        }
+
         // 2. 用种子生成当前码登录
         let totp = otpauth::TOTP::from_base32(&setup.secret).unwrap();
         let now = chrono::Utc::now().timestamp().max(0) as u64;
@@ -882,8 +897,14 @@ mod tests {
             .map(|i| format!("{i:06}"))
             .find(|c| !valid.contains(c))
             .unwrap();
-        let result = svc.login(&login_req("admin", "admin123", Some(&bad))).await;
-        assert!(matches!(result, Err(AuthError::InvalidMfaCode)));
+        for _ in 0..3 {
+            let result = svc.login(&login_req("admin", "admin123", Some(&bad))).await;
+            assert!(matches!(result, Err(AuthError::InvalidMfaCode)));
+        }
+        assert!(matches!(
+            svc.login(&login_req("admin", "admin123", None)).await,
+            Err(AuthError::AccountLocked { .. })
+        ));
     }
 
     #[tokio::test]

@@ -221,6 +221,10 @@ async fn system_stats(
     }
 
     let mut details = state.details.clone();
+    details.insert(
+        "mfa_enabled".into(),
+        state.service.policy_store().get().mfa_force.to_string(),
+    );
     details.insert("listen".into(), state.listen.clone());
     Ok(Json(metrics::snapshot(
         "auth-service",

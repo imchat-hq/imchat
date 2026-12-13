@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
     let config_path =
         std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
     let mut settings = AuthSettings::load_or_default(&config_path)?;
+    common::config_center::register_baseline(&config_path);
     // Secret 注入优先于 TOML（部署时由环境变量提供，避免明文落盘）
     if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.auth.jwt.secret = v;
@@ -123,6 +124,15 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
 
+    // 仅兼容单机共享配置。中心首个快照生效后停止访问共享文件。
+    let local_store = security.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            local_store.reload_if_changed();
+        }
+    });
+
     // 配置中心接入（EIM_CONFIG_URL + EIM_APP_ID 同时设置才启用，否则行为与接入前一致）：
     // 中心快照在进程内整体生效，不回写共享文件
     if let Some(opts) = common::config_center::CenterOptions::from_env() {
@@ -192,7 +202,6 @@ async fn main() -> anyhow::Result<()> {
 
     let mut details = BTreeMap::new();
     details.insert("primary".into(), settings.auth.primary.clone());
-    details.insert("mfa_enabled".into(), settings.auth.mfa.enabled.to_string());
     details.insert(
         "lockout".into(),
         format!(

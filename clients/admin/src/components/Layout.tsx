@@ -2,25 +2,26 @@ import { useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { Button } from 'antd';
 import { logout, type MeInfo } from '../api';
+import Icon from './Icons';
 
 const NAV_TOP = [
-  { to: '/', label: '监控面板', end: true, icon: '◧' },
-  { to: '/users', label: '用户管理', end: false, icon: '👥' },
-  { to: '/organization', label: '组织架构', end: false, icon: '🌳' },
-  { to: '/roles', label: '角色管理', end: false, icon: '🎭' },
-  { to: '/modules', label: '菜单管理', end: false, icon: '▦' },
-  { to: '/services', label: '服务管理', end: false, icon: '🖥' },
+  { to: '/', label: '监控面板', end: true, icon: 'dashboard' },
+  { to: '/users', label: '用户管理', end: false, icon: 'users' },
+  { to: '/organization', label: '组织架构', end: false, icon: 'sitemap' },
+  { to: '/roles', label: '角色管理', end: false, icon: 'user-check' },
+  { to: '/modules', label: '菜单管理', end: false, icon: 'layout' },
+  { to: '/services', label: '服务管理', end: false, icon: 'server' },
 ];
 
 /** 「服务配置」分组：邮件 / 动码令 / LDAP / 部署与总线 / 客户端品牌 */
 const NAV_CONFIG = [
-  { to: '/config/mail', label: '邮件服务', icon: '✉' },
-  { to: '/config/security', label: '动码令服务', icon: '🛡' },
-  { to: '/config/ldap', label: 'LDAP 服务', icon: '🗂' },
-  { to: '/config/meet', label: '会议服务', icon: '🎥' },
-  { to: '/config/deployment', label: '部署与总线', icon: '🔀' },
-  { to: '/config/brand', label: '客户端配置', icon: '🎨' },
-  { to: '/config/config-center', label: '配置中心', icon: '🗄' },
+  { to: '/config/mail', label: '邮件服务', icon: 'mail' },
+  { to: '/config/security', label: '动码令服务', icon: 'shield' },
+  { to: '/config/ldap', label: 'LDAP 服务', icon: 'folder' },
+  { to: '/config/meet', label: '会议服务', icon: 'video' },
+  { to: '/config/deployment', label: '部署与总线', icon: 'split' },
+  { to: '/config/brand', label: '客户端配置', icon: 'palette' },
+  { to: '/config/config-center', label: '配置中心', icon: 'database' },
 ];
 
 export default function Layout({ user }: { user: MeInfo }) {
@@ -30,18 +31,30 @@ export default function Layout({ user }: { user: MeInfo }) {
   const [groupOpen, setGroupOpen] = useState<boolean>(inConfig);
   const [manual, setManual] = useState(false);
   const open = manual ? groupOpen : true;
+  const initial = (user.username || '?').slice(0, 1).toUpperCase();
 
   return (
     <div className="admin-layout">
       <aside className="admin-side">
         <div className="admin-brand">
-          <span className="admin-brand-logo">IM</span>
-          <div>
+          <span className="admin-brand-logo">
+            <svg width="22" height="22" viewBox="0 0 1024 1024" aria-hidden="true">
+              <path d="M 316 628 L 316 772 Q 316 802 342 785 L 452 628 Z" fill="currentColor" />
+              <rect x="196" y="246" width="632" height="404" rx="152" fill="currentColor" />
+              <rect x="318" y="366" width="322" height="36" rx="18" fill="#4f8cff" />
+              <rect x="318" y="448" width="250" height="36" rx="18" fill="#4f8cff" />
+              <rect x="318" y="530" width="178" height="36" rx="18" fill="#4f8cff" />
+              <circle cx="548" cy="548" r="18" fill="#4f8cff" />
+            </svg>
+          </span>
+          <div className="admin-brand-text">
             <div className="admin-brand-title">管理后台</div>
             <div className="admin-brand-sub">企业通讯助手</div>
           </div>
         </div>
+
         <nav className="admin-nav">
+          <div className="admin-nav-label">总览</div>
           {NAV_TOP.map((n) => (
             <NavLink
               key={n.to}
@@ -49,7 +62,9 @@ export default function Layout({ user }: { user: MeInfo }) {
               end={n.end}
               className={({ isActive }) => `admin-nav-item${isActive ? ' active' : ''}`}
             >
-              <span className="admin-nav-icon">{n.icon}</span>
+              <span className="admin-nav-icon">
+                <Icon name={n.icon} />
+              </span>
               {n.label}
             </NavLink>
           ))}
@@ -63,30 +78,43 @@ export default function Layout({ user }: { user: MeInfo }) {
               setGroupOpen(!open);
             }}
           >
-            <span className="admin-nav-icon">⚙</span>
+            <span className="admin-nav-icon">
+              <Icon name="gear" />
+            </span>
             服务配置
-            <span className={`nav-caret${open ? ' up' : ''}`}>▾</span>
+            <span className={`nav-caret${open ? ' up' : ''}`}>
+              <Icon name="chevron" size="sm" />
+            </span>
           </button>
-          {open &&
-            NAV_CONFIG.map((n) => (
-              <NavLink
-                key={n.to}
-                to={n.to}
-                className={({ isActive }) =>
-                  `admin-nav-item admin-nav-child${isActive ? ' active' : ''}`
-                }
-              >
-                <span className="admin-nav-icon">{n.icon}</span>
-                {n.label}
-              </NavLink>
-            ))}
+          {open && (
+            <div className="admin-nav-sub">
+              {NAV_CONFIG.map((n) => (
+                <NavLink
+                  key={n.to}
+                  to={n.to}
+                  className={({ isActive }) =>
+                    `admin-nav-item admin-nav-child${isActive ? ' active' : ''}`
+                  }
+                >
+                  <span className="admin-nav-icon">
+                    <Icon name={n.icon} size="sm" />
+                  </span>
+                  {n.label}
+                </NavLink>
+              ))}
+            </div>
+          )}
         </nav>
+
         <div className="admin-side-foot">
           <div className="admin-user">
-            <div className="admin-user-name">{user.username}</div>
-            <div className="admin-user-dept">{user.department || '—'}</div>
+            <span className="admin-avatar">{initial}</span>
+            <div className="admin-user-text">
+              <div className="admin-user-name">{user.username}</div>
+              <div className="admin-user-dept">{user.department || '—'}</div>
+            </div>
           </div>
-          <Button size="small" onClick={logout}>
+          <Button size="small" onClick={logout} className="admin-logout">
             退出登录
           </Button>
         </div>

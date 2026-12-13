@@ -125,6 +125,12 @@ pub fn router(state: AdminState) -> Router {
         .route("/api/v1/admin/capabilities/bus/test", post(admin_test_bus))
         // 监控总览
         .route("/api/v1/admin/system/overview", get(system_overview))
+        .route(
+            "/api/v1/admin/system/config-status",
+            get(|State(state): State<AdminState>| async move {
+                Json(system::config_status(&state).await)
+            }),
+        )
         // 用户管理 → auth-service（调用方 JWT 透传，auth 侧再校验 admin）
         .route("/api/v1/admin/users", any(crate::proxy::proxy_to_auth))
         .route(

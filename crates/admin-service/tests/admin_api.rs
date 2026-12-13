@@ -71,6 +71,7 @@ fn test_state(auth_url: &str) -> AdminState {
         ai_url: auth_url.into(),
         meet_url: auth_url.into(),
         mail_url: auth_url.into(),
+        task_url: auth_url.into(),
         config_url: auth_url.into(),
         config_write_through: false,
     };
@@ -1748,4 +1749,31 @@ async fn capability_config_internal_and_admin_flow() {
     )
     .await;
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn config_runtime_is_independent_of_center_api() {
+    let mock = spawn_mock_auth().await;
+    let app = build(test_state(&mock));
+    let path = "/api/v1/admin/system/config-status";
+    let (status, _) = api_req(&app, axum::http::Method::GET, path, None, None).await;
+    assert_eq!(status, 401);
+    let token = token_for("admin", &["admin"]);
+    let (status, body) = api_req(&app, axum::http::Method::GET, path, Some(&token), None).await;
+    assert_eq!(status, 200);
+    let rows = body.as_array().unwrap();
+    for name in [
+        "task-service",
+        "mail-service",
+        "config-service",
+        "auth-service",
+    ] {
+        let row = rows.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(row["details"]["config_connection"], "DISABLED");
+        assert!(row["details"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|k| k.starts_with("config_")));
+    }
 }

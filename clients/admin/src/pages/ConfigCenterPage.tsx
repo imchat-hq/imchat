@@ -1,3 +1,4 @@
+import ConfigRuntime from '../components/ConfigRuntime';
 import { useCallback, useEffect, useState } from 'react';
 import {
   Button,
@@ -458,9 +459,10 @@ export default function ConfigCenterPage() {
     <div>
       <h2 className="page-title">统一配置中心</h2>
       <p className="page-desc">
-        配置生产 / 发布 / 热更 / 回滚 / 审计。保存即发布新版本；服务异常时各实例经本地缓存降级，不影响运行。
+        保存即发布新版本。运行时断开连接会保留内存配置，重启时才尝试恢复备份。
         {activeRev != null && <Tag style={{ marginLeft: 8 }}>当前线上 r{activeRev}</Tag>}
       </p>
+      <ConfigRuntime />
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 

@@ -310,6 +310,9 @@ pub struct AdminUpstreamConfig {
     /// 邮件服务（管理端「邮件账号」页：绑定状态与文件夹角色映射的代理目标）
     #[serde(default = "default_mail_url")]
     pub mail_url: String,
+    /// 注册表中没有任务服务时，用于采集配置状态，不影响网关路由。
+    #[serde(default = "default_task_url")]
+    pub task_url: String,
     /// 统一配置中心（管理面板「配置中心」页 BFF 透传目标）
     #[serde(default = "default_config_url")]
     pub config_url: String,
@@ -329,6 +332,7 @@ impl Default for AdminUpstreamConfig {
             gateway_url: "http://127.0.0.1:8080".into(),
             meet_url: default_meet_url(),
             mail_url: default_mail_url(),
+            task_url: default_task_url(),
             config_url: default_config_url(),
             config_write_through: false,
         }

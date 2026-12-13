@@ -177,6 +177,9 @@ impl SecurityPolicyStore {
 
     /// 文件被其他进程（admin-service）更新时重新加载；未变化则无操作
     pub fn reload_if_changed(&self) {
+        if lock(&self.center).is_some() {
+            return;
+        }
         let mtime = self.file_mtime();
         let mut seen = lock(&self.mtime);
         if mtime.is_none() || mtime == *seen {
@@ -191,12 +194,8 @@ impl SecurityPolicyStore {
         }
     }
 
-    /// 当前策略（自动热加载文件变更；跨服务读取入口）
+    /// 登录请求只读内存。未接管中心配置时由独立任务兼容旧共享文件。
     pub fn current(&self) -> SecurityPolicy {
-        if let Some(p) = lock(&self.center).clone() {
-            return p;
-        }
-        self.reload_if_changed();
         self.get()
     }
 
@@ -500,7 +499,19 @@ impl BrandConfigStore {
     /// 部分更新并持久化；校验失败返回 Err（消息可直接展示给用户）
     pub fn apply_patch(&self, patch: &BrandConfigPatch) -> anyhow::Result<BrandConfig> {
         let mut guard = lock(&self.data);
-        let mut c = guard.clone();
+        let c = Self::patched(guard.clone(), patch)?;
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&c)?)?;
+        *guard = c.clone();
+        Ok(c)
+    }
+    pub fn apply_center(&self, base: &BrandConfig, patch: &BrandConfigPatch) -> anyhow::Result<()> {
+        let mut guard = lock(&self.data);
+        let mut next = Self::patched(base.clone(), patch)?;
+        next.logo = guard.logo.clone();
+        *guard = next;
+        Ok(())
+    }
+    fn patched(mut c: BrandConfig, patch: &BrandConfigPatch) -> anyhow::Result<BrandConfig> {
         if let Some(v) = &patch.app_name {
             let v = v.trim().to_string();
             let len = v.chars().count();
@@ -519,8 +530,6 @@ impl BrandConfigStore {
         if let Some(v) = &patch.logo {
             c.logo = clean_logo(v).map_err(anyhow::Error::msg)?;
         }
-        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&c)?)?;
-        *guard = c.clone();
         Ok(c)
     }
 }
@@ -799,6 +808,7 @@ pub struct MeetConfigPatch {
 
 /// 会议服务配置存储（data/meet-config.json）
 pub struct MeetConfigStore {
+    center: Mutex<Option<MeetServiceConfig>>,
     path: PathBuf,
     data: Mutex<MeetServiceConfig>,
     /// 最近一次加载/写入对应的文件 mtime（跨服务热加载判断）
@@ -817,6 +827,7 @@ impl MeetConfigStore {
             .ok()
             .and_then(|m| m.modified().ok());
         Self {
+            center: Mutex::new(None),
             path,
             data: Mutex::new(data),
             mtime: Mutex::new(mtime),
@@ -824,11 +835,19 @@ impl MeetConfigStore {
     }
 
     pub fn get(&self) -> MeetServiceConfig {
-        lock(&self.data).clone()
+        lock(&self.center)
+            .clone()
+            .unwrap_or_else(|| lock(&self.data).clone())
     }
 
     /// 读取配置；文件被其他进程（admin-service）改写时自动热加载
     pub fn current(&self) -> MeetServiceConfig {
+        self.get()
+    }
+    pub fn reload_if_changed(&self) {
+        if lock(&self.center).is_some() {
+            return;
+        }
         let file_mtime = std::fs::metadata(&self.path)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -844,7 +863,6 @@ impl MeetConfigStore {
             }
             *lock(&self.mtime) = file_mtime;
         }
-        self.get()
     }
 
     pub fn view(&self) -> MeetConfigView {
@@ -854,7 +872,28 @@ impl MeetConfigStore {
     /// 部分更新并持久化；校验失败返回 Err（消息可直接展示给用户）
     pub fn apply_patch(&self, patch: &MeetConfigPatch) -> anyhow::Result<MeetConfigView> {
         let mut guard = lock(&self.data);
-        let mut c = guard.clone();
+        let snapshot = Self::patched(guard.clone(), patch)?;
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&snapshot)?)?;
+        *guard = snapshot.clone();
+        *lock(&self.mtime) = std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        tracing::info!(path = %self.path.display(), "会议服务配置已持久化");
+        Ok(MeetConfigView::from(&snapshot))
+    }
+    /// 中心下发不回写共享文件，冷启动只能由 SDK 的有效备份恢复中心配置。
+    pub fn apply_center(
+        &self,
+        base: &MeetServiceConfig,
+        patch: &MeetConfigPatch,
+    ) -> anyhow::Result<()> {
+        *lock(&self.center) = Some(Self::patched(base.clone(), patch)?);
+        Ok(())
+    }
+    fn patched(
+        mut c: MeetServiceConfig,
+        patch: &MeetConfigPatch,
+    ) -> anyhow::Result<MeetServiceConfig> {
         if let Some(url) = &patch.url {
             let url = url.trim();
             if !(url.starts_with("ws://") || url.starts_with("wss://")) {
@@ -880,14 +919,7 @@ impl MeetConfigStore {
         if let Some(allow) = patch.allow_screen_share {
             c.allow_screen_share = allow;
         }
-        let snapshot = c;
-        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&snapshot)?)?;
-        *guard = snapshot.clone();
-        *lock(&self.mtime) = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        tracing::info!(path = %self.path.display(), "会议服务配置已持久化");
-        Ok(MeetConfigView::from(&snapshot))
+        Ok(c)
     }
 }
 
@@ -1061,6 +1093,8 @@ mod tests {
         )
         .unwrap();
 
+        assert!(!store.current().mfa_force);
+        store.reload_if_changed();
         let p = store.current();
         assert!(p.mfa_force, "外部写入后应热加载 mfa_force");
         assert!(p.radius_enabled);

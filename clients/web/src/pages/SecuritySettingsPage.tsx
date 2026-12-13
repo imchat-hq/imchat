@@ -14,13 +14,14 @@ import { useAuth } from '../auth/AuthContext';
 import { totpBind, totpConfirm } from '../api/auth';
 import { formatSecret } from '../auth/totp';
 import Icon from '../components/Icons';
-import TotpLiveCode from '../components/TotpLiveCode';
+import { QRCodeSVG } from '@rc-component/qrcode';
 import type { TotpSetupResponse } from '../types';
 
 export default function SecuritySettingsPage({ embedded = false }: { embedded?: boolean }) {
   const { clearMfaBindPrompt } = useAuth();
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [code, setCode] = useState('');
+  const [manual, setManual] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -32,6 +33,8 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
     setBusy(true);
     try {
       setSetup(await totpBind());
+
+      setCopied(null);
       setConfirmed(false);
       setCode('');
     } catch (err) {
@@ -52,6 +55,8 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
     try {
       await totpConfirm(code.trim());
       setConfirmed(true);
+      setSetup(null);
+      setCode('');
       clearMfaBindPrompt();
     } catch (err) {
       setError(err instanceof Error ? err.message : '验证码校验失败');
@@ -91,43 +96,66 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
           6 位动态码（30 秒刷新）。绑定信息只展示一次，请立即用手机验证器扫码或手工录入。
         </p>
 
-        {!setup && !confirmed && (
+        {!confirmed && (
           <div style={{ marginTop: 12 }}>
-            {error && <div className="login-error">{error}</div>}
-            <button className="btn block" onClick={() => void startBind()} disabled={busy}>
-              {busy ? '生成中…' : '生成绑定信息'}
-            </button>
-            <p className="security-note">
-              点击后生成新的动码令种子（旧种子立即失效）。若已绑定过，请确认可以替换后再操作。
-            </p>
+            <div role="group" aria-label="绑定方式" style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+              <button type="button" className={manual ? 'btn ghost' : 'btn'} disabled={busy} aria-pressed={!manual} onClick={() => setManual(false)}>
+                扫码绑定
+              </button>
+              <button type="button" className={manual ? 'btn' : 'btn ghost'} disabled={busy} aria-pressed={manual} onClick={() => setManual(true)}>
+                手动录入
+              </button>
+            </div>
+            {!setup && (
+              <>
+                <p className="security-note">
+                  {manual ? '在手机验证器中选择手动添加，准备输入密钥。' : '打开手机验证器，选择添加账号，再扫描下方生成的二维码。'}
+                </p>
+                <p className="security-note"><b>生成后旧密钥立即失效。</b>若已绑定，请确认需要重新绑定。</p>
+                {error && <div className="login-error">{error}</div>}
+                <button type="button" className="btn block" onClick={() => void startBind()} disabled={busy}>
+                  {busy ? '生成中…' : manual ? '生成手动录入密钥' : '生成绑定二维码'}
+                </button>
+              </>
+            )}
           </div>
         )}
 
         {setup && !confirmed && (
           <div style={{ marginTop: 12 }}>
-            <TotpLiveCode secret={setup.secret} />
+            {manual ? (
+              <>
+                <p className="security-note">在验证器中选择手动添加，类型选「基于时间」，输入下方密钥。</p>
+                <div className="totp-field">
+                  <span className="totp-field-label">密钥（Base32，可手工录入）</span>
+                  <div className="totp-secret">
+                    <code>{formatSecret(setup.secret)}</code>
+                    <button className="btn ghost sm" onClick={() => copy(setup.secret, 'secret')}>
+                      <Icon name="copy" size="xs" />
+                      {copied === 'secret' ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                </div>
 
-            <div className="totp-field">
-              <span className="totp-field-label">密钥（Base32，可手工录入）</span>
-              <div className="totp-secret">
-                <code>{formatSecret(setup.secret)}</code>
-                <button className="btn ghost sm" onClick={() => copy(setup.secret, 'secret')}>
-                  <Icon name="copy" size="xs" />
-                  {copied === 'secret' ? '已复制' : '复制'}
-                </button>
+                <div className="totp-field">
+                  <span className="totp-field-label">otpauth URI（可导入验证器）</span>
+                  <div className="totp-secret">
+                    <code style={{ fontSize: 10 }}>{setup.otpauth_uri}</code>
+                    <button className="btn ghost sm" onClick={() => copy(setup.otpauth_uri, 'uri')}>
+                      <Icon name="copy" size="xs" />
+                      {copied === 'uri' ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                </div>
+              </>
+            ) : (
+              <div style={{ textAlign: 'center' }}>
+                <QRCodeSVG value={setup.otpauth_uri} size={208} marginSize={4} level="M"
+                  title="动码令绑定二维码" style={{ maxWidth: '100%', height: 'auto' }} />
+                <p className="security-note">打开 LazyCoffee 等验证器，选择添加账号并扫描二维码。</p>
               </div>
-            </div>
-
-            <div className="totp-field">
-              <span className="totp-field-label">otpauth URI（可导入验证器）</span>
-              <div className="totp-secret">
-                <code style={{ fontSize: 10 }}>{setup.otpauth_uri}</code>
-                <button className="btn ghost sm" onClick={() => copy(setup.otpauth_uri, 'uri')}>
-                  <Icon name="copy" size="xs" />
-                  {copied === 'uri' ? '已复制' : '复制'}
-                </button>
-              </div>
-            </div>
+            )}
+            <p className="security-note">二维码和密钥都能生成动态口令，请勿分享或截图。切换方式不会更换密钥。</p>
 
             {error && <div className="login-error">{error}</div>}
 
@@ -145,10 +173,12 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
               {busy ? '校验中…' : '确认绑定'}
             </button>
             <div className="security-bound-actions">
-              <button className="btn ghost sm" onClick={() => setSetup(null)}>
-                取消
+              <button className="btn ghost sm" onClick={() => setSetup(null)} disabled={busy}>
+                关闭绑定信息
               </button>
-              <button className="btn ghost sm" onClick={() => void startBind()} disabled={busy}>
+              <button className="btn ghost sm" onClick={() => {
+                if (window.confirm('重新生成会让当前二维码和密钥立即失效，确定继续？')) void startBind();
+              }} disabled={busy}>
                 重新生成
               </button>
             </div>
@@ -160,7 +190,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
             <div className="form-notice" style={{ marginBottom: 8 }}>
               ✅ 动码令绑定成功：下次登录需要输入手机验证器上的 6 位动态码。
             </div>
-            <button className="btn ghost sm" onClick={() => void startBind()} disabled={busy}>
+            <button className="btn ghost sm" onClick={() => setConfirmed(false)} disabled={busy}>
               重新绑定
             </button>
           </div>

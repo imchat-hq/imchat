@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let config_path =
         std::env::var("EIM_GATEWAY_CONFIG").unwrap_or_else(|_| "config/gateway.toml".into());
     let mut settings = GatewaySettings::load_or_default(&config_path)?;
+    common::config_center::register_baseline(&config_path);
     if let Some(secret) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = secret;
     }

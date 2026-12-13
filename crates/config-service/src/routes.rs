@@ -27,6 +27,7 @@ pub fn router(state: ConfigState) -> Router {
         .route("/metrics", get(metrics));
 
     let internal = Router::new()
+        .route("/api/v1/system/stats", get(system_stats))
         .route("/internal/v1/snapshot", get(snapshot))
         .route("/internal/v1/import", post(import))
         .route("/internal/v1/instances/applied", post(instance_applied))
@@ -231,6 +232,16 @@ async fn healthz(State(state): State<ConfigState>) -> Response {
     Json(json!({"status":"ok","service":"config-service","version":state.version})).into_response()
 }
 
+async fn system_stats(
+    State(state): State<ConfigState>,
+) -> Json<common::metrics::SystemStatsResponse> {
+    Json(common::metrics::snapshot(
+        "config-service",
+        &state.version,
+        &state.settings.server.addr,
+        BTreeMap::new(),
+    ))
+}
 async fn metrics() -> Response {
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],

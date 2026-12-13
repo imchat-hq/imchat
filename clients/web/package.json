@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
+    "@rc-component/qrcode": "2.0.0",
     "livekit-client": "^2.26.2",
     "pinyin-pro": "^3.29.5",
     "react": "^18.3.1",

@@ -10,6 +10,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config_path = std::env::var("EIM_AI_CONFIG").unwrap_or_else(|_| "config/ai.toml".into());
     let mut settings = AiSettings::load_or_default(&config_path)?;
+    common::config_center::register_baseline(&config_path);
     if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = v;
     }

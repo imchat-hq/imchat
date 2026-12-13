@@ -1,3 +1,4 @@
+import { ConfigSource } from '../components/ConfigRuntime';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Col, Form, Input, Row, Select, Space, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -485,6 +486,7 @@ export default function ServicesPage() {
                     <StatusDot up={s.up} /> {s.name}
                     {s.label && <span className="cell-sub"> · {s.label}</span>}
                   </span>
+                  {s.up && s.details?.config_source && <ConfigSource row={s} />}
                   <span className="node-meta mono">
                     {s.up
                       ? `v${s.version ?? '?'} · ${s.node ?? '?'} · ${s.listen ?? '?'}${s.url ? ` · ${s.url}` : ''}`

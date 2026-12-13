@@ -20,6 +20,7 @@ async fn main() -> anyhow::Result<()> {
     let config_path =
         std::env::var("EIM_MEET_CONFIG").unwrap_or_else(|_| "config/meet.toml".into());
     let mut settings = MeetSettings::load_or_default(&config_path)?;
+    common::config_center::register_baseline(&config_path);
     if let Some(v) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = v;
     }
@@ -77,6 +78,15 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // 仅兼容单机共享配置。中心首个快照生效后停止访问共享文件。
+    let local_store = livekit.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            local_store.reload_if_changed();
+        }
+    });
+
     // 配置中心接入（EIM_CONFIG_URL + EIM_APP_ID 同时设置才启用，否则行为与接入前一致）：
     // 中心下发的 meet.* 热更写入 LiveKit 配置存储，签发令牌即时生效
     if let Some(opts) = common::config_center::CenterOptions::from_env() {
@@ -84,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
         let center = common::config_center::ConfigCenter::start(opts, local).await;
         center.spawn_poll();
         let livekit_cc = livekit.clone();
+        let baseline = common::runtime_config::MeetServiceConfig::from(&settings.livekit);
         center.spawn_apply(move |overlay| {
             let patch = common::runtime_config::MeetConfigPatch {
                 url: overlay
@@ -103,15 +114,7 @@ async fn main() -> anyhow::Result<()> {
                     .get("meet.allow_screen_share")
                     .and_then(|v| v.as_bool()),
             };
-            if patch.url.is_some()
-                || patch.api_key.is_some()
-                || patch.api_secret.is_some()
-                || patch.token_ttl_secs.is_some()
-                || patch.allow_screen_share.is_some()
-            {
-                livekit_cc.apply_patch(&patch)?;
-            }
-            Ok(())
+            livekit_cc.apply_center(&baseline, &patch)
         });
     }
 

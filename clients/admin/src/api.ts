@@ -433,13 +433,15 @@ export interface ApiError extends Error {
   body?: unknown;
 }
 
-/** 统一请求：自动带 token；401 清除凭据并跳登录；非 2xx 抛出服务端 message */
+const LOGIN_PATH = '/api/v1/auth/login';
+
+/** 登录失败保留认证错误码，只有已认证请求的 401 才提示会话失效。 */
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  const t = getToken();
+  const t = path === LOGIN_PATH ? null : getToken();
   if (t) headers.authorization = `Bearer ${t}`;
   const resp = await fetch(path, { ...init, headers });
-  if (resp.status === 401) {
+  if (resp.status === 401 && path !== LOGIN_PATH && t === getToken()) {
     clearToken();
     if (!location.pathname.endsWith('/login')) {
       location.replace(`${import.meta.env.BASE_URL}login`);
@@ -462,10 +464,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-export async function login(username: string, password: string): Promise<MeInfo> {
+export async function login(username: string, password: string, totpCode?: string): Promise<MeInfo> {
   const resp = await api<{ token: string; user: { username: string } }>(
-    '/api/v1/auth/login',
-    { method: 'POST', body: JSON.stringify({ username, password }) },
+    LOGIN_PATH,
+    { method: 'POST', body: JSON.stringify({ username, password, totp_code: totpCode || undefined }) },
   );
   setToken(resp.token);
   return me();

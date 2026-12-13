@@ -146,8 +146,57 @@ async fn fetch_service(
 /// 数据源 = 服务实例注册表（与注册列表严格同源：注册表有几条，监控列表就有几条；
 /// 停用实例保留在列表中并标记“已停用”，不参与探测）。
 pub async fn collect_overview(state: &AdminState) -> SystemOverview {
-    let instances: Vec<ServiceInstance> = state.registry.list();
+    collect(state, state.registry.list()).await
+}
 
+/// 直接拉服务指标，不依赖配置服务的实例心跳。补齐旧注册表缺少的静态服务，不修改路由。
+pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
+    let mut instances = state.registry.list();
+    instances.retain(|s| matches!(s.kind, ServiceKind::Http));
+    let u = &state.settings.upstream;
+    for (name, url) in [
+        ("task-service", &u.task_url),
+        ("mail-service", &u.mail_url),
+        ("config-service", &u.config_url),
+    ] {
+        if !url.is_empty() && !instances.iter().any(|s| s.service == name) {
+            instances.push(ServiceInstance {
+                service: name.into(),
+                url: url.clone(),
+                kind: ServiceKind::Http,
+                enabled: true,
+                label: None,
+                region: None,
+                zone: None,
+                weight: None,
+            });
+        }
+    }
+    let mut rows = collect(state, instances).await.services;
+    for row in &mut rows {
+        row.host = None;
+        row.error = None;
+        if let Some(details) = &mut row.details {
+            details.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "config_base"
+                        | "config_env"
+                        | "config_source"
+                        | "config_connection"
+                        | "config_revision"
+                        | "config_backup_revision"
+                        | "config_backup_at"
+                        | "config_backup_failed"
+                        | "config_apply_failed"
+                        | "config_pending_restart"
+                )
+            });
+        }
+    }
+    rows
+}
+async fn collect(state: &AdminState, instances: Vec<ServiceInstance>) -> SystemOverview {
     // 并发采集（JoinSet：实例数动态，不限固定并发形状）
     let count = instances.len();
     let client = state.http.clone();
