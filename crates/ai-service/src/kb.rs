@@ -1,7 +1,7 @@
 //! 知识库存储与混合检索（FR-AI-01/02/04）。
 //!
 //! 开发形态：本地磁盘（docs/ 原文副本 + chunks/ 分块与向量 sidecar），
-//! 内存索引启动时加载、摄取时增量更新。生产形态：PG（原文块）+ Qdrant
+//! 共享目录中的元数据是发布标记，读取时按不可变文档 ID 增量同步。生产形态：PG（原文块）+ Qdrant
 //! （向量，payload 带 dept_ids）+ PG FTS（BM25），接口保持不变。
 //!
 //! 权限过滤在检索层（FR-AI-04）：文档带可见范围（全部 / 指定部门），
@@ -15,7 +15,7 @@ use crate::text::cosine;
 use common::config::KbConfig;
 use protocol::error::ErrorCode;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -99,6 +99,7 @@ pub struct SearchHit {
 }
 
 pub struct KbStore {
+    sync: tokio::sync::Mutex<()>,
     dir: PathBuf,
     embedder: std::sync::Arc<dyn Embedder>,
     cfg: KbConfig,
@@ -117,6 +118,7 @@ impl KbStore {
         tokio::fs::create_dir_all(dir.join("docs")).await?;
         tokio::fs::create_dir_all(dir.join("chunks")).await?;
         let store = Self {
+            sync: tokio::sync::Mutex::new(()),
             dir: dir.clone(),
             embedder,
             cfg,
@@ -127,39 +129,69 @@ impl KbStore {
         Ok(store)
     }
 
+    // 每份文档只发布一次。共享卷必须支持同目录原子 rename 和一致的目录读取。
     async fn load_existing(&self) -> anyhow::Result<()> {
-        let mut entry = tokio::fs::read_dir(self.dir.join("docs")).await?;
-        let mut loaded = 0;
-        while let Some(ent) = entry.next_entry().await? {
+        let _guard = self.sync.lock().await;
+        let mut entries = tokio::fs::read_dir(self.dir.join("docs")).await?;
+        let mut live = HashSet::new();
+        let mut additions = Vec::new();
+        while let Some(ent) = entries.next_entry().await? {
             let path = ent.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            let Some(id) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+            else {
+                continue;
+            };
+            if path.extension().is_some_and(|s| s == "deleting") {
+                if let Err(e) = self.finish_delete(id).await {
+                    tracing::warn!(%id,error=%e,"知识库清理待重试");
+                }
                 continue;
             }
-            let Ok(bytes) = tokio::fs::read(&path).await else {
+            if path != self.doc_sidecar(id) {
                 continue;
-            };
-            let Ok(meta) = serde_json::from_slice::<DocMeta>(&bytes) else {
-                tracing::warn!(path = %path.display(), "文档元数据损坏，跳过");
-                continue;
-            };
-            let chunk_path = self
-                .dir
-                .join("chunks")
-                .join(format!("{}.json", meta.doc_id));
-            let chunks: Vec<ChunkRec> = match tokio::fs::read(&chunk_path).await {
-                Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-                Err(_) => Vec::new(),
-            };
-            let mut docs = self.docs.write().await;
-            let mut chunk_map = self.chunks.write().await;
-            docs.insert(meta.doc_id, meta.clone());
-            for c in chunks {
-                chunk_map.insert(c.chunk_id, c);
             }
-            loaded += 1;
+            live.insert(id);
+            if self.docs.read().await.contains_key(&id) {
+                continue;
+            }
+            let load = async {
+                let meta: DocMeta = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+                let chunks: Vec<ChunkRec> =
+                    serde_json::from_slice(&tokio::fs::read(self.chunk_sidecar(id)).await?)?;
+                anyhow::ensure!(
+                    meta.doc_id == id
+                        && chunks.len() == meta.chunk_count
+                        && chunks.iter().all(|c| c.doc_id == id),
+                    "文档与分块不一致"
+                );
+                Ok::<_, anyhow::Error>((meta, chunks))
+            }
+            .await;
+            match load {
+                Ok(pair) => additions.push(pair),
+                Err(e) => tracing::warn!(%id,error=%e,"跳过不可用文档，下一次读取重试"),
+            }
         }
-        tracing::info!(loaded, dir = %self.dir.display(), "知识库索引加载完成");
+        let mut docs = self.docs.write().await;
+        let mut chunks = self.chunks.write().await;
+        docs.retain(|id, _| live.contains(id));
+        chunks.retain(|_, c| live.contains(&c.doc_id));
+        for (meta, recs) in additions {
+            docs.insert(meta.doc_id, meta);
+            chunks.extend(recs.into_iter().map(|c| (c.chunk_id, c)));
+        }
         Ok(())
+    }
+
+    async fn ready(&self) -> bool {
+        if let Err(e) = self.load_existing().await {
+            tracing::error!(error=%e,"知识库共享目录不可用，拒绝使用旧索引");
+            return false;
+        }
+        true
     }
 
     fn doc_sidecar(&self, id: Uuid) -> PathBuf {
@@ -213,60 +245,84 @@ impl KbStore {
             })
             .collect();
 
-        // 落盘（先写 sidecar 再入内存，崩溃一致性好）
-        let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap_or_default();
-        let chunk_bytes = serde_json::to_vec(&recs).unwrap_or_default();
-        tokio::fs::write(self.doc_sidecar(doc_id), meta_bytes)
-            .await
-            .map_err(|_| ErrorCode::Internal)?;
-        tokio::fs::write(self.chunk_sidecar(doc_id), chunk_bytes)
-            .await
-            .map_err(|_| ErrorCode::Internal)?;
-        // 原文副本（审计/重建索引用）
-        let _ = tokio::fs::write(
-            self.dir.join("docs").join(format!("{doc_id}.txt")),
-            text.as_bytes(),
-        )
-        .await;
-
-        self.docs.write().await.insert(doc_id, meta.clone());
-        {
-            let mut map = self.chunks.write().await;
-            for r in recs {
-                map.insert(r.chunk_id, r);
-            }
+        if recs.len() != pieces.len() {
+            return Err(ErrorCode::Internal);
         }
-        tracing::info!(doc_id = %doc_id, name = %meta.name, chunks = meta.chunk_count, "知识库文档摄取完成");
+        let _guard = self.sync.lock().await;
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|_| ErrorCode::Internal)?;
+        let chunk_bytes = serde_json::to_vec(&recs).map_err(|_| ErrorCode::Internal)?;
+        // 先写不可变数据，最后原子发布 .json，其他副本不会看到半份文档。
+        let path = self.doc_sidecar(doc_id);
+        let tmp = path.with_extension("publishing");
+        let publish = async {
+            tokio::fs::write(self.chunk_sidecar(doc_id), chunk_bytes).await?;
+            tokio::fs::write(path.with_extension("txt"), text.as_bytes()).await?;
+            tokio::fs::write(&tmp, meta_bytes).await?;
+            tokio::fs::rename(&tmp, &path).await
+        }
+        .await;
+        if let Err(e) = publish {
+            tracing::error!(%doc_id,error=%e,"知识库文档发布失败");
+            for file in [tmp, path.with_extension("txt"), self.chunk_sidecar(doc_id)] {
+                let _ = tokio::fs::remove_file(file).await;
+            }
+            return Err(ErrorCode::Internal);
+        }
+        let mut docs = self.docs.write().await;
+        let mut chunks = self.chunks.write().await;
+        docs.insert(doc_id, meta.clone());
+        chunks.extend(recs.into_iter().map(|c| (c.chunk_id, c)));
         Ok(meta)
     }
 
-    /// 删除文档（sidecar + 内存索引）；返回是否存在
-    pub async fn delete(&self, doc_id: Uuid) -> bool {
-        let existed = {
-            let mut docs = self.docs.write().await;
-            docs.remove(&doc_id).is_some()
-        };
-        if !existed {
-            return false;
+    async fn finish_delete(&self, id: Uuid) -> std::io::Result<()> {
+        let path = self.doc_sidecar(id);
+        for file in [
+            self.chunk_sidecar(id),
+            path.with_extension("txt"),
+            path.with_extension("deleting"),
+        ] {
+            match tokio::fs::remove_file(file).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
-        {
-            let mut chunks = self.chunks.write().await;
-            chunks.retain(|_, c| c.doc_id != doc_id);
+        Ok(())
+    }
+
+    /// 先撤销发布标记，最后清除待删除记录。崩溃后其他副本也能继续清理。
+    pub async fn delete(&self, doc_id: Uuid) -> std::io::Result<bool> {
+        let _guard = self.sync.lock().await;
+        let path = self.doc_sidecar(doc_id);
+        let tomb = path.with_extension("deleting");
+        if let Err(e) = tokio::fs::rename(&path, &tomb).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            if !tokio::fs::try_exists(tomb).await? {
+                return Ok(false);
+            }
         }
-        let _ = tokio::fs::remove_file(self.doc_sidecar(doc_id)).await;
-        let _ = tokio::fs::remove_file(self.chunk_sidecar(doc_id)).await;
-        let _ = tokio::fs::remove_file(self.dir.join("docs").join(format!("{doc_id}.txt"))).await;
-        true
+        self.docs.write().await.remove(&doc_id);
+        self.chunks.write().await.retain(|_, c| c.doc_id != doc_id);
+        self.finish_delete(doc_id).await?;
+        Ok(true)
     }
 
     /// 文档列表（按时间倒序）
     pub async fn list(&self) -> Vec<DocMeta> {
+        if !self.ready().await {
+            return Vec::new();
+        }
         let mut v: Vec<DocMeta> = self.docs.read().await.values().cloned().collect();
         v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         v
     }
 
     pub async fn get_doc(&self, doc_id: Uuid) -> Option<DocMeta> {
+        if !self.ready().await {
+            return None;
+        }
         self.docs.read().await.get(&doc_id).cloned()
     }
 
@@ -278,6 +334,9 @@ impl KbStore {
         roles: &[String],
         top_k: usize,
     ) -> Vec<SearchHit> {
+        if !self.ready().await {
+            return Vec::new();
+        }
         let top_k = top_k.clamp(1, self.cfg.top_k.max(1));
         // 权限过滤后的可见块
         let visible: Vec<ChunkRec> = {
@@ -350,7 +409,20 @@ impl KbStore {
             .map(|m| (m.doc_id, m.name.clone()))
             .collect();
 
+        // 向量化期间可能已被其他实例删除，返回前再次检查命中项。
+        let mut confirmed = HashSet::new();
+        for (i, _) in &hits {
+            let id = visible[*i].doc_id;
+            if doc_names.contains_key(&id)
+                && tokio::fs::try_exists(self.doc_sidecar(id))
+                    .await
+                    .unwrap_or(false)
+            {
+                confirmed.insert(id);
+            }
+        }
         hits.into_iter()
+            .filter(|(i, _)| confirmed.contains(&visible[*i].doc_id))
             .map(|(i, score)| {
                 let c = &visible[i];
                 SearchHit {

@@ -479,3 +479,63 @@ async fn healthz_is_public() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn two_indexes_follow_publication_and_deletion() {
+    use ai_service::kb::Visibility;
+    let dir = TempDir::new("replicas");
+    let open = || {
+        KbStore::new(
+            &dir.path,
+            Arc::new(HashEmbedder::new(256)),
+            KbConfig::default(),
+        )
+    };
+    let a = open().await.unwrap();
+    let b = open().await.unwrap();
+    let doc = a
+        .ingest(
+            "考勤.md",
+            KB_DOC.as_bytes(),
+            Uuid::new_v4(),
+            Visibility::All,
+        )
+        .await
+        .unwrap();
+    assert!(b.get_doc(doc.doc_id).await.is_some());
+    assert!(!b.search("考勤", "", &[], 5).await.is_empty());
+    assert!(a.delete(doc.doc_id).await.unwrap());
+    assert!(b.search("考勤", "", &[], 5).await.is_empty());
+    assert!(b.list().await.is_empty());
+    assert!(open().await.unwrap().get_doc(doc.doc_id).await.is_none());
+}
+
+#[tokio::test]
+async fn unfinished_cleanup_remains_invisible_and_retries() {
+    use ai_service::kb::Visibility;
+    let dir = TempDir::new("retry");
+    let store = KbStore::new(
+        &dir.path,
+        Arc::new(HashEmbedder::new(256)),
+        KbConfig::default(),
+    )
+    .await
+    .unwrap();
+    let doc = store
+        .ingest(
+            "考勤.md",
+            KB_DOC.as_bytes(),
+            Uuid::new_v4(),
+            Visibility::All,
+        )
+        .await
+        .unwrap();
+    let txt = dir.path.join("docs").join(format!("{}.txt", doc.doc_id));
+    std::fs::remove_file(&txt).unwrap();
+    std::fs::create_dir(&txt).unwrap();
+    assert!(store.delete(doc.doc_id).await.is_err());
+    assert!(store.list().await.is_empty());
+    std::fs::remove_dir(&txt).unwrap();
+    assert!(store.list().await.is_empty());
+    assert!(!txt.with_extension("deleting").exists());
+}

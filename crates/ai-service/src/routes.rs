@@ -270,7 +270,10 @@ async fn delete_document(
     // 删除同样属于知识库管理操作
     require_admin(&claims)?;
     let doc_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
-    if state.kb.delete(doc_id).await {
+    if state.kb.delete(doc_id).await.map_err(|e| {
+        tracing::error!(%doc_id,error=%e,"知识库清理失败");
+        ApiError::new(ErrorCode::Internal)
+    })? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::new(ErrorCode::NotFound))
