@@ -2,8 +2,8 @@
 //!
 //! 网关启动后轮询 admin-service 的 `/api/v1/internal/registry`（默认 3s），
 //! 将启用实例缓存为 `service → [url]` 映射；代理路由按服务名轮询选取实例
-//! （扩容节点自动纳入负载均衡）。注册表不可达/为空时 `pick` 返回 None，
-//! 调用方回退静态配置上游（config/gateway.toml [upstream]），不中断服务。
+//! （扩容节点自动纳入负载均衡）。拉取失败保留最近一次成功快照，
+//! 已停用实例不参与静态兜底。
 //!
 //! 信任边界：注册表端点为内网端点（与 /api/v1/system/stats 同级），
 //! 网关与 admin-service 须同管理网段部署。
@@ -22,9 +22,16 @@ const FAIL_THRESHOLD: u32 = 3;
 const COOLDOWN: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
+struct Snapshot {
+    initialized: bool,
+    empty: bool,
+    services: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
 pub struct RegistryCache {
     /// service → 启用实例地址（有序）
-    map: RwLock<HashMap<String, Vec<String>>>,
+    map: RwLock<Snapshot>,
     /// 轮询计数器（round-robin）
     counter: AtomicUsize,
     /// 实例熔断状态：url → (连续失败次数, 最近失败时间)
@@ -38,7 +45,13 @@ impl RegistryCache {
 
     /// 全量原子更新（注册表拉取成功时调用；失败保留旧缓存）
     pub fn update(&self, entries: Vec<(String, String)>) {
-        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        self.replace(entries, Vec::new());
+    }
+
+    pub fn replace(&self, entries: Vec<(String, String)>, managed: Vec<String>) {
+        let empty = entries.is_empty();
+        let mut map: HashMap<String, Vec<String>> =
+            managed.into_iter().map(|name| (name, Vec::new())).collect();
         for (service, url) in entries {
             map.entry(service).or_default().push(url);
         }
@@ -46,20 +59,40 @@ impl RegistryCache {
         for urls in map.values_mut() {
             urls.sort();
         }
-        *self.map.write().unwrap_or_else(|e| e.into_inner()) = map;
+        let mut guard = self.map.write().unwrap_or_else(|e| e.into_inner());
+        // 服务被删除后不能因下次刷新重新启用旧地址。
+        for name in guard.services.keys() {
+            map.entry(name.clone()).or_default();
+        }
+        *guard = Snapshot {
+            services: map,
+            initialized: true,
+            empty,
+        };
     }
 
-    /// 轮询选取指定服务的实例地址；无可用实例返回 None（调用方回退静态配置）
+    /// 轮询选取指定服务的实例地址；无可用实例返回 None
     pub fn pick(&self, service: &str) -> Option<String> {
         self.pick_candidates(service).into_iter().next()
     }
 
     /// 按轮询起点返回可用实例列表（供失败切换）。
     ///
-    /// 熔断中的实例被过滤；若全部熔断则返回空，让调用方回退静态配置。
+    /// 熔断中的实例被过滤；若全部熔断则返回空。
     pub fn pick_candidates(&self, service: &str) -> Vec<String> {
+        self.resolve(service, "")
+    }
+
+    pub fn resolve(&self, service: &str, fallback: &str) -> Vec<String> {
         let guard = self.map.read().unwrap_or_else(|e| e.into_inner());
-        let Some(urls) = guard.get(service) else {
+        let Some(urls) = guard.services.get(service) else {
+            // Task/Mail 等未纳入注册表种子的服务保留静态路由。
+            if (!guard.initialized || !guard.empty)
+                && !fallback.is_empty()
+                && self.available(fallback)
+            {
+                return vec![fallback.to_string()];
+            }
             return Vec::new();
         };
         if urls.is_empty() {
@@ -112,7 +145,7 @@ impl RegistryCache {
     /// 当前缓存是否已有实例（日志/健康检查用）
     pub fn len(&self) -> usize {
         let guard = self.map.read().unwrap_or_else(|e| e.into_inner());
-        guard.values().map(|v| v.len()).sum()
+        guard.services.values().map(|v| v.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -203,5 +236,27 @@ mod tests {
         // 清空（全部停用）→ 回退静态配置
         c.update(vec![]);
         assert_eq!(c.pick("file-service"), None);
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    #[test]
+    fn disabled_and_cooling_instances_are_not_static_fallbacks() {
+        let r = RegistryCache::new();
+        assert_eq!(r.resolve("im", "a"), vec!["a"]);
+        r.replace(vec![("im".into(), "b".into())], vec!["file".into()]);
+        assert_eq!(r.resolve("im", "a"), vec!["b"]);
+        assert!(r.resolve("file", "old").is_empty());
+        assert_eq!(r.resolve("mail", "static"), vec!["static"]);
+        for _ in 0..FAIL_THRESHOLD {
+            r.record_failure("b");
+        }
+        assert!(r.resolve("im", "a").is_empty());
+        r.update(vec![]);
+        assert!(r.resolve("mail", "static").is_empty());
+        r.update(vec![("auth".into(), "live".into())]);
+        assert!(r.resolve("im", "a").is_empty());
     }
 }

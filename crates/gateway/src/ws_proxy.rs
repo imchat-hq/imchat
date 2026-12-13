@@ -14,7 +14,7 @@ use crate::GatewayState;
 use axum::extract::ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::http::{HeaderMap, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
@@ -25,10 +25,14 @@ pub async fn ws_proxy(
     uri: Uri,
     _headers: HeaderMap,
 ) -> Response {
-    let upstream = state
+    let Some(upstream) = state
         .registry
-        .pick("im-service")
-        .unwrap_or_else(|| state.settings.upstream.im_url.clone());
+        .resolve("im-service", &state.settings.upstream.im_url)
+        .into_iter()
+        .next()
+    else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let ws_base = upstream
         .replacen("http://", "ws://", 1)
         .replacen("https://", "wss://", 1);

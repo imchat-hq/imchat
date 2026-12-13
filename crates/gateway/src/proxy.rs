@@ -20,7 +20,6 @@ use axum::response::{IntoResponse, Response};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::registry::RegistryCache;
 use crate::GatewayState;
 
 /// JSON 上游：连接 3s、总超时 20s（上下游挂起时快速失败，不耗尽连接池）
@@ -112,15 +111,6 @@ fn relay_headers(src: &reqwest::header::HeaderMap, dst: &mut axum::http::HeaderM
     }
 }
 
-/// 候选实例：注册表轮询顺序 + 静态配置兜底（去重）
-fn candidates(registry: &RegistryCache, service: &str, fallback: &str) -> Vec<String> {
-    let mut urls = registry.pick_candidates(service);
-    if !urls.iter().any(|u| u == fallback) {
-        urls.push(fallback.to_string());
-    }
-    urls
-}
-
 fn upstream_url(upstream: &str, parts: &axum::http::request::Parts) -> String {
     let query = parts
         .uri
@@ -174,7 +164,10 @@ pub async fn proxy_http(
         }
     };
 
-    let urls = candidates(&state.registry, service, fallback);
+    let urls = state.registry.resolve(service, fallback);
+    if urls.is_empty() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let mut last_error = String::from("无可用上游实例");
     let mut timed_out = false;
 
@@ -304,7 +297,14 @@ pub async fn proxy_file(
     axum::extract::State(state): axum::extract::State<GatewayState>,
     req: Request,
 ) -> Response {
-    let upstream = pick_stream_upstream(&state, "file-service", &state.settings.upstream.file_url);
+    let Some(upstream) = state
+        .registry
+        .resolve("file-service", &state.settings.upstream.file_url)
+        .into_iter()
+        .next()
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     proxy_stream(&upstream, req).await
 }
 
@@ -313,16 +313,15 @@ pub async fn proxy_ai(
     axum::extract::State(state): axum::extract::State<GatewayState>,
     req: Request,
 ) -> Response {
-    let upstream = pick_stream_upstream(&state, "ai-service", &state.settings.upstream.ai_url);
-    proxy_stream(&upstream, req).await
-}
-
-/// 流式代理只取首个可用实例（请求体不可重放；故障实例由熔断在后续请求跳过）
-fn pick_stream_upstream(state: &GatewayState, service: &str, fallback: &str) -> String {
-    candidates(&state.registry, service, fallback)
+    let Some(upstream) = state
+        .registry
+        .resolve("ai-service", &state.settings.upstream.ai_url)
         .into_iter()
         .next()
-        .unwrap_or_else(|| fallback.to_string())
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    proxy_stream(&upstream, req).await
 }
 
 /// 流式反向代理核心

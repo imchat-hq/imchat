@@ -23,7 +23,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 服务实例注册表轮询（动态路由数据源）：
     // 管理后台新增/停用扩容节点后 ≤3s 生效；拉取失败保留旧缓存，
-    // 缓存为空时代理回退静态配置上游（[upstream]），服务不中断。
+    // 首次同步前允许静态地址，成功同步的空表表示无可用实例。
     {
         let st = state.clone();
         tokio::spawn(async move {
@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
             let mut last_count: Option<usize> = None;
             let mut last_err: Option<String> = None;
             loop {
-                let result: Result<Vec<(String, String)>, String> = async {
+                let result: Result<common::runtime_config::RegistryPayload, String> = async {
                     let mut req = client.get(&url);
                     if let Some(token) = &internal_token {
                         req = req.header("x-internal-token", token);
@@ -63,18 +63,19 @@ async fn main() -> anyhow::Result<()> {
                         .json::<common::runtime_config::RegistryPayload>()
                         .await
                         .map_err(|e| format!("{e}"))?;
-                    Ok(payload
-                        .instances
-                        .into_iter()
-                        .filter(|i| i.enabled)
-                        .map(|i| (i.service, i.url))
-                        .collect())
+                    Ok(payload)
                 }
                 .await;
                 match result {
-                    Ok(entries) => {
+                    Ok(payload) => {
+                        let entries: Vec<_> = payload
+                            .instances
+                            .into_iter()
+                            .filter(|i| i.enabled)
+                            .map(|i| (i.service, i.url))
+                            .collect();
                         let count = entries.len();
-                        st.registry.update(entries);
+                        st.registry.replace(entries, payload.managed);
                         last_err = None;
                         // 首次成功或实例增删时打点（扩容/缩容可观测）
                         if !last_ok || last_count != Some(count) {
@@ -85,12 +86,10 @@ async fn main() -> anyhow::Result<()> {
                         }
                         last_ok = true;
                         last_count = Some(count);
-                        // 空表意味着所有实例被停用或种子缺失：代理将回退静态配置
+                        // 空表意味着所有实例被停用或种子缺失：代理将返回 503
                         if count == 0 {
                             if !last_empty {
-                                tracing::warn!(
-                                    "服务注册表为空（无启用实例）：代理将回退静态配置 [upstream]"
-                                );
+                                tracing::warn!("服务注册表为空（无启用实例）：代理将返回 503");
                                 last_empty = true;
                             }
                         } else {

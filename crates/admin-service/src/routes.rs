@@ -956,7 +956,7 @@ async fn admin_test_ldap(State(state): State<AdminState>) -> Result<Json<LdapTes
 async fn internal_registry(
     State(state): State<AdminState>,
     headers: axum::http::HeaderMap,
-) -> Result<Json<ServicesResponse>, axum::response::Response> {
+) -> Result<Json<common::runtime_config::RegistryPayload>, axum::response::Response> {
     // 打点：未通过内部令牌（常见于两侧 EIM_INTERNAL_TOKEN 不一致）
     if let Err(resp) = common::security::require_internal(&headers) {
         tracing::warn!(
@@ -965,17 +965,15 @@ async fn internal_registry(
         );
         return Err(resp);
     }
-    let instances: Vec<_> = state
-        .registry
-        .list()
-        .into_iter()
-        .filter(|i| i.enabled)
-        .collect();
-    // 空表意味着网关只能回退静态 [upstream]，需运维关注（种子/停用误操作）
-    if instances.is_empty() {
-        tracing::warn!("内部注册表为空：尚无启用实例，网关将回退静态配置上游");
-    }
-    Ok(Json(ServicesResponse { instances }))
+    let all = state.registry.list();
+    let mut managed: Vec<_> = all.iter().map(|s| s.service.clone()).collect();
+    managed.sort();
+    managed.dedup();
+    let instances = all.into_iter().filter(|i| i.enabled).collect();
+    Ok(Json(common::runtime_config::RegistryPayload {
+        instances,
+        managed,
+    }))
 }
 
 #[derive(Serialize)]

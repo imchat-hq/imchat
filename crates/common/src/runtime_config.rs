@@ -294,6 +294,9 @@ fn validate_instance_url(kind: ServiceKind, url: &str) -> anyhow::Result<()> {
 /// 内部注册表端点响应体（网关轮询 GET /api/v1/internal/registry）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryPayload {
+    /// 包括已全部停用的服务，区分从未注册的静态服务。
+    #[serde(default)]
+    pub managed: Vec<String>,
     /// 启用实例清单（已过滤停用条目）
     pub instances: Vec<ServiceInstance>,
 }
