@@ -859,6 +859,7 @@ export interface CcInstance {
   app_id: string;
   env: string;
   revision: string;
+  delivery?: { received: string; pending_restart: string[] };
   applied_ok: boolean;
   last_error?: string | null;
   heartbeat_at: number;

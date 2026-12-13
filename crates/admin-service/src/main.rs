@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
                 .and_then(|v| v.as_str())
                 .map(|v| v.trim().to_string());
             if app_name.is_none() && company_name.is_none() {
-                return;
+                return Ok(());
             }
             let cur = brand_cc.get();
             let changed = app_name.as_deref().is_some_and(|v| v != cur.app_name)
@@ -93,17 +93,15 @@ async fn main() -> anyhow::Result<()> {
                     .as_deref()
                     .is_some_and(|v| v != cur.company_name);
             if !changed {
-                return;
+                return Ok(());
             }
             let patch = BrandConfigPatch {
                 app_name,
                 company_name,
                 logo: None,
             };
-            match brand_cc.apply_patch(&patch) {
-                Ok(_) => tracing::info!("品牌配置已按配置中心发布热更"),
-                Err(e) => tracing::warn!(err = %e, "品牌配置中心值校验失败，保留旧值"),
-            }
+            brand_cc.apply_patch(&patch)?;
+            Ok(())
         });
     }
 

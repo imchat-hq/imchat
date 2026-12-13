@@ -518,6 +518,10 @@ pub fn registry() -> Vec<ItemMeta> {
 
 /// 按 schema 校验值（无 meta 的 key 走通用 JSON 校验，不阻断）
 pub fn validate_value(meta: &ItemMeta, v: &Value) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        meta.key != "security.radius_enabled" || v != &Value::Bool(true),
+        "RADIUS 尚未实现"
+    );
     let type_ok = match meta.kind.as_str() {
         "bool" => v.is_boolean(),
         "int" | "port" | "duration" => v.as_i64().is_some(),

@@ -18,7 +18,7 @@ fn state() -> ConfigState {
     settings.jwt.secret = "integration-test-secret-not-weak".into();
     ConfigState {
         settings: Arc::new(settings),
-        store: Arc::new(MemStore::load(None)),
+        store: Arc::new(MemStore::load(None).unwrap()),
         cipher: Some(Arc::new(
             SecretCipher::from_base64(&B64.encode((0..32).collect::<Vec<u8>>())).unwrap(),
         )),
@@ -428,7 +428,7 @@ async fn instance_applied_reporting() {
         true,
         Some(json!({
             "instance_id": "auth-1", "app_id": "auth", "env": "dev",
-            "revision": "3", "applied_ok": true
+            "revision": "3", "applied_ok": false, "delivery":{"received":"4","pending_restart":["server.addr"]}
         })),
     )
     .await;
@@ -445,6 +445,8 @@ async fn instance_applied_reporting() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v[0]["instance_id"], "auth-1");
     assert_eq!(v[0]["revision"], "3");
+    assert_eq!(v[0]["delivery"]["received"], "4");
+    assert_eq!(v[0]["delivery"]["pending_restart"][0], "server.addr");
 }
 
 #[tokio::test]

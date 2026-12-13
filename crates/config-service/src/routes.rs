@@ -6,7 +6,7 @@ use crate::domain::{
     Sensitivity,
 };
 use crate::schema::{validate_value, ItemMeta};
-use crate::store::{ConfigStore, StoreError};
+use crate::store::StoreError;
 use crate::{middleware, ConfigState};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -426,6 +426,7 @@ async fn import(State(state): State<ConfigState>, Json(body): Json<ImportBody>) 
 
 #[derive(Deserialize)]
 struct AppliedBody {
+    delivery: Option<Value>,
     instance_id: String,
     app_id: String,
     env: String,
@@ -455,6 +456,7 @@ async fn instance_applied(
         revision: body.revision,
         applied_ok: body.applied_ok,
         last_error: body.last_error,
+        delivery: body.delivery,
         heartbeat_at: now_secs(),
     };
     match state.store.upsert_instance(inst).await {
@@ -488,6 +490,8 @@ async fn items(State(state): State<ConfigState>, Query(q): Query<AppQuery>) -> R
 
 #[derive(Deserialize)]
 struct EntryQuery {
+    #[serde(default)]
+    active_only: bool,
     app: String,
     env: String,
 }
@@ -825,6 +829,17 @@ async fn releases(State(state): State<ConfigState>, Query(q): Query<EntryQuery>)
         Ok(e) => e,
         Err(e) => return bad(e.to_string()),
     };
+    if q.active_only {
+        return match state.store.active_release(&q.app, &env).await {
+            Ok(r) => Json(
+                r.iter()
+                    .map(|v| release_json(v, &state))
+                    .collect::<Vec<_>>(),
+            )
+            .into_response(),
+            Err(e) => store_err(e),
+        };
+    }
     match state.store.list_releases(&q.app, &env).await {
         Ok(v) => {
             let list: Vec<Value> = v.iter().map(|r| release_json(r, &state)).collect();

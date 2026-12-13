@@ -623,19 +623,61 @@ async fn admin_delete_role(
     }))
 }
 
-/// 读取安全策略（热加载共享文件：auth-service 经配置中心应用后的投影可见）
-async fn admin_get_security(State(state): State<AdminState>) -> Json<SecurityPolicy> {
-    Json(state.security.current())
+/// 中心模式读当前发布版本，不读未发布草稿，也不依赖 Auth 的本地文件。
+async fn admin_get_security(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<SecurityPolicy>, ApiErr> {
+    if !state.settings.upstream.config_write_through {
+        return Ok(Json(state.security.current()));
+    }
+    let env = common::security::env_mode();
+    let env = if env == "production" { "prod" } else { &env };
+    let base = state.settings.upstream.config_url.trim_end_matches('/');
+    let unavailable = || ApiErr(ErrorCode::Internal, Some("读取配置中心安全策略失败".into()));
+    let releases: Vec<serde_json::Value> = state
+        .http
+        .get(format!("{base}/api/v1/releases"))
+        .query(&[("app", "auth"), ("env", env), ("active_only", "true")])
+        .header(
+            "authorization",
+            headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default(),
+        )
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|_| unavailable())?
+        .json()
+        .await
+        .map_err(|_| unavailable())?;
+    if let Some(active) = releases.iter().find(|r| r["active"] == true) {
+        let overlay =
+            serde_json::from_value(active["snapshot"].clone()).map_err(|_| unavailable())?;
+        return state
+            .security
+            .resolve_center(&overlay)
+            .map(Json)
+            .map_err(|_| unavailable());
+    }
+    Ok(Json(state.security.current()))
 }
 
-/// 更新安全策略：开启中心写入时先发布到配置中心（权威记录），成功后写本地投影；
-/// 未开启时保持旧行为（仅写文件，auth-service 登录流程热加载生效）
+/// 中心模式只发布一次；未启用中心时保留本地文件热加载。
 async fn admin_set_security(
     State(state): State<AdminState>,
     headers: HeaderMap,
     Json(policy): Json<SecurityPolicy>,
 ) -> Result<Json<SecurityPolicy>, ApiErr> {
     // 动码令参数校验（参与验证码计算，非法值会导致全员无法登录）
+    if policy.radius_enabled {
+        return Err(ApiErr::bad_request("RADIUS 尚未实现"));
+    }
+    if policy.session_ttl_hours > 720 || policy.totp.bind_prompt_limit > 99 {
+        return Err(ApiErr::bad_request("会话有效期或绑定提醒次数超过上限"));
+    }
     let t = &policy.totp;
     if t.issuer.trim().is_empty() || t.issuer.chars().count() > 32 {
         return Err(ApiErr::bad_request(
@@ -669,6 +711,7 @@ async fn admin_set_security(
         crate::proxy::publish_to_center(&state, auth, "auth", values, "管理后台·安全策略")
             .await
             .map_err(ApiErr::bad_request)?;
+        return Ok(Json(policy));
     }
     state.security.set(policy).map_err(|e| {
         tracing::warn!(err = %e, "安全策略持久化失败");

@@ -313,7 +313,7 @@ pub struct AdminUpstreamConfig {
     /// 统一配置中心（管理面板「配置中心」页 BFF 透传目标）
     #[serde(default = "default_config_url")]
     pub config_url: String,
-    /// 安全策略 / 会议配置保存时先写配置中心（中心优先，本地文件为投影）。
+    /// 安全策略只写中心，Auth 需启用同环境 SDK（EIM_APP_ID=auth）。会议仍保留本地投影。
     /// 关闭时保持旧行为：仅写本地共享文件。
     #[serde(default)]
     pub config_write_through: bool,

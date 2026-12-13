@@ -124,6 +124,19 @@ export default function ConfigCenterPage() {
     reload();
   }, [reload]);
 
+  // 只刷新实例状态，避免覆盖正在编辑的配置。
+  useEffect(() => {
+    let disposed = false;
+    const timer = window.setInterval(() => {
+      void ccInstances(app, env).then(v => {
+        if (!disposed) setInstances(v);
+      }).catch(() => {
+        if (!disposed) setInstances(prev => [...prev]);
+      });
+    }, 15000);
+    return () => { disposed = true; window.clearInterval(timer); };
+  }, [app, env]);
+
   const rows: Row[] = (() => {
     const byKey = new Map(entries.map((e) => [e.key, e]));
     const out: Row[] = items
@@ -415,19 +428,23 @@ export default function ConfigCenterPage() {
   const instanceColumns = [
     { title: '实例', dataIndex: 'instance_id' },
     { title: '环境', dataIndex: 'env', width: 80 },
-    { title: '已应用版本', dataIndex: 'revision', width: 110 },
+    { title: '接收版本', render: (_: unknown, r: CcInstance) => r.delivery?.received ?? '—', width: 100 },
+    { title: '热更版本', dataIndex: 'revision', width: 100 },
     {
       title: '状态',
       dataIndex: 'applied_ok',
-      width: 100,
-      render: (v: boolean, r: CcInstance) =>
-        v ? (
-          <Tag color="green">正常</Tag>
-        ) : (
-          <Tooltip title={r.last_error ?? ''}>
-            <Tag color="red">应用失败</Tag>
-          </Tooltip>
-        ),
+      width: 130,
+      render: (ok: boolean, r: CcInstance) => {
+        if (Date.now() / 1000 - r.heartbeat_at > 60) return <Tag>心跳过期</Tag>;
+        if (!r.delivery) return <Tag>旧版未确认</Tag>;
+        if (r.last_error) return <Tooltip title={r.last_error}><Tag color="red">应用失败</Tag></Tooltip>;
+        if (r.delivery.pending_restart?.length) {
+          return <Tooltip title={r.delivery.pending_restart.join(', ')}><Tag color="orange">待重启</Tag></Tooltip>;
+        }
+        if (r.revision === '0') return <Tag>本地基线</Tag>;
+        if (ok && r.revision === r.delivery.received) return <Tag color="green">已生效</Tag>;
+        return <Tag>待确认</Tag>;
+      },
     },
     {
       title: '心跳',

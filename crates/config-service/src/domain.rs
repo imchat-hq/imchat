@@ -144,6 +144,8 @@ pub struct InstanceState {
     pub applied_ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Value>,
     pub heartbeat_at: i64,
 }
 

@@ -102,6 +102,8 @@ impl Default for SecurityPolicy {
 
 /// 安全策略存储
 pub struct SecurityPolicyStore {
+    defaults: SecurityPolicy,
+    center: Mutex<Option<SecurityPolicy>>,
     path: PathBuf,
     data: Mutex<SecurityPolicy>,
     /// 最近一次加载/写入对应的文件 mtime（用于跨服务热加载判断）
@@ -115,19 +117,56 @@ impl SecurityPolicyStore {
         let data = std::fs::read_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str::<SecurityPolicy>(&t).ok())
-            .unwrap_or(defaults);
+            .unwrap_or_else(|| defaults.clone());
         let mtime = std::fs::metadata(&path)
             .ok()
             .and_then(|m| m.modified().ok());
         Self {
             path,
+            defaults,
+            center: Mutex::new(None),
             data: Mutex::new(data),
             mtime: Mutex::new(mtime),
         }
     }
 
     pub fn get(&self) -> SecurityPolicy {
-        lock(&self.data).clone()
+        lock(&self.center)
+            .clone()
+            .unwrap_or_else(|| lock(&self.data).clone())
+    }
+
+    /// 每个发布版本都是完整覆盖集，撤销字段后回落本地 TOML，避免读取上个版本的投影。
+    pub fn resolve_center(
+        &self,
+        overlay: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> anyhow::Result<SecurityPolicy> {
+        let base = serde_json::json!({"security":self.defaults});
+        let patch = crate::config_center::merge::expand_dot_paths(&serde_json::to_value(overlay)?);
+        let merged = crate::config_center::merge::deep_merge(&base, &patch);
+        let policy: SecurityPolicy = serde_json::from_value(merged["security"].clone())?;
+        let t = &policy.totp;
+        anyhow::ensure!(!policy.radius_enabled, "RADIUS 尚未实现");
+        anyhow::ensure!(
+            (1..=720).contains(&policy.session_ttl_hours)
+                && !t.issuer.trim().is_empty()
+                && t.issuer.chars().count() <= 32
+                && (15..=300).contains(&t.step)
+                && (6..=8).contains(&t.digits)
+                && t.window <= 3
+                && t.bind_prompt_limit <= 99,
+            "安全策略字段越界"
+        );
+        Ok(policy)
+    }
+
+    pub fn apply_center(
+        &self,
+        overlay: &std::collections::BTreeMap<String, serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        let next = self.resolve_center(overlay)?;
+        *lock(&self.center) = Some(next);
+        Ok(())
     }
 
     fn file_mtime(&self) -> Option<SystemTime> {
@@ -154,6 +193,9 @@ impl SecurityPolicyStore {
 
     /// 当前策略（自动热加载文件变更；跨服务读取入口）
     pub fn current(&self) -> SecurityPolicy {
+        if let Some(p) = lock(&self.center).clone() {
+            return p;
+        }
         self.reload_if_changed();
         self.get()
     }
@@ -169,23 +211,12 @@ impl SecurityPolicyStore {
             },
             ..policy
         };
-        {
-            let mut guard = lock(&self.data);
-            *guard = policy;
-        }
-        self.persist()?;
-        // 同步 mtime 基线，避免热加载逻辑把自己刚写的文件当成外部变更
-        *lock(&self.mtime) = self.file_mtime();
-        Ok(())
-    }
-
-    fn persist(&self) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let text = serde_json::to_string_pretty(&*lock(&self.data))?;
-        crate::fsutil::write_private(&self.path, text.as_bytes())?;
-        tracing::debug!(path = %self.path.display(), "安全策略已持久化");
+        // 与 reload_if_changed 的锁顺序一致。
+        let mut seen = lock(&self.mtime);
+        let mut guard = lock(&self.data);
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&policy)?)?;
+        *guard = policy;
+        *seen = self.file_mtime();
         Ok(())
     }
 }
@@ -465,39 +496,29 @@ impl BrandConfigStore {
 
     /// 部分更新并持久化；校验失败返回 Err（消息可直接展示给用户）
     pub fn apply_patch(&self, patch: &BrandConfigPatch) -> anyhow::Result<BrandConfig> {
-        {
-            let mut c = lock(&self.data);
-            if let Some(v) = &patch.app_name {
-                let v = v.trim().to_string();
-                let len = v.chars().count();
-                if len == 0 || len > 32 {
-                    anyhow::bail!("软件名称需 1~32 字");
-                }
-                c.app_name = v;
+        let mut guard = lock(&self.data);
+        let mut c = guard.clone();
+        if let Some(v) = &patch.app_name {
+            let v = v.trim().to_string();
+            let len = v.chars().count();
+            if len == 0 || len > 32 {
+                anyhow::bail!("软件名称需 1~32 字");
             }
-            if let Some(v) = &patch.company_name {
-                let v = v.trim().to_string();
-                if v.chars().count() > 32 {
-                    anyhow::bail!("公司名称不超过 32 字");
-                }
-                c.company_name = v;
-            }
-            if let Some(v) = &patch.logo {
-                c.logo = clean_logo(v).map_err(anyhow::Error::msg)?;
-            }
+            c.app_name = v;
         }
-        self.persist()?;
-        Ok(self.get())
-    }
-
-    fn persist(&self) -> anyhow::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(v) = &patch.company_name {
+            let v = v.trim().to_string();
+            if v.chars().count() > 32 {
+                anyhow::bail!("公司名称不超过 32 字");
+            }
+            c.company_name = v;
         }
-        let text = serde_json::to_string_pretty(&*lock(&self.data))?;
-        crate::fsutil::write_private(&self.path, text.as_bytes())?;
-        tracing::debug!(path = %self.path.display(), "客户端品牌配置已持久化");
-        Ok(())
+        if let Some(v) = &patch.logo {
+            c.logo = clean_logo(v).map_err(anyhow::Error::msg)?;
+        }
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&c)?)?;
+        *guard = c.clone();
+        Ok(c)
     }
 }
 
@@ -829,42 +850,36 @@ impl MeetConfigStore {
 
     /// 部分更新并持久化；校验失败返回 Err（消息可直接展示给用户）
     pub fn apply_patch(&self, patch: &MeetConfigPatch) -> anyhow::Result<MeetConfigView> {
-        {
-            let mut c = lock(&self.data);
-            if let Some(url) = &patch.url {
-                let url = url.trim();
-                if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-                    anyhow::bail!(
-                        "LiveKit 地址需以 ws:// 或 wss:// 开头（如 ws://127.0.0.1:7880）"
-                    );
-                }
-                c.url = url.trim_end_matches('/').to_string();
+        let mut guard = lock(&self.data);
+        let mut c = guard.clone();
+        if let Some(url) = &patch.url {
+            let url = url.trim();
+            if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+                anyhow::bail!("LiveKit 地址需以 ws:// 或 wss:// 开头（如 ws://127.0.0.1:7880）");
             }
-            if let Some(key) = &patch.api_key {
-                c.api_key = key.trim().to_string();
-            }
-            if let Some(secret) = &patch.api_secret {
-                // 空串 = 不修改（前端密码框留空语义）
-                if !secret.trim().is_empty() {
-                    c.api_secret = secret.trim().to_string();
-                }
-            }
-            if let Some(ttl) = patch.token_ttl_secs {
-                if !(60..=86_400).contains(&ttl) {
-                    anyhow::bail!("入会令牌有效期需在 60 ~ 86400 秒之间");
-                }
-                c.token_ttl_secs = ttl;
-            }
-            if let Some(allow) = patch.allow_screen_share {
-                c.allow_screen_share = allow;
+            c.url = url.trim_end_matches('/').to_string();
+        }
+        if let Some(key) = &patch.api_key {
+            c.api_key = key.trim().to_string();
+        }
+        if let Some(secret) = &patch.api_secret {
+            // 空串 = 不修改（前端密码框留空语义）
+            if !secret.trim().is_empty() {
+                c.api_secret = secret.trim().to_string();
             }
         }
-        let snapshot = self.get();
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(ttl) = patch.token_ttl_secs {
+            if !(60..=86_400).contains(&ttl) {
+                anyhow::bail!("入会令牌有效期需在 60 ~ 86400 秒之间");
+            }
+            c.token_ttl_secs = ttl;
         }
-        let text = serde_json::to_string_pretty(&snapshot)?;
-        crate::fsutil::write_private(&self.path, text.as_bytes())?;
+        if let Some(allow) = patch.allow_screen_share {
+            c.allow_screen_share = allow;
+        }
+        let snapshot = c;
+        crate::fsutil::write_private(&self.path, &serde_json::to_vec_pretty(&snapshot)?)?;
+        *guard = snapshot.clone();
         *lock(&self.mtime) = std::fs::metadata(&self.path)
             .ok()
             .and_then(|m| m.modified().ok());
@@ -898,6 +913,72 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn failed_projection_does_not_change_runtime_values() {
+        let dir = TempDir::new();
+        let invalid = dir.path.join("file");
+        std::fs::write(&invalid, b"blocked").unwrap();
+        let brand = BrandConfigStore::load(invalid.join("brand.json"));
+        let before = brand.get();
+        assert!(brand
+            .apply_patch(&BrandConfigPatch {
+                app_name: Some("Changed".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(brand.get().app_name, before.app_name);
+        let meet = MeetConfigStore::load(invalid.join("meet.json"), Default::default());
+        let before = meet.get();
+        assert!(meet
+            .apply_patch(&MeetConfigPatch {
+                url: Some("wss://new.example".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(meet.get(), before);
+        let security = SecurityPolicyStore::load(invalid.join("security.json"), Default::default());
+        assert!(security
+            .set(SecurityPolicy {
+                mfa_force: true,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(!security.current().mfa_force);
+    }
+
+    #[test]
+    fn center_security_is_atomic_and_reversible() {
+        let base = SecurityPolicy::default();
+        let store = SecurityPolicyStore::load(
+            std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()),
+            base.clone(),
+        );
+        let mut ov:std::collections::BTreeMap<String,serde_json::Value>=serde_json::from_value(serde_json::json!({
+            "security.mfa_force":true,"security.radius_enabled":false,"security.session_ttl_hours":16,
+            "security.totp.issuer":"Team","security.totp.step":45,"security.totp.digits":8,
+            "security.totp.window":2,"security.totp.bind_prompt_limit":7
+        })).unwrap();
+        store.apply_center(&ov).unwrap();
+        let active = store.current();
+        assert!(active.mfa_force && !active.radius_enabled);
+        assert_eq!(active.session_ttl_hours, 16);
+        assert_eq!(
+            active.totp,
+            TotpPolicy {
+                issuer: "Team".into(),
+                step: 45,
+                digits: 8,
+                window: 2,
+                bind_prompt_limit: 7
+            }
+        );
+        ov.insert("security.radius_enabled".into(), true.into());
+        assert!(store.apply_center(&ov).is_err());
+        assert_eq!(store.current(), active);
+        store.apply_center(&Default::default()).unwrap();
+        assert_eq!(store.current(), base);
     }
 
     #[test]

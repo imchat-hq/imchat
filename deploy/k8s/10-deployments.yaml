@@ -49,6 +49,10 @@ spec:
             - { name: EIM_AUTH_CONFIG, value: /app/config/auth.toml }
             # 配置中心接入（M2-2）：security.* 热更；中心不可达自动降级本地配置
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - name: EIM_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - { name: EIM_APP_ID, value: auth }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
@@ -170,6 +174,10 @@ spec:
             - { name: EIM_MEET_URL, value: "http://meet-service:8087" }
             # 配置中心接入（M2-4）：storage.* 热更 5 项；上限/类型管控为重启项
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - name: EIM_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - { name: EIM_APP_ID, value: file }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
@@ -227,6 +235,10 @@ spec:
             - { name: EIM_AI_CONFIG, value: /app/config/ai.toml }
             # 配置中心接入（M2-4）：llm 开关/模型/地址/密钥热更
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - name: EIM_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - { name: EIM_APP_ID, value: ai }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
@@ -398,6 +410,10 @@ spec:
             - { name: EIM_MEET_CONFIG, value: /app/config/meet.toml }
             # 配置中心接入（M2-2）：meet.* 热更
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - name: EIM_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - { name: EIM_APP_ID, value: meet }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
@@ -464,6 +480,10 @@ spec:
             - { name: EIM_ADMIN_CONFIG, value: /app/config/admin.toml }
             # 配置中心接入（M2-4）：订阅 platform 品牌配置；面板保存经写透发布到中心
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - name: EIM_INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - { name: EIM_APP_ID, value: platform }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }

@@ -54,9 +54,11 @@ async fn main() -> anyhow::Result<()> {
     runtime.api_key = baseline.api_key;
     let gateway = Arc::new(LlmGateway::new(runtime));
     if let Some(c) = &center {
-        gateway.apply_overlay(&c.overlay());
         let sink = gateway.clone();
-        c.spawn_apply(move |ov| sink.apply_overlay(&ov));
+        c.spawn_apply(move |ov| {
+            sink.apply_overlay(&ov);
+            Ok(())
+        });
     }
 
     let state = AppState {

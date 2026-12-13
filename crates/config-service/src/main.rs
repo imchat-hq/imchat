@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
     let using_file_store = settings.database.url.trim().is_empty();
     common::security::guard_file_store("config-service", using_file_store)?;
     let store: Arc<dyn ConfigStore> = if using_file_store {
-        Arc::new(MemStore::load(Some(settings.mem_store_path())))
+        Arc::new(MemStore::load(Some(settings.mem_store_path()))?)
     } else {
         let pool =
             common::pg::pg_pool(&settings.database.url, settings.database.max_connections).await?;

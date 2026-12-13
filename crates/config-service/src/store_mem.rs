@@ -28,16 +28,21 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl MemStore {
-    pub fn load(path: Option<PathBuf>) -> Self {
-        let state = path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<State>(&t).ok())
-            .unwrap_or_default();
-        Self {
+    // 只有文件不存在时才创建空状态，避免启动 seed 覆盖损坏或暂时不可读的文件。
+    pub fn load(path: Option<PathBuf>) -> anyhow::Result<Self> {
+        let state = if let Some(p) = &path {
+            match std::fs::read(p) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            State::default()
+        };
+        Ok(Self {
             inner: Mutex::new(state),
             path,
-        }
+        })
     }
 
     fn commit(&self, current: &mut State, next: State) -> StoreResult<()> {
@@ -246,11 +251,19 @@ impl ConfigStore for MemStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn damaged_file_is_not_replaced_by_empty_state() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&path, b"{").unwrap();
+        assert!(MemStore::load(Some(path.clone())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::remove_file(path).unwrap();
+    }
     #[tokio::test]
     async fn failed_publish_keeps_previous_release_and_allows_retry() {
         let dir = std::env::temp_dir().join(format!("eim-publish-{}", uuid::Uuid::new_v4()));
         let path = dir.join("state.json");
-        let mut store = MemStore::load(Some(path.clone()));
+        let mut store = MemStore::load(Some(path.clone())).unwrap();
         let mut req = PublishReq {
             app_id: "auth".into(),
             env: "test".into(),
@@ -276,6 +289,7 @@ mod tests {
         );
         assert_eq!(
             MemStore::load(Some(path.clone()))
+                .unwrap()
                 .list_releases("auth", "test")
                 .await
                 .unwrap()

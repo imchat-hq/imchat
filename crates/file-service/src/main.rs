@@ -54,9 +54,11 @@ async fn main() -> anyhow::Result<()> {
         Some(c) => {
             let p =
                 Arc::new(file_service::policy::CenterFilePolicyProvider::from_settings(&baseline));
-            p.apply_overlay(&c.overlay());
             let sink = p.clone();
-            c.spawn_apply(move |ov| sink.apply_overlay(&ov));
+            c.spawn_apply(move |ov| {
+                sink.apply_overlay(&ov);
+                Ok(())
+            });
             p
         }
         None => Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings)),

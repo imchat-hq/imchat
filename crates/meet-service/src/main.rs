@@ -99,18 +99,19 @@ async fn main() -> anyhow::Result<()> {
                     .and_then(|v| v.as_str())
                     .map(String::from),
                 token_ttl_secs: overlay.get("meet.token_ttl_secs").and_then(|v| v.as_i64()),
-                allow_screen_share: None,
+                allow_screen_share: overlay
+                    .get("meet.allow_screen_share")
+                    .and_then(|v| v.as_bool()),
             };
             if patch.url.is_some()
                 || patch.api_key.is_some()
                 || patch.api_secret.is_some()
                 || patch.token_ttl_secs.is_some()
+                || patch.allow_screen_share.is_some()
             {
-                match livekit_cc.apply_patch(&patch) {
-                    Ok(_) => tracing::info!("配置中心会议配置已应用"),
-                    Err(e) => tracing::warn!("配置中心会议配置应用失败: {e}"),
-                }
+                livekit_cc.apply_patch(&patch)?;
             }
+            Ok(())
         });
     }
 

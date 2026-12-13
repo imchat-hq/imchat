@@ -644,7 +644,7 @@ async fn spawn_mock_center() -> (
     Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     Arc<std::sync::Mutex<Vec<String>>>,
 ) {
-    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let batches = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
     let auths = Arc::new(std::sync::Mutex::new(Vec::new()));
     let b2 = batches.clone();
     let a2 = auths.clone();
@@ -654,6 +654,15 @@ async fn spawn_mock_center() -> (
         async move {
             let path = req.uri().path().to_string();
             let method = req.method().clone();
+            if path == "/api/v1/releases" && method == axum::http::Method::GET {
+                let sent = b.lock().unwrap();
+                let snapshot = sent.last().unwrap()["values"].clone();
+                return axum::Json(serde_json::json!([
+                    {"active":false,"snapshot":{"security.mfa_force":false}},
+                    {"active":true,"snapshot":snapshot}
+                ]))
+                .into_response();
+            }
             if path == "/api/v1/entries" && method == axum::http::Method::GET {
                 return axum::Json(serde_json::json!({"entries": [], "active_revision": 1}))
                     .into_response();
@@ -695,7 +704,7 @@ fn write_through_state(center_url: &str) -> AdminState {
 }
 
 #[tokio::test]
-async fn security_write_through_publishes_then_projects() {
+async fn security_write_through_reads_published_version_without_local_write() {
     let (url, batches, auths) = spawn_mock_center().await;
     let state = write_through_state(&url);
     let security = state.security.clone();
@@ -711,9 +720,26 @@ async fn security_write_through_publishes_then_projects() {
     )
     .await;
     assert_eq!(status, 200, "{v}");
-    // 本地投影已更新
+    // 中心是唯一写入点，重新读取必须得到 active 快照，不能依赖共享目录。
     assert_eq!(v["mfa_force"], true);
-    assert!(security.get().mfa_force);
+    assert!(!security.get().mfa_force);
+    let (status, current) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/security",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{current}");
+    assert_eq!(current, v);
+    assert_eq!(
+        batches.lock().unwrap()[0]["values"]
+            .as_object()
+            .unwrap()
+            .len(),
+        8
+    );
 
     let sent = batches.lock().unwrap();
     assert_eq!(sent.len(), 1);

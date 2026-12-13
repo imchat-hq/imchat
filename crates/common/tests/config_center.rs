@@ -70,10 +70,11 @@ async fn startup_fetch_merge_and_hot_update() {
     assert_eq!(v["security"]["other"], json!(1)); // 基线字段保留
     assert_eq!(center.revision(), 1);
 
+    let worker = center.spawn_apply(|_| Ok(()));
     // 热更：mfa_force 变化 + restart key 只进 pending
     *st.body.lock().unwrap() = json!({"security.mfa_force": false, "server.addr": "0.0.0.0:9999"});
     *st.revision.lock().unwrap() = 2;
-    center.spawn_poll();
+    let poll = center.spawn_poll();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while center.revision() < 2 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -86,8 +87,29 @@ async fn startup_fetch_merge_and_hot_update() {
         center.pending_restart()["server.addr"],
         json!("0.0.0.0:9999")
     );
-    // 缓存已落盘
-    assert!(cache::load(&dir, "auth", "dev").is_some());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cache::load(&dir, "auth", "dev").map(|c| c.revision) != Some(2) {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    worker.abort();
+    poll.abort();
+    // 重启后 r2 的地址生效；下一版删除重启项时，实际地址不变，待重启值为本地基线。
+    let restarted =
+        ConfigCenter::start(opts(&url, &dir), json!({"server":{"addr":"0.0.0.0:8081"}})).await;
+    assert_eq!(restarted.get()["server"]["addr"], "0.0.0.0:9999");
+    assert!(restarted.pending_restart().is_empty());
+    *st.body.lock().unwrap() = json!({"security.mfa_force":true});
+    *st.revision.lock().unwrap() = 3;
+    let poll = restarted.spawn_poll();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while restarted.revision() < 3 {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(restarted.get()["server"]["addr"], "0.0.0.0:9999");
+    assert_eq!(restarted.pending_restart()["server.addr"], "0.0.0.0:8081");
+    poll.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -161,6 +183,7 @@ async fn overlay_and_spawn_apply_follow_publishes() {
             rev_handle.revision(),
             ov["security.mfa_force"].as_bool().unwrap(),
         ));
+        Ok(())
     });
     center.spawn_poll();
 
@@ -202,4 +225,73 @@ async fn validation_failure_keeps_old_value() {
     assert_eq!(center.revision(), 0); // 校验失败不应用
     assert_eq!(center.get(), Arc::new(local));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn failed_callback_retries_on_304_then_heartbeats_without_reapplying() {
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::{timeout, Duration};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let app = Router::new()
+        .route(
+            "/internal/v1/snapshot",
+            get(|headers: HeaderMap| async move {
+                if headers.contains_key(header::IF_NONE_MATCH) {
+                    return StatusCode::NOT_MODIFIED.into_response();
+                }
+                (
+                    [(header::ETAG, "r7")],
+                    Json(json!({"revision":7,"values":{"security.mfa_force":true}})),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/internal/v1/instances/applied",
+            axum::routing::post(move |Json(body): Json<Value>| async move {
+                let _ = tx.send(body);
+                StatusCode::OK
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tmp_dir();
+    let center = ConfigCenter::start(opts(&url, &dir), json!({})).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let worker = center.spawn_apply(move |_| {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            anyhow::bail!("temporary failure");
+        }
+        Ok(())
+    });
+    let poll = center.spawn_poll();
+    let first = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["revision"], "0");
+    assert_eq!(first["delivery"]["received"], "7");
+    assert_eq!(first["applied_ok"], false);
+    assert!(cache::load(&dir, "auth", "dev").is_none());
+    let success = timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(success["revision"], "7");
+    assert_eq!(success["applied_ok"], true);
+    assert_eq!(cache::load(&dir, "auth", "dev").unwrap().revision, 7);
+    let heartbeat = timeout(Duration::from_secs(22), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(heartbeat, success);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    worker.abort();
+    poll.abort();
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

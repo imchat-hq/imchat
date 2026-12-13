@@ -44,7 +44,7 @@ impl CenterOptions {
             other => other.to_string(),
         };
         let instance_id = crate::security::env_nonempty("EIM_INSTANCE_ID")
-            .unwrap_or_else(|| format!("{}-{}", app_id, std::process::id()));
+            .unwrap_or_else(|| format!("{}-{}", app_id, uuid::Uuid::new_v4()));
         let cache_dir = crate::security::env_nonempty("EIM_CONFIG_CACHE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("data/.config-cache"));
@@ -64,7 +64,7 @@ impl CenterOptions {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct SnapshotResp {
     revision: i64,
     values: BTreeMap<String, Value>,
@@ -74,7 +74,17 @@ struct SnapshotResp {
 
 type Validator = Box<dyn Fn(&Value) -> bool + Send + Sync>;
 
+struct Delivery {
+    from_cache: bool,
+    snap: SnapshotResp,
+    overlay: BTreeMap<String, Value>,
+    pending: Vec<String>,
+    valid: bool,
+}
+
 pub struct ConfigCenter {
+    delivery: tokio::sync::watch::Sender<Option<Arc<Delivery>>>,
+    boot_restart: Mutex<BTreeMap<String, Value>>,
     opts: CenterOptions,
     http: reqwest::Client,
     local: Value,
@@ -112,6 +122,8 @@ impl ConfigCenter {
             .build()
             .expect("reqwest client");
         let center = Arc::new(Self {
+            delivery: tokio::sync::watch::channel(None).0,
+            boot_restart: Mutex::new(BTreeMap::new()),
             values: RwLock::new(Arc::new(local.clone())),
             overlay: RwLock::new(BTreeMap::new()),
             opts,
@@ -125,7 +137,7 @@ impl ConfigCenter {
         // 启动拉取：失败 → 缓存 → 基线（逐级降级，不阻断）
         match center.fetch_snapshot().await {
             Ok(Some(snap)) => {
-                center.apply(snap, true);
+                center.apply(snap, true, false);
             }
             Ok(None) => {
                 tracing::info!(app = %center.opts.app_id, "中心尚无发布版本，使用本地配置");
@@ -142,7 +154,7 @@ impl ConfigCenter {
                         values: c.values,
                         reload: c.reload,
                     };
-                    center.apply(snap, true);
+                    center.apply(snap, true, true);
                     if prod {
                         tracing::warn!(
                             app = %center.opts.app_id, revision = c.revision,
@@ -196,28 +208,55 @@ impl ConfigCenter {
             .clone()
     }
 
-    /// 订阅中心变更：每当有新快照成功应用（revision 前进），回调收到该快照的
-    /// overlay（点路径 → 值）。服务在回调里把中心值写入自己的运行时存储即可。
-    /// 启动即应用一次（若已有快照）；之后每次热更触发。返回的 JoinHandle 可忽略。
-    pub fn spawn_apply<F>(self: &Arc<Self>, mut on_overlay: F) -> tokio::task::JoinHandle<()>
+    /// 首次同步应用，后续由单个任务按序确认。失败时保留候选，即使 HTTP 304 也会重试。
+    pub fn spawn_apply<F>(self: &Arc<Self>, mut apply: F) -> tokio::task::JoinHandle<()>
     where
-        F: FnMut(BTreeMap<String, Value>) + Send + 'static,
+        F: FnMut(BTreeMap<String, Value>) -> anyhow::Result<()> + Send + 'static,
     {
-        let center = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut seen = center.revision();
-            if seen > 0 {
-                on_overlay(center.overlay());
-            }
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                let rev = center.revision();
-                if rev != seen {
-                    seen = rev;
-                    if rev > 0 {
-                        on_overlay(center.overlay());
+        let mut rx = self.delivery.subscribe();
+        let center = self.clone();
+        let mut running = 0;
+        let mut process = move |item: Option<Arc<Delivery>>| {
+            let Some(d) = item else {
+                return (0, 0, Vec::new(), None);
+            };
+            let rev = d.snap.revision;
+            let error = if !d.valid {
+                Some("配置校验失败，保留旧值")
+            } else if running != rev {
+                match apply(d.overlay.clone()) {
+                    Ok(()) => {
+                        running = rev;
+                        if !d.from_cache {
+                            center.save_cache(&d.snap);
+                        }
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(revision=rev,error=%e,"业务配置应用失败，将重试");
+                        Some("业务配置应用失败，等待重试")
                     }
                 }
+            } else {
+                None
+            };
+            (rev, running, d.pending.clone(), error)
+        };
+        let first = rx.borrow_and_update().clone();
+        let mut report = process(first);
+        let center = self.clone();
+        tokio::spawn(async move {
+            loop {
+                center
+                    .report_applied(report.0, report.1, &report.2, report.3)
+                    .await;
+                let delay = if report.3.is_some() { 5 } else { 15 };
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {},
+                    res = rx.changed() => if res.is_err() {break},
+                }
+                let next = rx.borrow_and_update().clone();
+                report = process(next);
             }
         })
     }
@@ -239,7 +278,7 @@ impl ConfigCenter {
                 tokio::time::sleep(Duration::from_secs(interval)).await;
                 match center.fetch_snapshot().await {
                     Ok(Some(snap)) => {
-                        center.apply(snap, false);
+                        center.apply(snap, false, false);
                         interval = center.opts.poll_secs;
                     }
                     Ok(None) => interval = center.opts.poll_secs,
@@ -288,16 +327,36 @@ impl ConfigCenter {
 
     /// 应用快照：startup 时全部 key 生效；轮询时 restart key 只进 pending。
     /// 校验失败保留旧值并上报 applied_ok=false。
-    fn apply(&self, snap: SnapshotResp, startup: bool) {
+    fn apply(&self, snap: SnapshotResp, startup: bool, from_cache: bool) {
         let mut live = BTreeMap::new();
         let mut pending = BTreeMap::new();
+        let mut boot = self.boot_restart.lock().unwrap();
         for (k, v) in &snap.values {
-            let strategy = snap.reload.get(k).map(|s| s.as_str()).unwrap_or("hot");
-            if !startup && strategy == "restart" {
-                pending.insert(k.clone(), v.clone());
+            if snap.reload.get(k).is_some_and(|s| s == "restart") {
+                if !startup && boot.get(k) != Some(v) {
+                    let ptr = format!("/{}", k.replace('.', "/"));
+                    if boot.contains_key(k) || self.local.pointer(&ptr) != Some(v) {
+                        pending.insert(k.clone(), v.clone());
+                    }
+                }
+                if startup {
+                    live.insert(k.clone(), v.clone());
+                }
             } else {
                 live.insert(k.clone(), v.clone());
             }
+        }
+        if !startup {
+            for (k, v) in boot.iter() {
+                if !snap.values.contains_key(k) {
+                    let ptr = format!("/{}", k.replace('.', "/"));
+                    let fallback = self.local.pointer(&ptr).cloned().unwrap_or(Value::Null);
+                    if fallback != *v {
+                        pending.insert(k.clone(), fallback);
+                    }
+                }
+            }
+            live.extend(boot.clone());
         }
         let overlay = live.clone();
         let merged = merge::deep_merge(
@@ -306,50 +365,78 @@ impl ConfigCenter {
         );
         let ok = (self.validate)(&merged);
         if ok {
+            if startup {
+                *boot = snap
+                    .values
+                    .iter()
+                    .filter(|(k, _)| snap.reload.get(*k).is_some_and(|s| s == "restart"))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            }
             *self.values.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(merged);
-            *self.overlay.write().unwrap_or_else(|e| e.into_inner()) = overlay;
-            self.revision.store(snap.revision, Ordering::Relaxed);
-            *self.pending.write().unwrap_or_else(|e| e.into_inner()) = pending;
-            cache::save(
-                &self.opts.cache_dir,
-                &cache::CacheFile {
-                    app_id: self.opts.app_id.clone(),
-                    env: self.opts.env.clone(),
-                    revision: snap.revision,
-                    saved_at: chrono::Utc::now().timestamp(),
-                    values: snap.values,
-                    reload: snap.reload,
-                },
-            );
-            tracing::info!(app = %self.opts.app_id, revision = snap.revision, "配置快照已应用");
+            *self.overlay.write().unwrap_or_else(|e| e.into_inner()) = overlay.clone();
+            *self.pending.write().unwrap_or_else(|e| e.into_inner()) = pending.clone();
+            self.revision.store(snap.revision, Ordering::Release);
         } else {
             tracing::error!(app = %self.opts.app_id, revision = snap.revision, "配置快照校验失败，保留旧值");
         }
-        self.report_applied(snap.revision, ok);
+        if self
+            .delivery
+            .borrow()
+            .as_ref()
+            .is_some_and(|d| d.snap.revision == snap.revision && d.valid == ok)
+        {
+            return;
+        }
+        self.delivery.send_replace(Some(Arc::new(Delivery {
+            from_cache,
+            snap,
+            overlay,
+            pending: pending.into_keys().collect(),
+            valid: ok,
+        })));
     }
 
-    fn report_applied(&self, revision: i64, ok: bool) {
-        let http = self.http.clone();
-        let url = self.opts.url.clone();
-        let token = self.opts.internal_token.clone();
+    fn save_cache(&self, snap: &SnapshotResp) {
+        cache::save(
+            &self.opts.cache_dir,
+            &cache::CacheFile {
+                app_id: self.opts.app_id.clone(),
+                env: self.opts.env.clone(),
+                revision: snap.revision,
+                saved_at: chrono::Utc::now().timestamp(),
+                values: snap.values.clone(),
+                reload: snap.reload.clone(),
+            },
+        );
+    }
+
+    async fn report_applied(
+        &self,
+        received: i64,
+        running: i64,
+        pending: &[String],
+        error: Option<&str>,
+    ) {
         let body = serde_json::json!({
             "instance_id": self.opts.instance_id,
             "app_id": self.opts.app_id,
             "env": self.opts.env,
-            "revision": revision.to_string(),
-            "applied_ok": ok,
-            "last_error": if ok { None } else { Some("配置校验失败，保留旧值") },
+            "revision": running.to_string(),
+            "applied_ok": error.is_none() && pending.is_empty() && running>0,
+            "last_error": error,
+            "delivery": {"received": received.to_string(), "pending_restart":pending},
         });
-        tokio::spawn(async move {
-            let r = http
-                .post(format!("{url}/internal/v1/instances/applied"))
-                .header("x-internal-token", token)
-                .json(&body)
-                .send()
-                .await;
-            if let Err(e) = r {
-                tracing::debug!("实例应用状态上报失败: {e}");
-            }
-        });
+        let r = self
+            .http
+            .post(format!("{}/internal/v1/instances/applied", self.opts.url))
+            .header("x-internal-token", &self.opts.internal_token)
+            .json(&body)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status());
+        if let Err(e) = r {
+            tracing::warn!("实例应用状态上报失败: {e}");
+        }
     }
 }

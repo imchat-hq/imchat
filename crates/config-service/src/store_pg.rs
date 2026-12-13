@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS config_instance (
     heartbeat_at BIGINT NOT NULL,
     PRIMARY KEY (instance_id, app_id)
 );
+ALTER TABLE config_instance ADD COLUMN IF NOT EXISTS delivery JSONB;
 "#;
 
 fn err(e: sqlx::Error) -> StoreError {
@@ -337,11 +338,11 @@ impl ConfigStore for PgStore {
 
     async fn upsert_instance(&self, i: InstanceState) -> StoreResult<()> {
         sqlx::query(
-            "INSERT INTO config_instance(instance_id,app_id,env,revision,applied_ok,last_error,heartbeat_at)
-             VALUES($1,$2,$3,$4,$5,$6,$7)
+            "INSERT INTO config_instance(instance_id,app_id,env,revision,applied_ok,last_error,heartbeat_at,delivery)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8)
              ON CONFLICT (instance_id,app_id) DO UPDATE SET
                env=EXCLUDED.env, revision=EXCLUDED.revision, applied_ok=EXCLUDED.applied_ok,
-               last_error=EXCLUDED.last_error, heartbeat_at=EXCLUDED.heartbeat_at",
+               last_error=EXCLUDED.last_error, heartbeat_at=EXCLUDED.heartbeat_at, delivery=EXCLUDED.delivery",
         )
         .bind(&i.instance_id)
         .bind(&i.app_id)
@@ -350,6 +351,7 @@ impl ConfigStore for PgStore {
         .bind(i.applied_ok)
         .bind(&i.last_error)
         .bind(i.heartbeat_at)
+        .bind(&i.delivery)
         .execute(&self.pool)
         .await
         .map_err(err)?;
@@ -380,6 +382,7 @@ impl ConfigStore for PgStore {
                 revision: r.get("revision"),
                 applied_ok: r.get("applied_ok"),
                 last_error: r.get("last_error"),
+                delivery: r.get("delivery"),
                 heartbeat_at: r.get("heartbeat_at"),
             })
             .collect())

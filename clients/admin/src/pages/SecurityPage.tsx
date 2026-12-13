@@ -142,6 +142,7 @@ export default function SecurityPage() {
             <Form layout="vertical">
               <Form.Item label="启用 RADIUS 验证通道">
                 <Switch
+                  disabled={!policy.radius_enabled}
                   checked={policy.radius_enabled}
                   onChange={(checked) => setPolicy({ ...policy, radius_enabled: checked })}
                 />
