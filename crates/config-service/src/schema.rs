@@ -188,51 +188,6 @@ pub fn registry() -> Vec<ItemMeta> {
             Sensitivity::Public,
         ),
         item(
-            "mail",
-            "mail.smtp_host",
-            "SMTP 服务器地址",
-            "邮件",
-            "string",
-            Value::from(""),
-            Reload::Hot,
-            Sensitivity::Internal,
-        ),
-        {
-            let mut m = item(
-                "mail",
-                "mail.smtp_port",
-                "SMTP 端口",
-                "邮件",
-                "port",
-                Value::from(465),
-                Reload::Hot,
-                Sensitivity::Internal,
-            );
-            m.min = Some(1);
-            m.max = Some(65535);
-            m
-        },
-        item(
-            "mail",
-            "mail.smtp_user",
-            "SMTP 账号",
-            "邮件",
-            "string",
-            Value::from(""),
-            Reload::Hot,
-            Sensitivity::Internal,
-        ),
-        item(
-            "mail",
-            "mail.smtp_pass",
-            "SMTP 密码",
-            "邮件",
-            "secret",
-            Value::from(""),
-            Reload::Hot,
-            Sensitivity::Secret,
-        ),
-        item(
             "meet",
             "meet.url",
             "LiveKit 信令地址",

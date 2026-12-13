@@ -23,8 +23,7 @@ use common::config::AdminSettings;
 use common::modules::ModuleRegistry;
 use common::roles::RoleStore;
 use common::runtime_config::{
-    BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore, SecurityPolicyStore,
-    ServiceRegistryStore,
+    BrandConfigStore, LdapConfigStore, MeetConfigStore, SecurityPolicyStore, ServiceRegistryStore,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,7 +38,6 @@ pub struct AdminState {
     /// 安全策略（写入 data/security-policy.json，auth-service 登录时热加载）
     pub security: Arc<SecurityPolicyStore>,
     /// 邮箱服务配置
-    pub mail: Arc<MailConfigStore>,
     /// 客户端品牌配置（软件名称/公司名称/LOGO；员工端公开读取）
     pub brand: Arc<BrandConfigStore>,
     /// LDAP/企业目录连接配置（真实 Provider 后续迭代接入）

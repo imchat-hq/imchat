@@ -25,7 +25,7 @@ use common::modules::{ModulePatch, ModuleStoreError, ModuleView};
 use common::roles::{effective_modules, Role, RoleError};
 use common::runtime_config::{
     BrandConfig, BrandConfigPatch, LdapConfigPatch, LdapConfigView, LdapProviderKind,
-    MailConfigPatch, MailConfigView, MeetConfigPatch, MeetConfigView, SecurityPolicy,
+    MeetConfigPatch, MeetConfigView, SecurityPolicy,
 };
 use protocol::api::{HealthResponse, MeResponse};
 use protocol::claims::SessionClaims;
@@ -89,10 +89,6 @@ pub fn router(state: AdminState) -> Router {
         .route(
             "/api/v1/admin/security",
             get(admin_get_security).patch(admin_set_security),
-        )
-        .route(
-            "/api/v1/admin/mail",
-            get(admin_get_mail).patch(admin_set_mail),
         )
         // 客户端品牌配置（软件名称/公司名称/LOGO）
         .route(
@@ -679,22 +675,6 @@ async fn admin_set_security(
         ApiErr(ErrorCode::Internal, None)
     })?;
     Ok(Json(state.security.get()))
-}
-
-/// 读取邮箱服务配置（密码脱敏）
-async fn admin_get_mail(State(state): State<AdminState>) -> Json<MailConfigView> {
-    Json(state.mail.view())
-}
-
-/// 更新邮箱服务配置（部分更新，密码空值 = 保持）
-async fn admin_set_mail(
-    State(state): State<AdminState>,
-    Json(patch): Json<MailConfigPatch>,
-) -> Result<Json<MailConfigView>, ApiErr> {
-    state.mail.apply_patch(&patch).map(Json).map_err(|e| {
-        tracing::warn!(err = %e, "邮箱配置持久化失败");
-        ApiErr(ErrorCode::Internal, None)
-    })
 }
 
 /// 读取会议服务（LiveKit）配置（API Secret 脱敏；热加载共享文件投影）

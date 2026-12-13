@@ -1,23 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Alert,
-  AutoComplete,
-  Button,
-  Card,
-  Col,
-  Form,
-  Input,
-  InputNumber,
-  Row,
-  Space,
-  Switch,
-  Table,
-  Tag,
-} from 'antd';
+import { Alert, AutoComplete, Button, Card, Space, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   adminUsers,
-  api,
   clearMailFolder,
   getMailFolders,
   listMailAccounts,
@@ -28,7 +13,6 @@ import {
   type AdminUser,
   type FolderConfigView,
   type MailAuditEntry,
-  type MailConfigView,
   type MailRole,
 } from '../api';
 import Modal from '../components/Modal';
@@ -48,19 +32,12 @@ const SOURCE_TAG: Record<string, { color: string; text: string }> = {
 };
 
 /**
- * 邮箱服务：用户级邮箱绑定与文件夹角色映射（上）+ 全局桥接参数（下）。
+ * 邮箱服务：用户级邮箱绑定与文件夹角色映射。
  *
  * 员工端的邮件数据（绑定、文件夹映射、标签）都在 mail-service 的库里，
- * 这里的改动对员工端即刻生效；全局 SMTP/IMAP 只用于系统通知类发信。
+ * 这里的改动对员工端即刻生效。
  */
 export default function MailPage() {
-  // ---------- 全局桥接参数 ----------
-  const [cfg, setCfg] = useState<MailConfigView | null>(null);
-  const [pass, setPass] = useState('');
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [busy, setBusy] = useState(false);
-
   // ---------- 用户邮箱绑定 ----------
   const [accounts, setAccounts] = useState<AdminMailAccount[] | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -88,9 +65,6 @@ export default function MailPage() {
   }
 
   useEffect(() => {
-    api<MailConfigView>('/api/v1/admin/mail')
-      .then(setCfg)
-      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
     loadAccounts();
   }, []);
 
@@ -104,37 +78,6 @@ export default function MailPage() {
     const u = userMap.get(id);
     if (!u) return id.slice(0, 8);
     return u.display_name || u.username;
-  }
-
-  async function saveGlobal() {
-    if (!cfg) return;
-    setBusy(true);
-    setError('');
-    setNotice('');
-    try {
-      const body: Record<string, unknown> = {
-        enabled: cfg.enabled,
-        smtp_host: cfg.smtp_host,
-        smtp_port: cfg.smtp_port,
-        smtp_user: cfg.smtp_user,
-        imap_host: cfg.imap_host,
-        imap_port: cfg.imap_port,
-        from_name: cfg.from_name,
-        use_tls: cfg.use_tls,
-      };
-      if (pass) body.smtp_pass = pass; // 留空 = 保持原密码
-      const next = await api<MailConfigView>('/api/v1/admin/mail', {
-        method: 'PATCH',
-        body: JSON.stringify(body),
-      });
-      setCfg(next);
-      setPass('');
-      setNotice('全局邮箱参数已保存');
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
-    } finally {
-      setBusy(false);
-    }
   }
 
   // ==================== 文件夹映射弹窗 ====================
@@ -305,10 +248,6 @@ export default function MailPage() {
     },
   ];
 
-  if (error && !cfg) return <div className="page-error">{error}</div>;
-  if (!cfg) return <div className="page-center">加载中…</div>;
-
-  const set = (patch: Partial<MailConfigView>) => setCfg({ ...cfg, ...patch });
   const roleOptions = (view?.listed ?? []).slice();
   // 当前值可能不在 LIST 里（文件夹被改名/删除），仍要能显示出来
   for (const r of view?.roles ?? []) {
@@ -322,8 +261,6 @@ export default function MailPage() {
         员工端使用各自绑定的邮箱，邮件状态（星标、回收站、归档、标签）由服务端统一管理。
         下方「用户邮箱」列出已绑定账号与各角色的文件夹归属，可直接覆盖；改动立即生效，无需重启。
       </p>
-      {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
-      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
 
       {/* ==================== 用户邮箱 ==================== */}
       <Card
@@ -354,123 +291,6 @@ export default function MailPage() {
           locale={{ emptyText: '还没有员工绑定邮箱' }}
         />
       </Card>
-
-      {/* ==================== 全局桥接参数 ==================== */}
-      <Card title="全局桥接参数（系统通知用）" style={{ marginBottom: 16 }}>
-        <div className="section-desc">
-          仅用于系统通知这类统一发信；员工个人邮件走各自绑定的账号。SMTP 密码只写入、永不明文回显。
-        </div>
-        <Form layout="vertical" style={{ marginTop: 12 }}>
-          <Row gutter={16}>
-            <Col xs={24} lg={12}>
-              <Form.Item label="启用系统通知发信" extra="关闭后系统通知不再发邮件（不影响个人邮箱）。">
-                <Switch checked={cfg.enabled} onChange={(checked) => set({ enabled: checked })} />
-              </Form.Item>
-            </Col>
-            <Col xs={24} lg={12}>
-              <Form.Item label="使用 TLS" extra="SMTP/IMAP 连接加密（推荐开启）。">
-                <Switch checked={cfg.use_tls} onChange={(checked) => set({ use_tls: checked })} />
-              </Form.Item>
-            </Col>
-          </Row>
-          <Form.Item label="发件人显示名">
-            <Input
-              placeholder="企业助手"
-              value={cfg.from_name}
-              onChange={(e) => set({ from_name: e.target.value })}
-            />
-          </Form.Item>
-        </Form>
-      </Card>
-
-      <Row gutter={[16, 16]}>
-        <Col xs={24} xl={12}>
-          <Card title="SMTP（发信）" style={{ height: '100%' }}>
-            <Form layout="vertical">
-              <Row gutter={16}>
-                <Col xs={24} md={12}>
-                  <Form.Item label="服务器地址">
-                    <Input
-                      placeholder="smtp.corp.com"
-                      value={cfg.smtp_host}
-                      onChange={(e) => set({ smtp_host: e.target.value })}
-                    />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} md={12}>
-                  <Form.Item label="端口" extra="TLS 常用 465，STARTTLS 常用 587">
-                    <InputNumber
-                      min={1}
-                      max={65535}
-                      value={cfg.smtp_port}
-                      onChange={(v) => set({ smtp_port: v ?? 0 })}
-                      style={{ width: '100%' }}
-                    />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} md={12}>
-                  <Form.Item label="账号">
-                    <Input
-                      placeholder="bot@corp.com"
-                      value={cfg.smtp_user}
-                      onChange={(e) => set({ smtp_user: e.target.value })}
-                    />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} md={12}>
-                  <Form.Item
-                    label={
-                      <span>
-                        密码 {cfg.smtp_pass_set && <em className="form-hint">（已设置）</em>}
-                      </span>
-                    }
-                  >
-                    <Input
-                      type="password"
-                      placeholder={cfg.smtp_pass_set ? '留空保持原密码不变' : '请输入密码'}
-                      value={pass}
-                      onChange={(e) => setPass(e.target.value)}
-                    />
-                  </Form.Item>
-                </Col>
-              </Row>
-            </Form>
-          </Card>
-        </Col>
-
-        <Col xs={24} xl={12}>
-          <Card title="IMAP（收信）" style={{ height: '100%' }}>
-            <Form layout="vertical">
-              <Row gutter={16}>
-                <Col xs={24} md={12}>
-                  <Form.Item label="服务器地址">
-                    <Input
-                      placeholder="imap.corp.com"
-                      value={cfg.imap_host}
-                      onChange={(e) => set({ imap_host: e.target.value })}
-                    />
-                  </Form.Item>
-                </Col>
-                <Col xs={24} md={12}>
-                  <Form.Item label="端口" extra="IMAPS 常用 993">
-                    <InputNumber
-                      min={1}
-                      max={65535}
-                      value={cfg.imap_port}
-                      onChange={(v) => set({ imap_port: v ?? 0 })}
-                      style={{ width: '100%' }}
-                    />
-                  </Form.Item>
-                </Col>
-              </Row>
-            </Form>
-          </Card>
-        </Col>
-      </Row>
-
-      <Button type="primary" loading={busy} onClick={saveGlobal} style={{ marginTop: 16 }}>
-        {busy ? '保存中…' : '保存全局参数'}
-      </Button>
 
       {/* ==================== 文件夹映射弹窗 ==================== */}
       {editing && (

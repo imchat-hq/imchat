@@ -114,30 +114,6 @@ export interface SecurityPolicy {
   totp: TotpPolicy;
 }
 
-export interface MailConfigView {
-  enabled: boolean;
-  smtp_host: string;
-  smtp_port: number;
-  smtp_user: string;
-  smtp_pass_set: boolean;
-  imap_host: string;
-  imap_port: number;
-  from_name: string;
-  use_tls: boolean;
-}
-
-export interface MailConfigPatch {
-  enabled?: boolean;
-  smtp_host?: string;
-  smtp_port?: number;
-  smtp_user?: string;
-  smtp_pass?: string;
-  imap_host?: string;
-  imap_port?: number;
-  from_name?: string;
-  use_tls?: boolean;
-}
-
 // ==================== 邮件账号（用户级数据，代理 mail-service） ====================
 
 /** 参与映射的四个角色（收件箱固定 INBOX，不需要映射） */

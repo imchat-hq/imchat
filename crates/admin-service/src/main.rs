@@ -11,8 +11,8 @@ use common::capability::{BusParams, CapabilityApply, CapabilityStore, Deployment
 use common::config::{AdminSettings, AuthSettings, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
-    BrandConfigPatch, BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore,
-    MeetServiceConfig, SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
+    BrandConfigPatch, BrandConfigStore, LdapConfigStore, MeetConfigStore, MeetServiceConfig,
+    SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
 };
 use std::sync::Arc;
 
@@ -66,7 +66,6 @@ async fn main() -> anyhow::Result<()> {
     ));
 
     // 邮箱服务配置（邮件模块就绪后读取）
-    let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
     let brand = Arc::new(BrandConfigStore::load(settings.brand_config_path()));
     let ldap = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
 
@@ -197,7 +196,6 @@ async fn main() -> anyhow::Result<()> {
         modules,
         roles,
         security,
-        mail,
         brand,
         ldap,
         meet,

@@ -9,7 +9,7 @@ use axum::response::IntoResponse;
 use common::config::{AdminSettings, AdminUpstreamConfig, JwtConfig, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
-    MailConfigStore, SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
+    SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
 };
 use http_body_util::BodyExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,7 +55,7 @@ fn token_for(username: &str, roles: &[&str]) -> String {
     t
 }
 
-/// 构造测试用 AdminState：独立临时文件（overrides/security/mail），上游指向 mock
+/// 构造测试用 AdminState：独立临时文件（overrides/security），上游指向 mock
 fn test_state(auth_url: &str) -> AdminState {
     let mut settings = AdminSettings::default();
     settings.jwt = test_jwt();
@@ -84,7 +84,6 @@ fn test_state(auth_url: &str) -> AdminState {
         settings.security_policy_path(),
         SecurityPolicy::default(),
     ));
-    let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
     // 注册表种子：6 个服务指向 mock（含 admin-service，与生产种子一致；
     // 监控列表严格与注册表同源，不再额外兜底）
     let u = &settings.upstream;
@@ -135,7 +134,6 @@ fn test_state(auth_url: &str) -> AdminState {
         modules,
         roles,
         security,
-        mail,
         brand: Arc::new(common::runtime_config::BrandConfigStore::load(
             data_dir.join("brand.json"),
         )),
@@ -842,61 +840,6 @@ async fn brand_write_through_logo_only_skips_center() {
     .await;
     assert_eq!(status, 200, "{v}");
     assert!(batches.lock().unwrap().is_empty());
-}
-
-// ==================== 邮箱配置 ====================
-
-#[tokio::test]
-async fn mail_config_flow() {
-    let state = test_state(&dead_addr());
-    let app = build(state);
-    let admin = token_for("admin", &["admin"]);
-
-    // 部分更新：SMTP 主机 + 密码
-    let (status, v) = api_req(
-        &app,
-        axum::http::Method::PATCH,
-        "/api/v1/admin/mail",
-        Some(&admin),
-        Some(serde_json::json!({
-            "enabled": true,
-            "smtp_host": "smtp.corp.example",
-            "smtp_port": 465,
-            "smtp_user": "noreply@corp.example",
-            "smtp_pass": "s3cret-pass",
-            "use_tls": true
-        })),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(v["smtp_host"], "smtp.corp.example");
-    assert_eq!(v["smtp_port"], 465);
-    assert_eq!(v["smtp_pass_set"], true);
-
-    // 视图永不回传密码本身
-    let (_, v) = api_req(
-        &app,
-        axum::http::Method::GET,
-        "/api/v1/admin/mail",
-        Some(&admin),
-        None,
-    )
-    .await;
-    let text = v.to_string();
-    assert!(!text.contains("s3cret-pass"), "密码不得出现在视图/响应中");
-
-    // 空密码 = 保持原密码（patch 不覆盖）
-    let (status, v) = api_req(
-        &app,
-        axum::http::Method::PATCH,
-        "/api/v1/admin/mail",
-        Some(&admin),
-        Some(serde_json::json!({"smtp_host": "smtp2.corp.example", "smtp_pass": ""})),
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert_eq!(v["smtp_host"], "smtp2.corp.example");
-    assert_eq!(v["smtp_pass_set"], true, "空密码 patch 不得清除已存密码");
 }
 
 // ==================== 用户管理代理 ====================

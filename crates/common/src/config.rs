@@ -398,11 +398,6 @@ impl AdminSettings {
         PathBuf::from(&self.data_dir).join("security-policy.json")
     }
 
-    /// 邮箱配置文件路径
-    pub fn mail_config_path(&self) -> PathBuf {
-        PathBuf::from(&self.data_dir).join("mail-config.json")
-    }
-
     /// 服务实例注册表路径（扩容节点路由数据源；网关轮询读取）
     pub fn service_registry_path(&self) -> PathBuf {
         PathBuf::from(&self.data_dir).join("service-registry.json")

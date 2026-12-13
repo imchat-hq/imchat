@@ -270,18 +270,18 @@ async fn secret_masked_everywhere_and_decrypted_in_snapshot() {
         "/api/v1/entries",
         Some(&token),
         false,
-        Some(json!({"app_id": "mail", "env": "dev", "key": "mail.smtp_pass", "value": "s3cret"})),
+        Some(json!({"app_id": "ai", "env": "dev", "key": "llm.api_key", "value": "s3cret"})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["entry"]["value"], "******");
-    assert_eq!(v["release"]["snapshot"]["mail.smtp_pass"], "******");
+    assert_eq!(v["release"]["snapshot"]["llm.api_key"], "******");
 
     // 管理 GET 掩码
     let (_, v) = call(
         &app,
         "GET",
-        "/api/v1/entries?app=mail&env=dev",
+        "/api/v1/entries?app=ai&env=dev",
         Some(&token),
         false,
         None,
@@ -292,7 +292,7 @@ async fn secret_masked_everywhere_and_decrypted_in_snapshot() {
     let (_, v) = call(
         &app,
         "GET",
-        "/api/v1/audit?app=mail&env=dev",
+        "/api/v1/audit?app=ai&env=dev",
         Some(&token),
         false,
         None,
@@ -303,13 +303,13 @@ async fn secret_masked_everywhere_and_decrypted_in_snapshot() {
     let (_, v) = call(
         &app,
         "GET",
-        "/internal/v1/snapshot?app=mail&env=dev",
+        "/internal/v1/snapshot?app=ai&env=dev",
         None,
         true,
         None,
     )
     .await;
-    assert_eq!(v["values"]["mail.smtp_pass"], "s3cret");
+    assert_eq!(v["values"]["llm.api_key"], "s3cret");
     // 掩码占位值拒绝写回
     let (s, _) = call(
         &app,
@@ -317,7 +317,7 @@ async fn secret_masked_everywhere_and_decrypted_in_snapshot() {
         "/api/v1/entries",
         Some(&token),
         false,
-        Some(json!({"app_id": "mail", "env": "dev", "key": "mail.smtp_pass", "value": "******"})),
+        Some(json!({"app_id": "ai", "env": "dev", "key": "llm.api_key", "value": "******"})),
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
