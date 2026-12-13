@@ -491,6 +491,7 @@ async fn create_meeting(
         organizer,
         participants,
         status: MeetingStatus::Scheduled,
+        cleanup_since: None,
         room_name,
         started_at: None,
         ended_at: None,
@@ -598,14 +599,8 @@ async fn cancel_meeting(
 
     let cancelled = state.store.cancel(id).await.map_err(store_err)?;
 
-    // 踢出在线成员：best-effort，不阻塞取消响应
     if let Some(room) = cancelled.room_name.clone() {
-        let cfg = state.livekit.current().to_livekit();
-        tokio::spawn(async move {
-            if let Err(e) = token::delete_room(&cfg, &room).await {
-                tracing::warn!(room = %room, error = %e, "LiveKit DeleteRoom 失败（忽略）");
-            }
-        });
+        tokio::spawn(clean_room(state, id, room));
     }
     Ok(Json(cancelled))
 }
@@ -1327,5 +1322,40 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{join}");
         assert_eq!(join["name"], "王芳");
+    }
+}
+
+async fn clean_room(state: AppState, id: Uuid, room: String) {
+    let cfg = state.livekit.current().to_livekit();
+    delete_pending(state.store.as_ref(), &cfg, id, &room).await
+}
+
+pub(crate) async fn delete_pending(
+    store: &dyn crate::store::MeetingStore,
+    cfg: &common::config::LiveKitConfig,
+    id: Uuid,
+    room: &str,
+) {
+    if let Err(e) = token::delete_room(cfg, room).await {
+        tracing::warn!(%id,%e,"删除房间失败，稍后重试");
+    } else if let Err(e) = store.room_deleted(id).await {
+        tracing::warn!(%id,?e,"保存房间清理结果失败");
+    }
+}
+
+pub async fn retry_rooms(state: AppState) {
+    loop {
+        match state.store.pending_rooms().await {
+            Ok(rooms) => {
+                for (id, room, since) in rooms {
+                    if chrono::Utc::now().timestamp_millis() - since > 300_000 {
+                        tracing::error!(%id,"房间清理超过五分钟");
+                    }
+                    clean_room(state.clone(), id, room).await;
+                }
+            }
+            Err(e) => tracing::warn!(?e, "读取待清理房间失败"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     }
 }

@@ -103,9 +103,25 @@ impl MeetingStore for MemoryStore {
         Ok(m.clone())
     }
 
+    async fn pending_rooms(&self) -> StoreResult<Vec<(Uuid, String, i64)>> {
+        let map = self.meetings.read().unwrap_or_else(|e| e.into_inner());
+        Ok(map
+            .values()
+            .filter_map(|m| Some((m.id, m.room_name.clone()?, m.cleanup_since?)))
+            .collect())
+    }
+    async fn room_deleted(&self, id: Uuid) -> StoreResult<()> {
+        let mut map = self.meetings.write().unwrap_or_else(|e| e.into_inner());
+        map.get_mut(&id).ok_or(StoreError::NotFound)?.cleanup_since = None;
+        Ok(())
+    }
     async fn cancel(&self, id: Uuid) -> StoreResult<Meeting> {
         let mut map = self.meetings.write().unwrap_or_else(|e| e.into_inner());
         let m = map.get_mut(&id).ok_or(StoreError::NotFound)?;
+        if m.status == MeetingStatus::Cancelled {
+            return Ok(m.clone());
+        }
+        m.cleanup_since = m.room_name.as_ref().map(|_| now_ms());
         m.status = MeetingStatus::Cancelled;
         m.updated_at = now_ms();
         Ok(m.clone())
@@ -168,7 +184,7 @@ impl MeetingStore for MemoryStore {
         else {
             return Ok(None);
         };
-        if m.ended_at.is_none() {
+        if m.status != MeetingStatus::Cancelled && m.ended_at.is_none() {
             m.ended_at = Some(at);
             m.status = MeetingStatus::Ended;
             m.updated_at = at;
@@ -202,6 +218,7 @@ mod tests {
             organizer: p.clone(),
             participants: vec![p],
             status: MeetingStatus::Scheduled,
+            cleanup_since: None,
             room_name: Some(room.into()),
             started_at: None,
             ended_at: None,

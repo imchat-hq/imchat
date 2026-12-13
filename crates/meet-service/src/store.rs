@@ -39,6 +39,8 @@ pub trait MeetingStore: Send + Sync {
 
     /// 取消会议（幂等）；会议不存在返回 Err(NotFound)
     async fn cancel(&self, id: Uuid) -> StoreResult<Meeting>;
+    async fn pending_rooms(&self) -> StoreResult<Vec<(Uuid, String, i64)>>;
+    async fn room_deleted(&self, id: Uuid) -> StoreResult<()>;
 
     /// 追加参会人（按 user_id 去重）；会议不存在返回 Err(NotFound)
     async fn add_participants(&self, id: Uuid, people: Vec<MeetingPerson>) -> StoreResult<Meeting>;

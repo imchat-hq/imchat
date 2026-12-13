@@ -118,6 +118,8 @@ pub struct Meeting {
     pub status: MeetingStatus,
     /// 线上会议 LiveKit 房间名（创建时生成且不可变）
     pub room_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_since: Option<i64>,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
     pub created_at: i64,
@@ -190,6 +192,7 @@ mod tests {
             organizer: organizer.clone(),
             participants: vec![organizer, person("u2")],
             status: MeetingStatus::Scheduled,
+            cleanup_since: None,
             room_name: Some("mtg_test".into()),
             started_at: None,
             ended_at: None,

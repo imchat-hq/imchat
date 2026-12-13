@@ -196,7 +196,7 @@ pub async fn delete_room(cfg: &LiveKitConfig, room: &str) -> anyhow::Result<()> 
         .send()
         .await?;
     anyhow::ensure!(
-        resp.status().is_success(),
+        resp.status().is_success() || resp.status() == reqwest::StatusCode::NOT_FOUND,
         "LiveKit DeleteRoom 返回 {}",
         resp.status()
     );

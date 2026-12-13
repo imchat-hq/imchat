@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS eim_meetings (
     updated_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_meetings_organizer ON eim_meetings (organizer_user_id, start_at);
+ALTER TABLE eim_meetings ADD COLUMN IF NOT EXISTS cleanup_since BIGINT;
+CREATE INDEX IF NOT EXISTS idx_pending_rooms ON eim_meetings(cleanup_since) WHERE cleanup_since IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_meetings_room ON eim_meetings (room_name);
 -- 列表分页 / 时间冲突检测按 start_at 范围查询
 CREATE INDEX IF NOT EXISTS idx_meetings_start ON eim_meetings (start_at);
@@ -56,7 +58,7 @@ ALTER TABLE eim_meeting_participants ADD COLUMN IF NOT EXISTS status TEXT NOT NU
 
 const COLS: &str = "id, meeting_no, title, agenda, start_at, end_at, location_type, location, \
                     organizer_user_id, organizer_name, organizer_avatar, organizer_color, \
-                    status, room_name, started_at, ended_at, created_at, updated_at";
+                    status, room_name, cleanup_since, started_at, ended_at, created_at, updated_at";
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -82,6 +84,7 @@ fn map_row(row: &sqlx::postgres::PgRow) -> Result<Meeting, sqlx::Error> {
         },
         participants: Vec::new(), // 由 load_participants 填充
         status: MeetingStatus::parse(&row.try_get::<String, _>("status")?).unwrap_or_default(),
+        cleanup_since: row.try_get("cleanup_since")?,
         room_name: row.try_get("room_name")?,
         started_at: row.try_get("started_at")?,
         ended_at: row.try_get("ended_at")?,
@@ -167,7 +170,7 @@ impl MeetingStore for PgStore {
         let mut tx = self.pool.begin().await.map_err(Self::db_err)?;
         sqlx::query(&format!(
             "INSERT INTO eim_meetings ({COLS}) \
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)"
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL,$15,$16,$17,$18)"
         ))
         .bind(meeting.id)
         .bind(&meeting.meeting_no)
@@ -281,9 +284,22 @@ impl MeetingStore for PgStore {
         self.get(id).await?.ok_or(StoreError::NotFound)
     }
 
+    async fn pending_rooms(&self) -> StoreResult<Vec<(Uuid, String, i64)>> {
+        sqlx::query_as("SELECT id,room_name,cleanup_since FROM eim_meetings WHERE cleanup_since IS NOT NULL AND status='cancelled'").fetch_all(&self.pool).await.map_err(Self::db_err)
+    }
+    async fn room_deleted(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE eim_meetings SET cleanup_since=NULL WHERE id=$1 AND cleanup_since IS NOT NULL",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::db_err)?;
+        Ok(())
+    }
     async fn cancel(&self, id: Uuid) -> StoreResult<Meeting> {
         let affected = sqlx::query(
-            "UPDATE eim_meetings SET status = 'cancelled', updated_at = $2 WHERE id = $1",
+            "UPDATE eim_meetings SET cleanup_since=CASE WHEN status='cancelled' THEN cleanup_since WHEN room_name IS NOT NULL THEN $2 END, status = 'cancelled', updated_at = $2 WHERE id = $1",
         )
         .bind(id)
         .bind(now_ms())
@@ -384,7 +400,7 @@ impl MeetingStore for PgStore {
             "UPDATE eim_meetings \
              SET ended_at = COALESCE(ended_at, $2), status = 'ended', \
                  updated_at = CASE WHEN ended_at IS NULL THEN $2 ELSE updated_at END \
-             WHERE room_name = $1",
+             WHERE room_name = $1 AND status <> 'cancelled'",
         )
         .bind(room_name)
         .bind(at)

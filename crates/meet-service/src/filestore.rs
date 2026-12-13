@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 pub struct FileStore {
     inner: MemoryStore,
+    writes: std::sync::Mutex<()>,
     path: PathBuf,
 }
 
@@ -46,11 +47,16 @@ impl FileStore {
                 MemoryStore::new()
             }
         };
-        Self { inner, path }
+        Self {
+            inner,
+            path,
+            writes: Default::default(),
+        }
     }
 
     /// 原子落盘：先写临时文件再 rename 覆盖，避免进程中断产生半写文件
     fn persist(&self) -> StoreResult<()> {
+        let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
@@ -95,6 +101,13 @@ impl MeetingStore for FileStore {
         Ok(updated)
     }
 
+    async fn pending_rooms(&self) -> StoreResult<Vec<(uuid::Uuid, String, i64)>> {
+        self.inner.pending_rooms().await
+    }
+    async fn room_deleted(&self, id: uuid::Uuid) -> StoreResult<()> {
+        self.inner.room_deleted(id).await?;
+        self.persist()
+    }
     async fn cancel(&self, id: uuid::Uuid) -> StoreResult<Meeting> {
         let cancelled = self.inner.cancel(id).await?;
         self.persist()?;
@@ -167,6 +180,7 @@ mod tests {
             organizer: p.clone(),
             participants: vec![p],
             status: MeetingStatus::Scheduled,
+            cleanup_since: None,
             room_name: Some("mtg_x".into()),
             started_at: None,
             ended_at: None,
@@ -216,5 +230,63 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated EIM_TEST_DATABASE_URL and loopback"]
+    async fn pg_room_retry_after_restart() {
+        use crate::postgres::PgStore;
+        use axum::http::StatusCode;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = common::config::LiveKitConfig {
+            url: format!("ws://{}", listener.local_addr().unwrap()),
+            api_key: "test".into(),
+            api_secret: "testsecret".into(),
+            token_ttl_secs: 600,
+            allow_screen_share: true,
+        };
+        let app = axum::Router::new().route(
+            "/twirp/livekit.RoomService/DeleteRoom",
+            axum::routing::post(
+                |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    assert_eq!(body["room"], "mtg_x");
+                    if CALLS.fetch_add(1, Ordering::SeqCst) < 2 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                },
+            ),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = std::env::var("EIM_TEST_DATABASE_URL").unwrap();
+        let db = PgStore::connect(&url, 2).await.unwrap();
+        let id = db.create(meeting("cancel")).await.unwrap().id;
+        let mut other = meeting("keep");
+        other.room_name = Some("other".into());
+        db.create(other.clone()).await.unwrap();
+        db.cancel(id).await.unwrap();
+        drop(db);
+        for attempt in 0..3 {
+            let db = PgStore::connect(&url, 2).await.unwrap();
+            db.cancel(id).await.unwrap();
+            let pending = db.pending_rooms().await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, id);
+            crate::routes::delete_pending(&db, &cfg, id, &pending[0].1).await;
+            assert_eq!(db.pending_rooms().await.unwrap().is_empty(), attempt == 2);
+            db.mark_ended("mtg_x", 123).await.unwrap();
+            assert_eq!(
+                db.get(id).await.unwrap().unwrap().status,
+                MeetingStatus::Cancelled
+            );
+            assert_eq!(
+                db.get(other.id).await.unwrap().unwrap().status,
+                other.status
+            );
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 }

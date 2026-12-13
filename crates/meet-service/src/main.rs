@@ -122,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
         webhook_dedup: Arc::new(meet_service::WebhookDedup::default()),
     };
 
+    tokio::spawn(routes::retry_rooms(state.clone()));
     let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "meet-service 就绪");
