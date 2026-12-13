@@ -42,6 +42,7 @@ pub fn router(state: ConfigState) -> Router {
             "/api/v1/entries",
             get(entries).put(put_entry).delete(delete_entry),
         )
+        .route("/api/v1/entries/batch", put(put_entries_batch))
         .route("/api/v1/releases", get(releases))
         .route("/api/v1/publish", post(publish))
         .route("/api/v1/rollback", post(rollback))
@@ -627,6 +628,125 @@ async fn put_entry(
     tracing::info!(app = %body.app_id, env = %env, key = %body.key, revision = rel.revision, actor = %claims.username, "配置保存并发布");
     Json(json!({"entry": entry_json(&entry), "release": release_json(&rel, &state)}))
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct PutBatchBody {
+    app_id: String,
+    env: String,
+    values: BTreeMap<String, Value>,
+    #[serde(default)]
+    base_revision: Option<i64>,
+    #[serde(default)]
+    confirm_env: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+/// 批量保存即发布：多 key 一次 upsert + 一次 publish（供 admin 表单整表提交）
+async fn put_entries_batch(
+    State(state): State<ConfigState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(body): Json<PutBatchBody>,
+) -> Response {
+    let env = match normalize_env(&body.env) {
+        Ok(e) => e,
+        Err(e) => return bad(e.to_string()),
+    };
+    if body.values.is_empty() {
+        return bad("values 不能为空");
+    }
+    if let Err(r) = check_prod_confirm(&env, body.confirm_env.as_deref()) {
+        return r;
+    }
+    if let Some(base) = body.base_revision {
+        match state.store.active_release(&body.app_id, &env).await {
+            Ok(cur) => {
+                if cur.map(|r| r.revision).unwrap_or(0) != base {
+                    return store_err(StoreError::Conflict);
+                }
+            }
+            Err(e) => return store_err(e),
+        }
+    }
+    // 先整体校验/加密，任一 key 失败则不落任何草稿
+    let mut prepared = Vec::new();
+    for (key, value) in &body.values {
+        if let Err(e) = validate_key(key) {
+            return bad(e.to_string());
+        }
+        match prepare_value(&state, &body.app_id, &env, key, value.clone(), None, None) {
+            Ok((stored, reload, sens, group)) => {
+                prepared.push((key.clone(), stored, reload, sens, group));
+            }
+            Err(r) => return r,
+        }
+    }
+    let before: BTreeMap<String, Entry> = state
+        .store
+        .list_entries(&body.app_id, &env)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| (e.key.clone(), e))
+        .collect();
+    let mut entries = Vec::new();
+    for (key, stored, reload, sens, group) in prepared {
+        let entry = Entry {
+            app_id: body.app_id.clone(),
+            env: env.clone(),
+            key: key.clone(),
+            value: stored,
+            group,
+            reload,
+            sensitivity: sens,
+            updated_by: claims.username.clone(),
+            updated_at: now_secs(),
+        };
+        if let Err(e) = state.store.upsert_entry(entry.clone()).await {
+            return store_err(e);
+        }
+        entries.push(entry);
+    }
+    let snapshot = match draft_snapshot(&state, &body.app_id, &env).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let rel = match state
+        .store
+        .publish(PublishReq {
+            app_id: body.app_id.clone(),
+            env: env.clone(),
+            snapshot,
+            source: "ui".into(),
+            commit_sha: None,
+            note: body.note,
+            actor: claims.username.clone(),
+            base_revision: body.base_revision,
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return store_err(e),
+    };
+    for entry in &entries {
+        let prev = before.get(&entry.key);
+        write_audit(
+            &state,
+            &body.app_id,
+            &env,
+            &entry.key,
+            if prev.is_some() { "update" } else { "create" },
+            prev.map(masked_value),
+            Some(masked_value(entry)),
+            "ui",
+            &claims.username,
+        )
+        .await;
+    }
+    tracing::info!(app = %body.app_id, env = %env, keys = entries.len(), revision = rel.revision, actor = %claims.username, "配置批量保存并发布");
+    let list: Vec<Value> = entries.iter().map(entry_json).collect();
+    Json(json!({"entries": list, "release": release_json(&rel, &state)})).into_response()
 }
 
 #[derive(Deserialize)]

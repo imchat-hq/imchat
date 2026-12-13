@@ -88,6 +88,86 @@ pub fn registry() -> Vec<ItemMeta> {
             m
         },
         item(
+            "auth",
+            "security.radius_enabled",
+            "启用 Radius 认证",
+            "安全",
+            "bool",
+            Value::Bool(false),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
+        item(
+            "auth",
+            "security.totp.issuer",
+            "动码令发行方",
+            "安全",
+            "string",
+            Value::from("EnterpriseIM"),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
+        {
+            let mut m = item(
+                "auth",
+                "security.totp.step",
+                "动码令时间步长（秒）",
+                "安全",
+                "int",
+                Value::from(30),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(15);
+            m.max = Some(300);
+            m
+        },
+        {
+            let mut m = item(
+                "auth",
+                "security.totp.digits",
+                "动码令位数",
+                "安全",
+                "int",
+                Value::from(6),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(6);
+            m.max = Some(8);
+            m
+        },
+        {
+            let mut m = item(
+                "auth",
+                "security.totp.window",
+                "动码令时间窗容差（步）",
+                "安全",
+                "int",
+                Value::from(1),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(0);
+            m.max = Some(3);
+            m
+        },
+        {
+            let mut m = item(
+                "auth",
+                "security.totp.bind_prompt_limit",
+                "动码令绑定提醒次数",
+                "安全",
+                "int",
+                Value::from(3),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(0);
+            m.max = Some(99);
+            m
+        },
+        item(
             "platform",
             "brand.app_name",
             "应用名称",
@@ -197,6 +277,16 @@ pub fn registry() -> Vec<ItemMeta> {
             m.max = Some(86400);
             m
         },
+        item(
+            "meet",
+            "meet.allow_screen_share",
+            "允许屏幕共享",
+            "会议",
+            "bool",
+            Value::Bool(true),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
     ];
     for m in &mut v {
         if m.description.is_empty() {

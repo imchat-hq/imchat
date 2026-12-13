@@ -71,6 +71,8 @@ fn test_state(auth_url: &str) -> AdminState {
         ai_url: auth_url.into(),
         meet_url: auth_url.into(),
         mail_url: auth_url.into(),
+        config_url: auth_url.into(),
+        config_write_through: false,
     };
     let overrides = tmp_path("modules-overrides");
     let modules = Arc::new(ModuleRegistry::load(
@@ -634,6 +636,142 @@ async fn security_policy_flow() {
     )
     .await;
     assert_eq!(status, 403);
+}
+
+// ==================== 配置中心优先写入（M2-3） ====================
+
+/// mock 配置中心：GET entries 返回 active_revision=1；PUT batch 记录请求体与 Authorization
+async fn spawn_mock_center() -> (
+    String,
+    Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let batches = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let auths = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let b2 = batches.clone();
+    let a2 = auths.clone();
+    let router = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let b = b2.clone();
+        let a = a2.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            let method = req.method().clone();
+            if path == "/api/v1/entries" && method == axum::http::Method::GET {
+                return axum::Json(serde_json::json!({"entries": [], "active_revision": 1}))
+                    .into_response();
+            }
+            if path == "/api/v1/entries/batch" && method == axum::http::Method::PUT {
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                a.lock().unwrap().push(auth);
+                b.lock().unwrap().push(v);
+                return axum::Json(serde_json::json!({"entries": [], "release": {"revision": 2}}))
+                    .into_response();
+            }
+            (axum::http::StatusCode::NOT_FOUND, "not found").into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (format!("http://{addr}"), batches, auths)
+}
+
+fn write_through_state(center_url: &str) -> AdminState {
+    let mut st = test_state(&dead_addr());
+    let mut settings = (*st.settings).clone();
+    settings.upstream.config_url = center_url.into();
+    settings.upstream.config_write_through = true;
+    st.settings = Arc::new(settings);
+    st
+}
+
+#[tokio::test]
+async fn security_write_through_publishes_then_projects() {
+    let (url, batches, auths) = spawn_mock_center().await;
+    let state = write_through_state(&url);
+    let security = state.security.clone();
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        "/api/v1/admin/security",
+        Some(&admin),
+        Some(serde_json::json!({"mfa_force": true, "radius_enabled": false, "session_ttl_hours": 12})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    // 本地投影已更新
+    assert_eq!(v["mfa_force"], true);
+    assert!(security.get().mfa_force);
+
+    let sent = batches.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    let body = &sent[0];
+    assert_eq!(body["app_id"], "auth");
+    assert_eq!(body["base_revision"], 1);
+    assert_eq!(body["values"]["security.mfa_force"], true);
+    assert_eq!(body["values"]["security.session_ttl_hours"], 12);
+    assert!(body["values"]["security.totp.issuer"].is_string());
+    // 调用方 JWT 透传给中心
+    assert!(auths.lock().unwrap()[0].contains(&admin));
+}
+
+#[tokio::test]
+async fn security_write_through_center_down_rejects_and_keeps_local() {
+    let state = write_through_state(&dead_addr());
+    let security = state.security.clone();
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        "/api/v1/admin/security",
+        Some(&admin),
+        Some(serde_json::json!({"mfa_force": true, "radius_enabled": false, "session_ttl_hours": 12})),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("配置中心"));
+    // 中心写入失败 → 本地不落盘
+    assert!(!security.get().mfa_force);
+}
+
+#[tokio::test]
+async fn meet_write_through_skips_empty_secret() {
+    let (url, batches, _auths) = spawn_mock_center().await;
+    let state = write_through_state(&url);
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PATCH,
+        "/api/v1/admin/meet",
+        Some(&admin),
+        Some(serde_json::json!({"token_ttl_secs": 7200, "api_secret": ""})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let sent = batches.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["app_id"], "meet");
+    assert_eq!(sent[0]["values"]["meet.token_ttl_secs"], 7200);
+    // 空串密码不下发（保持原值语义）
+    assert!(sent[0]["values"].get("meet.api_secret").is_none());
 }
 
 // ==================== 邮箱配置 ====================

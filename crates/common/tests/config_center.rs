@@ -134,16 +134,20 @@ async fn overlay_and_spawn_apply_follow_publishes() {
     let local = json!({"security": {"mfa_force": false, "other": 1}});
     let center = ConfigCenter::start(opts(&url, &dir), local).await;
     // overlay 只含中心下发的 key，不含本地基线字段
-    assert_eq!(center.overlay().get("security.mfa_force"), Some(&json!(true)));
+    assert_eq!(
+        center.overlay().get("security.mfa_force"),
+        Some(&json!(true))
+    );
     assert!(!center.overlay().contains_key("security.other"));
 
     let seen: Arc<Mutex<Vec<(i64, bool)>>> = Arc::new(Mutex::new(vec![]));
     let sink = seen.clone();
     let rev_handle = center.clone();
     center.spawn_apply(move |ov| {
-        sink.lock()
-            .unwrap()
-            .push((rev_handle.revision(), ov["security.mfa_force"].as_bool().unwrap()));
+        sink.lock().unwrap().push((
+            rev_handle.revision(),
+            ov["security.mfa_force"].as_bool().unwrap(),
+        ));
     });
     center.spawn_poll();
 

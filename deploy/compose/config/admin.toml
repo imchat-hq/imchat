@@ -22,3 +22,5 @@ file_url = "http://file-service:8083"
 ai_url = "http://ai-service:8084"
 meet_url = "http://meet-service:8087"
 config_url = "http://config-service:8088"
+# 安全策略 / 会议配置中心优先写入（本地文件为投影）
+config_write_through = true

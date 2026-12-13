@@ -122,3 +122,67 @@ pub async fn proxy_to_config(
     let upstream = state.settings.upstream.config_url.clone();
     forward(&state, req, upstream, "config-service", "配置中心不可用").await
 }
+
+/// 中心优先写入（M2-3）：读当前 active revision 作乐观锁基线 → 批量发布。
+/// 透传调用方 Authorization（config-service 侧再校验 JWT + admin）。
+/// 成功返回新版本号；失败返回可直接展示给前端的错误文案。
+pub async fn publish_to_center(
+    state: &AdminState,
+    authorization: Option<&str>,
+    app: &str,
+    values: serde_json::Value,
+    note: &str,
+) -> Result<i64, String> {
+    let base = state.settings.upstream.config_url.trim_end_matches('/');
+    let env = match common::security::env_mode().as_str() {
+        "production" => "prod".to_string(),
+        other => other.to_string(),
+    };
+    let auth = authorization.unwrap_or_default();
+
+    let resp = state
+        .http
+        .get(format!("{base}/api/v1/entries?app={app}&env={env}"))
+        .header("authorization", auth)
+        .send()
+        .await
+        .map_err(|e| format!("配置中心不可达: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("配置中心读取失败（HTTP {}）", resp.status()));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("配置中心响应解析失败: {e}"))?;
+    let base_revision = body["active_revision"].as_i64();
+
+    let mut payload = serde_json::json!({
+        "app_id": app, "env": env, "values": values, "note": note,
+    });
+    if let Some(r) = base_revision {
+        payload["base_revision"] = serde_json::json!(r);
+    }
+    if env == "prod" {
+        payload["confirm_env"] = serde_json::json!("prod");
+    }
+    let resp = state
+        .http
+        .put(format!("{base}/api/v1/entries/batch"))
+        .header("authorization", auth)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("配置中心不可达: {e}"))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    if status.is_success() {
+        Ok(body["release"]["revision"].as_i64().unwrap_or(0))
+    } else if status == reqwest::StatusCode::CONFLICT {
+        Err("配置已被其他人修改，请刷新后重试".into())
+    } else {
+        Err(format!(
+            "配置中心写入失败（HTTP {status}）: {}",
+            body["message"].as_str().unwrap_or("未知错误")
+        ))
+    }
+}

@@ -86,7 +86,10 @@ async fn main() -> anyhow::Result<()> {
         let livekit_cc = livekit.clone();
         center.spawn_apply(move |overlay| {
             let patch = common::runtime_config::MeetConfigPatch {
-                url: overlay.get("meet.url").and_then(|v| v.as_str()).map(String::from),
+                url: overlay
+                    .get("meet.url")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
                 api_key: overlay
                     .get("meet.api_key")
                     .and_then(|v| v.as_str())
@@ -95,9 +98,7 @@ async fn main() -> anyhow::Result<()> {
                     .get("meet.api_secret")
                     .and_then(|v| v.as_str())
                     .map(String::from),
-                token_ttl_secs: overlay
-                    .get("meet.token_ttl_secs")
-                    .and_then(|v| v.as_i64()),
+                token_ttl_secs: overlay.get("meet.token_ttl_secs").and_then(|v| v.as_i64()),
                 allow_screen_share: None,
             };
             if patch.url.is_some()

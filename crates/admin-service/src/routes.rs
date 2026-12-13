@@ -627,14 +627,16 @@ async fn admin_delete_role(
     }))
 }
 
-/// 读取安全策略
+/// 读取安全策略（热加载共享文件：auth-service 经配置中心应用后的投影可见）
 async fn admin_get_security(State(state): State<AdminState>) -> Json<SecurityPolicy> {
-    Json(state.security.get())
+    Json(state.security.current())
 }
 
-/// 更新安全策略（写入文件后 auth-service 登录流程热加载生效）
+/// 更新安全策略：开启中心写入时先发布到配置中心（权威记录），成功后写本地投影；
+/// 未开启时保持旧行为（仅写文件，auth-service 登录流程热加载生效）
 async fn admin_set_security(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(policy): Json<SecurityPolicy>,
 ) -> Result<Json<SecurityPolicy>, ApiErr> {
     // 动码令参数校验（参与验证码计算，非法值会导致全员无法登录）
@@ -655,6 +657,22 @@ async fn admin_set_security(
     }
     if policy.session_ttl_hours == 0 {
         return Err(ApiErr::bad_request("会话有效期不能为 0"));
+    }
+    if state.settings.upstream.config_write_through {
+        let values = serde_json::json!({
+            "security.mfa_force": policy.mfa_force,
+            "security.radius_enabled": policy.radius_enabled,
+            "security.session_ttl_hours": policy.session_ttl_hours,
+            "security.totp.issuer": policy.totp.issuer,
+            "security.totp.step": policy.totp.step,
+            "security.totp.digits": policy.totp.digits,
+            "security.totp.window": policy.totp.window,
+            "security.totp.bind_prompt_limit": policy.totp.bind_prompt_limit,
+        });
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+        crate::proxy::publish_to_center(&state, auth, "auth", values, "管理后台·安全策略")
+            .await
+            .map_err(ApiErr::bad_request)?;
     }
     state.security.set(policy).map_err(|e| {
         tracing::warn!(err = %e, "安全策略持久化失败");
@@ -679,16 +697,51 @@ async fn admin_set_mail(
     })
 }
 
-/// 读取会议服务（LiveKit）配置（API Secret 脱敏）
+/// 读取会议服务（LiveKit）配置（API Secret 脱敏；热加载共享文件投影）
 async fn admin_get_meet(State(state): State<AdminState>) -> Json<MeetConfigView> {
-    Json(state.meet.view())
+    Json(MeetConfigView::from(&state.meet.current()))
 }
 
-/// 更新会议服务配置（部分更新；api_secret 空串 = 保持原值）
+/// 更新会议服务配置（部分更新；api_secret 空串 = 保持原值）：
+/// 开启中心写入时先发布到配置中心，成功后写本地投影
 async fn admin_set_meet(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(patch): Json<MeetConfigPatch>,
 ) -> Result<Json<MeetConfigView>, ApiErr> {
+    if state.settings.upstream.config_write_through {
+        let mut values = serde_json::Map::new();
+        if let Some(v) = &patch.url {
+            values.insert("meet.url".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &patch.api_key {
+            values.insert("meet.api_key".into(), serde_json::json!(v));
+        }
+        // 空串 = 保持原值，不下发（与本地 apply_patch 语义一致）
+        if let Some(v) = &patch.api_secret {
+            if !v.is_empty() {
+                values.insert("meet.api_secret".into(), serde_json::json!(v));
+            }
+        }
+        if let Some(v) = patch.token_ttl_secs {
+            values.insert("meet.token_ttl_secs".into(), serde_json::json!(v));
+        }
+        if let Some(v) = patch.allow_screen_share {
+            values.insert("meet.allow_screen_share".into(), serde_json::json!(v));
+        }
+        if !values.is_empty() {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+            crate::proxy::publish_to_center(
+                &state,
+                auth,
+                "meet",
+                serde_json::Value::Object(values),
+                "管理后台·会议服务",
+            )
+            .await
+            .map_err(ApiErr::bad_request)?;
+        }
+    }
     state.meet.apply_patch(&patch).map(Json).map_err(|e| {
         tracing::warn!(err = %e, "会议服务配置保存失败");
         ApiErr::bad_request(e.to_string())

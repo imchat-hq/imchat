@@ -313,6 +313,10 @@ pub struct AdminUpstreamConfig {
     /// 统一配置中心（管理面板「配置中心」页 BFF 透传目标）
     #[serde(default = "default_config_url")]
     pub config_url: String,
+    /// 安全策略 / 会议配置保存时先写配置中心（中心优先，本地文件为投影）。
+    /// 关闭时保持旧行为：仅写本地共享文件。
+    #[serde(default)]
+    pub config_write_through: bool,
 }
 
 impl Default for AdminUpstreamConfig {
@@ -326,6 +330,7 @@ impl Default for AdminUpstreamConfig {
             meet_url: default_meet_url(),
             mail_url: default_mail_url(),
             config_url: default_config_url(),
+            config_write_through: false,
         }
     }
 }

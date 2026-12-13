@@ -446,3 +446,153 @@ async fn instance_applied_reporting() {
     assert_eq!(v[0]["instance_id"], "auth-1");
     assert_eq!(v[0]["revision"], "3");
 }
+
+#[tokio::test]
+async fn batch_publish_single_release_and_audit() {
+    let st = state();
+    let token = admin_token(&st);
+    let app = routes::router(st);
+    import_dev(&app).await; // r1
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/v1/entries/batch",
+        Some(&token),
+        false,
+        Some(json!({
+            "app_id": "auth", "env": "dev",
+            "values": {"security.mfa_force": true, "security.session_ttl_hours": 24},
+            "base_revision": 1,
+            "note": "整表提交"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["release"]["revision"], 2);
+    assert_eq!(v["entries"].as_array().unwrap().len(), 2);
+    // 只产生一个版本
+    let (s, rels) = call(
+        &app,
+        "GET",
+        "/api/v1/releases?app=auth&env=dev",
+        Some(&token),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(rels.as_array().unwrap().len(), 2);
+    // 每个 key 各一条审计
+    let (s, audit) = call(
+        &app,
+        "GET",
+        "/api/v1/audit?app=auth&env=dev&limit=100",
+        Some(&token),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let updates: Vec<&Value> = audit
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["action"] == "update")
+        .collect();
+    assert_eq!(updates.len(), 2);
+}
+
+#[tokio::test]
+async fn batch_validation_failure_writes_nothing() {
+    let st = state();
+    let token = admin_token(&st);
+    let app = routes::router(st);
+    import_dev(&app).await;
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/v1/entries/batch",
+        Some(&token),
+        false,
+        Some(json!({
+            "app_id": "auth", "env": "dev",
+            "values": {"security.mfa_force": true, "security.session_ttl_hours": 0},
+            "base_revision": 1
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // 合法 key 也不落草稿
+    let (s, entries) = call(
+        &app,
+        "GET",
+        "/api/v1/entries?app=auth&env=dev",
+        Some(&token),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let mfa = entries["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["key"] == "security.mfa_force")
+        .unwrap();
+    assert_eq!(mfa["value"], json!(false));
+    assert_eq!(entries["active_revision"], json!(1));
+}
+
+#[tokio::test]
+async fn batch_conflict_and_prod_confirm() {
+    let st = state();
+    let token = admin_token(&st);
+    let app = routes::router(st);
+    import_dev(&app).await;
+    // 乐观锁冲突 → 409 / 5004
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/v1/entries/batch",
+        Some(&token),
+        false,
+        Some(json!({
+            "app_id": "auth", "env": "dev",
+            "values": {"security.mfa_force": true},
+            "base_revision": 99
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v["code"], 5004);
+    // prod 未确认 → 拒绝
+    let (s, _) = call(
+        &app,
+        "PUT",
+        "/api/v1/entries/batch",
+        Some(&token),
+        false,
+        Some(json!({
+            "app_id": "auth", "env": "prod",
+            "values": {"security.mfa_force": true}
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // prod 确认后可写
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/v1/entries/batch",
+        Some(&token),
+        false,
+        Some(json!({
+            "app_id": "auth", "env": "prod",
+            "values": {"security.mfa_force": true},
+            "confirm_env": "prod"
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["release"]["revision"], 1);
+}
