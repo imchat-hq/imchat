@@ -442,7 +442,9 @@ fn show_server_setup(app: &AppHandle) -> tauri::Result<()> {
     let _ = win.unminimize();
     let _ = win.set_focus();
     if let Some(state) = app.try_state::<DesktopState>() {
-        state.open_setup.store(true, std::sync::atomic::Ordering::SeqCst);
+        state
+            .open_setup
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let mut url = shell_base_url(app);
     url.set_fragment(None);
@@ -450,7 +452,9 @@ fn show_server_setup(app: &AppHandle) -> tauri::Result<()> {
     if let Err(e) = &result {
         tracing::warn!(url = %url, err = %e, "切换到服务器设置页失败");
         if let Some(state) = app.try_state::<DesktopState>() {
-            state.open_setup.store(false, std::sync::atomic::Ordering::SeqCst);
+            state
+                .open_setup
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
     result
