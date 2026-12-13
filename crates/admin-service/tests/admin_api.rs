@@ -774,6 +774,76 @@ async fn meet_write_through_skips_empty_secret() {
     assert!(sent[0]["values"].get("meet.api_secret").is_none());
 }
 
+#[tokio::test]
+async fn brand_write_through_publishes_platform_then_projects() {
+    let (url, batches, auths) = spawn_mock_center().await;
+    let state = write_through_state(&url);
+    let brand = state.brand.clone();
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/brand",
+        Some(&admin),
+        Some(serde_json::json!({"app_name": "测试品牌", "company_name": "测试公司"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["app_name"], "测试品牌");
+    assert_eq!(brand.get().app_name, "测试品牌");
+
+    let sent = batches.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["app_id"], "platform");
+    assert_eq!(sent[0]["base_revision"], 1);
+    assert_eq!(sent[0]["values"]["brand.app_name"], "测试品牌");
+    assert_eq!(sent[0]["values"]["brand.company_name"], "测试公司");
+    assert!(auths.lock().unwrap()[0].contains(&admin));
+}
+
+#[tokio::test]
+async fn brand_write_through_center_down_rejects_and_keeps_local() {
+    let state = write_through_state(&dead_addr());
+    let brand = state.brand.clone();
+    let before = brand.get();
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/brand",
+        Some(&admin),
+        Some(serde_json::json!({"app_name": "不应落盘"})),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["message"].as_str().unwrap().contains("配置中心"));
+    assert_eq!(brand.get(), before);
+}
+
+#[tokio::test]
+async fn brand_write_through_logo_only_skips_center() {
+    let (url, batches, _auths) = spawn_mock_center().await;
+    let state = write_through_state(&url);
+    let app = build(state);
+    let admin = token_for("admin", &["admin"]);
+
+    // 仅 LOGO（空串=移除）：不进配置中心，直接本地保存
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/brand",
+        Some(&admin),
+        Some(serde_json::json!({"logo": ""})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(batches.lock().unwrap().is_empty());
+}
+
 // ==================== 邮箱配置 ====================
 
 #[tokio::test]

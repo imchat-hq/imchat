@@ -152,8 +152,8 @@ async fn system_stats(
     details.insert("kb_dir".into(), state.settings.kb.dir.clone());
     details.insert(
         "llm".into(),
-        if state.settings.llm.enabled {
-            format!("external:{}", state.settings.llm.model)
+        if state.llm.enabled() {
+            format!("external:{}", state.llm.model())
         } else {
             "excerpt-fallback".into()
         },

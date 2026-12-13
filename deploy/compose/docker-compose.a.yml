@@ -139,6 +139,9 @@ services:
       EIM_IM_URL: http://im-service:8082
       EIM_MEET_URL: http://meet-service:8087
       EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # 配置中心接入（M2-4）：storage.* 热更 5 项；上限/类型管控为重启项
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: file
 
   ai-service:
     <<: *service
@@ -149,6 +152,10 @@ services:
     environment:
       <<: *common-env
       EIM_AI_CONFIG: /app/config/ai.toml
+      # 配置中心接入（M2-4）：llm 开关/模型/地址/密钥热更；向量化与知识库为重启项
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: ai
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
 
   task-service:
     <<: *service
@@ -200,6 +207,9 @@ services:
       <<: *common-env
       EIM_ADMIN_CONFIG: /app/config/admin.toml
       EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # 配置中心接入（M2-4）：订阅 platform 品牌配置热更；面板品牌保存经写透发布到中心
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: platform
     depends_on:
       postgres:
         condition: service_healthy

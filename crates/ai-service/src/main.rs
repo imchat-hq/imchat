@@ -19,6 +19,21 @@ async fn main() -> anyhow::Result<()> {
     )?;
     tracing::info!(path = %config_path, llm_enabled = settings.llm.enabled, "ai-service 配置加载");
 
+    // 配置中心（可选）：启动合并 restart 项（向量化/知识库/超时），LLM 开关等 4 项热更
+    let mut center = None;
+    if let Some(opts) = common::config_center::CenterOptions::from_env() {
+        let c = common::config_center::ConfigCenter::start_typed::<AiSettings>(
+            opts,
+            serde_json::to_value(&settings)?,
+        )
+        .await;
+        if let Some(merged) = c.typed::<AiSettings>() {
+            settings = merged;
+        }
+        c.spawn_poll();
+        center = Some(c);
+    }
+
     // 向量化后端：配置了 embed_base_url 用 HTTP（生产），否则内置哈希向量（开发）
     let embedder: Arc<dyn embed::Embedder> = if settings.llm.embed_base_url.trim().is_empty() {
         tracing::info!(
@@ -32,6 +47,10 @@ async fn main() -> anyhow::Result<()> {
 
     let store = Arc::new(KbStore::new(&settings.kb.dir, embedder, settings.kb.clone()).await?);
     let gateway = Arc::new(LlmGateway::new(settings.llm.clone()));
+    if let Some(c) = &center {
+        let sink = gateway.clone();
+        c.spawn_apply(move |ov| sink.apply_overlay(&ov));
+    }
 
     let state = AppState {
         kb: store,

@@ -25,6 +25,21 @@ async fn main() -> anyhow::Result<()> {
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
 
+    // 配置中心（可选）：启动合并 restart 项（大小上限/类型管控），热更项经策略提供者应用
+    let mut center = None;
+    if let Some(opts) = common::config_center::CenterOptions::from_env() {
+        let c = common::config_center::ConfigCenter::start_typed::<FileSettings>(
+            opts,
+            serde_json::to_value(&settings)?,
+        )
+        .await;
+        if let Some(merged) = c.typed::<FileSettings>() {
+            settings = merged;
+        }
+        c.spawn_poll();
+        center = Some(c);
+    }
+
     let store = Arc::new(DiskStore::new(
         &settings.storage.dir,
         settings.storage.max_size_mb,
@@ -33,9 +48,17 @@ async fn main() -> anyhow::Result<()> {
     )?);
     tracing::info!(dir = %settings.storage.dir, max_size_mb = settings.storage.max_size_mb, "文件存储就绪");
 
-    // M7：文件策略快照（当前读配置文件；后续可换成配置服务实现）
-    let policy: Arc<dyn file_service::policy::FilePolicyProvider> =
-        Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings));
+    // M7：文件策略快照；接入中心后由 overlay 驱动热更（只影响新会话）
+    let policy: Arc<dyn file_service::policy::FilePolicyProvider> = match &center {
+        Some(c) => {
+            let p =
+                Arc::new(file_service::policy::CenterFilePolicyProvider::from_settings(&settings));
+            let sink = p.clone();
+            c.spawn_apply(move |ov| sink.apply_overlay(&ov));
+            p
+        }
+        None => Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings)),
+    };
 
     // M6：过期分片会话清理（启动即跑一次，之后每小时，TTL 取自策略）
     file_service::upload::spawn_cleanup_task(store.clone(), policy.clone());

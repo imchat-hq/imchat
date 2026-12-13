@@ -11,8 +11,8 @@ use common::capability::{BusParams, CapabilityApply, CapabilityStore, Deployment
 use common::config::{AdminSettings, AuthSettings, ModulesSettings};
 use common::modules::ModuleRegistry;
 use common::runtime_config::{
-    BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore, MeetServiceConfig,
-    SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
+    BrandConfigPatch, BrandConfigStore, LdapConfigStore, MailConfigStore, MeetConfigStore,
+    MeetServiceConfig, SecurityPolicy, SecurityPolicyStore, ServiceInstance, ServiceRegistryStore,
 };
 use std::sync::Arc;
 
@@ -69,6 +69,44 @@ async fn main() -> anyhow::Result<()> {
     let mail = Arc::new(MailConfigStore::load(settings.mail_config_path()));
     let brand = Arc::new(BrandConfigStore::load(settings.brand_config_path()));
     let ldap = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
+
+    // 配置中心（可选，EIM_APP_ID=platform）：品牌配置热更到本地存储；
+    // 写透开启时面板保存先发布中心，这里仅在值变化时应用（避免自回声重复落盘）
+    if let Some(opts) = common::config_center::CenterOptions::from_env() {
+        let center = common::config_center::ConfigCenter::start(opts, serde_json::json!({})).await;
+        center.spawn_poll();
+        let brand_cc = brand.clone();
+        center.spawn_apply(move |ov| {
+            let app_name = ov
+                .get("brand.app_name")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string());
+            let company_name = ov
+                .get("brand.company_name")
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().to_string());
+            if app_name.is_none() && company_name.is_none() {
+                return;
+            }
+            let cur = brand_cc.get();
+            let changed = app_name.as_deref().is_some_and(|v| v != cur.app_name)
+                || company_name
+                    .as_deref()
+                    .is_some_and(|v| v != cur.company_name);
+            if !changed {
+                return;
+            }
+            let patch = BrandConfigPatch {
+                app_name,
+                company_name,
+                logo: None,
+            };
+            match brand_cc.apply_patch(&patch) {
+                Ok(_) => tracing::info!("品牌配置已按配置中心发布热更"),
+                Err(e) => tracing::warn!(err = %e, "品牌配置中心值校验失败，保留旧值"),
+            }
+        });
+    }
 
     // 会议服务（LiveKit 接入）配置：默认值取自 config/meet.toml（同机部署约定）；
     // 管理后台保存后写入 data/meet-config.json，meet-service 按 mtime 热加载

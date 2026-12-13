@@ -1,5 +1,5 @@
 //! 配置项元数据（schema 驱动面板）：代码内嵌，启动注册；客户现场不手改 schema。
-//! M1 覆盖安全策略 / 品牌 / 邮件 / 会议四个业务域的首批配置项。
+//! 覆盖安全策略 / 品牌 / 邮件 / 会议 / 文件存储 / AI 与知识库六个业务域。
 
 use crate::domain::{Reload, Sensitivity};
 use serde::Serialize;
@@ -287,6 +287,271 @@ pub fn registry() -> Vec<ItemMeta> {
             Reload::Hot,
             Sensitivity::Internal,
         ),
+        // ---- file-service：存储策略（热更 5 项作用于新会话；上限/类型管控为重启项） ----
+        {
+            let mut m = item(
+                "file",
+                "storage.max_size_mb",
+                "单文件大小上限（MB）",
+                "文件",
+                "int",
+                Value::from(2048),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(102400);
+            m
+        },
+        item(
+            "file",
+            "storage.allow_any_file_type",
+            "允许任意文件类型",
+            "文件",
+            "bool",
+            Value::Bool(true),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.blocked_exts",
+            "禁止上传的扩展名",
+            "文件",
+            "json",
+            serde_json::json!([
+                "exe", "dll", "so", "dylib", "bat", "cmd", "com", "scr", "msi", "msp", "vbs",
+                "vbe", "wsf", "wsh", "jse", "ps1", "psm1", "lnk", "jar", "apk"
+            ]),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        {
+            let mut m = item(
+                "file",
+                "storage.chunk_size_mb",
+                "分片大小（MB）",
+                "文件",
+                "int",
+                Value::from(5),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(16);
+            m
+        },
+        {
+            let mut m = item(
+                "file",
+                "storage.chunk_threshold_mb",
+                "分片上传阈值（MB）",
+                "文件",
+                "int",
+                Value::from(8),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(2048);
+            m
+        },
+        {
+            let mut m = item(
+                "file",
+                "storage.max_concurrency",
+                "分片上传并发数",
+                "文件",
+                "int",
+                Value::from(3),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(8);
+            m
+        },
+        {
+            let mut m = item(
+                "file",
+                "storage.upload_ttl_hours",
+                "分片会话有效期（小时）",
+                "文件",
+                "int",
+                Value::from(24),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(168);
+            m
+        },
+        {
+            let mut m = item(
+                "file",
+                "storage.download_ticket_ttl_secs",
+                "下载票据有效期（秒）",
+                "文件",
+                "int",
+                Value::from(300),
+                Reload::Hot,
+                Sensitivity::Internal,
+            );
+            m.min = Some(30);
+            m.max = Some(3600);
+            m
+        },
+        // ---- ai-service：LLM 后端热更 4 项；向量化/知识库为重启项（影响已有向量与请求体上限） ----
+        item(
+            "ai",
+            "llm.enabled",
+            "启用真实 LLM",
+            "AI",
+            "bool",
+            Value::Bool(false),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
+        item(
+            "ai",
+            "llm.base_url",
+            "LLM API 基地址",
+            "AI",
+            "url",
+            Value::from("http://127.0.0.1:11434/v1"),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
+        item(
+            "ai",
+            "llm.api_key",
+            "LLM API Key",
+            "AI",
+            "secret",
+            Value::from(""),
+            Reload::Hot,
+            Sensitivity::Secret,
+        ),
+        item(
+            "ai",
+            "llm.model",
+            "对话模型名",
+            "AI",
+            "string",
+            Value::from("qwen2.5:7b"),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
+        {
+            let mut m = item(
+                "ai",
+                "llm.timeout_secs",
+                "LLM 调用超时（秒）",
+                "AI",
+                "int",
+                Value::from(60),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(5);
+            m.max = Some(600);
+            m
+        },
+        item(
+            "ai",
+            "llm.embed_base_url",
+            "向量化服务地址（空=内置哈希向量）",
+            "AI",
+            "string",
+            Value::from(""),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "ai",
+            "llm.embed_model",
+            "向量化模型名",
+            "AI",
+            "string",
+            Value::from("bge-m3"),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        {
+            let mut m = item(
+                "ai",
+                "llm.embed_dims",
+                "哈希向量维度",
+                "AI",
+                "int",
+                Value::from(512),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(64);
+            m.max = Some(4096);
+            m
+        },
+        {
+            let mut m = item(
+                "ai",
+                "kb.chunk_size",
+                "知识库分块字符数",
+                "知识库",
+                "int",
+                Value::from(500),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(50);
+            m.max = Some(4000);
+            m
+        },
+        {
+            let mut m = item(
+                "ai",
+                "kb.chunk_overlap",
+                "相邻分块重叠字符数",
+                "知识库",
+                "int",
+                Value::from(80),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(0);
+            m.max = Some(500);
+            m
+        },
+        {
+            let mut m = item(
+                "ai",
+                "kb.max_doc_mb",
+                "单文档大小上限（MB）",
+                "知识库",
+                "int",
+                Value::from(32),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(256);
+            m
+        },
+        {
+            let mut m = item(
+                "ai",
+                "kb.top_k",
+                "检索返回块数上限",
+                "知识库",
+                "int",
+                Value::from(5),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(1);
+            m.max = Some(20);
+            m
+        },
     ];
     for m in &mut v {
         if m.description.is_empty() {
@@ -350,6 +615,18 @@ mod tests {
         let mfa = reg.iter().find(|m| m.key == "security.mfa_force").unwrap();
         assert!(validate_value(mfa, &Value::Bool(true)).is_ok());
         assert!(validate_value(mfa, &Value::from(1)).is_err());
+        let chunk = reg
+            .iter()
+            .find(|m| m.key == "storage.chunk_size_mb")
+            .unwrap();
+        assert!(validate_value(chunk, &Value::from(16)).is_ok());
+        assert!(validate_value(chunk, &Value::from(17)).is_err());
+        let timeout = reg.iter().find(|m| m.key == "llm.timeout_secs").unwrap();
+        assert!(validate_value(timeout, &Value::from(60)).is_ok());
+        assert!(validate_value(timeout, &Value::from(4)).is_err());
+        let base_url = reg.iter().find(|m| m.key == "llm.base_url").unwrap();
+        assert!(validate_value(base_url, &Value::from("http://10.0.0.9:8000/v1")).is_ok());
+        assert!(validate_value(base_url, &Value::from("10.0.0.9:8000")).is_err());
     }
 
     #[test]

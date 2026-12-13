@@ -38,7 +38,7 @@ impl ChatMsg {
 }
 
 pub struct LlmGateway {
-    cfg: common::config::LlmConfig,
+    cfg: std::sync::RwLock<common::config::LlmConfig>,
     http: reqwest::Client,
 }
 
@@ -48,33 +48,57 @@ impl LlmGateway {
             .timeout(std::time::Duration::from_secs(cfg.timeout_secs.max(5)))
             .build()
             .unwrap_or_default();
-        Self { cfg, http }
+        Self {
+            cfg: std::sync::RwLock::new(cfg),
+            http,
+        }
     }
 
     /// 是否启用真实 LLM（未启用时调用方走摘录式降级）
     pub fn enabled(&self) -> bool {
-        self.cfg.enabled
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).enabled
     }
 
-    pub fn model(&self) -> &str {
-        &self.cfg.model
+    pub fn model(&self) -> String {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .model
+            .clone()
+    }
+
+    /// 配置中心热更：enabled / base_url / api_key / model 即时生效；
+    /// 超时与向量化参数为重启项（HTTP 客户端与 embedder 构造时冻结）
+    pub fn apply_overlay(&self, overlay: &std::collections::BTreeMap<String, serde_json::Value>) {
+        let mut cfg = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = overlay.get("llm.enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = v;
+        }
+        if let Some(v) = overlay.get("llm.base_url").and_then(|v| v.as_str()) {
+            cfg.base_url = v.to_string();
+        }
+        if let Some(v) = overlay.get("llm.api_key").and_then(|v| v.as_str()) {
+            cfg.api_key = v.to_string();
+        }
+        if let Some(v) = overlay.get("llm.model").and_then(|v| v.as_str()) {
+            cfg.model = v.to_string();
+        }
+        tracing::info!(enabled = cfg.enabled, model = %cfg.model, "LLM 配置已按配置中心发布热更");
     }
 
     /// 流式对话。Err 表示请求失败（调用方决定降级）。
     pub async fn chat_stream(&self, messages: Vec<ChatMsg>) -> Result<DeltaStream, ErrorCode> {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
         let body = serde_json::json!({
-            "model": self.cfg.model,
+            "model": cfg.model,
             "messages": messages,
             "stream": true,
             "temperature": 0.2,
         });
-        let url = format!(
-            "{}/chat/completions",
-            self.cfg.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
         let mut req = self.http.post(&url).json(&body);
-        if !self.cfg.api_key.is_empty() {
-            req = req.bearer_auth(&self.cfg.api_key);
+        if !cfg.api_key.is_empty() {
+            req = req.bearer_auth(&cfg.api_key);
         }
         let started = std::time::Instant::now();
         let resp = req.send().await.map_err(|e| {
@@ -86,7 +110,7 @@ impl LlmGateway {
             tracing::warn!(%status, url = %url, "LLM 后端返回错误");
             return Err(ErrorCode::ServiceUnavailable);
         }
-        tracing::info!(model = %self.cfg.model, "LLM 流式调用开始");
+        tracing::info!(model = %cfg.model, "LLM 流式调用开始");
 
         let byte_stream = resp.bytes_stream();
         let s = futures_util::stream::unfold(
@@ -183,5 +207,27 @@ mod tests {
     fn gateway_disabled_by_default() {
         let g = LlmGateway::new(common::config::LlmConfig::default());
         assert!(!g.enabled());
+    }
+
+    #[test]
+    fn center_overlay_hot_updates_llm_config() {
+        let g = LlmGateway::new(common::config::LlmConfig::default());
+        let mut ov = std::collections::BTreeMap::new();
+        ov.insert("llm.enabled".into(), serde_json::json!(true));
+        ov.insert("llm.model".into(), serde_json::json!("qwen2.5:14b"));
+        ov.insert(
+            "llm.base_url".into(),
+            serde_json::json!("http://10.0.0.9:8000/v1"),
+        );
+        ov.insert("llm.api_key".into(), serde_json::json!("sk-test"));
+        g.apply_overlay(&ov);
+        assert!(g.enabled());
+        assert_eq!(g.model(), "qwen2.5:14b");
+        // 部分 overlay：未下发字段保持现值
+        let mut partial = std::collections::BTreeMap::new();
+        partial.insert("llm.enabled".into(), serde_json::json!(false));
+        g.apply_overlay(&partial);
+        assert!(!g.enabled());
+        assert_eq!(g.model(), "qwen2.5:14b");
     }
 }

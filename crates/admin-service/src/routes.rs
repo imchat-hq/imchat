@@ -807,10 +807,43 @@ async fn admin_get_brand(State(state): State<AdminState>) -> Json<BrandConfig> {
     Json(state.brand.get())
 }
 
+/// 更新品牌配置：开启中心写入时先发布到配置中心（platform 应用），成功后写本地投影；
+/// LOGO 为大体积 data URL，不进配置中心，仅本地保存
 async fn admin_set_brand(
     State(state): State<AdminState>,
+    headers: HeaderMap,
     Json(patch): Json<BrandConfigPatch>,
 ) -> Result<Json<BrandConfig>, ApiErr> {
+    if state.settings.upstream.config_write_through {
+        let mut values = serde_json::Map::new();
+        if let Some(v) = &patch.app_name {
+            let v = v.trim();
+            let len = v.chars().count();
+            if len == 0 || len > 32 {
+                return Err(ApiErr::bad_request("软件名称需 1~32 字"));
+            }
+            values.insert("brand.app_name".into(), serde_json::json!(v));
+        }
+        if let Some(v) = &patch.company_name {
+            let v = v.trim();
+            if v.chars().count() > 32 {
+                return Err(ApiErr::bad_request("公司名称不超过 32 字"));
+            }
+            values.insert("brand.company_name".into(), serde_json::json!(v));
+        }
+        if !values.is_empty() {
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
+            crate::proxy::publish_to_center(
+                &state,
+                auth,
+                "platform",
+                serde_json::Value::Object(values),
+                "管理后台·品牌配置",
+            )
+            .await
+            .map_err(ApiErr::bad_request)?;
+        }
+    }
     state
         .brand
         .apply_patch(&patch)
