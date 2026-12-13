@@ -229,6 +229,16 @@ mod tests {
             "周会（改）"
         );
 
+        reloaded2.cancel(created.id).await.unwrap();
+        let pending = FileStore::load(&path);
+        assert_eq!(pending.pending_rooms().await.unwrap()[0].0, created.id);
+        pending.room_deleted(created.id).await.unwrap();
+        let done = FileStore::load(&path);
+        assert!(done.pending_rooms().await.unwrap().is_empty());
+        assert_eq!(
+            done.get(created.id).await.unwrap().unwrap().status,
+            MeetingStatus::Cancelled
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

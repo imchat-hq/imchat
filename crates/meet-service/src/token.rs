@@ -178,7 +178,7 @@ pub fn verify_webhook(
     Ok(claims)
 }
 
-/// 取消会议时 best-effort 踢出在线成员（失败只记日志，不影响取消结果）
+/// 取消会议后删除房间，已不存在视为完成，其他错误交给后台重试
 pub async fn delete_room(cfg: &LiveKitConfig, room: &str) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp();
     let token = sign_room_admin_token(cfg, room, now)?;
