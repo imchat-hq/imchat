@@ -3,7 +3,7 @@ import { api } from './client';
 import type { ChatMessage, Conversation, MsgPayload } from '../types';
 
 export function listConversations(): Promise<Conversation[]> {
-  return api<Conversation[]>('/api/v1/conversations');
+  return api<Conversation[]>('/api/v1/conversations', { signal: AbortSignal.timeout?.(10000) });
 }
 
 export function createDm(peerId: string): Promise<Conversation> {
@@ -36,6 +36,7 @@ export function getHistory(
   params.set('limit', String(opts?.limit ?? 50));
   return api<HistoryPage>(
     `/api/v1/conversations/${convId}/messages?${params.toString()}`,
+    { signal: AbortSignal.timeout?.(10000) },
   );
 }
 

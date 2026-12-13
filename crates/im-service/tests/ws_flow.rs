@@ -599,3 +599,85 @@ async fn claims_user_id_validation() {
         }
     }
 }
+
+/// 两个独立的消息总线模拟跨节点通知完全中断。客户端只能从摘要发现尾部缺口。
+#[tokio::test]
+#[ignore = "requires isolated EIM_TEST_DATABASE_URL"]
+async fn two_nodes_reconcile_missing_tail_postgres() {
+    let url = std::env::var("EIM_TEST_DATABASE_URL").expect("isolated database required");
+    let a = build_state(Arc::new(PgStore::connect(&url, 3).await.unwrap()));
+    let b = build_state(Arc::new(PgStore::connect(&url, 3).await.unwrap()));
+    let alice = Uuid::new_v4();
+    let bob = Uuid::new_v4();
+    let token = issue_token(bob, "bob");
+    let id = a.store.open_dm(alice, bob).await.unwrap().id;
+    let router = routes::router(b.clone());
+    let mut receiver = ws_connect(spawn_server(b).await, &token).await;
+    let mut sender = ws_connect(spawn_server(a).await, &issue_token(alice, "alice")).await;
+    let cmid = Uuid::new_v4();
+    let msg = WsFrame::chat(id, cmid, json!({"text":"only frame"}));
+    ws_send(&mut sender, &msg).await;
+    let ack = tokio::time::timeout(std::time::Duration::from_secs(4), ws_recv(&mut sender))
+        .await
+        .unwrap();
+    assert_eq!(ack.client_msg_id, Some(cmid));
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        ws_recv(&mut receiver)
+    )
+    .await
+    .is_err());
+    let (status, convs) = rest(
+        &router,
+        axum::http::Method::GET,
+        "/api/v1/conversations",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(convs[0]["last_seq"], 1);
+    assert_eq!(convs[0]["unread"], 1);
+    let history = format!("/api/v1/conversations/{id}/messages?after_seq=0&limit=200");
+    let (status, page) = rest(
+        &router,
+        axum::http::Method::GET,
+        &history,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        page["messages"][0]["msg_id"],
+        ack.msg_id.unwrap().to_string()
+    );
+    // 在发布前中断：直接落库、丢弃写节点，再从新连接重试相同客户端 ID。
+    let writer = PgStore::connect(&url, 2).await.unwrap();
+    let second = Uuid::new_v4();
+    let saved = writer
+        .append(id, alice, second, json!({"text":"persisted"}))
+        .await
+        .unwrap();
+    drop(writer);
+    let reopened = PgStore::connect(&url, 2).await.unwrap();
+    assert_eq!(
+        reopened
+            .append(id, alice, second, json!({}))
+            .await
+            .unwrap()
+            .msg_id,
+        saved.msg_id
+    );
+    let (status, page) = rest(
+        &router,
+        axum::http::Method::GET,
+        &history,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(page["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(page["messages"][1]["msg_id"], saved.msg_id.to_string());
+}

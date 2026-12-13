@@ -253,14 +253,7 @@ async fn handle_chat(
         .await
     {
         Ok(msg) => {
-            let out = chat_frame_from_stored(&msg);
-            // 经总线广播（含发送者：客户端以 client_msg_id 匹配确认）。
-            // 发送方节点同样走总线，避免"本地直发 + 总线"双路径重复投递。
-            let members = state.store.members(conv_id).await.unwrap_or_default();
-            state
-                .bus
-                .publish(crate::bus::BusEvent::chat(conv_id, msg.seq, members, out))
-                .await;
+            crate::routes::broadcast_stored(state, &msg).await;
         }
         Err(e) => {
             tracing::warn!(?sender_id, ?conv_id, "消息投递失败: {e}");

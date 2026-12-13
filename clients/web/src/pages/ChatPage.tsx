@@ -496,8 +496,11 @@ export default function ChatPage() {
       });
       const isActive = activeRef.current === convId;
       // 是否为自己刚发消息的回显（匹配本地 pending 集合）
-      const isEcho = !!frame.client_msg_id && pendingCmidRef.current.has(frame.client_msg_id);
-      if (isEcho && frame.client_msg_id) pendingOutRef.current.delete(frame.client_msg_id);
+      const isEcho = frame.sender_id === meId && !!frame.client_msg_id && pendingCmidRef.current.has(frame.client_msg_id);
+      if (isEcho && frame.client_msg_id) {
+        pendingOutRef.current.delete(frame.client_msg_id);
+        pendingCmidRef.current.delete(frame.client_msg_id);
+      }
       const incoming: ChatMessage = {
         msg_id: msgId,
         conv_id: convId,
@@ -517,12 +520,11 @@ export default function ChatPage() {
 
       setMessages((prev) => {
         if (!isActive) return prev;
-        const idx = frame.client_msg_id
+        const idx = isEcho && frame.client_msg_id
           ? prev.findIndex((m) => m.pending && m.client_msg_id === frame.client_msg_id)
           : -1;
         if (idx >= 0) {
           // 服务端回显 → 用权威版本（msg_id/seq/ts/sender_id）替换乐观消息
-          if (frame.client_msg_id) pendingCmidRef.current.delete(frame.client_msg_id);
           const next = prev.slice();
           next[idx] = { ...incoming, sender_id: frame.sender_id ?? meId };
           return next.sort(
@@ -763,6 +765,68 @@ export default function ChatPage() {
       ws?.close();
     };
   }, [me, refreshConvs, flushReads]);
+
+  // Pub/Sub 丢掉最后一条时不会再出现序号跳跃，定期只查会话摘要，不刷新通讯录。
+  useEffect(() => {
+    if (!me) return;
+    let stopped = false;
+    let busy = false;
+    const reconcile = async () => {
+      if (stopped || busy || navigator.onLine === false) return;
+      busy = true;
+      try {
+        const remote = await listConversations();
+        if (stopped) return;
+        const before = new Map(store.convs.map(c => [c.id, c.last_seq ?? 0]));
+        const byId = new Map(remote.map(c => [c.id, c]));
+        const current = activeRef.current;
+        if (current) syncRef.current?.reconcile(byId.get(current)?.last_seq ?? 0);
+        setConvs(prev => {
+          const merged = new Map(prev.map(c => [c.id, c]));
+          let changed = false;
+          for (const c of remote) {
+            const prior = merged.get(c.id);
+            if (!prior || (c.last_seq ?? 0) > (prior.last_seq ?? 0)) {
+              merged.set(c.id, c);
+              changed = true;
+            }
+          }
+          return changed ? [...merged.values()] : prev;
+        });
+        const hidden = new Set(loadHiddenConvIds());
+        for (const c of remote) {
+          if ((c.last_seq ?? 0) > (before.get(c.id) ?? 0) && (c.unread ?? 0) > 0) hidden.delete(c.id);
+        }
+        setHiddenConvIds(prev => {
+          const next = prev.filter(id => hidden.has(id));
+          if (prev.length === next.length) return prev;
+          localStorage.setItem(HIDDEN_KEY, JSON.stringify(next));
+          return next;
+        });
+        setUnread(prev => {
+          const next = { ...prev };
+          for (const c of remote) {
+            if ((before.get(c.id) ?? 0) > (c.last_seq ?? 0)) continue;
+            if (c.id !== activeRef.current && !hidden.has(c.id)) next[c.id] = c.unread ?? 0;
+          }
+          return next;
+        });
+      } catch {
+        // 失败不覆盖已有会话，下一轮继续对账。
+      } finally {
+        busy = false;
+      }
+    };
+    const timer = window.setInterval(reconcile, 15000);
+    window.addEventListener('online', reconcile);
+    window.addEventListener('focus', reconcile);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+      window.removeEventListener('online', reconcile);
+      window.removeEventListener('focus', reconcile);
+    };
+  }, [me, store]);
 
   /** 切换会话 → 加载历史 + 清未读 + 推进已读位点 */
   useEffect(() => {

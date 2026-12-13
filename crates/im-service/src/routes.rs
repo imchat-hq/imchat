@@ -355,15 +355,15 @@ async fn send_message(
     }
 }
 
-/// 实时广播一条已落库消息给在线成员（成员读取失败只影响实时广播）
-async fn broadcast_stored(state: &AppState, msg: &StoredMessage) {
+/// HTTP、WS 与撤回均在持久化之后调用。重试只重新读取成员，不重复写入消息。
+pub(crate) async fn broadcast_stored(state: &AppState, msg: &StoredMessage) {
     let frame = crate::ws::chat_frame_from_stored(msg);
-    let members = match state.store.members(msg.conv_id).await {
-        Ok(members) => members,
-        Err(e) => {
-            tracing::error!(conv_id = %msg.conv_id, "成员读取失败，跳过实时广播: {e}");
-            Vec::new()
-        }
+    let Some(members) = delivery_members(msg.conv_id, || state.store.members(msg.conv_id)).await
+    else {
+        // 不猜测收件人。仅向实际发送者确认持久化，其余客户端按会话序号对账。
+        tracing::error!(conv_id=%msg.conv_id,seq=msg.seq,"成员查询失败，保留已存储消息等待客户端对账");
+        state.registry.send(&msg.sender_id, &frame);
+        return;
     };
     state
         .bus
@@ -374,6 +374,54 @@ async fn broadcast_stored(state: &AppState, msg: &StoredMessage) {
             frame,
         ))
         .await;
+}
+
+async fn delivery_members<F, Fut>(conv_id: Uuid, mut lookup: F) -> Option<Vec<Uuid>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<Uuid>, crate::store::StoreError>>,
+{
+    use tokio::time::{sleep, timeout, Duration};
+    for delay in [0, 50, 200] {
+        if delay > 0 {
+            sleep(Duration::from_millis(delay)).await;
+        }
+        match timeout(Duration::from_millis(750), lookup()).await {
+            Ok(Ok(users)) if !users.is_empty() => return Some(users),
+            Ok(Ok(_)) => tracing::warn!(%conv_id,"已存储消息的成员列表为空"),
+            Ok(Err(e)) => tracing::warn!(%conv_id,error=?e,"投递前查询成员失败"),
+            Err(_) => tracing::warn!(%conv_id,"投递前查询成员超时"),
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn member_lookup_retries_and_stops() {
+        let user = Uuid::new_v4();
+        let mut attempts = 0;
+        let found = delivery_members(Uuid::new_v4(), || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(crate::store::StoreError::Backend("temporary".into())),
+                2 => Ok(Vec::new()),
+                _ => Ok(vec![user]),
+            })
+        })
+        .await;
+        assert_eq!(found, Some(vec![user]));
+        let mut failures = 0;
+        assert!(delivery_members(Uuid::new_v4(), || {
+            failures += 1;
+            std::future::ready(Err(crate::store::StoreError::Backend("offline".into())))
+        })
+        .await
+        .is_none());
+        assert_eq!(failures, 3);
+    }
 }
 
 /// 撤回消息：校验发送者本人 + 2 分钟时限，追加撤回标记消息并广播
