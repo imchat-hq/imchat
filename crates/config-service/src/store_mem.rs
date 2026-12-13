@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct State {
     apps: Vec<AppDef>,
     entries: Vec<Entry>,
@@ -40,14 +40,13 @@ impl MemStore {
         }
     }
 
-    fn persist(&self, s: &State) {
-        if let Some(p) = &self.path {
-            if let Ok(text) = serde_json::to_string_pretty(s) {
-                if let Err(e) = common::fsutil::write_private(p, text.as_bytes()) {
-                    tracing::warn!(path = %p.display(), "配置中心内存存储落盘失败: {e}");
-                }
-            }
+    fn commit(&self, current: &mut State, next: State) -> StoreResult<()> {
+        if let Some(path) = &self.path {
+            let bytes = serde_json::to_vec_pretty(&next).map_err(anyhow::Error::from)?;
+            common::fsutil::write_private(path, &bytes).map_err(anyhow::Error::from)?;
         }
+        *current = next;
+        Ok(())
     }
 
     fn next_id(s: &mut State) -> i64 {
@@ -59,13 +58,14 @@ impl MemStore {
 #[async_trait]
 impl ConfigStore for MemStore {
     async fn seed_apps(&self, apps: Vec<AppDef>) -> StoreResult<()> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         for a in apps {
             if !s.apps.iter().any(|x| x.app_id == a.app_id) {
                 s.apps.push(a);
             }
         }
-        self.persist(&s);
+        self.commit(&mut current_state, s)?;
         Ok(())
     }
 
@@ -86,7 +86,8 @@ impl ConfigStore for MemStore {
     }
 
     async fn upsert_entry(&self, entry: Entry) -> StoreResult<()> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         match s
             .entries
             .iter_mut()
@@ -95,18 +96,19 @@ impl ConfigStore for MemStore {
             Some(e) => *e = entry,
             None => s.entries.push(entry),
         }
-        self.persist(&s);
+        self.commit(&mut current_state, s)?;
         Ok(())
     }
 
     async fn delete_entry(&self, app: &str, env: &str, key: &str) -> StoreResult<bool> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         let before = s.entries.len();
         s.entries
             .retain(|e| !(e.app_id == app && e.env == env && e.key == key));
         let removed = s.entries.len() < before;
         if removed {
-            self.persist(&s);
+            self.commit(&mut current_state, s)?;
         }
         Ok(removed)
     }
@@ -145,7 +147,8 @@ impl ConfigStore for MemStore {
     }
 
     async fn publish(&self, req: PublishReq) -> StoreResult<Release> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         let current = s
             .releases
             .iter()
@@ -177,15 +180,16 @@ impl ConfigStore for MemStore {
             active: true,
         };
         s.releases.push(rel.clone());
-        self.persist(&s);
+        self.commit(&mut current_state, s)?;
         Ok(rel)
     }
 
     async fn append_audit(&self, mut rec: AuditRec) -> StoreResult<()> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         rec.id = Self::next_id(&mut s);
         s.audit.push(rec);
-        self.persist(&s);
+        self.commit(&mut current_state, s)?;
         Ok(())
     }
 
@@ -208,7 +212,8 @@ impl ConfigStore for MemStore {
     }
 
     async fn upsert_instance(&self, inst: InstanceState) -> StoreResult<()> {
-        let mut s = lock(&self.inner);
+        let mut current_state = lock(&self.inner);
+        let mut s = current_state.clone();
         match s
             .instances
             .iter_mut()
@@ -217,7 +222,7 @@ impl ConfigStore for MemStore {
             Some(i) => *i = inst,
             None => s.instances.push(inst),
         }
-        self.persist(&s);
+        self.commit(&mut current_state, s)?;
         Ok(())
     }
 
@@ -235,5 +240,50 @@ impl ConfigStore for MemStore {
             .collect();
         v.sort_by(|a, b| (&a.app_id, &a.instance_id).cmp(&(&b.app_id, &b.instance_id)));
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn failed_publish_keeps_previous_release_and_allows_retry() {
+        let dir = std::env::temp_dir().join(format!("eim-publish-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let mut store = MemStore::load(Some(path.clone()));
+        let mut req = PublishReq {
+            app_id: "auth".into(),
+            env: "test".into(),
+            snapshot: Default::default(),
+            source: "test".into(),
+            commit_sha: None,
+            note: String::new(),
+            actor: "test".into(),
+            base_revision: Some(0),
+        };
+        store.publish(req.clone()).await.unwrap();
+        req.base_revision = Some(1);
+        store.path = Some(dir.join("state.json/invalid"));
+        assert!(store.publish(req.clone()).await.is_err());
+        assert_eq!(
+            store
+                .active_release("auth", "test")
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
+        assert_eq!(
+            MemStore::load(Some(path.clone()))
+                .list_releases("auth", "test")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        store.path = Some(path);
+        assert_eq!(store.publish(req).await.unwrap().revision, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
