@@ -894,17 +894,48 @@ fn admin_view(u: &crate::auth::store::StoredUser) -> AdminUserView {
     }
 }
 
-/// 用户列表（含来源/状态/角色；管理后台用户管理页）
+/// 用户列表查询参数（分页 + 关键字）
+#[derive(Debug, Deserialize)]
+struct AdminUsersQuery {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    /// 关键字：模糊匹配用户名/昵称
+    #[serde(default)]
+    q: Option<String>,
+}
+
+/// 用户列表分页响应（管理后台表格服务端分页）
+#[derive(Debug, Serialize)]
+struct AdminUsersPage {
+    items: Vec<AdminUserView>,
+    total: i64,
+}
+
+/// 用户列表（含来源/状态/角色；管理后台用户管理页，服务端分页）
 async fn admin_list_users(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
-) -> Result<Json<Vec<AdminUserView>>, CodeError> {
+    Query(q): Query<AdminUsersQuery>,
+) -> Result<Json<AdminUsersPage>, CodeError> {
     require_admin(&claims)?;
-    let users = state.service.user_store().list_all().await.map_err(|e| {
-        tracing::warn!(err = %e, "用户目录查询失败");
-        CodeError(ErrorCode::Internal, None)
-    })?;
-    Ok(Json(users.iter().map(admin_view).collect()))
+    let limit = q.limit.unwrap_or(20).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    let keyword = q.q.as_deref();
+    let (users, total) = state
+        .service
+        .user_store()
+        .list_page(limit as i64, offset as i64, keyword)
+        .await
+        .map_err(|e| {
+            tracing::warn!(err = %e, "用户目录查询失败");
+            CodeError(ErrorCode::Internal, None)
+        })?;
+    Ok(Json(AdminUsersPage {
+        items: users.iter().map(admin_view).collect(),
+        total,
+    }))
 }
 
 /// 部分更新用户（审核通过/停用/角色分配/昵称）

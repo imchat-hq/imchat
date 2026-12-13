@@ -194,6 +194,12 @@ export default function ContactsPage() {
   const [deptMembers, setDeptMembers] = useState<UserSummary[]>([]);
   const [deptMembersTotal, setDeptMembersTotal] = useState(0);
   const [deptMembersLoading, setDeptMembersLoading] = useState(false);
+  const [deptMembersLoadingMore, setDeptMembersLoadingMore] = useState(false);
+  // 已加载成员 + 加载中标记的同步副本（滚动事件里避免闭包取到旧值）
+  const deptMembersRef = useRef<UserSummary[]>([]);
+  const deptLoadingMoreRef = useRef(false);
+  // 部门请求序号：切换部门/递归后自增，用于丢弃过期的加载更多响应
+  const deptReqSeq = useRef(0);
 
   // 我的分组（仅本人可见）
   const [contactGroups, setContactGroups] = useState<ContactGroup[]>([]);
@@ -285,23 +291,31 @@ export default function ContactsPage() {
     };
   }, []);
 
-  // 选中部门 / 切换「包含子部门」时拉取成员（P1 一次取前 200）
+  // 选中部门 / 切换「包含子部门」时拉取成员首页（之后滚动加载更多）
   useEffect(() => {
+    const seq = ++deptReqSeq.current;
     if (!selectedDept) {
+      deptMembersRef.current = [];
       setDeptMembers([]);
       setDeptMembersTotal(0);
       return;
     }
     let alive = true;
+    deptMembersRef.current = [];
+    setDeptMembers([]);
+    setDeptMembersTotal(0);
     setDeptMembersLoading(true);
-    getDepartmentMembers(selectedDept.id, { recursive, limit: DEPT_MEMBER_LIMIT })
+    getDepartmentMembers(selectedDept.id, { recursive, limit: DEPT_MEMBER_LIMIT, offset: 0 })
       .then((res) => {
-        if (!alive) return;
-        setDeptMembers(res?.users ?? []);
+        if (!alive || seq !== deptReqSeq.current) return;
+        const users = res?.users ?? [];
+        deptMembersRef.current = users;
+        setDeptMembers(users);
         setDeptMembersTotal(res?.total ?? 0);
       })
       .catch(() => {
         if (!alive) return;
+        deptMembersRef.current = [];
         setDeptMembers([]);
         setDeptMembersTotal(0);
         setNotice('部门成员加载失败');
@@ -313,6 +327,36 @@ export default function ContactsPage() {
       alive = false;
     };
   }, [selectedDept, recursive]);
+
+  /** 滚动到底部时追加下一页部门成员（按 offset 分页，去重合并） */
+  function loadMoreDeptMembers() {
+    if (!selectedDept || deptLoadingMoreRef.current) return;
+    const loaded = deptMembersRef.current;
+    if (loaded.length >= deptMembersTotal) return;
+    deptLoadingMoreRef.current = true;
+    setDeptMembersLoadingMore(true);
+    const seq = deptReqSeq.current;
+    getDepartmentMembers(selectedDept.id, {
+      recursive,
+      limit: DEPT_MEMBER_LIMIT,
+      offset: loaded.length,
+    })
+      .then((res) => {
+        // 期间切换了部门/递归则丢弃结果
+        if (seq !== deptReqSeq.current) return;
+        const next = res?.users ?? [];
+        const seen = new Set(deptMembersRef.current.map((u) => u.id));
+        const merged = [...deptMembersRef.current, ...next.filter((u) => !seen.has(u.id))];
+        deptMembersRef.current = merged;
+        setDeptMembers(merged);
+        setDeptMembersTotal(res?.total ?? deptMembersTotal);
+      })
+      .catch(() => setNotice('部门成员加载失败'))
+      .finally(() => {
+        deptLoadingMoreRef.current = false;
+        setDeptMembersLoadingMore(false);
+      });
+  }
 
   // 我的分组列表（后端未就绪时保持空态，不阻塞通讯录）
   useEffect(() => {
@@ -1203,7 +1247,15 @@ export default function ContactsPage() {
           </div>
         )}
         {notice && <div className="ct-notice">{notice}</div>}
-        <div className="ct-list">
+        <div
+          className="ct-list"
+          onScroll={(e) => {
+            // 仅部门成员视图滚动到底部时自动加载下一页
+            if (view !== 'org' || groupView || selectedChat || !selectedDept) return;
+            const el = e.currentTarget;
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 200) loadMoreDeptMembers();
+          }}
+        >
           {searching ? (
             <>
               {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
@@ -1239,8 +1291,20 @@ export default function ContactsPage() {
           ) : (
             <>
               {visibleDeptMembers.map((u) => renderUserRow(u))}
-              {deptMembersTotal > DEPT_MEMBER_LIMIT && (
-                <div className="ct-dept-empty">仅显示前 {DEPT_MEMBER_LIMIT} 人</div>
+              {deptMembers.length < deptMembersTotal && (
+                <div className="ct-dept-empty">
+                  {deptMembersLoadingMore ? (
+                    '加载中…'
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={() => loadMoreDeptMembers()}
+                    >
+                      加载更多（{deptMembers.length}/{deptMembersTotal}）
+                    </button>
+                  )}
+                </div>
               )}
             </>
           )}

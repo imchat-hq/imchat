@@ -193,6 +193,69 @@ impl UserStore for PgUserStore {
         rows.into_iter().map(StoredUser::try_from).collect()
     }
 
+    async fn list_page(
+        &self,
+        limit: i64,
+        offset: i64,
+        keyword: Option<&str>,
+    ) -> Result<(Vec<StoredUser>, i64), UserStoreError> {
+        let keyword = keyword.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let limit = limit.clamp(1, 500);
+        let offset = offset.max(0);
+        let (rows, total) = match keyword {
+            Some(k) => {
+                // ILIKE 通配符转义，关键字按字面匹配
+                let pattern = format!(
+                    "%{}%",
+                    k.replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_")
+                );
+                let sql = format!(
+                    "SELECT {USER_COLS} FROM users \
+                     WHERE username ILIKE $1 ESCAPE '\\' OR display_name ILIKE $1 ESCAPE '\\' \
+                     ORDER BY username LIMIT $2 OFFSET $3"
+                );
+                let rows = sqlx::query_as::<_, UserRow>(&sql)
+                    .bind(&pattern)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend_err)?;
+                let total: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM users \
+                     WHERE username ILIKE $1 ESCAPE '\\' OR display_name ILIKE $1 ESCAPE '\\'",
+                )
+                .bind(&pattern)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(backend_err)?;
+                (rows, total)
+            }
+            None => {
+                let sql =
+                    format!("SELECT {USER_COLS} FROM users ORDER BY username LIMIT $1 OFFSET $2");
+                let rows = sqlx::query_as::<_, UserRow>(&sql)
+                    .bind(limit)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(backend_err)?;
+                let total: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(backend_err)?;
+                (rows, total)
+            }
+        };
+        let page = rows
+            .into_iter()
+            .map(StoredUser::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((page, total))
+    }
+
     async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError> {
         let roles = serde_json::to_value(&user.roles)
             .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;

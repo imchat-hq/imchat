@@ -179,6 +179,16 @@ pub trait UserStore: Send + Sync {
     /// 目录全量列表（按用户名排序；演示页"选择联系人"用）
     async fn list_all(&self) -> Result<Vec<StoredUser>, UserStoreError>;
 
+    /// 目录分页列表（按用户名排序）：keyword 模糊匹配用户名/昵称，返回 (当页, 总数)
+    ///
+    /// 管理后台用户管理用：用户量大时避免一次性把整张表读进内存。
+    async fn list_page(
+        &self,
+        limit: i64,
+        offset: i64,
+        keyword: Option<&str>,
+    ) -> Result<(Vec<StoredUser>, i64), UserStoreError>;
+
     /// 写入/更新用户目录条目（主认证通过后调用，保持目录与 LDAP 同步）。
     /// 已存在时只刷新目录字段，不覆盖 roles/status/source/password_hash。
     async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError>;
@@ -264,6 +274,39 @@ impl UserStore for MemoryUserStore {
         let mut all: Vec<StoredUser> = self.users.lock().unwrap().values().cloned().collect();
         all.sort_by(|a, b| a.username.cmp(&b.username));
         Ok(all)
+    }
+
+    async fn list_page(
+        &self,
+        limit: i64,
+        offset: i64,
+        keyword: Option<&str>,
+    ) -> Result<(Vec<StoredUser>, i64), UserStoreError> {
+        let kw = keyword
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty());
+        let mut all: Vec<StoredUser> = self
+            .users
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|u| match &kw {
+                Some(k) => {
+                    u.username.to_lowercase().contains(k)
+                        || u.display_name.to_lowercase().contains(k)
+                }
+                None => true,
+            })
+            .cloned()
+            .collect();
+        all.sort_by(|a, b| a.username.cmp(&b.username));
+        let total = all.len() as i64;
+        let page = all
+            .into_iter()
+            .skip(offset.max(0) as usize)
+            .take(limit.max(0) as usize)
+            .collect();
+        Ok((page, total))
     }
 
     async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError> {

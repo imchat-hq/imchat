@@ -481,8 +481,40 @@ export function systemOverview(): Promise<SystemOverview> {
   return api<SystemOverview>('/api/v1/admin/system/overview');
 }
 
-export function adminUsers(): Promise<AdminUser[]> {
-  return api<AdminUser[]>('/api/v1/admin/users');
+/** 用户列表分页响应（服务端分页） */
+export interface AdminUserPage {
+  items: AdminUser[];
+  total: number;
+}
+
+export interface AdminUsersQuery {
+  limit?: number;
+  offset?: number;
+  /** 关键字：模糊匹配用户名/昵称 */
+  q?: string;
+}
+
+/** 用户列表（服务端分页）：管理端用户管理页按页拉取 */
+export function adminUsersPage(params: AdminUsersQuery = {}): Promise<AdminUserPage> {
+  const qs = new URLSearchParams();
+  if (params.limit != null) qs.set('limit', String(params.limit));
+  if (params.offset != null) qs.set('offset', String(params.offset));
+  if (params.q) qs.set('q', params.q);
+  const suffix = qs.toString();
+  return api<AdminUserPage>(`/api/v1/admin/users${suffix ? `?${suffix}` : ''}`);
+}
+
+/** 全量用户（组织架构/邮箱映射等需要完整候选集的页面；内部按页拉全） */
+export async function adminUsers(): Promise<AdminUser[]> {
+  const pageSize = 500;
+  const first = await adminUsersPage({ limit: pageSize, offset: 0 });
+  const all = [...first.items];
+  while (all.length < first.total) {
+    const next = await adminUsersPage({ limit: pageSize, offset: all.length });
+    if (next.items.length === 0) break;
+    all.push(...next.items);
+  }
+  return all;
 }
 
 export function patchAdminUser(id: string, patch: AdminUserPatch): Promise<AdminUser> {

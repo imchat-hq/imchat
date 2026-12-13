@@ -36,6 +36,7 @@ import Icon from './Icons';
 import { Dialog } from '../ui';
 import Avatar from './Avatar';
 import AvatarPickerModal from './AvatarPickerModal';
+import type { AvatarSelection } from './AvatarPickerModal';
 import { useMyProfile, setMyProfile } from '../config/myProfile';
 import type { Conversation, ProfileView, UserSummary } from '../types';
 
@@ -396,6 +397,7 @@ function ProfileTab() {
   const [form, setForm] = useState<ProfileView | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [avBusy, setAvBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const loadOnce = useRef<string | null>(null);
@@ -426,6 +428,30 @@ function ProfileTab() {
 
   const set = <K extends keyof ProfileView>(k: K, v: ProfileView[K]) =>
     setForm((f) => (f ? { ...f, [k]: v } : f));
+
+  /** 选定头像后立即落库（避免用户以为「确定」已保存却丢失） */
+  const applyAvatar = async (sel: AvatarSelection) => {
+    setPickerOpen(false);
+    setForm((f) => (f ? { ...f, avatar: sel.avatar, avatar_color: sel.color } : f));
+    setMsg(null);
+    setAvBusy(true);
+    try {
+      const updated = await updateProfile(me.user_id, {
+        avatar: sel.avatar,
+        avatar_color: sel.color,
+      });
+      // 只回填头像字段，保留表单里其它未保存的编辑
+      setForm((f) =>
+        f ? { ...f, avatar: updated.avatar, avatar_color: updated.avatar_color } : f,
+      );
+      setMyProfile(updated); // 侧边栏头像 / 用户菜单即时同步
+      setMsg({ ok: true, text: '头像已保存' });
+    } catch (err) {
+      setMsg({ ok: false, text: err instanceof Error ? err.message : '头像保存失败' });
+    } finally {
+      setAvBusy(false);
+    }
+  };
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -491,9 +517,10 @@ function ProfileTab() {
         <button
           type="button"
           className="btn ghost sm pf-hero-btn"
+          disabled={avBusy}
           onClick={() => setPickerOpen(true)}
         >
-          更换头像
+          {avBusy ? '头像保存中…' : '更换头像'}
         </button>
       </div>
 
@@ -651,8 +678,7 @@ function ProfileTab() {
           value={{ avatar: form.avatar, color: form.avatar_color }}
           onClose={() => setPickerOpen(false)}
           onApply={(sel) => {
-            setForm((f) => (f ? { ...f, avatar: sel.avatar, avatar_color: sel.color } : f));
-            setPickerOpen(false);
+            void applyAvatar(sel);
           }}
         />
       )}

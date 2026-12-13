@@ -2,9 +2,9 @@ import { useEffect, useMemo, useState } from 'react';
 import { Button, Card, Col, Form, Input, QRCode, Row, Segmented, Select, Space, Table, Tag, TreeSelect } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
+  adminUsersPage,
   adminTotpBind,
   adminTotpReset,
-  adminUsers,
   createAdminUser,
   listDepartments,
   listRoles,
@@ -96,6 +96,12 @@ function RoleChips({
 /** 用户管理：新增本地账号 + 注册审核 + 角色分配（弹窗编辑）+ 动码令策略 + 密码重置 */
 export default function UsersPage() {
   const [users, setUsers] = useState<AdminUser[] | null>(null);
+  // 服务端分页：当前页数据 + 总数 + 页码/页大小/关键字
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [keyword, setKeyword] = useState('');
+  const [query, setQuery] = useState('');
   const [roles, setRoles] = useState<Role[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [error, setError] = useState('');
@@ -125,10 +131,19 @@ export default function UsersPage() {
   const [totpMode, setTotpMode] = useState<string>('扫码绑定');
   const [totpNotice, setTotpNotice] = useState('');
 
-  function reload() {
-    adminUsers()
-      .then(setUsers)
+  /** 拉取当前页用户（服务端分页） */
+  function loadUsers(p = page, ps = pageSize, q = query) {
+    setError('');
+    adminUsersPage({ limit: ps, offset: (p - 1) * ps, q: q.trim() || undefined })
+      .then((res) => {
+        setUsers(res.items);
+        setTotal(res.total);
+      })
       .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
+  }
+
+  function reload() {
+    loadUsers();
     // 角色库（RBAC）：加载失败不阻塞用户列表（如旧部署无角色文件）
     listRoles()
       .then((v) => setRoles(v.roles))
@@ -138,7 +153,16 @@ export default function UsersPage() {
       .then(setDepartments)
       .catch(() => setDepartments([]));
   }
-  useEffect(reload, []);
+  useEffect(() => {
+    loadUsers(1, 20, '');
+    listRoles()
+      .then((v) => setRoles(v.roles))
+      .catch(() => setRoles([]));
+    listDepartments()
+      .then(setDepartments)
+      .catch(() => setDepartments([]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const deptTreeData = useMemo(() => {
     const paths = deptPathIndex(departments);
@@ -459,7 +483,20 @@ export default function UsersPage() {
       {error && !modal && <div className="form-error">{error}</div>}
 
       <div className="page-toolbar">
-        <div />
+        <Input.Search
+          allowClear
+          placeholder="搜索用户名 / 昵称"
+          style={{ width: 260 }}
+          value={keyword}
+          onChange={(e) => setKeyword(e.target.value)}
+          onSearch={(v) => {
+            const q = v.trim();
+            setKeyword(q);
+            setQuery(q);
+            setPage(1);
+            loadUsers(1, pageSize, q);
+          }}
+        />
         <Button type="primary" onClick={openCreate}>
           ＋ 新增用户
         </Button>
@@ -470,9 +507,21 @@ export default function UsersPage() {
           rowKey="id"
           dataSource={users}
           columns={columns}
-          pagination={false}
           size="middle"
           scroll={{ x: 1180 }}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            pageSizeOptions: [10, 20, 50, 100],
+            showTotal: (t) => `共 ${t} 个账号`,
+            onChange: (p, ps) => {
+              setPage(p);
+              setPageSize(ps);
+              loadUsers(p, ps, query);
+            },
+          }}
         />
       </Card>
 

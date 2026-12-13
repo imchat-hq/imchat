@@ -17,6 +17,8 @@
   --warn: #f5a623;
   --red: #ff6b6b;
   --purple: #a78bfa;
+  /* 人物头像圆角：30% 视觉上是圆角方形，且各尺寸等比一致 */
+  --av-radius: 30%;
   /* 应用内层次色（与原型一致） */
   --app-bg: #0c111c;
   --list-bg: #111827;
@@ -164,7 +166,7 @@ html.tauri-shell body { background: transparent !important; }
 .rail-user .avatar-btn.gear-btn { background: transparent; color: var(--muted); }
 .rail-user .avatar-btn.gear-btn:hover { background: var(--input-bg); color: var(--text); outline: none; }
 .rail-user .avatar-btn {
-  width: 36px; height: 36px; border-radius: 50%;
+  width: 36px; height: 36px; border-radius: var(--av-radius);
   display: flex; align-items: center; justify-content: center;
   color: #fff; font-weight: 600; font-size: 13px;
   cursor: pointer; border: none;
@@ -172,9 +174,9 @@ html.tauri-shell body { background: transparent !important; }
   overflow: visible;
 }
 .rail-user .avatar-btn .av-slot { width: 100%; height: 100%; }
-/* 导航栏底部头像：圆形（与全站头像一致） */
+/* 导航栏底部头像：圆角方形（与全站头像一致） */
 .rail-user .avatar-btn .av {
-  width: 36px; height: 36px; border-radius: 50%; font-size: 14px;
+  width: 36px; height: 36px; border-radius: var(--av-radius); font-size: 14px;
 }
 .rail-user .avatar-btn:hover { outline: 2px solid rgba(79, 140, 255, .5); }
 .user-menu {
@@ -359,9 +361,9 @@ html.tauri-shell body { background: transparent !important; }
 .grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
 .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 
-/* 头像（姓名首字 + 稳定配色）：全站统一圆形 */
+/* 头像（姓名首字 + 稳定配色）：全站统一圆角方形（30% 圆角，随尺寸等比缩放） */
 .av {
-  width: 32px; height: 32px; border-radius: 50%; flex: none;
+  width: 32px; height: 32px; border-radius: var(--av-radius); flex: none;
   display: flex; align-items: center; justify-content: center;
   font-size: 12px; color: #fff; font-weight: 600;
 }
@@ -923,7 +925,7 @@ html.tauri-shell body { background: transparent !important; }
   padding-bottom: 14px; border-bottom: 1px solid var(--line); text-align: center;
 }
 .ci-av {
-  width: 56px; height: 56px; border-radius: 50%; margin-bottom: 6px;
+  width: 56px; height: 56px; border-radius: var(--av-radius); margin-bottom: 6px;
   display: flex; align-items: center; justify-content: center; color: #fff;
 }
 .ci-av.group .si { width: 22px; height: 22px; }
@@ -951,8 +953,8 @@ html.tauri-shell body { background: transparent !important; }
   padding: 7px 6px; border-radius: 8px;
 }
 .ci-member:hover { background: var(--conv-hover); }
-/* 群成员列表头像统一圆形 */
-.ci-member .av { border-radius: 50%; }
+/* 群成员列表头像统一圆角方形 */
+.ci-member .av { border-radius: var(--av-radius); }
 .ci-m-main { flex: 1; min-width: 0; }
 .ci-m-name { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
 .ci-m-sub {
@@ -986,8 +988,8 @@ html.tauri-shell body { background: transparent !important; }
 }
 .msg.me { align-self: flex-end; flex-direction: row-reverse; }
 /* 消息 / 会话 / 群成员 / 通讯录等全部统一圆形（基类 .av 已为 50%） */
-.msg .av { border-radius: 50%; }
-.conv .av { border-radius: 50%; }
+.msg .av { border-radius: var(--av-radius); }
+.conv .av { border-radius: var(--av-radius); }
 /* 会话列表与消息列表头像略放大（32 → 36），提升辨识度 */
 .conv .av, .conv .av-img { width: 36px; height: 36px; font-size: 14px; }
 .msg .av, .msg .av-img { width: 36px; height: 36px; font-size: 14px; }
@@ -1362,7 +1364,7 @@ html.tauri-shell body { background: transparent !important; }
 }
 .gm-chip:hover { border-color: var(--accent); }
 .gm-chip-av {
-  width: 18px; height: 18px; border-radius: 50%; display: inline-flex;
+  width: 18px; height: 18px; border-radius: var(--av-radius); display: inline-flex;
   align-items: center; justify-content: center;
   font-size: 10px; font-weight: 600; color: #fff;
 }
@@ -1703,7 +1705,7 @@ html.tauri-shell body { background: transparent !important; }
 }
 .ct-row:hover { background: var(--conv-hover); }
 .ct-row.on { background: rgba(79, 140, 255, .16); }
-.ct-av { border-radius: 50%; flex: none; }
+.ct-av { border-radius: var(--av-radius); flex: none; }
 .ct-row-name {
   font-size: 13px; font-weight: 500;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1749,7 +1751,7 @@ html.tauri-shell body { background: transparent !important; }
   gap: 14px; margin-bottom: 14px;
 }
 .ct-card-av {
-  border-radius: 50%; flex: none;
+  border-radius: var(--av-radius); flex: none;
   box-shadow: 0 6px 18px rgba(0, 0, 0, .3);
 }
 .ct-card-id { min-width: 0; }
@@ -2534,7 +2536,7 @@ html.tauri-shell body { background: transparent !important; }
 [data-theme="light"] .rail .ic:hover { background: #f5f7fb; }
 [data-theme="light"] .rail .ic.on { background: #eef0ff; color: #4338ca; }
 [data-theme="light"] .rail .ic .badge { box-shadow: 0 0 0 2px #fff; }
-[data-theme="light"] .rail-user .avatar-btn { border-radius: 50%; }
+[data-theme="light"] .rail-user .avatar-btn { border-radius: var(--av-radius); }
 [data-theme="light"] .rail-user .avatar-btn:hover { outline-color: rgba(79, 70, 229, .4); }
 [data-theme="light"] .user-menu {
   border-color: #e7eaf2; border-radius: 14px;
@@ -2809,7 +2811,7 @@ html.tauri-shell body { background: transparent !important; }
   border: 1px solid var(--line); border-radius: 14px;
 }
 .pf-avatar {
-  border-radius: 50%; flex: none;
+  border-radius: var(--av-radius); flex: none;
   border: 2px solid rgba(255, 255, 255, .16);
   box-shadow: 0 6px 18px rgba(0, 0, 0, .35);
 }
@@ -2877,7 +2879,7 @@ html.tauri-shell body { background: transparent !important; }
 .avpick-body { padding: 14px; min-height: 240px; max-height: 46vh; overflow-y: auto; }
 .avpick-colors { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
 .avpick-color {
-  aspect-ratio: 1; border-radius: 50%; border: 2px solid transparent;
+  aspect-ratio: 1; border-radius: var(--av-radius); border: 2px solid transparent;
   cursor: pointer; display: flex; align-items: center; justify-content: center;
   padding: 0;
 }
@@ -2886,7 +2888,7 @@ html.tauri-shell body { background: transparent !important; }
 .avpick-color.auto span { font-size: 10px; color: var(--muted); }
 .avpick-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
 .avpick-item {
-  aspect-ratio: 1; border-radius: 50%; overflow: hidden; padding: 0;
+  aspect-ratio: 1; border-radius: var(--av-radius); overflow: hidden; padding: 0;
   border: 2px solid transparent; cursor: pointer; background: var(--panel2);
 }
 .avpick-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -2903,7 +2905,7 @@ html.tauri-shell body { background: transparent !important; }
 .ad-main { font-size: 13px; font-weight: 600; }
 .ad-hint { font-size: 11px; color: var(--muted); }
 .avpick-up-preview { display: flex; flex-direction: column; gap: 10px; align-items: center; }
-.avpick-up-preview img { width: 128px; height: 128px; border-radius: 50%; object-fit: cover; }
+.avpick-up-preview img { width: 128px; height: 128px; border-radius: var(--av-radius); object-fit: cover; }
 .avpick-up-ops { display: flex; gap: 8px; }
 .avpick-err { color: #ff6b6b; font-size: 12px; }
 .avpick-foot {
@@ -3334,7 +3336,7 @@ html.tauri-shell body { background: transparent !important; }
 .ml-item:hover { background: var(--panel2); }
 .ml-item.unread .ml-item-line b,
 .ml-item.unread .ml-item-subject { font-weight: 700; }
-.ml-av { width: 26px; height: 26px; font-size: 10px; border-radius: 50%; }
+.ml-av { width: 26px; height: 26px; font-size: 10px; border-radius: var(--av-radius); }
 .ml-item-line {
   display: flex;
   align-items: baseline;
