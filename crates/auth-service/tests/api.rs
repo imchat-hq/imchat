@@ -324,7 +324,7 @@ async fn register_and_admin_review_flow() {
     )
     .await;
     assert_eq!(status, 200);
-    let newbie = v
+    let newbie = v["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -530,12 +530,13 @@ async fn v_parent_id(app: &axum::Router, token: &str, username: &str) -> String 
     let (_, v) = api_req(
         app,
         axum::http::Method::GET,
-        "/api/v1/admin/users",
+        "/api/v1/admin/users?limit=500",
         Some(token),
         None,
     )
     .await;
-    v.as_array()
+    v["items"]
+        .as_array()
         .unwrap()
         .iter()
         .find(|u| u["username"] == username)
