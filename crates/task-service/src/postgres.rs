@@ -206,13 +206,18 @@ impl TaskStore for PgStore {
             args.push(pat);
         }
 
+        let mut tx = self.pool.begin().await.map_err(Self::db_err)?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(Self::db_err)?;
         let count_sql = format!("SELECT COUNT(*) AS c FROM eim_tasks {where_sql}");
         let total: i64 = {
             let mut q = sqlx::query(&count_sql);
             for a in &args {
                 q = q.bind(a.clone());
             }
-            q.fetch_one(&self.pool)
+            q.fetch_one(&mut *tx)
                 .await
                 .map_err(Self::db_err)?
                 .try_get("c")
@@ -223,7 +228,7 @@ impl TaskStore for PgStore {
             "SELECT {COLS} FROM eim_tasks {where_sql} \
              ORDER BY (status = 'done') ASC, \
                       (due_at IS NULL) ASC, due_at ASC, \
-                      created_at DESC \
+                      created_at DESC, id ASC \
              LIMIT {} OFFSET {}",
             filter.limit, filter.offset
         );
@@ -232,8 +237,9 @@ impl TaskStore for PgStore {
             for a in &args {
                 q = q.bind(a.clone());
             }
-            q.fetch_all(&self.pool).await.map_err(Self::db_err)?
+            q.fetch_all(&mut *tx).await.map_err(Self::db_err)?
         };
+        tx.commit().await.map_err(Self::db_err)?;
         let mut tasks = Vec::with_capacity(rows.len());
         for r in &rows {
             tasks.push(map_row(r).map_err(Self::db_err)?);

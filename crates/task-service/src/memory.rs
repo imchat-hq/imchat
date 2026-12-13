@@ -32,6 +32,7 @@ fn sort_tasks(v: &mut [Task]) {
                 (None, None) => std::cmp::Ordering::Equal,
             })
             .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
     });
 }
 
@@ -377,5 +378,38 @@ mod tests {
         let s = MemoryStore::new();
         let r = s.update(Uuid::new_v4(), &TaskPatch::default()).await;
         assert!(matches!(r, Err(StoreError::NotFound)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated EIM_TEST_DATABASE_URL"]
+    async fn pg_stable_pages_after_reconnect() {
+        use crate::postgres::PgStore;
+        let url = std::env::var("EIM_TEST_DATABASE_URL").unwrap();
+        let user = Uuid::new_v4();
+        let db = PgStore::connect(&url, 2).await.unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..101 {
+            expected.push(db.create(task("same", user, user, 300)).await.unwrap().id);
+        }
+        expected.sort();
+        drop(db);
+        let db = PgStore::connect(&url, 2).await.unwrap();
+        let mut actual = Vec::new();
+        for page in 0..6 {
+            let (items, total) = db
+                .list(
+                    user,
+                    &TaskFilter {
+                        limit: 20,
+                        offset: page * 20,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(total, 101);
+            actual.extend(items.into_iter().map(|t| t.id));
+        }
+        assert_eq!(actual, expected);
     }
 }

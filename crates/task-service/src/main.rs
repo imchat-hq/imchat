@@ -30,7 +30,11 @@ async fn main() -> anyhow::Result<()> {
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
 
-    let store: Arc<dyn TaskStore> = if settings.database.url.is_empty() {
+    let store: Arc<dyn TaskStore> = if settings.database.url.trim().is_empty() {
+        anyhow::ensure!(
+            !matches!(common::security::env_mode().as_str(), "prod" | "production"),
+            "生产环境必须配置 EIM_DATABASE_URL 或 [database].url"
+        );
         tracing::warn!("未配置 [database].url，使用内存存储（重启丢数据，仅限开发）");
         Arc::new(MemoryStore::new())
     } else {
