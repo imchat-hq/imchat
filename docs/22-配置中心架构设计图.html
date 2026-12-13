@@ -89,7 +89,7 @@
 <body>
 <header>
   <h1>EIM 统一配置中心 · 完整架构设计图</h1>
-  <p>裁剪版 M1 · 逻辑三层 / 物理两层 · 2026-12-13 · 上游：<code>docs/17-统一配置中心实施方案.md</code>（v2.1 待评估）· 本图为评审对齐后的实施口径</p>
+  <p>M1–M2-4 已实施 · 逻辑三层 / 物理两层 · 2026-12-13 更新 · 上游：<code>docs/17-统一配置中心实施方案.md</code>（v2.1，已实施，见其决策记录）· 本图为评审对齐后的实施口径</p>
   <div class="legend">
     <span><i class="dot" style="background:var(--pink)"></i>配置来源</span>
     <span><i class="dot" style="background:var(--purple)"></i>控制面（唯一写入方）</span>
@@ -286,7 +286,7 @@
     <tr><th>场景</th><th>行为</th></tr>
     <tr><td>中心不可达，有缓存</td><td class="ok">继续运行 · 轮询指数退避（至 60s）· 指标告警</td></tr>
     <tr><td>中心不可达，无缓存，dev</td><td class="warn">默认 + TOML 启动并告警</td></tr>
-    <tr><td>中心不可达，无缓存，prod/uat</td><td class="bad">拒绝启动（不允许静默跑默认值上线）</td></tr>
+    <tr><td>中心不可达，无缓存，prod/uat</td><td class="warn">回落 TOML 基线启动 + <b>ERROR 告警</b>（不阻断启动，维持降级承诺；危险默认值由各服务 secure_startup 兜底）· 轮询失败 warn 持续可见，中心恢复自动追平</td></tr>
     <tr><td>PG 不可用</td><td>中心只读：返回最近 active 快照的内存副本</td></tr>
     <tr><td>凭证失效</td><td>沿用缓存 · 指数退避不轰炸 · 暴露 <code>config_auth_failed</code> 指标</td></tr>
     <tr><td>配置校验失败</td><td>丢弃本次下发，保留旧值，上报 applied_ok=false（非法值不进入运行态）</td></tr>
@@ -314,31 +314,31 @@
   <p class="sub">9 个 JSON Store 全部收敛到中心；M2 拆两批，双写期兼容未切 SDK 的消费者。</p>
   <table>
     <tr><th>现有 Store / 文件</th><th>当前消费方</th><th>迁移处置</th><th>批次</th></tr>
-    <tr><td><code>security-policy.json</code></td><td>auth 按 mtime 热加载</td><td>迁中心 hot；<b>收敛 MFA 双源</b>（TOML 仅种子，面板为唯一运行期入口）</td><td class="ok">第一批</td></tr>
-    <tr><td><code>roles.json</code></td><td>auth 登录读文件</td><td>迁中心 hot</td><td class="ok">第一批</td></tr>
-    <tr><td><code>meet-config.json</code></td><td>meet 按 mtime 热加载</td><td>迁中心 hot（LiveKit secret 加密）</td><td>第二批</td></tr>
-    <tr><td><code>modules.json</code></td><td>员工端经网关读取</td><td>迁中心 hot；仍按角色过滤，不进 public</td><td>第二批</td></tr>
-    <tr><td><code>brand.json</code></td><td>登录前公开读取</td><td>迁中心 public，经 runtime-config 下发</td><td>第二批</td></tr>
-    <tr><td><code>capabilities/*.json</code></td><td>im 5s 轮询</td><td>迁中心 hot；Redis 密码标 secret 掩码</td><td>第二批</td></tr>
-    <tr><td><code>service-registry.json</code></td><td>gateway 3s 轮询</td><td>迁中心；网关轮询改 SDK 统一通道</td><td>第二批</td></tr>
-    <tr><td><code>ldap-config.json</code></td><td>仅 admin 持有（预留）</td><td>迁中心；绑定密码 secret</td><td>第二批</td></tr>
-    <tr><td><code>mail-config.json</code></td><td class="bad">死配置：mail-service 实际用按用户账号表，不读此文件</td><td class="bad">先决策：删除面板页，或接通 mail-service 消费；不带着死配置迁移</td><td class="warn">前置决策</td></tr>
+    <tr><td><code>security-policy.json</code></td><td>auth SDK 热更</td><td class="ok">已完成（M2-3）：admin 写穿透中心优先，文件为投影；MFA 双源已收敛</td><td class="ok">已交付</td></tr>
+    <tr><td><code>roles.json</code></td><td>auth 登录读文件</td><td>迁中心 hot</td><td>第二批（未迁）</td></tr>
+    <tr><td><code>meet-config.json</code></td><td>meet SDK 热更</td><td class="ok">已完成（M2-2/M2-3）：写穿透 + LiveKit secret 加密</td><td class="ok">已交付</td></tr>
+    <tr><td><code>modules.json</code></td><td>员工端经网关读取</td><td>迁中心 hot；仍按角色过滤，不进 public</td><td>第二批（未迁）</td></tr>
+    <tr><td><code>brand.json</code></td><td>admin SDK 订阅 app=platform</td><td class="ok">已完成（M2-4）：写穿透中心；LOGO data-URL 仅本地</td><td class="ok">已交付</td></tr>
+    <tr><td><code>capabilities/*.json</code></td><td>im 5s 轮询</td><td class="dim">刻意不迁：能力轮询已热驱动 BusSupervisor；若迁只做单源切换，不做双源优先级叠加（2026-12-13 决策）</td><td class="dim">不迁移</td></tr>
+    <tr><td><code>service-registry.json</code></td><td>gateway 3s 轮询</td><td class="dim">刻意不迁：注册表轮询是服务发现，保留现通道（2026-12-13 决策）</td><td class="dim">不迁移</td></tr>
+    <tr><td><code>ldap-config.json</code></td><td>仅 admin 持有（预留）</td><td>迁中心；绑定密码 secret</td><td>第二批（未迁）</td></tr>
+    <tr><td><code>mail-config.json</code></td><td class="dim">无运行时消费者（mail-service 用按用户账号表）</td><td class="ok">已删除（43aa61e）：mail.* schema 4 项 + MailConfigStore + 管理端全局 SMTP/IMAP 页；mail 应用归属轴保留</td><td class="ok">已关闭</td></tr>
   </table>
-  <div class="note"><b>双写期规则：</b>M2 期间 admin 写中心同时写原文件（兼容未切 SDK 的 auth/meet）；以中心为准，文件写失败只告警，连续 3 次失败转只读。最后一个消费者切 SDK 后才停写文件。TOML 长期保留不删项，只标「已由中心接管」，保证一键回退。</div>
+  <div class="note"><b>写穿透语义（M2-3 起，替代原双写期方案）：</b>admin 开启 <code>config_write_through</code> 后，安全/会议/品牌保存<b>先发布中心</b>（调用者 JWT 透传，prod 自动二次确认），中心失败 → HTTP 400 且<b>不落本地</b>；本地 JSON 只是投影，反向由 SDK 热更回写。TOML 长期保留作降级基线，保证一键回退。</div>
 </section>
 
 <section id="s9">
   <h2>9. 分期计划（裁剪版）</h2>
-  <p class="sub">相对 docs/17 v2.1 的裁剪：site/unit、按应用凭证、漂移检测、promote、bundle 全部后置；先解决「双事实源、mtime 单机假设、无审计」三个真问题。</p>
+  <p class="sub">相对 docs/17 v2.1 的裁剪：site/unit、按应用凭证、漂移检测、promote、bundle 全部后置；先解决「双事实源、mtime 单机假设、无审计」三个真问题。实际执行序：M1 骨架 → M2-1 面板 → M2-2 auth/meet 试点 → M2-3 写穿透 → M2-4 file/ai/admin 接入（2026-12-13 全部推送）。</p>
   <table>
-    <tr><th>阶段</th><th>范围</th><th>验收</th></tr>
-    <tr><td><b>M0 前置</b></td><td>鉴权中间件上移 common；内部令牌统一部署注入；mail-config 死配置决策；MFA 双源收敛</td><td>admin 测试全绿；gateway 轮询不再 401</td></tr>
-    <tr><td><b>M1 中心骨架</b></td><td>config-service + 表 + 内部/管理 API + schema 注册 + 导入 + SDK 只读；<b>app+env 两层</b>；版本/审计/回滚三件套</td><td>导入一条即生成版本；凭证鉴权生效；新增 overlay 维度不改合并算法（单测）；中心挂掉有缓存仍能启动</td></tr>
-    <tr><td><b>M2 admin 收敛</b></td><td>拆两批：先 security/roles，验证双写期后再迁其余 7 个 Store；原 API 响应结构不变</td><td>管理页功能不变；data/*.json 只读不写（双写期除外）</td></tr>
-    <tr><td><b>M3 服务切 SDK</b></td><td>auth / gateway / admin 先切；<b>此时才引入按应用凭证</b>与轮换工具</td><td>热更 ≤5s；restart 项只标 pending；凭证 dev 读不到 prod</td></tr>
-    <tr><td><b>M4 前端统一入口</b></td><td><code>/api/v1/runtime-config</code> 网关聚合 public</td><td>品牌与开关单入口；modules 不进 public</td></tr>
-    <tr><td><b>M5 全量</b></td><td>其余 6 服务 + 管理端配置中心页 + 实例版本视图</td><td>6 服务无 TOML 也能启动；落后节点可见</td></tr>
-    <tr><td class="dim" style="opacity:.62"><b>后置</b></td><td style="opacity:.62">site/unit 覆盖 · 漂移检测 · promote · bundle · 灰度到单实例 · 自动轮换</td><td style="opacity:.62">出现真实多机房/多产品需求再启用</td></tr>
+    <tr><th>阶段</th><th>范围</th><th>验收</th><th>状态</th></tr>
+    <tr><td><b>M0 前置</b></td><td>鉴权中间件上移 common；内部令牌统一部署注入；mail-config 死配置决策；MFA 双源收敛</td><td>admin 测试全绿；gateway 轮询不再 401</td><td class="ok">完成（mail 决策=删除）</td></tr>
+    <tr><td><b>M1 中心骨架</b></td><td>config-service + 表 + 内部/管理 API + schema 注册 + 导入 + SDK 只读；<b>app+env 两层</b>；版本/审计/回滚三件套</td><td>导入一条即生成版本；凭证鉴权生效；新增 overlay 维度不改合并算法（单测）；中心挂掉有缓存仍能启动</td><td class="ok">完成（8ae8000）</td></tr>
+    <tr><td><b>M2 admin 收敛</b></td><td>面板 + BFF + 写穿透：security/meet/brand 中心优先；roles/modules/ldap 未迁</td><td>管理页功能不变；写穿透失败 400 不落本地</td><td class="ok">部分完成（M2-1/2-3）</td></tr>
+    <tr><td><b>M3 服务切 SDK</b></td><td>auth/meet/file/ai/admin(platform) 已接入；im/gateway/task 刻意不接入；<b>按应用凭证未实施</b>（仍部署级单令牌）</td><td>热更 ≤5s；restart 项只标 pending；中心宕机降级保持现值</td><td class="ok">部分完成（M2-2/2-4）</td></tr>
+    <tr><td><b>M4 前端统一入口</b></td><td><code>/api/v1/runtime-config</code> 网关聚合 public</td><td>品牌与开关单入口；modules 不进 public</td><td class="dim">未开始</td></tr>
+    <tr><td><b>M5 全量</b></td><td>其余 store 迁移 + 实例版本视图深化</td><td>落后节点可见</td><td class="dim">未开始</td></tr>
+    <tr><td class="dim" style="opacity:.62"><b>后置</b></td><td style="opacity:.62">site/unit 覆盖 · 漂移检测 · promote · bundle · 灰度到单实例 · 自动轮换</td><td style="opacity:.62">出现真实多机房/多产品需求再启用</td><td class="dim" style="opacity:.62">后置</td></tr>
   </table>
   <div class="note"><b>M1 边界：</b>不修改任何现有服务的启动路径；<code>EIM_CONFIG_URL</code> 未配置时中心完全旁路。</div>
 </section>
@@ -352,7 +352,7 @@
     <tr><td>生产·单机</td><td>prod</td><td>PG</td><td>环境级配置直接生效；面板可改 + 二次确认 + 回滚</td></tr>
     <tr><td style="opacity:.62">生产·同城/灾备/单元化</td><td style="opacity:.62">prod + site/unit</td><td style="opacity:.62">PG 主从 + 单元只读副本</td><td style="opacity:.62">预留：覆盖层字段已留，启用时只加 overlay</td></tr>
   </table>
-  <div class="note"><b>EIM_ENV 三值：</b>dev / uat / prod（production 为别名），未知值拒绝启动；prod 与 uat 均触发严格校验（弱密钥/默认值拒启）。</div>
+  <div class="note"><b>EIM_ENV 三值：</b>dev / uat / prod（production 为别名），未知值拒绝启动；prod 与 uat 均触发严格校验（弱密钥/默认值拒启）。<b>k8s 清单已就绪</b>（deploy/k8s，914dfd7）：config-service 2 副本 + Service/PDB，五个接入服务 SDK 环境变量与 compose 对齐；生产必须注入 EIM_CONFIG_MASTER_KEY（不入库，须随备份另行保存）。</div>
 </section>
 
 <section id="s11">
@@ -367,7 +367,7 @@
 </main>
 </div>
 <footer>
-  EIM 统一配置中心架构设计图 · 裁剪版 M1 · 生成于 2026-12-13 ·
+  EIM 统一配置中心架构设计图 · M1–M2-4 已实施 · 生成于 2026-12-13，同日更新实施状态 ·
   依据：docs/17-统一配置中心实施方案.md（v2.1）+ 评审对齐结论（逻辑三层/物理两层、M1 裁剪范围）·
   代码证据：crates/common/src/config.rs、runtime_config.rs、modules.rs、capability.rs；crates/admin-service/src/routes.rs；crates/gateway/src/main.rs
 </footer>
