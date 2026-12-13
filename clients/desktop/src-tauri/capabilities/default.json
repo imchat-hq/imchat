@@ -29,6 +29,7 @@
     "allow-window-toggle-maximize",
     "allow-window-close",
     "allow-window-start-drag",
+    "allow-window-move-by",
     "allow-window-set-auth-mode",
     "core:window:allow-start-dragging",
     "allow-open-shot-overlay",

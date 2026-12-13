@@ -47,9 +47,33 @@ export function windowClose(): void {
   void tauriCore()?.invoke('window_close').catch(() => {});
 }
 
-/** 自定义标题栏：开始拖动窗口（页面头部/侧栏拖拽区） */
+/** 自定义标题栏：开始拖动窗口（页面头部/侧栏拖拽区）
+ *
+ * 不用原生 `window_start_drag`：macOS 下它依赖“请求到达时系统正在派发鼠标按下事件”，
+ * 第一次拖动后内部状态失效，后续调用虽然返回成功却不再移动窗口。
+ * 改为跟踪鼠标位移（screenX/Y 为屏幕绝对坐标），把增量交给 Rust 移动窗口。
+ */
 export function windowStartDrag(): void {
-  void tauriCore()?.invoke('window_start_drag').catch(() => {});
+  const core = tauriCore();
+  if (!core) return;
+  let last: { x: number; y: number } | null = null;
+  const onMove = (e: MouseEvent) => {
+    if (!last) {
+      last = { x: e.screenX, y: e.screenY };
+      return;
+    }
+    const dx = e.screenX - last.x;
+    const dy = e.screenY - last.y;
+    if (!dx && !dy) return;
+    last = { x: e.screenX, y: e.screenY };
+    void core.invoke('window_move_by', { dx, dy }).catch(() => {});
+  };
+  const onEnd = () => {
+    window.removeEventListener('mousemove', onMove, true);
+    window.removeEventListener('mouseup', onEnd, true);
+  };
+  window.addEventListener('mousemove', onMove, true);
+  window.addEventListener('mouseup', onEnd, true);
 }
 
 /** 登录页 / 主界面窗口尺寸切换（login=true 为登录窗） */

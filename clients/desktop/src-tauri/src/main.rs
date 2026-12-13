@@ -54,6 +54,7 @@ const TAURI_BRIDGE: &str = r#"
     open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
     open_shot_overlay: 1, show_shot_window: 1, get_shot_payload: 1, get_shot_conv: 1, get_shot_token: 1, finish_shot: 1, cancel_shot: 1, take_shot_result: 1,
     window_minimize: 1, window_toggle_maximize: 1, window_close: 1, window_start_drag: 1,
+    window_move_by: 1,
     window_set_auth_mode: 1,
     show_todo_sticky: 1, get_todo_sticky: 1, close_todo_sticky: 1, open_todo_page: 1,
     show_notification: 1
@@ -73,6 +74,8 @@ const TAURI_BRIDGE: &str = r#"
 struct DesktopState {
     settings: Arc<SettingsStore>,
     notifier: Notifier,
+    /// 托盘「服务器设置…」置位：启动页下次读取后清零，并停留在配置表单
+    open_setup: std::sync::atomic::AtomicBool,
 }
 
 /// 当前 profile 信息：会议等子窗口需复用同一 WebView 数据存储，避免重复登录
@@ -89,6 +92,7 @@ struct ServerState {
     server_url: String,
     ws_url: String,
     has_url: bool,
+    open_setup: bool,
 }
 
 fn main() {
@@ -157,6 +161,7 @@ fn main() {
             app.manage(DesktopState {
                 settings: settings.clone(),
                 notifier: notifier.clone(),
+                open_setup: std::sync::atomic::AtomicBool::new(false),
             });
             app.manage(ProfileContext {
                 profile: profile.clone(),
@@ -246,8 +251,8 @@ fn main() {
                     move |app: &AppHandle, event| match event.id.as_ref() {
                         "show" => show_main(app),
                         "settings" => {
-                            if let Err(e) = open_settings_window(app) {
-                                tracing::warn!("设置窗口打开失败: {e}");
+                            if let Err(e) = show_server_setup(app) {
+                                tracing::warn!("服务器设置页打开失败: {e}");
                             }
                         }
                         "autostart" => {
@@ -314,6 +319,7 @@ fn main() {
             window_toggle_maximize,
             window_close,
             window_start_drag,
+            window_move_by,
             window_set_auth_mode,
             show_todo_sticky,
             get_todo_sticky,
@@ -424,22 +430,46 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-/// 打开服务器设置窗口（已开则聚焦）
-fn open_settings_window(app: &AppHandle) -> tauri::Result<()> {
-    if let Some(win) = app.get_webview_window("settings") {
-        let _ = win.show();
-        let _ = win.set_focus();
+/// 服务器设置：与登录页同一个主窗口，只是切换到配置页（不新建窗口）。
+///
+/// 启动页 `shell/index.html` 本身就是服务器设置页：置一次性标记后把主窗口
+/// 导航回启动页，页面读到标记便跳过自动进入登录页，直接停留/回显在配置表单上。
+fn show_server_setup(app: &AppHandle) -> tauri::Result<()> {
+    let Some(win) = app.get_webview_window("main") else {
         return Ok(());
+    };
+    let _ = win.show();
+    let _ = win.unminimize();
+    let _ = win.set_focus();
+    if let Some(state) = app.try_state::<DesktopState>() {
+        state.open_setup.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    let win = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("settings.html".into()))
-        .title("服务器设置")
-        .inner_size(440.0, 380.0)
-        .resizable(false)
-        .initialization_script(TAURI_BRIDGE)
-        .center()
-        .build()?;
-    let _ = win;
-    Ok(())
+    let mut url = shell_base_url(app);
+    url.set_fragment(None);
+    let result = win.navigate(url.clone());
+    if let Err(e) = &result {
+        tracing::warn!(url = %url, err = %e, "切换到服务器设置页失败");
+        if let Some(state) = app.try_state::<DesktopState>() {
+            state.open_setup.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    result
+}
+
+/// 本地兜底页地址：必须与主窗口启动时加载的地址同源，不能写死。
+///
+/// - `tauri dev`：由 CLI 自带的静态服务提供（`devUrl`，如 http://127.0.0.1:1430/），
+///   此时不打包内置资源，写死 `tauri://localhost/` 会得到 `asset not found`
+/// - 打包版本：内置资源经 `tauri://` 协议提供
+fn shell_base_url(app: &AppHandle) -> tauri::Url {
+    if let Some(dev) = &app.config().build.dev_url {
+        return dev.clone();
+    }
+    #[cfg(target_os = "windows")]
+    let raw = "http://tauri.localhost/";
+    #[cfg(not(target_os = "windows"))]
+    let raw = "tauri://localhost/";
+    tauri::Url::parse(raw).expect("内置协议地址恒定有效")
 }
 
 fn toggle_autostart(app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) -> anyhow::Result<()> {
@@ -1238,6 +1268,9 @@ fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
         has_url: !cfg.server_url.trim().is_empty(),
         server_url: cfg.server_url,
         ws_url: cfg.ws_url,
+        open_setup: state
+            .open_setup
+            .swap(false, std::sync::atomic::Ordering::SeqCst),
     }
 }
 
@@ -1251,6 +1284,7 @@ async fn probe_server(url: String) -> Result<bool, String> {
         return Ok(false);
     }
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1303,6 +1337,7 @@ async fn set_server_urls(
         has_url: true,
         server_url: cfg.server_url,
         ws_url: cfg.ws_url,
+        open_setup: false,
     })
 }
 
@@ -1555,6 +1590,20 @@ fn window_close(win: tauri::WebviewWindow) {
     let _ = win.close();
 }
 
+/// 自定义标题栏：按增量移动窗口（dx/dy 为页面逻辑像素）
+///
+/// macOS 的 `start_dragging` 依赖“调用时系统正在派发鼠标按下事件”，首次拖动后
+/// 内部状态失效，后续调用返回成功却不再移动窗口。拖动改由页面跟踪鼠标位移并调用
+/// 本命令，不依赖系统拖动的内部状态。
+#[tauri::command]
+fn window_move_by(win: tauri::WebviewWindow, dx: f64, dy: f64) {
+    if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
+        let target =
+            tauri::PhysicalPosition::new(pos.x as f64 + dx * scale, pos.y as f64 + dy * scale);
+        let _ = win.set_position(target);
+    }
+}
+
 /// 自定义标题栏：拖动窗口（页面头部 / 侧栏拖拽区调用）
 ///
 /// Windows 下不走 `start_dragging()`（内部是 PostMessage(WM_NCLBUTTONDOWN)，在 WebView2
@@ -1565,7 +1614,12 @@ fn window_start_drag(app: AppHandle, win: tauri::WebviewWindow) {
     #[cfg(not(windows))]
     {
         let _ = app;
-        let _ = win.start_dragging();
+        let result = win.start_dragging();
+        tracing::info!(
+            page = ?win.url().map(|u| u.path().to_string()),
+            ok = result.is_ok(),
+            "窗口拖动请求"
+        );
     }
     #[cfg(windows)]
     {
@@ -1607,26 +1661,51 @@ fn window_set_auth_mode(win: tauri::WebviewWindow, login: bool) {
     }
 
     if login {
+        // 进入登录窗前记录主窗口尺寸（只记非登录窗尺寸），登录后原样还原
+        if let Ok(s) = win.inner_size() {
+            let scale = win.scale_factor().unwrap_or(1.0);
+            let (w, h) = (s.width as f64 / scale, s.height as f64 / scale);
+            if w >= LOGIN_MAX_WIDTH {
+                if let Ok(mut slot) = PRE_LOGIN_SIZE.lock() {
+                    *slot = Some((w, h));
+                }
+            }
+        }
         // 登录窗：左侧品牌 + 右侧登录/注册/设置的两栏布局
         let _ = win.set_min_size(Some(tauri::LogicalSize::new(760.0, 520.0)));
         let _ = win.set_size(tauri::LogicalSize::new(980.0, 640.0));
         place_centered(&win, 980.0, 640.0);
     } else {
-        // 仅当仍处于登录小窗尺寸时恢复，避免覆盖用户自定义的窗口大小
-        let small = win
-            .inner_size()
-            .map(|s| {
-                let scale = win.scale_factor().unwrap_or(1.0);
-                s.width as f64 / scale < 900.0
-            })
-            .unwrap_or(false);
         let _ = win.set_min_size(Some(tauri::LogicalSize::new(1024.0, 680.0)));
-        if small {
-            let _ = win.set_size(tauri::LogicalSize::new(1280.0, 800.0));
-            place_centered(&win, 1280.0, 800.0);
-        }
+        // 优先还原进入登录窗前的主窗口尺寸；没有记录时（如冷启动已登录）才按登录窗尺寸判断
+        let saved = PRE_LOGIN_SIZE.lock().ok().and_then(|mut slot| slot.take());
+        let (w, h) = match saved {
+            Some(size) => size,
+            None => {
+                let current = win
+                    .inner_size()
+                    .map(|s| {
+                        let scale = win.scale_factor().unwrap_or(1.0);
+                        s.width as f64 / scale
+                    })
+                    .unwrap_or(f64::MAX);
+                if current < LOGIN_MAX_WIDTH {
+                    (1280.0, 800.0)
+                } else {
+                    return;
+                }
+            }
+        };
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        place_centered(&win, w, h);
     }
 }
+
+/// 登录窗宽度（980）与主窗口宽度的分界：≥ 该值视为主窗口尺寸
+const LOGIN_MAX_WIDTH: f64 = 1000.0;
+
+/// 进入登录窗前的主窗口逻辑尺寸，登录成功后据此还原
+static PRE_LOGIN_SIZE: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
 
 static PRE_OVERLAY: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32, u32, u32)>>> =
     std::sync::OnceLock::new();

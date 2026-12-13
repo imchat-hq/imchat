@@ -456,7 +456,7 @@ pnpm tauri build    # 打包
 
 ```
 clients/desktop/
-├── shell/                # 本地静态页：index.html、settings.html、sticky.html
+├── shell/                # 本地静态页：index.html（启动/服务器设置）、sticky.html
 └── src-tauri/
     ├── main.rs           # 全部 Tauri 命令与窗口管理
     ├── notifier.rs       # 系统通知

@@ -15,6 +15,7 @@ fn main() {
             "window_toggle_maximize",
             "window_close",
             "window_start_drag",
+            "window_move_by",
             "window_set_auth_mode",
             "show_todo_sticky",
             "get_todo_sticky",

@@ -8,7 +8,7 @@
 | 能力 | 说明 | 实现位置 |
 | --- | --- | --- |
 | 窗口壳 | 系统 WebView（macOS WKWebView）加载网关地址，零前端改造 | `tauri.conf.json` + `shell/index.html` |
-| 服务器配置 | 首次启动设置网关地址；托盘「服务器设置…」随时修改，主窗口即时跳转 | `settings.rs` + `shell/settings.html` |
+| 服务器配置 | 首次启动（未配置或网关不可达）即在主窗口内显示配置页；托盘「服务器设置…」切回同一窗口的配置页 | `settings.rs` + `shell/index.html` |
 | **原生消息通知** | 原生层独立连接 IM WebSocket（与网页同帧协议），新消息且窗口未聚焦时弹系统通知；**与页面路由无关**，最小化到托盘也提醒 | `notifier.rs` |
 | 托盘常驻 | 关闭窗口 = 隐藏到托盘（不退出，保持收消息）；托盘左键切换显示；右键菜单 | `main.rs` |
 | 开机自启 | 托盘菜单勾选（macOS Login Item） | `tauri-plugin-autostart` |

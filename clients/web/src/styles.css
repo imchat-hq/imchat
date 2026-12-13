@@ -454,6 +454,8 @@ html.tauri-shell body { background: transparent !important; }
   display: flex; flex-direction: column;
   padding: 46px 34px 28px;
   color: #fff;
+  /* 拖动区禁止选中文字：否则按在文字上会变成拖选文字，窗口拖不动 */
+  user-select: none; -webkit-user-select: none;
   background: linear-gradient(165deg, #1e2a63 0%, #1a1f4a 55%, #141631 100%);
 }
 .lb-orb { position: absolute; border-radius: 50%; pointer-events: none; }
@@ -606,6 +608,54 @@ html.tauri-shell body { background: transparent !important; }
   font-size: 11px; color: var(--lk-accent);
 }
 .lp-foot .linkbtn:hover { text-decoration: underline; }
+
+/* ---------- 深色主题：登录页与应用主题同步 ---------- */
+[data-theme="dark"] .login {
+  --lk-text: #e8edf7;
+  --lk-muted: #8b98b8;
+  --lk-line: #2a3552;
+  --lk-accent: #5b6cff;
+  --lk-accent2: #8b5cf6;
+  background:
+    radial-gradient(120% 90% at 0% -10%, #1a2540 0%, transparent 55%),
+    #0c111c;
+}
+[data-theme="dark"] .login-shell {
+  background: #171e2e;
+  border-color: rgba(255, 255, 255, .06);
+  box-shadow:
+    0 30px 70px -30px rgba(0, 0, 0, .7),
+    0 4px 18px rgba(0, 0, 0, .4);
+}
+[data-theme="dark"] .login-pane {
+  background: linear-gradient(180deg, #1b2436 0%, #151c2b 100%);
+}
+[data-theme="dark"] .login-pane h3 { color: #eef2fb; }
+[data-theme="dark"] .lp-tabs { background: #232c42; }
+[data-theme="dark"] .lp-tabs button.act {
+  background: #2e3a56; color: #e8edf7;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, .35);
+}
+[data-theme="dark"] .login .login-pane .field { background: #232c42; color: #8b98b8; }
+[data-theme="dark"] .login .login-pane .field:focus-within {
+  background: #1b2438;
+  border-color: rgba(111, 139, 255, .55);
+  box-shadow: 0 0 0 4px rgba(79, 140, 255, .16);
+}
+[data-theme="dark"] .login .login-pane .field input::placeholder { color: #6f7d9a; }
+[data-theme="dark"] .login .login-pane .otp div { background: #232c42; }
+[data-theme="dark"] .login .login-pane .otp div.act {
+  background: #1b2438;
+  border-color: rgba(111, 139, 255, .55);
+  box-shadow: 0 0 0 4px rgba(79, 140, 255, .16);
+}
+[data-theme="dark"] .login .login-pane .login-error {
+  background: rgba(255, 107, 107, .12);
+  border-color: rgba(255, 107, 107, .4);
+  color: #ff8a8a;
+}
+[data-theme="dark"] .login .login-pane .switchline { color: #8b98b8; }
+[data-theme="dark"] .lp-foot { border-top-color: #2a3552; color: #6f7d9a; }
 
 /* 入场动效 */
 @keyframes lk-rise {
