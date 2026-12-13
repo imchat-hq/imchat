@@ -102,6 +102,10 @@ services:
     environment:
       <<: *common-env
       EIM_AUTH_CONFIG: /app/config/auth.toml
+      # 配置中心接入（M2-2）：security.* 热更；中心不可达时自动降级本地配置
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: auth
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
 
   im-service:
     <<: *service
@@ -175,6 +179,10 @@ services:
     environment:
       <<: *common-env
       EIM_MEET_CONFIG: /app/config/meet.toml
+      # 配置中心接入（M2-2）：meet.* 热更；中心不可达时自动降级本地配置
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: meet
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
     depends_on:
       postgres:
         condition: service_healthy

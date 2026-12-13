@@ -77,6 +77,8 @@ pub struct ConfigCenter {
     http: reqwest::Client,
     local: Value,
     values: RwLock<Arc<Value>>,
+    /// 最近一次成功应用的中心快照原始 key（点路径）；不含本地基线字段
+    overlay: RwLock<BTreeMap<String, Value>>,
     revision: AtomicI64,
     etag: Mutex<Option<String>>,
     pending: RwLock<BTreeMap<String, Value>>,
@@ -109,6 +111,7 @@ impl ConfigCenter {
             .expect("reqwest client");
         let center = Arc::new(Self {
             values: RwLock::new(Arc::new(local.clone())),
+            overlay: RwLock::new(BTreeMap::new()),
             opts,
             http,
             local,
@@ -162,6 +165,41 @@ impl ConfigCenter {
 
     pub fn revision(&self) -> i64 {
         self.revision.load(Ordering::Relaxed)
+    }
+
+    /// 最近一次成功应用的中心快照原始 key（点路径 → 值），不含本地基线字段。
+    /// 服务据此只覆盖中心真正下发的项，避免把本地基线误当作中心值回写。
+    pub fn overlay(&self) -> BTreeMap<String, Value> {
+        self.overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 订阅中心变更：每当有新快照成功应用（revision 前进），回调收到该快照的
+    /// overlay（点路径 → 值）。服务在回调里把中心值写入自己的运行时存储即可。
+    /// 启动即应用一次（若已有快照）；之后每次热更触发。返回的 JoinHandle 可忽略。
+    pub fn spawn_apply<F>(self: &Arc<Self>, mut on_overlay: F) -> tokio::task::JoinHandle<()>
+    where
+        F: FnMut(BTreeMap<String, Value>) + Send + 'static,
+    {
+        let center = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut seen = center.revision();
+            if seen > 0 {
+                on_overlay(center.overlay());
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let rev = center.revision();
+                if rev != seen {
+                    seen = rev;
+                    if rev > 0 {
+                        on_overlay(center.overlay());
+                    }
+                }
+            }
+        })
     }
 
     /// restart 类 key 的待生效值（重启后由新进程按启动快照应用）
@@ -235,6 +273,7 @@ impl ConfigCenter {
                 live.insert(k.clone(), v.clone());
             }
         }
+        let overlay = live.clone();
         let merged = merge::deep_merge(
             &self.local,
             &merge::expand_dot_paths(&Value::Object(live.into_iter().collect())),
@@ -242,6 +281,7 @@ impl ConfigCenter {
         let ok = (self.validate)(&merged);
         if ok {
             *self.values.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(merged);
+            *self.overlay.write().unwrap_or_else(|e| e.into_inner()) = overlay;
             self.revision.store(snap.revision, Ordering::Relaxed);
             *self.pending.write().unwrap_or_else(|e| e.into_inner()) = pending;
             cache::save(

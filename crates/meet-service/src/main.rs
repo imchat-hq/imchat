@@ -77,6 +77,42 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    // 配置中心接入（EIM_CONFIG_URL + EIM_APP_ID 同时设置才启用，否则行为与接入前一致）：
+    // 中心下发的 meet.* 热更写入 LiveKit 配置存储，签发令牌即时生效
+    if let Some(opts) = common::config_center::CenterOptions::from_env() {
+        let local = serde_json::to_value(&settings)?;
+        let center = common::config_center::ConfigCenter::start(opts, local).await;
+        center.spawn_poll();
+        let livekit_cc = livekit.clone();
+        center.spawn_apply(move |overlay| {
+            let patch = common::runtime_config::MeetConfigPatch {
+                url: overlay.get("meet.url").and_then(|v| v.as_str()).map(String::from),
+                api_key: overlay
+                    .get("meet.api_key")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                api_secret: overlay
+                    .get("meet.api_secret")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+                token_ttl_secs: overlay
+                    .get("meet.token_ttl_secs")
+                    .and_then(|v| v.as_i64()),
+                allow_screen_share: None,
+            };
+            if patch.url.is_some()
+                || patch.api_key.is_some()
+                || patch.api_secret.is_some()
+                || patch.token_ttl_secs.is_some()
+            {
+                match livekit_cc.apply_patch(&patch) {
+                    Ok(_) => tracing::info!("配置中心会议配置已应用"),
+                    Err(e) => tracing::warn!("配置中心会议配置应用失败: {e}"),
+                }
+            }
+        });
+    }
+
     let state = AppState {
         store,
         settings: Arc::new(settings.clone()),

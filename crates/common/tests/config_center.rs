@@ -124,6 +124,45 @@ async fn no_cache_no_center_falls_back_to_local() {
 }
 
 #[tokio::test]
+async fn overlay_and_spawn_apply_follow_publishes() {
+    let dir = tmp_dir();
+    let st = MockState {
+        body: Arc::new(Mutex::new(json!({"security.mfa_force": true}))),
+        revision: Arc::new(Mutex::new(1)),
+    };
+    let url = spawn_mock(st.clone()).await;
+    let local = json!({"security": {"mfa_force": false, "other": 1}});
+    let center = ConfigCenter::start(opts(&url, &dir), local).await;
+    // overlay 只含中心下发的 key，不含本地基线字段
+    assert_eq!(center.overlay().get("security.mfa_force"), Some(&json!(true)));
+    assert!(!center.overlay().contains_key("security.other"));
+
+    let seen: Arc<Mutex<Vec<(i64, bool)>>> = Arc::new(Mutex::new(vec![]));
+    let sink = seen.clone();
+    let rev_handle = center.clone();
+    center.spawn_apply(move |ov| {
+        sink.lock()
+            .unwrap()
+            .push((rev_handle.revision(), ov["security.mfa_force"].as_bool().unwrap()));
+    });
+    center.spawn_poll();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // 发布 r2 → 回调再次触发
+    *st.body.lock().unwrap() = json!({"security.mfa_force": false});
+    *st.revision.lock().unwrap() = 2;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while seen.lock().unwrap().len() < 2 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.lock().unwrap().as_slice(), &[(1, true), (2, false)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn validation_failure_keeps_old_value() {
     let dir = tmp_dir();
     let st = MockState {

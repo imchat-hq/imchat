@@ -123,6 +123,36 @@ async fn main() -> anyhow::Result<()> {
         },
     ));
 
+    // 配置中心接入（EIM_CONFIG_URL + EIM_APP_ID 同时设置才启用，否则行为与接入前一致）：
+    // 中心下发的 security.* 热更写入安全策略存储，与 admin-service 共享文件热加载
+    if let Some(opts) = common::config_center::CenterOptions::from_env() {
+        let local = serde_json::to_value(&settings)?;
+        let center = common::config_center::ConfigCenter::start(opts, local).await;
+        center.spawn_poll();
+        let security_cc = security.clone();
+        center.spawn_apply(move |overlay| {
+            let mut policy = security_cc.get();
+            let mut changed = false;
+            if let Some(v) = overlay.get("security.mfa_force").and_then(|v| v.as_bool()) {
+                policy.mfa_force = v;
+                changed = true;
+            }
+            if let Some(v) = overlay
+                .get("security.session_ttl_hours")
+                .and_then(|v| v.as_u64())
+            {
+                policy.session_ttl_hours = v as u32;
+                changed = true;
+            }
+            if changed {
+                match security_cc.set(policy) {
+                    Ok(()) => tracing::info!("配置中心安全策略已应用"),
+                    Err(e) => tracing::warn!("配置中心安全策略应用失败: {e}"),
+                }
+            }
+        });
+    }
+
     let service = Arc::new(AuthService::new(
         &settings.auth,
         provider.clone(),
