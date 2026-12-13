@@ -2,6 +2,10 @@
 #
 # 备份写入 PVC eim-backup（需与 PG 同可用区/存储类）；保留 7 天。
 # 恢复：kubectl exec -i postgres-0 -- psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < backup.sql
+#
+# 注意：eim 库包含配置中心表（config_entries/releases/audit 等），随本备份一并覆盖；
+# 但 EIM_CONFIG_MASTER_KEY 不在库中——必须另行安全保存（Secret 管理工具/离线介质），
+# 丢失后配置中心 secret 项无法解密。
 apiVersion: batch/v1
 kind: CronJob
 metadata:

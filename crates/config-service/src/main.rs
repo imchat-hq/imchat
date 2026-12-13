@@ -24,6 +24,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(secret) = common::security::env_nonempty("EIM_JWT_SECRET") {
         settings.jwt.secret = secret;
     }
+    if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
+        settings.database.url = v;
+    }
     common::security::secure_startup(
         "config-service",
         &[("jwt.secret", settings.jwt.secret.as_str())],

@@ -79,3 +79,12 @@ metadata:
 spec:
   minAvailable: 1
   selector: { matchLabels: { app: admin-service } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: config-service
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: config-service } }

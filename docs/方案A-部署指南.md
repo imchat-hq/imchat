@@ -59,13 +59,14 @@ docker compose -f deploy/compose/docker-compose.a.yml ps
 #   LiveKit  ws://localhost:7880
 ```
 
-Compose 已包含：PostgreSQL、Redis、LiveKit（单节点）、9 个服务、能力配置种子（部署模式=cluster、总线=pubsub + Redis）。
+Compose 已包含：PostgreSQL、Redis、LiveKit（单节点）、10 个服务（含统一配置中心 config-service）、能力配置种子（部署模式=cluster、总线=pubsub + Redis）。
 默认 `EIM_ENV=development`（内置演示账号，仅用于联调）。生产形态请显式传参：
 
 ```bash
 EIM_ENV=production \
 EIM_JWT_SECRET="$(openssl rand -base64 48)" \
 EIM_TOTP_SEED_KEY="$(openssl rand -base64 32)" \
+EIM_CONFIG_MASTER_KEY="$(openssl rand -base64 32)" \
 EIM_LIVEKIT_API_SECRET="<与 livekit.yaml 一致>" \
 EIM_INTERNAL_TOKEN="$(openssl rand -hex 24)" \
 EIM_POSTGRES_PASSWORD="<强密码>" \
@@ -100,7 +101,7 @@ curl localhost:8090/healthz
 ```bash
 # 1) 构建并推送镜像（示例）
 docker build -f deploy/docker/Dockerfile.backend --build-arg SERVICE=auth-service -t registry.local/eim/auth-service:0.1.0 .
-#    im/file/ai/task/mail/meet/admin 同理替换 SERVICE
+#    im/file/ai/task/mail/meet/config-service 同理替换 SERVICE
 docker build -f deploy/docker/Dockerfile.gateway -t registry.local/eim/gateway:0.1.0 .
 docker build -f deploy/docker/Dockerfile.admin   -t registry.local/eim/admin-service:0.1.0 .
 docker push registry.local/eim/<name>:0.1.0
@@ -111,7 +112,7 @@ kubectl -n eim create configmap eim-config --from-file=deploy/compose/config
 kubectl -n eim apply -f deploy/k8s/03-secrets.example.yaml   # 生产替换为真实 Secret
 kubectl -n eim apply -f deploy/k8s/01-pvc.yaml
 
-# 3) 全部资源（数据层 PG/Redis + 9 个服务 + HPA / Ingress / LiveKit / 备份）
+# 3) 全部资源（数据层 PG/Redis + 10 个服务 + HPA / Ingress / LiveKit / 备份）
 kubectl apply -k deploy/k8s
 ```
 
@@ -129,6 +130,8 @@ kubectl apply -k deploy/k8s
       或使用 `EIM_UID=$(id -u) EIM_GID=$(id -g) docker compose ...` 启动
 - [ ] `eim-secrets` 已替换：`EIM_JWT_SECRET`（32+ 位随机）、`EIM_TOTP_SEED_KEY`
       （`openssl rand -base64 32`）、`EIM_LIVEKIT_API_SECRET`、`EIM_DATABASE_URL`
+- [ ] `EIM_CONFIG_MASTER_KEY`（Base64 32 字节）已注入且**另行安全保存**：生产缺失时
+      config-service 拒绝启动；该密钥不入库，数据库备份不含它，丢失后配置中心 secret 项无法解密
 - [ ] `eim-postgres` 的密码与 `EIM_DATABASE_URL` 一致；`eim-internal` 的令牌全局限一致
 - [ ] 所有服务 `jwt.secret` 一致（由 `EIM_JWT_SECRET` 注入，无需改 TOML）
 - [ ] 生产使用 `EIM_AUTH_PRIMARY=local`（已默认）或接入 LDAP/OIDC；`mock_ldap` 会被拒绝启动

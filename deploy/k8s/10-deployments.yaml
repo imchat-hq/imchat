@@ -47,6 +47,11 @@ spec:
           image: eim/auth-service:0.1.0
           env:
             - { name: EIM_AUTH_CONFIG, value: /app/config/auth.toml }
+            # 配置中心接入（M2-2）：security.* 热更；中心不可达自动降级本地配置
+            - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - { name: EIM_APP_ID, value: auth }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
           envFrom:
             - configMapRef: { name: eim-env }
             - secretRef: { name: eim-secrets }
@@ -163,6 +168,9 @@ spec:
             - { name: EIM_FILE_CONFIG, value: /app/config/file.toml }
             - { name: EIM_IM_URL, value: "http://im-service:8082" }
             - { name: EIM_MEET_URL, value: "http://meet-service:8087" }
+            # 配置中心接入（M2-4）：storage.* 热更 5 项；上限/类型管控为重启项
+            - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - { name: EIM_APP_ID, value: file }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
           envFrom:
@@ -215,7 +223,13 @@ spec:
       containers:
         - name: ai-service
           image: eim/ai-service:0.1.0
-          env: [{ name: EIM_AI_CONFIG, value: /app/config/ai.toml }]
+          env:
+            - { name: EIM_AI_CONFIG, value: /app/config/ai.toml }
+            # 配置中心接入（M2-4）：llm 开关/模型/地址/密钥热更
+            - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - { name: EIM_APP_ID, value: ai }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
           envFrom:
             - configMapRef: { name: eim-env }
             - secretRef: { name: eim-secrets }
@@ -380,7 +394,13 @@ spec:
       containers:
         - name: meet-service
           image: eim/meet-service:0.1.0
-          env: [{ name: EIM_MEET_CONFIG, value: /app/config/meet.toml }]
+          env:
+            - { name: EIM_MEET_CONFIG, value: /app/config/meet.toml }
+            # 配置中心接入（M2-2）：meet.* 热更
+            - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - { name: EIM_APP_ID, value: meet }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
           envFrom:
             - configMapRef: { name: eim-env }
             - secretRef: { name: eim-secrets }
@@ -442,6 +462,9 @@ spec:
           image: eim/admin-service:0.1.0
           env:
             - { name: EIM_ADMIN_CONFIG, value: /app/config/admin.toml }
+            # 配置中心接入（M2-4）：订阅 platform 品牌配置；面板保存经写透发布到中心
+            - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
+            - { name: EIM_APP_ID, value: platform }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
           envFrom:
@@ -510,3 +533,65 @@ spec:
       volumes:
         - name: config
           configMap: { name: eim-config }
+---
+# 统一配置中心（第 10 个服务单元）：PG 为事实源，多副本乐观锁发布；
+# 生产必须注入 EIM_CONFIG_MASTER_KEY（eim-secrets），缺失拒绝启动。
+# 各服务 SDK 经 http://config-service:8088 拉取快照；中心宕机不影响已运行服务。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: config-service
+  namespace: eim
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: config-service } }
+  template:
+    metadata: { labels: { app: config-service } }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector: { matchLabels: { app: config-service } }
+                topologyKey: kubernetes.io/hostname
+      volumes:
+        - name: config
+          configMap: { name: eim-config }
+        - name: data
+          persistentVolumeClaim: { claimName: eim-data }
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:16-alpine
+          envFrom:
+            - secretRef: { name: eim-postgres }
+          command: ["sh", "-c", "until pg_isready -h postgres -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\"; do sleep 2; done"]
+      containers:
+        - name: config-service
+          image: eim/config-service:0.1.0
+          env:
+            - { name: EIM_CONFIG_SERVICE_CONFIG, value: /app/config/config-service.toml }
+            - name: EIM_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
+          envFrom:
+            - configMapRef: { name: eim-env }
+            - secretRef: { name: eim-secrets }
+          ports: [{ containerPort: 8088 }]
+          volumeMounts:
+            - { name: config, mountPath: /app/config, readOnly: true }
+            - { name: data, mountPath: /app/data }
+          readinessProbe: { httpGet: { path: /healthz, port: 8088 }, initialDelaySeconds: 5, periodSeconds: 10 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8088 }, initialDelaySeconds: 15, periodSeconds: 20 }
+          lifecycle:
+            preStop:
+              exec: { command: ["sh", "-c", "sleep 5"] }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { cpu: "1", memory: 512Mi }

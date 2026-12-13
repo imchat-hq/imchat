@@ -39,3 +39,5 @@ images:
     newTag: 0.1.0
   - name: eim/admin-service
     newTag: 0.1.0
+  - name: eim/config-service
+    newTag: 0.1.0

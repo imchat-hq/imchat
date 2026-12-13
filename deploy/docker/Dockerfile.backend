@@ -1,4 +1,4 @@
-# 通用后端服务镜像（auth/im/file/ai/task/mail/meet/admin 中除 gateway 外的服务）
+# 通用后端服务镜像（auth/im/file/ai/task/mail/meet/config-service 等除 gateway/admin 外的服务）
 #
 # 用法：
 #   docker build -f deploy/docker/Dockerfile.backend --build-arg SERVICE=auth-service -t eim/auth-service:0.1.0 .
