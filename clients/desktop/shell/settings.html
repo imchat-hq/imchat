@@ -29,7 +29,7 @@
   button.ghost { background: transparent; border: 1px solid #2a3552; color: #8b98b8; }
   button:hover { filter: brightness(1.1); }
   button:disabled { opacity: .5; cursor: wait; }
-  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.5; display: none; }
+  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.6; display: none; white-space: pre-line; }
   .ok { color: #38d39f; }
 </style>
 </head>
@@ -74,17 +74,30 @@
     var server = document.getElementById('server').value.trim();
     var ws = document.getElementById('wsserver').value.trim();
     err.style.display = 'none';
+    err.className = 'err';
     if (!server) { err.textContent = '请填写网关地址'; err.style.display = 'block'; return; }
     btn.disabled = true;
-    invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).then(function () {
-      err.textContent = '已保存，主窗口正在跳转…';
-      err.className = 'err ok';
-      err.style.display = 'block';
-      setTimeout(function () { window.close(); }, 600);
-    }).catch(function (e) {
-      err.textContent = String(e);
-      err.style.display = 'block';
-      btn.disabled = false;
+    btn.textContent = '正在测试连接…';
+    // 先探测可达性：保存坏地址会让主窗口导航失败、窗口一片空白
+    invoke('probe_server', { url: server }).then(function (ok) {
+      if (!ok) {
+        btn.disabled = false;
+        btn.textContent = '保存';
+        err.textContent = '无法连接服务器：' + server + '\n请确认地址、端口正确且网络可达。';
+        err.style.display = 'block';
+        return;
+      }
+      invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).then(function () {
+        err.textContent = '已保存，主窗口正在跳转…';
+        err.className = 'err ok';
+        err.style.display = 'block';
+        setTimeout(function () { window.close(); }, 600);
+      }).catch(function (e) {
+        btn.disabled = false;
+        btn.textContent = '保存';
+        err.textContent = String(e);
+        err.style.display = 'block';
+      });
     });
   });
 })();

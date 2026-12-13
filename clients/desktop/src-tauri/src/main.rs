@@ -48,7 +48,7 @@ const TAURI_BRIDGE: &str = r#"
   var internals = window.__TAURI_INTERNALS__;
   if (!internals) return;
   var allowed = {
-    get_server_state: 1, set_server_urls: 1, set_session: 1, clear_session: 1,
+    get_server_state: 1, probe_server: 1, set_server_urls: 1, set_session: 1, clear_session: 1,
     capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1,
     download_url: 1, download_status: 1, download_pause: 1, download_cancel: 1,
     open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
@@ -295,6 +295,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_server_state,
+            probe_server,
             set_server_urls,
             set_session,
             clear_session,
@@ -1240,6 +1241,32 @@ fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
     }
 }
 
+/// 探测网关是否可达（GET /healthz，3s 超时）。
+/// 客户端启动时先用它判断能否进入登录页：不可达时停留在服务端配置页，
+/// 避免直接导航到坏地址后窗口一片空白（透明窗口下等于"没启动"）。
+#[tauri::command]
+async fn probe_server(url: String) -> Result<bool, String> {
+    let base = url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Ok(false);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    match client.get(format!("{base}/healthz")).send().await {
+        Ok(resp) => {
+            let ok = resp.status().is_success();
+            tracing::debug!(url = %base, status = %resp.status(), ok, "服务端连通性探测");
+            Ok(ok)
+        }
+        Err(e) => {
+            tracing::warn!(url = %base, err = %e, "服务端连通性探测失败");
+            Ok(false)
+        }
+    }
+}
+
 /// 保存服务器配置：持久化 + 通知后台监听重连 + 主窗口跳转新地址
 #[tauri::command]
 async fn set_server_urls(
@@ -1580,9 +1607,10 @@ fn window_set_auth_mode(win: tauri::WebviewWindow, login: bool) {
     }
 
     if login {
-        let _ = win.set_min_size(Some(tauri::LogicalSize::new(360.0, 480.0)));
-        let _ = win.set_size(tauri::LogicalSize::new(420.0, 600.0));
-        place_centered(&win, 420.0, 600.0);
+        // 登录窗：左侧品牌 + 右侧登录/注册/设置的两栏布局
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(760.0, 520.0)));
+        let _ = win.set_size(tauri::LogicalSize::new(980.0, 640.0));
+        place_centered(&win, 980.0, 640.0);
     } else {
         // 仅当仍处于登录小窗尺寸时恢复，避免覆盖用户自定义的窗口大小
         let small = win

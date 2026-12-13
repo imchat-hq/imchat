@@ -16,7 +16,14 @@ import { ApiError } from '../api/client';
 import { register } from '../api/auth';
 import Icon from '../components/Icons';
 import TitleBar, { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
-import { isDesktopShell, setAuthWindowMode, windowStartDrag } from '../api/tauriBridge';
+import {
+  getServerState,
+  isDesktopShell,
+  probeServer,
+  setAuthWindowMode,
+  setServerUrls,
+  windowStartDrag,
+} from '../api/tauriBridge';
 import { useBrand } from '../config/brand';
 import { ErrCode } from '../types';
 
@@ -78,6 +85,48 @@ export default function LoginPage() {
   const [regPassword, setRegPassword] = useState('');
   const [regConfirm, setRegConfirm] = useState('');
   const [regDone, setRegDone] = useState<string | null>(null);
+  // 右侧面板：登录/注册 与 服务器设置 在同一窗口内切换（不弹独立窗口）
+  const [pane, setPane] = useState<'auth' | 'server'>('auth');
+  const [serverUrl, setServerUrl] = useState('');
+  const [wsUrl, setWsUrl] = useState('');
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [serverBusy, setServerBusy] = useState(false);
+
+  useEffect(() => {
+    if (pane !== 'server' || !desktop) return;
+    let alive = true;
+    void getServerState().then((st) => {
+      if (!alive || !st) return;
+      setServerUrl((prev) => prev || st.server_url);
+      setWsUrl((prev) => prev || st.ws_url);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [pane, desktop]);
+
+  const saveServer = async (e: FormEvent) => {
+    e.preventDefault();
+    if (serverBusy) return;
+    const url = serverUrl.trim().replace(/\/+$/, '');
+    if (!/^https?:\/\//i.test(url)) {
+      setServerError('网关地址需以 http:// 或 https:// 开头');
+      return;
+    }
+    setServerError(null);
+    setServerBusy(true);
+    try {
+      if (!(await probeServer(url))) {
+        setServerError(`无法连接服务器：${url}`);
+        return;
+      }
+      await setServerUrls(url, wsUrl.trim());
+    } catch (err) {
+      setServerError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setServerBusy(false);
+    }
+  };
 
   if (me) return <Navigate to="/chat" replace />;
 
@@ -150,11 +199,9 @@ export default function LoginPage() {
   const onCodeChange = (e: ChangeEvent<HTMLInputElement>) =>
     setTotpCode(e.target.value.replace(/\D/g, '').slice(0, 6));
 
-  // 桌面壳：窗口顶部 60px 为拖动区域（交互控件除外），与主壳保持一致
+  // 桌面壳：窗口顶部 60px 与左侧品牌区（无交互控件）都可拖动窗口
   function onLoginMouseDown(event: ReactMouseEvent<HTMLDivElement>) {
     if (!desktop || event.button !== 0) return;
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (event.clientY - rect.top > 60) return;
     if (
       (event.target as HTMLElement).closest(
         'a, button, input, select, textarea, label, [role="button"]',
@@ -162,6 +209,10 @@ export default function LoginPage() {
     ) {
       return;
     }
+    const rect = event.currentTarget.getBoundingClientRect();
+    const inTopStrip = event.clientY - rect.top <= 60;
+    const inBrand = !!(event.target as HTMLElement).closest('.login-brand');
+    if (!inTopStrip && !inBrand) return;
     windowStartDrag();
   }
 
@@ -173,20 +224,120 @@ export default function LoginPage() {
         onMouseDown={onLoginMouseDown}
       >
         {macShell && <MacTrafficLights />}
-        <div className="loginbox">
-        <div className="llogo">
-          {brand.logo ? (
-            <img className="llogo-brand-img" src={brand.logo} alt={brand.app_name} />
-          ) : (
-            <Icon name="msg" size="lg" />
-          )}
-        </div>
-        <h3>{brand.app_name}</h3>
-        <div className="d">
-          {brand.company_name ? `${brand.company_name} · 统一身份认证` : '统一身份认证'}
-        </div>
+        <div className="login-shell">
+          <aside className="login-brand">
+            <span className="lb-orb lb-orb-a" aria-hidden="true" />
+            <span className="lb-orb lb-orb-b" aria-hidden="true" />
+            <div className="lb-mark">
+              {brand.logo ? (
+                <img src={brand.logo} alt={brand.app_name} />
+              ) : (
+                <Icon name="msg" size="lg" />
+              )}
+            </div>
+            <h2>{brand.app_name || '企业通讯助手'}</h2>
+            <div className="lb-slogan">
+              {brand.company_name ? `${brand.company_name} · 统一身份认证` : '统一身份认证'}
+            </div>
+            <ul className="lb-points">
+              <li>企业内部即时沟通，消息实时送达</li>
+              <li>文件、待办、邮件、会议一站协同</li>
+              <li>动码令双因素认证，登录全程留痕</li>
+            </ul>
+            <div className="lb-foot">安全 · 稳定 · 自主可控</div>
+          </aside>
 
-        {error && <div className="login-error">{error}</div>}
+          <section className="login-pane">
+            {pane === 'server' ? (
+              <>
+                <div className="login-form">
+                  <h3>服务器设置</h3>
+                  <div className="d">填写企业网关地址，保存前会自动测试连通性</div>
+                  {serverError && <div className="login-error">{serverError}</div>}
+                  <form onSubmit={saveServer}>
+                    <label className="field">
+                      <Icon name="building" size="sm" />
+                      <input
+                        value={serverUrl}
+                        onChange={(e) => setServerUrl(e.target.value)}
+                        placeholder="网关地址，如 http://192.168.1.10:8180"
+                        autoComplete="off"
+                        autoFocus
+                        required
+                      />
+                    </label>
+                    <label className="field">
+                      <Icon name="msg" size="sm" />
+                      <input
+                        value={wsUrl}
+                        onChange={(e) => setWsUrl(e.target.value)}
+                        placeholder="WebSocket 地址（留空自动推导）"
+                        autoComplete="off"
+                      />
+                    </label>
+                    <button type="submit" className="bigbtn" disabled={serverBusy}>
+                      {serverBusy ? '正在连接…' : '测试连接并保存'}
+                    </button>
+                    <div className="bind-back">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPane('auth');
+                          setServerError(null);
+                        }}
+                      >
+                        ← 返回登录
+                      </button>
+                    </div>
+                  </form>
+                </div>
+                <div className="lp-foot">
+                  <span>修改后客户端会重新连接该服务器</span>
+                  <span />
+                </div>
+              </>
+            ) : (
+              <>
+            <div className="login-pane-head">
+              <div className="lp-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode !== 'register'}
+                  className={mode !== 'register' ? 'act' : ''}
+                  onClick={() => {
+                    setMode('password');
+                    setError(null);
+                  }}
+                >
+                  登录
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'register'}
+                  className={mode === 'register' ? 'act' : ''}
+                  onClick={() => {
+                    setMode('register');
+                    setError(null);
+                  }}
+                >
+                  注册
+                </button>
+              </div>
+            </div>
+            <h3>
+              {mode === 'register' ? '注册新账号' : mode === 'verify' ? '两步验证' : '欢迎回来'}
+            </h3>
+            <div className="d">
+              {mode === 'register'
+                ? '提交申请后由管理员审核开通'
+                : mode === 'verify'
+                  ? '请输入验证器 App 中的 6 位动态码'
+                  : '使用企业账号登录'}
+            </div>
+
+            {error && <div className="login-error">{error}</div>}
 
         {mode === 'password' && (
           <form onSubmit={submit}>
@@ -216,19 +367,6 @@ export default function LoginPage() {
               {busy ? '登录中…' : '登 录'}
             </button>
             <div className="switchline">企业内网安全接入 · 支持动码令双因素认证</div>
-            <div className="switchline">
-              没有账号？
-              <button
-                type="button"
-                className="linkbtn"
-                onClick={() => {
-                  setError(null);
-                  setMode('register');
-                }}
-              >
-                注册新账号
-              </button>
-            </div>
           </form>
         )}
 
@@ -345,6 +483,26 @@ export default function LoginPage() {
             </div>
           </form>
         )}
+                <div className="lp-foot">
+                  <span>遇到问题？请联系企业管理员</span>
+                  {desktop ? (
+                    <button
+                      type="button"
+                      className="linkbtn"
+                      onClick={() => {
+                        setPane('server');
+                        setServerError(null);
+                      }}
+                    >
+                      服务器设置
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                </div>
+              </>
+            )}
+          </section>
         </div>
       </div>
     </>

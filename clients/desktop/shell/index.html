@@ -11,11 +11,11 @@
     background: #0f1420; color: #e8edf7;
     min-height: 100vh; display: flex; align-items: center; justify-content: center;
   }
-  .card { width: 380px; background: #171e2e; border: 1px solid #2a3552; border-radius: 14px; padding: 28px 26px; }
+  .card { width: 400px; background: #171e2e; border: 1px solid #2a3552; border-radius: 14px; padding: 26px 26px 22px; }
   .logo { width: 52px; height: 52px; border-radius: 12px; overflow: hidden;
-          display: flex; align-items: center; justify-content: center; margin-bottom: 16px; }
-  h1 { font-size: 16px; margin-bottom: 6px; }
-  .sub { font-size: 12px; color: #8b98b8; line-height: 1.6; margin-bottom: 18px; }
+          display: flex; align-items: center; justify-content: center; margin-bottom: 14px; }
+  h1 { font-size: 17px; margin-bottom: 6px; }
+  .sub { font-size: 12px; color: #8b98b8; line-height: 1.7; margin-bottom: 16px; }
   label { display: block; font-size: 12px; color: #8b98b8; margin: 12px 0 5px; }
   input {
     width: 100%; background: #0f1420; border: 1px solid #2a3552; border-radius: 8px;
@@ -29,8 +29,11 @@
   }
   button:hover { filter: brightness(1.1); }
   button:disabled { opacity: .5; cursor: wait; }
-  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.5; display: none; }
+  .err { color: #ff6b6b; font-size: 12px; margin-top: 10px; line-height: 1.6; display: none;
+         background: rgba(255, 107, 107, .1); border: 1px solid rgba(255, 107, 107, .35);
+         border-radius: 8px; padding: 8px 10px; white-space: pre-line; }
   .spin { text-align: center; color: #8b98b8; font-size: 13px; padding: 30px 0; }
+  .foot { font-size: 11px; color: #6b7794; margin-top: 14px; line-height: 1.6; }
   #setup { display: none; }
 </style>
 </head>
@@ -61,15 +64,16 @@
     <h1>企业通讯助手</h1>
     <div id="loading" class="spin">正在连接服务器…</div>
     <div id="setup">
-      <div class="sub">首次使用，请配置企业网关地址（向管理员获取）。</div>
+      <div class="sub">未配置服务器或服务器不可达。请填写管理员提供的网关地址后重试。</div>
       <label>网关地址</label>
       <input id="server" placeholder="http://127.0.0.1:8080" />
-      <div class="hint">Web 端与 API 的统一入口，例如 http://127.0.0.1:8080</div>
+      <div class="hint">Web 端与 API 的统一入口，例如 http://10.0.0.8:8180</div>
       <label>消息服务地址（可选）</label>
-      <input id="wsserver" placeholder="留空自动推导：网关 /ws（如 ws://127.0.0.1:8080/ws）" />
+      <input id="wsserver" placeholder="留空自动推导：网关 /ws（如 ws://10.0.0.8:8180/ws）" />
       <div class="hint">用于客户端后台收消息弹系统通知；一般留空即可。</div>
       <div class="err" id="err"></div>
-      <button id="save">保存并进入</button>
+      <button id="save">测试连接并进入</button>
+      <div class="foot">之后可通过菜单栏托盘图标 →「服务器设置…」修改地址。</div>
     </div>
   </div>
 
@@ -77,10 +81,39 @@
 (function () {
   var tauri = window.__TAURI__;
   function invoke(cmd, args) { return tauri.core.invoke(cmd, args || {}); }
+  var err = document.getElementById('err');
+  var btn = document.getElementById('save');
 
-  function showSetup() {
+  function showError(msg) {
+    err.textContent = msg;
+    err.style.display = 'block';
+  }
+
+  function showSetup(server, message) {
     document.getElementById('loading').style.display = 'none';
     document.getElementById('setup').style.display = 'block';
+    if (server) document.getElementById('server').value = server;
+    if (message) showError(message);
+  }
+
+  // 连通性由 Rust 侧探测，避免 WKWebView 跨协议请求受 ATS/CORS 限制
+  // 返回 null 表示可达，否则返回失败原因（用于提示排障）
+  function probe(server) {
+    return invoke('probe_server', { url: server }).then(
+      function (ok) { return ok ? null : '服务器无响应（/healthz 未返回 2xx）'; },
+      function (e) { return '连通性检测失败：' + String(e); }
+    );
+  }
+
+  function enter(server) {
+    document.getElementById('loading').textContent = '正在连接 ' + server + ' …';
+    probe(server).then(function (failure) {
+      if (!failure) {
+        location.replace(server.replace(/\/+$/, '') + '/chat');
+        return;
+      }
+      showSetup(server, '无法连接服务器：' + server + '\n' + failure);
+    });
   }
 
   function boot() {
@@ -91,29 +124,34 @@
     }
     invoke('get_server_state').then(function (st) {
       if (st.has_url) {
-        location.replace(st.server_url + '/chat');
+        enter(st.server_url);
       } else {
-        showSetup();
+        showSetup('', '');
       }
     }).catch(function (e) {
-      document.getElementById('loading').textContent = '初始化失败：' + e;
+      showSetup('', '初始化失败：' + e);
     });
   }
 
-  document.getElementById('save').addEventListener('click', function () {
-    var btn = this;
+  btn.addEventListener('click', function () {
     var server = document.getElementById('server').value.trim();
     var ws = document.getElementById('wsserver').value.trim();
-    var err = document.getElementById('err');
     err.style.display = 'none';
-    if (!server) { err.textContent = '请填写网关地址'; err.style.display = 'block'; return; }
+    if (!server) { showError('请填写网关地址'); return; }
     btn.disabled = true;
-    invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).then(function () {
-      location.replace(server.replace(/\/$/, '') + '/chat');
-    }).catch(function (e) {
-      err.textContent = String(e);
-      err.style.display = 'block';
-      btn.disabled = false;
+    btn.textContent = '正在测试连接…';
+    probe(server).then(function (failure) {
+      if (failure) {
+        btn.disabled = false;
+        btn.textContent = '测试连接并进入';
+        showError('无法连接服务器：' + server + '\n' + failure);
+        return;
+      }
+      invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).catch(function (e) {
+        btn.disabled = false;
+        btn.textContent = '测试连接并进入';
+        showError(String(e));
+      });
     });
   });
 

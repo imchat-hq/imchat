@@ -52,9 +52,39 @@ export function windowStartDrag(): void {
   void tauriCore()?.invoke('window_start_drag').catch(() => {});
 }
 
-/** 登录页 / 主界面窗口尺寸切换（login=true 为微信式小登录窗） */
+/** 登录页 / 主界面窗口尺寸切换（login=true 为登录窗） */
 export function setAuthWindowMode(login: boolean): void {
   void tauriCore()?.invoke('window_set_auth_mode', { login }).catch(() => {});
+}
+
+/** 读取桌面壳保存的服务器地址 */
+export type ServerState = { server_url: string; ws_url: string };
+
+export async function getServerState(): Promise<ServerState | null> {
+  const core = tauriCore();
+  if (!core) return null;
+  try {
+    const st = (await core.invoke('get_server_state')) as Partial<ServerState> | null;
+    return st ? { server_url: st.server_url ?? '', ws_url: st.ws_url ?? '' } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 探测网关是否可达（/healthz，3 秒超时） */
+export async function probeServer(url: string): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    return (await core.invoke('probe_server', { url })) === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 保存服务器地址：桌面壳会把主窗口导航到新地址 */
+export async function setServerUrls(serverUrl: string, wsUrl?: string): Promise<void> {
+  await tauriCore()?.invoke('set_server_urls', { serverUrl, wsUrl: wsUrl || null });
 }
 
 const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';

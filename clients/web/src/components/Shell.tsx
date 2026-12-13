@@ -256,6 +256,7 @@ export default function Shell() {
   // 底部设置：在线状态、导航设置、个人中心、退出登录
   const gearMenu = gearOpen && (
     <div className="user-menu gear-menu">
+      <div className="um-caption">我的状态</div>
       <div className="um-status" role="group" aria-label="我的状态">
         {(Object.keys(PRESENCE_LABELS) as Array<keyof typeof PRESENCE_LABELS>)
           .filter((s): s is ManualPresence => s !== 'meeting' && s !== 'offline')
@@ -276,6 +277,7 @@ export default function Shell() {
       <button className="um-item" onClick={() => { setGearOpen(false); openSettings(); }}>
         <Icon name="gear" size="sm" /> 系统设置
       </button>
+      <div className="um-sep" aria-hidden="true" />
       <button className="um-item danger" onClick={() => { setGearOpen(false); logout(); }}>
         <Icon name="logout" size="sm" /> 退出登录
       </button>
