@@ -561,12 +561,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   async function permanentlyDelete(ids: string[]) {
     if (busy || !ids.length) return;
     setConfirmAsk({
-      title: '永久删除邮件',
-      message: ids.length > 1
-        ? `将永久删除 ${ids.length} 封邮件，删除后无法恢复。`
-        : '该邮件将被永久删除，删除后无法恢复。',
-      confirmText: '永久删除',
-      confirmLabel: '确认永久删除',
+      title: '删除邮件',
+      message: `将删除 ${ids.length} 封邮件。支持定向清理的服务器会立即永久删除，其他服务器会先标记删除。此操作可能无法撤销。`,
+      confirmText: '删除',
+      confirmLabel: '确认删除',
       action: () => void doPermanentlyDelete(ids),
     });
   }
@@ -579,7 +577,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     setMessages(current => current.filter(mail => !removed.includes(mail.id)));
     if (removed.includes(selected?.id ?? '') || removed.includes(opening)) closeReader();
     setChecked(current => current.filter(id => !removed.includes(id)));
-    flash(`已永久删除 ${removed.length} / ${ids.length} 封`);
+    flash(`已提交删除 ${removed.length} / ${ids.length} 封`);
     setBusy(false);
   }
 
@@ -647,7 +645,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
 
   const actionButtons = (ids: string[]) => view === 'trash' ? <>
     <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
-    <MailAction icon="trash" label="永久删除" disabled={busy} onClick={() => void permanentlyDelete(ids)} />
+    <MailAction icon="trash" label="删除邮件" disabled={busy} onClick={() => void permanentlyDelete(ids)} />
   </> : view === 'archive' ? <>
     <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
     <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
@@ -665,7 +663,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const items: ContextMenuItem[] = [];
     if (view === 'trash') {
       items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
-      items.push({ id: 'purge', label: '永久删除', danger: true, disabled: busy, onSelect: () => void permanentlyDelete([mail.id]) });
+      items.push({ id: 'purge', label: '删除邮件', danger: true, disabled: busy, onSelect: () => void permanentlyDelete([mail.id]) });
     } else if (view === 'archive') {
       items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
       items.push({ id: 'trash', label: '移入回收站', danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });

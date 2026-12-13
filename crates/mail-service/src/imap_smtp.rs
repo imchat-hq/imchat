@@ -582,7 +582,7 @@ impl ImapSmtpProvider {
             .uid_search(if resolved.deleted_only {
                 "DELETED"
             } else {
-                "ALL"
+                "UNDELETED"
             })
             .await
             .map_err(imap_err)?
@@ -647,7 +647,7 @@ impl ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 INBOX 失败: {e}")))?;
         let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
         let mut uids: Vec<u32> = session
-            .uid_search(format!("UID {after}:*"))
+            .uid_search(format!("UID {after}:* UNDELETED"))
             .await
             .map_err(imap_err)?
             .into_iter()
@@ -1135,7 +1135,7 @@ impl MailProvider for ImapSmtpProvider {
             .map_err(|e| Self::backend(format!("IMAP 选择文件夹 {mailbox} 失败: {e}")))?;
         let uidvalidity = mailbox_info.uid_validity.unwrap_or(0);
         let newest = session
-            .uid_search("ALL")
+            .uid_search("UNDELETED")
             .await
             .map_err(imap_err)?
             .into_iter()
@@ -1144,7 +1144,11 @@ impl MailProvider for ImapSmtpProvider {
         // 覆盖旧草稿：新草稿写入成功后再删旧 UID，避免中途失败丢内容
         let old_uid = draft_id
             .and_then(decode_uid)
-            .filter(|(folder, _, _)| *folder == Folder::Drafts)
+            .filter(|(folder, validity, _)| {
+                *folder == Folder::Drafts
+                    && validity
+                        .is_some_and(|v| norm_uidvalidity(v) == norm_uidvalidity(uidvalidity))
+            })
             .map(|(_, _, uid)| uid);
         if let (Some(old), Some(new)) = (old_uid, newest) {
             if old != new {
@@ -1215,19 +1219,7 @@ impl MailProvider for ImapSmtpProvider {
             let _ = session.logout().await;
             return Ok(false);
         }
-        {
-            let mut stored = session
-                .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
-                .await
-                .map_err(imap_err)?;
-            while stored.try_next().await.map_err(imap_err)?.is_some() {}
-        }
-        {
-            // 单账号场景：EXPUNGE 只清理当前文件夹所有 \Deleted 标记（含其他客户端设置）
-            let expunged = session.expunge().await.map_err(imap_err)?;
-            futures_util::pin_mut!(expunged);
-            while expunged.try_next().await.map_err(imap_err)?.is_some() {}
-        }
+        mark_deleted(&mut session, uid).await.map_err(imap_err)?;
         let _ = session.logout().await;
         self.invalidate(user, folder).await;
         Ok(true)
@@ -1277,7 +1269,7 @@ impl MailProvider for ImapSmtpProvider {
         Ok(())
     }
 
-    /// 移动：优先 MOVE 扩展，否则 COPY + `\Deleted` + EXPUNGE。
+    /// 移动：优先 MOVE 扩展，否则 COPY + `\Deleted`，仅支持 UIDPLUS 时定向清理。
     /// 目标文件夹在服务器不存在时——回收站降级为打 `\Deleted`（`mode = flag`），
     /// 其余文件夹返回错误（由上层决定是否落数据库）。
     async fn move_message(&self, user: Uuid, id: Uuid, to: Folder) -> MailResult<MoveOutcome> {
@@ -1380,16 +1372,7 @@ impl MailProvider for ImapSmtpProvider {
                 .uid_copy(uid.to_string(), &dst)
                 .await
                 .map_err(imap_err)?;
-            {
-                let mut stored = session
-                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
-                    .await
-                    .map_err(imap_err)?;
-                while stored.try_next().await.map_err(imap_err)?.is_some() {}
-            }
-            let expunged = session.expunge().await.map_err(imap_err)?;
-            futures_util::pin_mut!(expunged);
-            while expunged.try_next().await.map_err(imap_err)?.is_some() {}
+            mark_deleted(&mut session, uid).await.map_err(imap_err)?;
         }
         let _ = session.logout().await;
         self.invalidate(user, from).await;
@@ -1614,7 +1597,7 @@ impl ImapSmtpProvider {
         let uid = match session.select(&mailbox).await {
             Ok(mb) => {
                 let uidvalidity = mb.uid_validity.unwrap_or(0);
-                match session.uid_search("ALL").await {
+                match session.uid_search("UNDELETED").await {
                     Ok(uids) => uids.into_iter().max().map(|uid| (uidvalidity, uid)),
                     Err(_) => None,
                 }
@@ -2226,15 +2209,23 @@ fn imap_err(e: async_imap::error::Error) -> MailError {
     MailError::Backend(format!("IMAP 错误: {e}"))
 }
 
-/// 标记 UID 为删除并清理（单账号场景，EXPUNGE 会影响当前文件夹所有 \Deleted）。
-async fn mark_deleted(session: &mut ImapSession, uid: u32) -> Result<(), async_imap::error::Error> {
+/// 仅清理指定 UID。旧服务器保留删除标记，避免清除其他客户端待恢复的邮件。
+async fn mark_deleted<T>(session: &mut Session<T>, uid: u32) -> Result<(), async_imap::error::Error>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let targeted = session.capabilities().await?.has_str("UIDPLUS");
     {
         let mut stored = session
             .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
             .await?;
         while stored.try_next().await?.is_some() {}
     }
-    let expunged = session.expunge().await?;
+    if !targeted {
+        tracing::debug!(uid, "服务器不支持 UIDPLUS，仅标记删除");
+        return Ok(());
+    }
+    let expunged = session.uid_expunge(uid.to_string()).await?;
     futures_util::pin_mut!(expunged);
     while expunged.try_next().await?.is_some() {}
     Ok(())
@@ -2243,6 +2234,52 @@ async fn mark_deleted(session: &mut ImapSession, uid: u32) -> Result<(), async_i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deletion_targets_only_requested_uid() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for uidplus in [false, true] {
+            let (client, server) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(async move {
+                let mut io = BufReader::new(server);
+                let mut commands = Vec::new();
+                let mut line = String::new();
+                while io.read_line(&mut line).await.unwrap() > 0 {
+                    let (tag, cmd) = line.trim_end().split_once(' ').unwrap();
+                    if cmd == "CAPABILITY" {
+                        let caps = if uidplus {
+                            "IMAP4rev1 UIDPLUS"
+                        } else {
+                            "IMAP4rev1"
+                        };
+                        io.get_mut()
+                            .write_all(format!("* CAPABILITY {caps}\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                    commands.push(cmd.to_owned());
+                    io.get_mut()
+                        .write_all(format!("{tag} OK done\r\n").as_bytes())
+                        .await
+                        .unwrap();
+                    line.clear();
+                }
+                commands
+            });
+            let mut session = async_imap::Client::new(client)
+                .login("mock", "mock")
+                .await
+                .unwrap();
+            mark_deleted(&mut session, 42).await.unwrap();
+            drop(session);
+            let commands = peer.await.unwrap();
+            let mut expected = vec!["CAPABILITY", r"UID STORE 42 +FLAGS (\Deleted)"];
+            if uidplus {
+                expected.push("UID EXPUNGE 42");
+            }
+            assert_eq!(&commands[1..], expected);
+        }
+    }
 
     #[test]
     fn uid_encoding_roundtrip() {
