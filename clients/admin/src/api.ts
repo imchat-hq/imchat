@@ -813,3 +813,140 @@ export function setMeet(patch: MeetConfigPatch): Promise<MeetConfigView> {
 export function testMeet(): Promise<MeetTestResult> {
   return api('/api/v1/admin/meet/test', { method: 'POST' });
 }
+
+// ---- 统一配置中心（经 admin-service BFF 透传 config-service） ----
+
+export interface CcApp {
+  app_id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+}
+
+export interface CcItemMeta {
+  app_id: string;
+  key: string;
+  title: string;
+  description: string;
+  domain: string;
+  type: string;
+  default: unknown;
+  options?: string[];
+  min?: number;
+  max?: number;
+  reload: 'hot' | 'restart' | 'snapshot';
+  sensitivity: 'internal' | 'public' | 'secret';
+  visible: boolean;
+}
+
+export interface CcEntry {
+  app_id: string;
+  env: string;
+  key: string;
+  value: unknown;
+  group: string;
+  reload: string;
+  sensitivity: string;
+  updated_by: string;
+  updated_at: number;
+}
+
+export interface CcRelease {
+  id: number;
+  app_id: string;
+  env: string;
+  revision: number;
+  snapshot: Record<string, unknown>;
+  source: string;
+  commit_sha?: string | null;
+  note: string;
+  created_by: string;
+  created_at: number;
+  active: boolean;
+}
+
+export interface CcAudit {
+  id: number;
+  app_id: string;
+  env: string;
+  key: string;
+  action: string;
+  before: unknown;
+  after: unknown;
+  source: string;
+  actor: string;
+  at: number;
+}
+
+export interface CcInstance {
+  instance_id: string;
+  app_id: string;
+  env: string;
+  revision: string;
+  applied_ok: boolean;
+  last_error?: string | null;
+  heartbeat_at: number;
+}
+
+const CC = '/api/v1/config-center';
+
+export function ccApps(): Promise<CcApp[]> {
+  return api(`${CC}/apps`);
+}
+
+export function ccItems(app: string): Promise<CcItemMeta[]> {
+  return api(`${CC}/items?app=${encodeURIComponent(app)}`);
+}
+
+export function ccEntries(
+  app: string,
+  env: string,
+): Promise<{ entries: CcEntry[]; active_revision: number | null }> {
+  return api(`${CC}/entries?app=${encodeURIComponent(app)}&env=${env}`);
+}
+
+export function ccPutEntry(body: {
+  app_id: string;
+  env: string;
+  key: string;
+  value: unknown;
+  base_revision?: number | null;
+  confirm_env?: string;
+  note?: string;
+}): Promise<{ entry: CcEntry; release: CcRelease }> {
+  return api(`${CC}/entries`, { method: 'PUT', body: JSON.stringify(body) });
+}
+
+export function ccDeleteEntry(
+  app: string,
+  env: string,
+  key: string,
+  baseRevision?: number | null,
+): Promise<{ deleted: string; release: CcRelease }> {
+  const q = new URLSearchParams({ app, env, key });
+  if (baseRevision != null) q.set('base_revision', String(baseRevision));
+  if (env === 'prod') q.set('confirm_env', 'prod');
+  return api(`${CC}/entries?${q}`, { method: 'DELETE' });
+}
+
+export function ccReleases(app: string, env: string): Promise<CcRelease[]> {
+  return api(`${CC}/releases?app=${encodeURIComponent(app)}&env=${env}`);
+}
+
+export function ccRollback(body: {
+  app_id: string;
+  env: string;
+  revision: number;
+  base_revision?: number | null;
+  confirm_env?: string;
+}): Promise<CcRelease> {
+  return api(`${CC}/rollback`, { method: 'POST', body: JSON.stringify(body) });
+}
+
+export function ccAudit(app: string, env: string): Promise<CcAudit[]> {
+  return api(`${CC}/audit?app=${encodeURIComponent(app)}&env=${env}&limit=100`);
+}
+
+export function ccInstances(app: string, env: string): Promise<CcInstance[]> {
+  return api(`${CC}/instances?app=${encodeURIComponent(app)}&env=${env}`);
+}

@@ -20,6 +20,7 @@ const NAV_CONFIG = [
   { to: '/config/meet', label: '会议服务', icon: '🎥' },
   { to: '/config/deployment', label: '部署与总线', icon: '🔀' },
   { to: '/config/brand', label: '客户端配置', icon: '🎨' },
+  { to: '/config/config-center', label: '配置中心', icon: '🗄' },
 ];
 
 export default function Layout({ user }: { user: MeInfo }) {

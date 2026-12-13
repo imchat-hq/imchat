@@ -94,3 +94,31 @@ pub async fn proxy_to_mail(
     let upstream = state.settings.upstream.mail_url.clone();
     forward(&state, req, upstream, "mail-service", "邮件服务不可用").await
 }
+
+/// 转发 /api/v1/config-center/* → config-service /api/v1/*（去掉 config-center 前缀）
+///
+/// 配置中心是独立服务单元，管理面板经 admin-service BFF 透传访问，
+/// 保持管理前端单一来源；config-service 侧再校验一次 JWT + admin。
+pub async fn proxy_to_config(
+    axum::extract::State(state): axum::extract::State<AdminState>,
+    req: Request,
+) -> Response {
+    let (mut parts, body) = req.into_parts();
+    let rest = parts
+        .uri
+        .path()
+        .strip_prefix("/api/v1/config-center/")
+        .unwrap_or("");
+    let query = parts
+        .uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+    match format!("/api/v1/{rest}{query}").parse() {
+        Ok(uri) => parts.uri = uri,
+        Err(_) => return (StatusCode::BAD_REQUEST, "非法代理路径").into_response(),
+    }
+    let req = Request::from_parts(parts, body);
+    let upstream = state.settings.upstream.config_url.clone();
+    forward(&state, req, upstream, "config-service", "配置中心不可用").await
+}

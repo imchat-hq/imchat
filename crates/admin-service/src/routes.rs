@@ -153,6 +153,11 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/admin/mail/accounts/{*rest}",
             any(crate::proxy::proxy_to_mail),
         )
+        // 统一配置中心 → config-service（独立服务单元，JWT 透传双侧校验）
+        .route(
+            "/api/v1/config-center/{*rest}",
+            any(crate::proxy::proxy_to_config),
+        )
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin,

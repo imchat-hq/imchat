@@ -16,6 +16,7 @@ import LdapPage from './pages/LdapPage';
 import MeetPage from './pages/MeetPage';
 import BrandPage from './pages/BrandPage';
 import DeploymentPage from './pages/DeploymentPage';
+import ConfigCenterPage from './pages/ConfigCenterPage';
 
 type GuardState =
   | { status: 'loading' }
@@ -85,6 +86,7 @@ export default function App() {
           <Route path="config/meet" element={<MeetPage />} />
           <Route path="config/deployment" element={<DeploymentPage />} />
           <Route path="config/brand" element={<BrandPage />} />
+          <Route path="config/config-center" element={<ConfigCenterPage />} />
           {/* 旧路径重定向 */}
           <Route path="security" element={<Navigate to="/config/security" replace />} />
           <Route path="mail" element={<Navigate to="/config/mail" replace />} />

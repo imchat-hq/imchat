@@ -208,6 +208,10 @@ fn default_meet_url() -> String {
     "http://127.0.0.1:8087".into()
 }
 
+fn default_config_url() -> String {
+    "http://127.0.0.1:8088".into()
+}
+
 impl Default for UpstreamConfig {
     fn default() -> Self {
         Self {
@@ -306,6 +310,9 @@ pub struct AdminUpstreamConfig {
     /// 邮件服务（管理端「邮件账号」页：绑定状态与文件夹角色映射的代理目标）
     #[serde(default = "default_mail_url")]
     pub mail_url: String,
+    /// 统一配置中心（管理面板「配置中心」页 BFF 透传目标）
+    #[serde(default = "default_config_url")]
+    pub config_url: String,
 }
 
 impl Default for AdminUpstreamConfig {
@@ -318,6 +325,7 @@ impl Default for AdminUpstreamConfig {
             gateway_url: "http://127.0.0.1:8080".into(),
             meet_url: default_meet_url(),
             mail_url: default_mail_url(),
+            config_url: default_config_url(),
         }
     }
 }
