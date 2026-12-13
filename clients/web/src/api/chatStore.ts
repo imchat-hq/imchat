@@ -52,7 +52,7 @@ class ChatStore {
   /** 最近访问顺序：Map 迭代即插入序，超限时丢弃最久未用的会话 */
   private touch = new Set<string>();
 
-  /** 跨挂载保留的全局去重集合 / 各会话最大序号（形状与 useRef 一致，页面代码可直接使用） */
+  /** 跨挂载保留的全局去重集合 / 各会话连续接收序号（形状与 useRef 一致，页面代码可直接使用） */
   readonly seenRef: { current: Set<string> } = { current: new Set() };
   readonly lastSeqRef: { current: Record<string, number> } = { current: {} };
 

@@ -31,6 +31,7 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
+import { createMessageSync, mergeMessages } from '../api/messageSync';
 import { getToken, wsTicketUrl } from '../api/client';
 import {
   createDm,
@@ -382,10 +383,9 @@ export default function ChatPage() {
   const dragDepthRef = useRef(0);
   const lastFrameAt = useRef(Date.now());
   const oldestSeqRef = useRef<number | null>(null);
-  /** 各会话已见过的最大 conv_seq（缺口检测基线） */
+  /** 各会话最后连续收到的 conv_seq */
   const lastSeqRef = store.lastSeqRef;
-  /** 正在补拉缺口的会话（避免并发重复请求） */
-  const gapFillRef = useRef<Set<string>>(new Set());
+  const syncRef = useRef<ReturnType<typeof createMessageSync> | null>(null);
 
   useEffect(() => {
     oldestSeqRef.current = oldestSeq;
@@ -513,36 +513,7 @@ export default function ChatPage() {
       const previewText = previewOf(frame.payload as MsgPayload);
       setPreviews((prev) => ({ ...prev, [convId]: { text: previewText, ts: frame.ts } }));
 
-      // 可靠投递兜底：检测 conv_seq 缺口（Pub/Sub 丢事件）→ after_seq 补拉一次
-      const seq = frame.conv_seq ?? 0;
-      if (isActive && seq > 0) {
-        const seenMax = lastSeqRef.current[convId] ?? 0;
-        if (seenMax > 0 && seq > seenMax + 1 && !gapFillRef.current.has(convId)) {
-          gapFillRef.current.add(convId);
-          void getHistory(convId, { afterSeq: seenMax, limit: 200 })
-            .then((page) => {
-              if (!page.messages.length) return;
-              for (const m of page.messages) seenRef.current.add(m.msg_id);
-              setMessages((prev) => {
-                const known = new Set(prev.map((m) => m.msg_id));
-                const fresh = page.messages.filter((m) => !known.has(m.msg_id));
-                if (!fresh.length) return prev;
-                return [...prev, ...fresh].sort(
-                  (a, b) =>
-                    (a.seq || Number.MAX_SAFE_INTEGER) -
-                    (b.seq || Number.MAX_SAFE_INTEGER),
-                );
-              });
-              const mx = page.messages.reduce((m, x) => Math.max(m, x.seq), 0);
-              if (mx > (lastSeqRef.current[convId] ?? 0)) {
-                lastSeqRef.current[convId] = mx;
-              }
-            })
-            .catch(() => undefined)
-            .finally(() => gapFillRef.current.delete(convId));
-        }
-        if (seq > seenMax) lastSeqRef.current[convId] = seq;
-      }
+      if (isActive && incoming.seq > 0) syncRef.current?.receive(incoming.seq);
 
       setMessages((prev) => {
         if (!isActive) return prev;
@@ -619,9 +590,6 @@ export default function ChatPage() {
         if (!isRecall) {
           setUnread((prev) => ({ ...prev, [convId]: (prev[convId] ?? 0) + 1 }));
         }
-      } else {
-        const seq = frame.conv_seq ?? 0;
-        if (seq > 0) reportRead(convId, seq);
       }
       // 同步会话最新序号与最后消息时间：列表排序、缺口检测以服务端数据为准
       setConvs((prev) =>
@@ -636,7 +604,7 @@ export default function ChatPage() {
         ),
       );
     },
-    [meId, notifyOn, pushToast, reportRead, triggerEmojiBurst],
+    [meId, notifyOn, pushToast, triggerEmojiBurst],
   );
 
   const applyFrameRef = useRef(applyFrame);
@@ -799,7 +767,6 @@ export default function ChatPage() {
   /** 切换会话 → 加载历史 + 清未读 + 推进已读位点 */
   useEffect(() => {
     activeRef.current = activeId;
-    msgOwnerRef.current = activeId;
     // 先显示数据层里已有的该会话消息（切换会话不用等网络），服务器历史返回后再校正
     const cached = activeId ? store.messagesOf(activeId) : undefined;
     const paging = activeId ? store.pagingOf(activeId) : undefined;
@@ -809,52 +776,75 @@ export default function ChatPage() {
     if (!activeId) return;
 
     let cancelled = false;
-    (async () => {
+    let initialRetry: number | undefined;
+    const merge = (page: ChatMessage[]) => {
+      if (cancelled || !page.length) return;
+      for (const m of page) {
+        seenRef.current.add(m.msg_id);
+        if (m.sender_id === meId && m.client_msg_id) {
+          pendingCmidRef.current.delete(m.client_msg_id);
+          pendingOutRef.current.delete(m.client_msg_id);
+        }
+      }
+      setMessages(prev => mergeMessages(prev, page, meId));
+      const last = page[page.length - 1];
+      setPreviews(prev => (prev[activeId]?.ts ?? 0) > last.ts ? prev : {
+        ...prev, [activeId]: { text: previewOf(last.payload), ts: last.ts },
+      });
+    };
+    const sync = createMessageSync({
+      conversation: activeId,
+      fetchPage: async afterSeq => (await getHistory(activeId, { afterSeq, limit: 200 })).messages,
+      merge,
+      confirm: seq => {
+        lastSeqRef.current[activeId] = seq;
+        reportRead(activeId, seq);
+      },
+    });
+    syncRef.current = sync;
+    const load = async () => {
       try {
         const page = await getHistory(activeId, { limit: HISTORY_LIMIT });
         if (cancelled) return;
-        const msgs = page.messages;
-        for (const m of msgs) seenRef.current.add(m.msg_id);
-        // 服务器这一页是权威数据：比它更早的旧缓存不保留（可能已被撤回/删除）
-        const histMax = msgs.reduce((mx, m) => Math.max(mx, m.seq), 0);
-        setMessages((prev) => {
-          // 加载中到达的帧（比历史窗口更新 / 尚未回显的乐观消息）合并保留
-          const histIds = new Set(msgs.map((m) => m.msg_id));
-          const extra = prev.filter(
-            (m) => !histIds.has(m.msg_id) && (!m.seq || m.seq > histMax),
-          );
-          return [...msgs, ...extra].sort(
-            (a, b) => (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
-          );
-        });
-        setHasMore(msgs.length === HISTORY_LIMIT);
-        if (msgs.length > 0) {
-          setOldestSeq(Math.min(...msgs.map((m) => m.seq)));
-          const last = msgs[msgs.length - 1];
-          setPreviews((prev) => ({
-            ...prev,
-            [activeId]: { text: previewOf(last.payload), ts: last.ts },
-          }));
+        const msgs = page.messages.filter(m => m.conv_id === activeId);
+        const first = msgs[0]?.seq;
+        const known = lastSeqRef.current[activeId];
+        // 初次打开只取最近的窗口；已知连续位点时不能用最新一页跨过中间缺口。
+        const base = known ?? (first ? first - 1 : 0);
+        if (known === undefined) {
+          setMessages(prev => prev.filter(m => m.pending || m.seq > base));
         }
-        setUnread((prev) => {
+        merge(msgs);
+        if (known === undefined || !cached?.length) {
+          setHasMore(msgs.length === HISTORY_LIMIT);
+          setOldestSeq(first ?? null);
+        }
+        setUnread(prev => {
           const next = { ...prev };
           delete next[activeId];
           return next;
         });
-        const maxSeq = msgs.reduce((mx, m) => Math.max(mx, m.seq), 0);
-        lastSeqRef.current[activeId] = Math.max(
-          lastSeqRef.current[activeId] ?? 0,
-          maxSeq,
-        );
-        if (maxSeq > 0) reportRead(activeId, maxSeq);
+        lastSeqRef.current[activeId] = base;
+        sync.start(base, msgs);
       } catch (e) {
-        if (!cancelled) setNotice(errMessage(e));
+        if (cancelled) return;
+        setNotice(errMessage(e));
+        initialRetry = window.setTimeout(load, 5000);
       }
-    })();
+    };
+    void load();
     return () => {
       cancelled = true;
+      window.clearTimeout(initialRetry);
+      sync.stop();
+      syncRef.current = null;
     };
-  }, [activeId, reportRead, store, seenRef]);
+  }, [activeId, reportRead, store, seenRef, lastSeqRef, meId]);
+
+  useEffect(() => {
+    const latest = convs.find(c => c.id === activeId)?.last_seq;
+    if (latest) syncRef.current?.reconcile(latest);
+  }, [activeId, convs]);
 
   // ---- 数据层回写（write-through）：页面状态一变就同步到内存数据层，离开页面后不丢 ----
   useEffect(() => {
@@ -882,6 +872,8 @@ export default function ChatPage() {
       store.setPaging(activeId, { hasMore, oldestSeq });
     }
   }, [hasMore, oldestSeq, activeId, store]);
+  // 先完成旧渲染的写回检查，再把归属交给新会话。
+  useEffect(() => { msgOwnerRef.current = activeId; }, [activeId]);
 
   // ---- 本机加密缓存：重启后首次进入先读缓存，之后有变化即（防抖）整份加密写入 ----
   useEffect(() => {
@@ -930,12 +922,14 @@ export default function ChatPage() {
 
   const loadMore = useCallback(async () => {
     if (!activeId || oldestSeqRef.current === null || loadingMore) return;
+    const owner = syncRef.current;
     setLoadingMore(true);
     try {
       const page = await getHistory(activeId, {
         beforeSeq: oldestSeqRef.current,
         limit: HISTORY_LIMIT,
       });
+      if (syncRef.current !== owner) return;
       const older = page.messages;
       for (const m of older) seenRef.current.add(m.msg_id);
       setMessages((prev) => {
