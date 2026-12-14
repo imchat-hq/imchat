@@ -15,14 +15,17 @@ import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
 import { register } from '../api/auth';
 import Icon from '../components/Icons';
-import TitleBar, { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
+import { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import {
   getServerState,
   isDesktopShell,
   probeServer,
   setAuthWindowMode,
   setServerUrls,
+  windowClose,
+  windowMinimize,
   windowStartDrag,
+  windowToggleMaximize,
 } from '../api/tauriBridge';
 import { useBrand } from '../config/brand';
 import { ErrCode } from '../types';
@@ -220,14 +223,53 @@ export default function LoginPage() {
     windowStartDrag();
   }
 
+  // 双击品牌区空白处切换最大化 / 还原（与原标题栏行为一致）
+  function onLoginDoubleClick(event: ReactMouseEvent<HTMLDivElement>) {
+    if (!desktop || (event.target as HTMLElement).closest('button, a, input')) return;
+    if (!(event.target as HTMLElement).closest('.login-brand')) return;
+    windowToggleMaximize();
+  }
+
   return (
     <>
-      <TitleBar title={brand.app_name || '企业通讯助手'} />
       <div
-        className={`login${desktop ? ' login-rounded' : ''}${desktop && !macShell ? ' has-titlebar' : ''}`}
+        className={`login${desktop ? ' login-rounded' : ''}`}
         onMouseDown={onLoginMouseDown}
+        onDoubleClick={onLoginDoubleClick}
       >
         {macShell && <MacTrafficLights />}
+        {/* Windows/Linux：窗口按钮内嵌登录面板右上角（不再占用顶部整条标题栏） */}
+        {desktop && !macShell && (
+          <div className="login-wincontrols">
+            <button
+              type="button"
+              className="titlebar-win-btn"
+              title="最小化"
+              aria-label="最小化"
+              onClick={windowMinimize}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
+            </button>
+            <button
+              type="button"
+              className="titlebar-win-btn"
+              title="最大化"
+              aria-label="最大化"
+              onClick={windowToggleMaximize}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1" /></svg>
+            </button>
+            <button
+              type="button"
+              className="titlebar-win-btn close"
+              title="关闭"
+              aria-label="关闭"
+              onClick={windowClose}
+            >
+              <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
+            </button>
+          </div>
+        )}
         <div className="login-shell">
           <aside className="login-brand">
             <span className="lb-orb lb-orb-a" aria-hidden="true" />

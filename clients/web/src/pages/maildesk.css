@@ -393,7 +393,10 @@
 .maildesk-recipient-line span { color: var(--md-ink-2); margin-left: 2px; }
 .maildesk-body { margin-top: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.88; color: var(--md-ink-2); }
 /* HTML 正文：恢复正常排版，限制图片与表格溢出 */
-.maildesk-body.maildesk-html { white-space: normal; }
+/* overflow-wrap 必须从 anywhere 改回 break-word：anywhere 会把表格单元格的
+   最小内容宽度算成 1 个字符，营销邮件（GitHub 通知等）的状态图标列会被压成
+   竖排单字，整个表格随之错位。break-word 只在溢出时才断词，不影响列宽计算。 */
+.maildesk-body.maildesk-html { white-space: normal; overflow-wrap: break-word; word-break: normal; }
 .maildesk-html img { max-width: 100%; height: auto; }
 .maildesk-html table { max-width: 100%; border-collapse: collapse; }
 .maildesk-html td, .maildesk-html th { padding: 2px 4px; }

@@ -429,12 +429,19 @@ html.tauri-shell body { background: transparent !important; }
   width: 100%; height: 100%;
   border: none; border-radius: 0; box-shadow: none;
 }
-.login.has-titlebar { padding-top: 60px; }
 .login .rail-titlebar {
   position: absolute; top: 10px; left: 10px; z-index: 5;
   width: auto; height: 20px; margin: 0;
   justify-content: flex-start;
 }
+/* Windows/Linux 登录窗：窗口按钮内嵌在登录面板右上角，不占用顶部标题栏 */
+.login-wincontrols {
+  position: absolute; top: 0; right: 0; z-index: 6;
+  display: flex; align-items: center;
+}
+.login-wincontrols .titlebar-win-btn { background: transparent; }
+/* 面板右上角留出按钮热区，避免与登录表单/标签页重叠 */
+.login.login-rounded .login-pane { padding-top: 46px; }
 
 .login-shell {
   width: min(980px, calc(100vw - 48px));

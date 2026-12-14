@@ -49,17 +49,30 @@ export function windowClose(): void {
   void tauriCore()?.invoke('window_close').catch(() => {});
 }
 
+/** 当前拖动会话的清理函数（同一时间只允许一个拖动会话） */
+let stopDragSession: (() => void) | null = null;
+
 /** 自定义标题栏：开始拖动窗口（页面头部/侧栏拖拽区）
  *
  * 不用原生 `window_start_drag`：macOS 下它依赖“请求到达时系统正在派发鼠标按下事件”，
  * 第一次拖动后内部状态失效，后续调用虽然返回成功却不再移动窗口。
  * 改为跟踪鼠标位移（screenX/Y 为屏幕绝对坐标），把增量交给 Rust 移动窗口。
+ *
+ * 结束条件不能只靠 mouseup：鼠标在窗口外抬起时 WebView 收不到 mouseup，
+ * 监听器残留会让窗口“粘”在鼠标上（不按左键也跟着移动）。因此每次 mousemove
+ * 都检查左键是否仍按下，并清理上一次可能残留的拖动会话。
  */
 export function windowStartDrag(): void {
   const core = tauriCore();
   if (!core) return;
+  stopDragSession?.();
   let last: { x: number; y: number } | null = null;
   const onMove = (e: MouseEvent) => {
+    // 左键已松开（mouseup 丢失，例如在窗口外抬起）→ 立即结束
+    if ((e.buttons & 1) === 0) {
+      onEnd();
+      return;
+    }
     if (!last) {
       last = { x: e.screenX, y: e.screenY };
       return;
@@ -70,12 +83,16 @@ export function windowStartDrag(): void {
     last = { x: e.screenX, y: e.screenY };
     void core.invoke('window_move_by', { dx, dy }).catch(() => {});
   };
-  const onEnd = () => {
+  function onEnd() {
     window.removeEventListener('mousemove', onMove, true);
     window.removeEventListener('mouseup', onEnd, true);
-  };
+    window.removeEventListener('blur', onEnd, true);
+    if (stopDragSession === onEnd) stopDragSession = null;
+  }
+  stopDragSession = onEnd;
   window.addEventListener('mousemove', onMove, true);
   window.addEventListener('mouseup', onEnd, true);
+  window.addEventListener('blur', onEnd, true);
 }
 
 /** 登录页 / 主界面窗口尺寸切换（login=true 为登录窗） */

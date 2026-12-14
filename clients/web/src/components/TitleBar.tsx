@@ -50,7 +50,9 @@ export default function TitleBar({ title }: { title: string }) {
     windowToggleMaximize();
   }
 
-  // Windows 透明无边框窗口下 data-tauri-drag-region 不可靠，这里显式兜底一次
+  // Windows 透明无边框窗口下 data-tauri-drag-region 不可靠，这里显式兜底一次。
+  // 注意不要同时保留 data-tauri-drag-region：它触发的原生拖动会抢走鼠标捕获，
+  // 导致页面收不到 mouseup，拖动状态残留（不按左键窗口也跟着鼠标走）。
   function onMouseDown(event: MouseEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
     if ((event.target as HTMLElement).closest('button')) return;
@@ -60,11 +62,10 @@ export default function TitleBar({ title }: { title: string }) {
   return (
     <div
       className="titlebar titlebar-win"
-      data-tauri-drag-region
       onMouseDown={onMouseDown}
       onDoubleClick={onDoubleClick}
     >
-      <span className="titlebar-title" data-tauri-drag-region>{title}</span>
+      <span className="titlebar-title">{title}</span>
       <div className="titlebar-controls">
         <button className="titlebar-win-btn" title="最小化" aria-label="最小化" onClick={windowMinimize}>
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>

@@ -177,11 +177,22 @@ fn main() {
             } else {
                 format!("企业通讯助手 · {profile}")
             };
+            // 未配置服务器时首屏就是兜底/登录页：直接以登录窗尺寸出现，
+            // 避免先弹出主窗口大小（1280×800）再被页面缩小的突兀跳动
+            let has_server = !settings.get().server_url.trim().is_empty();
+            let (start_w, start_h, min_w, min_h) = if has_server {
+                (1280.0, 800.0, 1024.0, 680.0)
+            } else {
+                (980.0, 640.0, 760.0, 520.0)
+            };
             let mut builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title(title)
-                    .inner_size(1280.0, 800.0)
-                    .min_inner_size(1024.0, 680.0)
+                    .inner_size(start_w, start_h)
+                    .min_inner_size(min_w, min_h)
+                    // 先隐藏：等页面确定是登录窗还是主窗口并按对应尺寸调用
+                    // window_set_auth_mode 后再显示，避免"先弹大窗再缩小"
+                    .visible(false)
                     .center();
             // 自定义标题栏：macOS / Windows 去掉系统装饰并透明化，由 Web 端自绘并裁圆角
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -205,6 +216,17 @@ fn main() {
             }
             builder = builder.initialization_script(TAURI_BRIDGE);
             let main_win = builder.build()?;
+
+            // 兜底显示：页面异常（加载失败 / 未调用 window_set_auth_mode）时也要能看到窗口
+            {
+                let w = main_win.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                    if !w.is_visible().unwrap_or(true) {
+                        let _ = w.show();
+                    }
+                });
+            }
 
             // 通知权限（best-effort；macOS 首次弹系统授权框）
             if let Err(e) = app.notification().request_permission() {
@@ -1616,6 +1638,16 @@ fn window_close(win: tauri::WebviewWindow) {
 /// 本命令，不依赖系统拖动的内部状态。
 #[tauri::command]
 fn window_move_by(win: tauri::WebviewWindow, dx: f64, dy: f64) {
+    // Windows：左键已松开时不再移动窗口。页面在窗口外抬起鼠标会漏掉 mouseup，
+    // 残留的位移请求会让窗口“粘”在鼠标上（不按左键也跟着走）。
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } as u16 & 0x8000 != 0;
+        if !down {
+            return;
+        }
+    }
     if let (Ok(pos), Ok(scale)) = (win.outer_position(), win.scale_factor()) {
         let target =
             tauri::PhysicalPosition::new(pos.x as f64 + dx * scale, pos.y as f64 + dy * scale);
@@ -1718,6 +1750,9 @@ fn window_set_auth_mode(win: tauri::WebviewWindow, login: bool) {
         let _ = win.set_size(tauri::LogicalSize::new(w, h));
         place_centered(&win, w, h);
     }
+    // 尺寸定好后再显示：主窗口创建时是隐藏的，首帧就是最终尺寸，不出现"先大后小"
+    let _ = win.show();
+    let _ = win.set_focus();
 }
 
 /// 登录窗宽度（980）与主窗口宽度的分界：≥ 该值视为主窗口尺寸

@@ -55,6 +55,19 @@
   .lights .min { background: #febc2e; }
   .lights .max { background: #28c840; }
 
+  /* Windows 窗口按钮：与登录页 .login-wincontrols 完全一致（46x36 热区，关闭变红） */
+  .wincontrols {
+    position: absolute; top: 0; right: 0; z-index: 6;
+    display: none; align-items: center;
+  }
+  .wincontrols button {
+    width: 46px; height: 36px; display: grid; place-items: center;
+    border: 0; padding: 0; background: transparent; color: #8b93a7; cursor: pointer;
+  }
+  .wincontrols button svg { fill: none; stroke: currentColor; stroke-width: 1.2; }
+  .wincontrols button:hover { background: #eef1f7; color: #1a2233; }
+  .wincontrols button.close:hover { background: #e81123; color: #fff; }
+
   /* 左侧品牌区：与登录页 .login-brand 保持一致 */
   .brand {
     position: relative;
@@ -122,16 +135,18 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    background: #fff;
     min-width: 0;
+    /* 与登录页 .login-pane 同一底色，切页时无色差 */
+    background: linear-gradient(180deg, #ffffff 0%, #f7f9fd 100%);
   }
-  .pane-drag { height: 26px; flex: none; user-select: none; -webkit-user-select: none; }
+  /* 顶部留白：与登录页 padding-top 46px 对齐（10 + 36） */
+  .pane-drag { height: 10px; flex: none; user-select: none; -webkit-user-select: none; }
   .pane-body {
     flex: 1;
     display: flex;
     flex-direction: column;
     justify-content: center;
-    padding: 8px 40px 24px;
+    padding: 36px 48px 22px;
   }
   .inner { width: 100%; max-width: 400px; margin: 0 auto; }
 
@@ -202,6 +217,18 @@
     <button class="min" title="最小化" aria-label="最小化" data-act="window_minimize"><span>−</span></button>
     <button class="max" title="最大化" aria-label="最大化" data-act="window_toggle_maximize"><span>＋</span></button>
   </div>
+  <!-- Windows/Linux：窗口按钮内嵌面板右上角，与登录页一致（不占顶部标题栏） -->
+  <div class="wincontrols" id="wincontrols">
+    <button type="button" title="最小化" aria-label="最小化" data-act="window_minimize">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10"/></svg>
+    </button>
+    <button type="button" title="最大化" aria-label="最大化" data-act="window_toggle_maximize">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1"/></svg>
+    </button>
+    <button type="button" class="close" title="关闭" aria-label="关闭" data-act="window_close">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10"/></svg>
+    </button>
+  </div>
   <aside class="brand">
     <span class="orb orb-a" aria-hidden="true"></span>
     <span class="orb orb-b" aria-hidden="true"></span>
@@ -271,6 +298,7 @@
   // macOS 桌面壳：显示红绿灯
   var isMacShell = !!tauri && /Macintosh|Mac OS X/.test(navigator.userAgent);
   var lights = document.getElementById('lights');
+  var wincontrols = document.getElementById('wincontrols');
   if (isMacShell) {
     lights.style.display = 'flex';
     lights.addEventListener('click', function (ev) {
@@ -280,6 +308,13 @@
     lights.addEventListener('dblclick', function (ev) {
       if (!ev.target.closest('button')) invoke('window_toggle_maximize');
     });
+  } else if (tauri && tauri.core) {
+    // Windows/Linux：三按钮内嵌面板右上角（与登录页同一套位置与样式）
+    wincontrols.style.display = 'flex';
+    wincontrols.addEventListener('click', function (ev) {
+      var b = ev.target.closest('button');
+      if (b) invoke(b.getAttribute('data-act'));
+    });
   }
 
   // 拖动：按下区域与主页面一致（窗口顶部 60px 与左侧品牌区，不含交互控件）。
@@ -288,6 +323,8 @@
   if (tauri && tauri.core) {
     var dragLast = null;
     function onDragMove(ev) {
+      // 左键已松开（mouseup 丢失，例如在窗口外抬起）→ 立即结束，避免窗口粘在鼠标上
+      if ((ev.buttons & 1) === 0) { onDragEnd(); return; }
       if (!dragLast) { dragLast = { x: ev.screenX, y: ev.screenY }; return; }
       var dx = ev.screenX - dragLast.x;
       var dy = ev.screenY - dragLast.y;
@@ -299,6 +336,7 @@
       dragLast = null;
       document.removeEventListener('mousemove', onDragMove, true);
       document.removeEventListener('mouseup', onDragEnd, true);
+      window.removeEventListener('blur', onDragEnd, true);
     }
     document.querySelector('.frame').addEventListener('mousedown', function (ev) {
       if (ev.button !== 0) return;
@@ -306,9 +344,13 @@
       var rect = ev.currentTarget.getBoundingClientRect();
       var inTopStrip = ev.clientY - rect.top <= 60;
       if (!inTopStrip && !ev.target.closest('.brand')) return;
+      // 上一次拖动可能残留监听器，先清掉再开新会话
+      document.removeEventListener('mousemove', onDragMove, true);
+      document.removeEventListener('mouseup', onDragEnd, true);
       dragLast = { x: ev.screenX, y: ev.screenY };
       document.addEventListener('mousemove', onDragMove, true);
       document.addEventListener('mouseup', onDragEnd, true);
+      window.addEventListener('blur', onDragEnd, true);
       ev.preventDefault();
     });
   }
@@ -318,7 +360,11 @@
     err.style.display = 'block';
   }
 
-  function showSetup(server, message) {
+  function showSetup(server, message, resize) {
+    // 与登录页一致：兜底页按登录窗尺寸展示（托盘打开的设置页保持当前尺寸）
+    if (resize && tauri && tauri.core) {
+      invoke('window_set_auth_mode', { login: true }).catch(function () {});
+    }
     document.getElementById('loading').style.display = 'none';
     document.getElementById('setup').style.display = 'block';
     if (server) document.getElementById('server').value = server;
@@ -341,7 +387,7 @@
         location.replace(server.replace(/\/+$/, '') + '/chat');
         return;
       }
-      showSetup(server, '无法连接服务器：' + server + '\n' + failure);
+      showSetup(server, '无法连接服务器：' + server + '\n' + failure, true);
     });
   }
 
@@ -354,14 +400,15 @@
     // 托盘「服务器设置…」复用本窗口：Rust 侧置一次性标记，跳过自动进入，直接显示表单
     invoke('get_server_state').then(function (st) {
       if (st.open_setup) {
-        showSetup(st.server_url || '', '');
+        // 托盘「服务器设置…」：保持主窗口尺寸，只换页面
+        showSetup(st.server_url || '', '', false);
       } else if (st.has_url) {
         enter(st.server_url);
       } else {
-        showSetup('', '');
+        showSetup('', '', true);
       }
     }).catch(function (e) {
-      showSetup('', '初始化失败：' + e);
+      showSetup('', '初始化失败：' + e, true);
     });
   }
 
