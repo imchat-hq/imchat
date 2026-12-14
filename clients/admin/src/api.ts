@@ -464,10 +464,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-/** 设备类别：手机/平板浏览器 = mobile，其余 = pc（服务端按类别后踢前） */
-function deviceClass(): 'pc' | 'mobile' {
-  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
-  return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ? 'mobile' : 'pc';
+/** 设备类别：管理后台单独一类（admin），与桌面客户端（pc）、手机端（mobile）互不顶号 */
+function deviceClass(): 'admin' {
+  return 'admin';
 }
 
 export async function login(username: string, password: string, totpCode?: string): Promise<MeInfo> {

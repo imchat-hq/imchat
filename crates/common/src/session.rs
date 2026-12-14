@@ -52,14 +52,18 @@ fn slot_key(user: &Uuid, device: &str) -> String {
 /// 设备槽位保留时长（覆盖 refresh 生命周期）
 const SLOT_TTL_SECS: u64 = 30 * 24 * 3600;
 
-/// 设备类别归一化：手机/平板 → `mobile`，其余（桌面客户端、电脑浏览器）→ `pc`。
+/// 设备类别归一化：手机/平板 → `mobile`，管理后台 → `admin`，
+/// 其余（桌面客户端、电脑浏览器）→ `pc`。
 ///
 /// 客户端可以在登录请求里显式声明；未声明时按 User-Agent 风格的原始串猜测，
-/// 猜不出来一律当 pc，保证旧客户端行为不变。
+/// 猜不出来一律当 pc，保证旧客户端行为不变。管理后台单独一类，
+/// 避免管理员在浏览器登录后台时把同账号的桌面客户端顶下线。
 pub fn normalize_device(raw: &str) -> &'static str {
     let raw = raw.trim().to_ascii_lowercase();
     const MOBILE: [&str; 5] = ["mobile", "android", "iphone", "ios", "harmonyos"];
-    if MOBILE.iter().any(|k| raw.contains(k)) || raw.contains("ipad") {
+    if raw.contains("admin") {
+        "admin"
+    } else if MOBILE.iter().any(|k| raw.contains(k)) || raw.contains("ipad") {
         "mobile"
     } else {
         "pc"
@@ -449,6 +453,8 @@ mod tests {
         assert_eq!(normalize_device(""), "pc");
         assert_eq!(normalize_device("pc"), "pc");
         assert_eq!(normalize_device("mobile"), "mobile");
+        assert_eq!(normalize_device("admin"), "admin");
+        assert_eq!(normalize_device("Admin-Web"), "admin");
         assert_eq!(
             normalize_device("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"),
             "mobile"
