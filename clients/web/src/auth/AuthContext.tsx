@@ -29,6 +29,7 @@ import { clearDesktopSession, pushSession } from '../api/tauriBridge';
 import { clearMailCache, forgetMailCacheKey } from '../api/mailCache';
 import { clearChatCache } from '../api/chatCache';
 import { forgetChatStores } from '../api/chatStore';
+import { setImSelfId, startImSocket, stopImSocket } from '../api/imSocket';
 import type { MeInfo } from '../types';
 
 /** 绑定提醒状态：null = 无需绑定；number = 剩余提醒次数（0 表示再登录将被强制） */
@@ -108,6 +109,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  // IM 消息通道：跟随登录态建立/关闭（全局单例，路由切换不断开）
+  useEffect(() => {
+    if (!me) return;
+    setImSelfId(me.user_id);
+    startImSocket();
+  }, [me]);
+
   // access token 自动刷新后，同步给桌面原生通知器（后台 WS 用新 token 重连）
   useEffect(() => {
     const onRefreshed = (event: Event) => {
@@ -124,6 +132,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setMe(null);
       clearDesktopSession();
       clearMfaBindPrompt();
+      setImSelfId(null);
+      stopImSocket();
     };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
@@ -157,6 +167,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setMe(null);
     clearDesktopSession();
     clearMfaBindPrompt();
+    setImSelfId(null);
+    stopImSocket();
     // 本机缓存（邮件、会话/消息）只属于当前账号，退出登录即清空，并忘掉内存中的解密密钥
     forgetChatStores();
     forgetMailCacheKey();

@@ -32,7 +32,16 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { createMessageSync, mergeMessages } from '../api/messageSync';
-import { getToken, wsTicketUrl } from '../api/client';
+import { getToken } from '../api/client';
+import {
+  imSocketStatus,
+  sendImFrame,
+  setImSelfId,
+  startImSocket,
+  subscribeImFrames,
+  subscribeImOpen,
+  subscribeImStatus,
+} from '../api/imSocket';
 import {
   createDm,
   createGroup,
@@ -269,7 +278,7 @@ export default function ChatPage() {
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [oldestSeq, setOldestSeq] = useState<number | null>(null);
-  const [wsStatus, setWsStatus] = useState<WsStatus>('connecting');
+  const [wsStatus, setWsStatus] = useState<WsStatus>(() => imSocketStatus());
   const [draft, setDraft] = useState('');
   const [unread, setUnread] = useState<Record<string, number>>(() => store.unread);
   const [previews, setPreviews] = useState<Record<string, ConvPreview>>(() => store.previews);
@@ -352,7 +361,6 @@ export default function ChatPage() {
     return localStorage.getItem('eim-notify') === '1' && Notification.permission === 'granted';
   });
 
-  const wsRef = useRef<WebSocket | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeRef = useRef<string | null>(null);
   /** 全局去重集合与各会话最大序号由数据层跨挂载保留（页面卸载再进入不重复处理旧帧） */
@@ -381,7 +389,6 @@ export default function ChatPage() {
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   /** 拖拽进入深度（子元素间移动不误判离开） */
   const dragDepthRef = useRef(0);
-  const lastFrameAt = useRef(Date.now());
   const oldestSeqRef = useRef<number | null>(null);
   /** 各会话最后连续收到的 conv_seq */
   const lastSeqRef = store.lastSeqRef;
@@ -442,20 +449,16 @@ export default function ChatPage() {
    * WS 未就绪时先暂存，连接建立后补发。
    */
   const flushReads = useCallback(() => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (imSocketStatus() !== 'open') return;
     const pending = pendingReadRef.current;
     pendingReadRef.current = {};
     for (const [convId, seq] of Object.entries(pending)) {
-      ws.send(
-        JSON.stringify({
-          msg_type: 'read_receipt',
-          conv_id: convId,
-          conv_seq: seq,
-          payload: null,
-          ts: Date.now(),
-        }),
-      );
+      sendImFrame({
+        msg_type: 'read_receipt',
+        conv_id: convId,
+        conv_seq: seq,
+        payload: {},
+      });
     }
   }, []);
 
@@ -668,101 +671,38 @@ export default function ChatPage() {
     if (target && convs.some((c) => c.id === target)) setActiveId(target);
   }, [searchParams, convs]);
 
-  // WebSocket 生命周期：连接 + 心跳 + 指数退避重连
+  // 消息通道：全局单例连接（路由切换不断开，避免切菜单重新握手）
+  // 本页只订阅状态 / 帧 / 重连事件，连接本身由 api/imSocket 模块持有
   useEffect(() => {
     if (!me) return;
-    let disposed = false;
-    let retry = 0;
-    let retryTimer: number | null = null;
-
-    const scheduleReconnect = () => {
-      if (disposed) return;
-      wsRef.current = null;
-      setWsStatus('reconnecting');
-      // 指数退避 + ±20% 抖动：避免多客户端同时重连形成尖峰
-      const base = Math.min(1000 * 2 ** retry, 15000);
-      const delay = Math.round(base * (0.8 + Math.random() * 0.4));
-      retry += 1;
-      retryTimer = window.setTimeout(connect, delay);
-    };
-
-    const openSocket = (url: string) => {
-      const ws = new WebSocket(url);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        if (disposed) {
-          ws.close();
-          return;
-        }
-        retry = 0;
-        setWsStatus('open');
-        lastFrameAt.current = Date.now();
-        // 重连后刷新会话列表（对方可能新建了私聊），并补发暂存的已读位点
-        void refreshConvs();
-        flushReads();
-        // 重连后幂等重发未回显消息（同一 client_msg_id，服务端去重后仍会广播回显）
-        pendingOutRef.current.forEach((item, cmid) => {
-          if (ws.readyState !== WebSocket.OPEN) return;
-          ws.send(
-            JSON.stringify({
-              msg_type: 'chat',
-              conv_id: item.convId,
-              client_msg_id: cmid,
-              payload: item.payload,
-              ts: item.ts,
-            }),
-          );
+    setImSelfId(me.user_id);
+    const offStatus = subscribeImStatus((s) => setWsStatus(s));
+    const offFrames = subscribeImFrames((frame) => {
+      if (frame.msg_type === 'error') {
+        setNotice((frame.payload as { message?: string })?.message ?? '服务端错误');
+        return;
+      }
+      applyFrameRef.current(frame);
+    });
+    // 连接建立（含重连成功）：刷新会话列表、补发暂存已读与未回显消息
+    const offOpen = subscribeImOpen(() => {
+      void refreshConvs();
+      flushReads();
+      pendingOutRef.current.forEach((item, cmid) => {
+        sendImFrame({
+          msg_type: 'chat',
+          conv_id: item.convId,
+          client_msg_id: cmid,
+          payload: item.payload,
+          ts: item.ts,
         });
-      };
-      ws.onmessage = (ev) => {
-        lastFrameAt.current = Date.now();
-        try {
-          const frame = JSON.parse(String(ev.data)) as WsFrame;
-          if (frame.msg_type === 'error') {
-            setNotice((frame.payload as { message?: string })?.message ?? '服务端错误');
-            return;
-          }
-          applyFrameRef.current(frame);
-        } catch {
-          /* 忽略无法解析的帧 */
-        }
-      };
-      ws.onclose = () => {
-        if (disposed) return;
-        scheduleReconnect();
-      };
-    };
-
-    const connect = () => {
-      if (disposed) return;
-      if (!getToken()) return;
-      setWsStatus(retry === 0 ? 'connecting' : 'reconnecting');
-      // 票据走 HTTP（Bearer 鉴权），失败按同一退避策略重试
-      void wsTicketUrl()
-        .then((url) => {
-          if (!disposed) openSocket(url);
-        })
-        .catch(scheduleReconnect);
-    };
-
-    connect();
-
-    // 应用层心跳：25s Ping；75s 没收到任何帧 → 主动断开触发重连
-    const heartbeat = window.setInterval(() => {
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ msg_type: 'ping', payload: {}, ts: Date.now() }));
-      if (Date.now() - lastFrameAt.current > 75000) ws.close();
-    }, 25000);
-
+      });
+    });
+    startImSocket();
     return () => {
-      disposed = true;
-      window.clearInterval(heartbeat);
-      if (retryTimer) window.clearTimeout(retryTimer);
-      const ws = wsRef.current;
-      wsRef.current = null;
-      ws?.close();
+      offStatus();
+      offFrames();
+      offOpen();
     };
   }, [me, refreshConvs, flushReads]);
 
@@ -1310,8 +1250,7 @@ export default function ChatPage() {
   const sendPayload = useCallback(
     (payload: MsgPayload): boolean => {
       if (!activeId || !me) return false;
-      const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      if (imSocketStatus() !== 'open') return false;
       const cmid = crypto.randomUUID();
       pendingCmidRef.current.add(cmid);
       pendingOutRef.current.set(cmid, { convId: activeId, payload, ts: Date.now() });
@@ -1330,15 +1269,13 @@ export default function ChatPage() {
         ...prev,
         [activeId]: { text: previewOf(payload), ts: local.ts },
       }));
-      ws.send(
-        JSON.stringify({
-          msg_type: 'chat',
-          conv_id: activeId,
-          client_msg_id: cmid,
-          payload,
-          ts: local.ts,
-        }),
-      );
+      sendImFrame({
+        msg_type: 'chat',
+        conv_id: activeId,
+        client_msg_id: cmid,
+        payload,
+        ts: local.ts,
+      });
       const burst = findAnimatedEmoji(payload.text);
       if (burst) triggerEmojiBurst(burst.char, burst.anim);
       return true;
