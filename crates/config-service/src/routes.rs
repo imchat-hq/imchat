@@ -24,10 +24,11 @@ const MASK: &str = "******";
 pub fn router(state: ConfigState) -> Router {
     let public = Router::new()
         .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics));
+        .route("/metrics", get(metrics))
+        // 与其它服务一致：运行指标公开（admin-service 监控采集直接拉取，不带令牌）
+        .route("/api/v1/system/stats", get(system_stats));
 
     let internal = Router::new()
-        .route("/api/v1/system/stats", get(system_stats))
         .route("/internal/v1/snapshot", get(snapshot))
         .route("/internal/v1/import", post(import))
         .route("/internal/v1/instances/applied", post(instance_applied))
