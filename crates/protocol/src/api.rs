@@ -10,6 +10,10 @@ use uuid::Uuid;
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    /// 设备类别：`pc`（桌面客户端/电脑浏览器）/ `mobile`（手机、平板）。
+    /// 同类别内「后踢前」，pc 与 mobile 可同时在线；缺省按 pc 处理。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
     /// 动码令 6 位验证码（MFA 开启时必填）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<String>,
@@ -239,11 +243,13 @@ mod tests {
         let req = LoginRequest {
             username: "admin".into(),
             password: "admin123".into(),
+            device: "mobile".into(),
             totp_code: Some("123456".into()),
         };
         let json = serde_json::to_string(&req).unwrap();
         let back: LoginRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back.username, "admin");
+        assert_eq!(back.device, "mobile");
         assert_eq!(back.totp_code.as_deref(), Some("123456"));
     }
 
@@ -252,9 +258,11 @@ mod tests {
         let req = LoginRequest {
             username: "admin".into(),
             password: "admin123".into(),
+            device: String::new(),
             totp_code: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(!json.contains("totp_code"));
+        assert!(!json.contains("\"device\""));
     }
 }

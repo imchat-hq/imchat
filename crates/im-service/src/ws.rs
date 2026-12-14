@@ -276,8 +276,8 @@ pub fn chat_frame_from_stored(m: &StoredMessage) -> WsFrame {
     }
 }
 
-/// 连接期令牌复核间隔（登出/禁用最多延迟一个周期生效）
-const TOKEN_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// 连接期令牌复核间隔（登出/禁用/被同设备类别顶下线最多延迟一个周期生效）
+const TOKEN_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)

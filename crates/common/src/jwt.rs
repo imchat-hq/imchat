@@ -15,7 +15,28 @@ pub fn issue(
     roles: &[String],
     user_id: Uuid,
 ) -> Result<(String, SessionClaims)> {
-    issue_typed(cfg, username, dept, roles, user_id, cfg.ttl_secs, "access")
+    issue_typed(cfg, username, dept, roles, user_id, cfg.ttl_secs, "access", "")
+}
+
+/// 签发带设备类别的 access token（`pc` / `mobile`，用于同类别「后踢前」）
+pub fn issue_with_device(
+    cfg: &JwtConfig,
+    username: &str,
+    dept: &str,
+    roles: &[String],
+    user_id: Uuid,
+    device: &str,
+) -> Result<(String, SessionClaims)> {
+    issue_typed(
+        cfg,
+        username,
+        dept,
+        roles,
+        user_id,
+        cfg.ttl_secs,
+        "access",
+        device,
+    )
 }
 
 /// 签发 refresh token（独立有效期，仅用于换取新的 access token）
@@ -27,7 +48,38 @@ pub fn issue_refresh(
     user_id: Uuid,
     ttl_secs: i64,
 ) -> Result<(String, SessionClaims)> {
-    issue_typed(cfg, username, dept, roles, user_id, ttl_secs, "refresh")
+    issue_typed(
+        cfg,
+        username,
+        dept,
+        roles,
+        user_id,
+        ttl_secs,
+        "refresh",
+        "",
+    )
+}
+
+/// 签发带设备类别的 refresh token（刷新时按同一设备类别轮换，避免跨端串用）
+pub fn issue_refresh_with_device(
+    cfg: &JwtConfig,
+    username: &str,
+    dept: &str,
+    roles: &[String],
+    user_id: Uuid,
+    ttl_secs: i64,
+    device: &str,
+) -> Result<(String, SessionClaims)> {
+    issue_typed(
+        cfg,
+        username,
+        dept,
+        roles,
+        user_id,
+        ttl_secs,
+        "refresh",
+        device,
+    )
 }
 
 fn issue_typed(
@@ -38,6 +90,7 @@ fn issue_typed(
     user_id: Uuid,
     ttl_secs: i64,
     token_type: &str,
+    device: &str,
 ) -> Result<(String, SessionClaims)> {
     let now = Utc::now().timestamp();
     let mut claims = SessionClaims {
@@ -48,6 +101,7 @@ fn issue_typed(
         iat: now,
         exp: now + ttl_secs,
         jti: Uuid::new_v4(),
+        device: device.to_string(),
         token_type: token_type.to_string(),
         iss: None,
         aud: None,

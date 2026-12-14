@@ -381,6 +381,7 @@ impl AuthService {
             }
         }
         let roles = profile.roles.clone();
+        let device = common::session::normalize_device(&req.device);
         // 会话时长按管理端安全策略签发（access 短 TTL + refresh 轮换，审计 S-01）
         let (token, expires_at, refresh_token, refresh_expires_at) = self
             .issue_tokens(
@@ -389,6 +390,8 @@ impl AuthService {
                 &profile.department,
                 &roles,
                 i64::from(policy.session_ttl_hours) * 3600,
+                device,
+                None,
             )
             .await?;
 
@@ -429,7 +432,12 @@ impl AuthService {
             .unwrap_or(30 * 24 * 3600)
     }
 
-    /// 签发 access + refresh，并登记 jti（登出/禁用时可吊销）
+    /// 签发 access + refresh，并登记 jti（登出/禁用时可吊销）。
+    ///
+    /// `device` 为设备类别（pc / mobile）：同一类别只保留一处在线，
+    /// 新会话占据槽位后旧会话令牌立即吊销（后踢前），另一类别不受影响。
+    /// `rotated_refresh` 是本次刷新消费掉的旧 refresh jti，用于避免刷新轮换时
+    /// 把「自己的旧 access」当成被顶下线的会话吊销。
     async fn issue_tokens(
         &self,
         user_id: Uuid,
@@ -437,15 +445,25 @@ impl AuthService {
         dept: &str,
         roles: &[String],
         policy_ttl_secs: i64,
+        device: &str,
+        rotated_refresh: Option<Uuid>,
     ) -> Result<(String, i64, String, i64), AuthError> {
         let mut jwt = self.jwt.clone();
         jwt.ttl_secs = self.access_ttl_secs(policy_ttl_secs);
-        let (token, claims) = common::jwt::issue(&jwt, username, dept, roles, user_id)
-            .map_err(|e| AuthError::Internal(e.to_string()))?;
-        let refresh_ttl = Self::refresh_ttl_secs();
-        let (refresh_token, refresh_claims) =
-            common::jwt::issue_refresh(&jwt, username, dept, roles, user_id, refresh_ttl)
+        let (token, claims) =
+            common::jwt::issue_with_device(&jwt, username, dept, roles, user_id, device)
                 .map_err(|e| AuthError::Internal(e.to_string()))?;
+        let refresh_ttl = Self::refresh_ttl_secs();
+        let (refresh_token, refresh_claims) = common::jwt::issue_refresh_with_device(
+            &jwt,
+            username,
+            dept,
+            roles,
+            user_id,
+            refresh_ttl,
+            device,
+        )
+        .map_err(|e| AuthError::Internal(e.to_string()))?;
         common::session::register_login(
             user_id,
             claims.jti,
@@ -454,6 +472,24 @@ impl AuthService {
             refresh_ttl as u64,
         )
         .await;
+        // 后踢前：占据该设备类别槽位，旧会话的 access / refresh 立即失效
+        if let Some((old_access, old_exp, old_refresh)) = common::session::swap_device_slot(
+            user_id,
+            device,
+            claims.jti,
+            claims.exp,
+            Some(refresh_claims.jti),
+        )
+        .await
+        {
+            if rotated_refresh != old_refresh {
+                common::session::revoke_access_jti(Some(user_id), &old_access, old_exp).await;
+                if let Some(rj) = old_refresh {
+                    common::session::revoke_refresh(rj).await;
+                }
+                tracing::info!(user = %username, device, "同设备类别已有会话，旧会话已被顶下线");
+            }
+        }
         Ok((token, claims.exp, refresh_token, refresh_claims.exp))
     }
 
@@ -467,6 +503,12 @@ impl AuthService {
         let uid = claims
             .user_id()
             .map_err(|_| AuthError::InvalidCredentials)?;
+        let device = common::session::normalize_device(&claims.device);
+        // 该 refresh 所属会话是否已被同设备类别的新登录顶下线
+        if !common::session::is_slot_refresh(uid, device, claims.jti).await {
+            tracing::warn!(user = %claims.username, device, "refresh token 所属会话已被顶下线");
+            return Err(AuthError::InvalidCredentials);
+        }
         // 先消费：旧 refresh 立即失效（重放/并发只能成功一次）
         if common::session::take_refresh(claims.jti).await != Some(uid) {
             tracing::warn!(user = %claims.username, "refresh token 已失效或已被轮换");
@@ -491,6 +533,8 @@ impl AuthService {
                 &user.department,
                 &user.roles,
                 i64::from(policy.session_ttl_hours) * 3600,
+                device,
+                Some(claims.jti),
             )
             .await?;
         Ok(LoginResponse {
@@ -516,6 +560,15 @@ impl AuthService {
             if let Ok(claims) = common::jwt::decode(&self.jwt, token) {
                 let uid = claims.user_id().ok();
                 common::session::revoke_access_jti(uid, &claims.jti, claims.exp).await;
+                // 释放设备槽位：登出后同类别其它设备（若有）可正常登录，不被当成旧会话
+                if let Some(uid) = uid {
+                    common::session::release_device_slot(
+                        uid,
+                        common::session::normalize_device(&claims.device),
+                        claims.jti,
+                    )
+                    .await;
+                }
             }
         }
         if let Some(token) = refresh_token {
@@ -767,6 +820,7 @@ mod tests {
         LoginRequest {
             username: username.into(),
             password: password.into(),
+            device: String::new(),
             totp_code: code.map(|s| s.into()),
         }
     }

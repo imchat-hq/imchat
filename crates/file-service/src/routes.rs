@@ -149,6 +149,7 @@ fn ticket_claims(user_id: Uuid) -> SessionClaims {
         iat: now,
         exp: now + crate::ticket::TICKET_TTL_SECS as i64,
         jti: Uuid::new_v4(),
+        device: String::new(),
         token_type: "access".into(),
         iss: None,
         aud: None,

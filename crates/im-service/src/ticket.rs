@@ -88,6 +88,7 @@ mod tests {
             iat: 0,
             exp: i64::MAX,
             jti: Uuid::new_v4(),
+            device: String::new(),
             token_type: "access".into(),
             iss: None,
             aud: None,

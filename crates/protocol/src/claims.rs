@@ -17,6 +17,10 @@ pub struct SessionClaims {
     pub exp: i64,
     /// 会话唯一 ID（审计/吊销用）
     pub jti: Uuid,
+    /// 设备类别：`pc`（桌面客户端/电脑浏览器）/ `mobile`（手机、平板）；
+    /// 同一账号同一类别只允许一处在线，新登录顶掉旧会话。旧 token 无该字段，按 pc 处理。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
     /// 令牌类型：`access`（缺省，兼容旧 token）/ `refresh`
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub token_type: String,
@@ -53,6 +57,7 @@ mod tests {
             iat: 1000,
             exp: 2000,
             jti: Uuid::new_v4(),
+            device: "pc".into(),
             token_type: "access".into(),
             iss: None,
             aud: None,

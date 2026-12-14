@@ -26,6 +26,8 @@ struct LocalState {
     refresh: HashMap<String, (String, i64)>,
     /// user_id → access jti 集合
     user_jtis: HashMap<String, Vec<String>>,
+    /// 设备槽位（`user:device` → `access_jti|access_exp|refresh_jti`）
+    slots: HashMap<String, String>,
 }
 
 fn local() -> &'static Mutex<LocalState> {
@@ -43,6 +45,122 @@ fn refresh_key(jti: &Uuid) -> String {
 
 fn user_jti_key(user: &Uuid) -> String {
     format!("eim:user-jti:{user}")
+}
+
+fn slot_key(user: &Uuid, device: &str) -> String {
+    format!("eim:slot:{user}:{device}")
+}
+
+/// 设备槽位保留时长（覆盖 refresh 生命周期）
+const SLOT_TTL_SECS: u64 = 30 * 24 * 3600;
+
+/// 设备类别归一化：手机/平板 → `mobile`，其余（桌面客户端、电脑浏览器）→ `pc`。
+///
+/// 客户端可以在登录请求里显式声明；未声明时按 User-Agent 风格的原始串猜测，
+/// 猜不出来一律当 pc，保证旧客户端行为不变。
+pub fn normalize_device(raw: &str) -> &'static str {
+    let raw = raw.trim().to_ascii_lowercase();
+    const MOBILE: [&str; 5] = ["mobile", "android", "iphone", "ios", "harmonyos"];
+    if MOBILE.iter().any(|k| raw.contains(k)) || raw.contains("ipad") {
+        "mobile"
+    } else {
+        "pc"
+    }
+}
+
+/// 解析槽位值：`access_jti|access_exp|refresh_jti`
+fn parse_slot(raw: &str) -> Option<(Uuid, i64, Option<Uuid>)> {
+    let mut parts = raw.split('|');
+    let access = Uuid::parse_str(parts.next()?).ok()?;
+    let exp = parts.next()?.parse::<i64>().ok()?;
+    let refresh = parts.next().and_then(|s| Uuid::parse_str(s).ok());
+    Some((access, exp, refresh))
+}
+
+/// 占据设备槽位（「后踢前」的落点）。
+///
+/// 同一用户同一设备类别只保留一个会话：返回被顶下线会话的
+/// `(access_jti, access_exp, refresh_jti)`，由调用方负责吊销。
+/// 返回值与本次写入的 access jti 相同（同一会话刷新轮换）时返回 None。
+pub async fn swap_device_slot(
+    user: Uuid,
+    device: &str,
+    access_jti: Uuid,
+    access_exp: i64,
+    refresh_jti: Option<Uuid>,
+) -> Option<(Uuid, i64, Option<Uuid>)> {
+    let key = slot_key(&user, device);
+    let value = format!(
+        "{access_jti}|{access_exp}|{}",
+        refresh_jti.map(|j| j.to_string()).unwrap_or_default()
+    );
+    let mut previous: Option<String> = None;
+    if let Some(client) = redis() {
+        match client.get(&key).await {
+            Ok(v) => previous = v,
+            Err(e) => tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）：降级为进程内状态"),
+        }
+        if let Err(e) = client.set_ex(&key, &value, SLOT_TTL_SECS).await {
+            tracing::warn!(err = %e, "写入设备会话槽位失败（Redis）");
+        }
+    }
+    let mut state = local().lock().await;
+    if previous.is_none() {
+        previous = state.slots.get(&key).cloned();
+    }
+    state.slots.insert(key, value);
+    previous
+        .as_deref()
+        .and_then(parse_slot)
+        .filter(|(jti, _, _)| *jti != access_jti)
+}
+
+/// 该 refresh token 是否仍是所在设备槽位的有效凭证。
+///
+/// 被后来的登录顶下线后，旧 refresh 不再匹配槽位，无法续命。
+/// 槽位缺失（内存实现重启、Redis 未配置）时放行，避免正常会话无法续期。
+pub async fn is_slot_refresh(user: Uuid, device: &str, refresh_jti: Uuid) -> bool {
+    let key = slot_key(&user, device);
+    let mut raw: Option<String> = None;
+    if let Some(client) = redis() {
+        match client.get(&key).await {
+            Ok(v) => raw = v,
+            Err(e) => tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）"),
+        }
+    }
+    if raw.is_none() {
+        raw = local().lock().await.slots.get(&key).cloned();
+    }
+    match raw.as_deref().and_then(parse_slot) {
+        Some((_, _, Some(current))) => current == refresh_jti,
+        _ => true,
+    }
+}
+
+/// 登出时释放设备槽位（仅当前会话是槽位持有者时才清，避免误删新会话）
+pub async fn release_device_slot(user: Uuid, device: &str, access_jti: Uuid) {
+    let key = slot_key(&user, device);
+    let mut current: Option<String> = None;
+    if let Some(client) = redis() {
+        if let Ok(v) = client.get(&key).await {
+            current = v;
+        }
+    }
+    let mut state = local().lock().await;
+    if current.is_none() {
+        current = state.slots.get(&key).cloned();
+    }
+    let owned = current
+        .as_deref()
+        .and_then(parse_slot)
+        .map(|(jti, _, _)| jti == access_jti)
+        .unwrap_or(false);
+    if owned {
+        if let Some(client) = redis() {
+            let _ = client.del(&key).await;
+        }
+        state.slots.remove(&key);
+    }
 }
 
 /// 登录成功后登记会话（access 与 refresh 均登记）
@@ -249,5 +367,74 @@ mod tests {
         revoke_user_access(user, 600).await;
         assert!(is_revoked(&a).await);
         assert!(is_revoked(&b).await);
+    }
+
+    #[tokio::test]
+    async fn device_slot_kicks_previous_session_of_same_class() {
+        let user = Uuid::new_v4();
+        let exp = chrono::Utc::now().timestamp() + 600;
+        let pc_old = Uuid::new_v4();
+        let pc_new = Uuid::new_v4();
+        let pc_refresh = Uuid::new_v4();
+
+        assert_eq!(
+            swap_device_slot(user, "pc", pc_old, exp, Some(Uuid::new_v4())).await,
+            None
+        );
+        let kicked = swap_device_slot(user, "pc", pc_new, exp, Some(pc_refresh)).await;
+        assert_eq!(kicked.map(|(jti, _, _)| jti), Some(pc_old));
+
+        // 新会话的 refresh 是槽位有效凭证，旧的不再有效
+        assert!(is_slot_refresh(user, "pc", pc_refresh).await);
+    }
+
+    #[tokio::test]
+    async fn device_slot_keeps_mobile_and_pc_independent() {
+        let user = Uuid::new_v4();
+        let exp = chrono::Utc::now().timestamp() + 600;
+        let pc = Uuid::new_v4();
+        let mobile = Uuid::new_v4();
+        swap_device_slot(user, "pc", pc, exp, None).await;
+        assert_eq!(
+            swap_device_slot(user, "mobile", mobile, exp, None).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn release_device_slot_only_by_owner() {
+        let exp = chrono::Utc::now().timestamp() + 600;
+
+        // 非持有者登出：槽位保留，后来者仍会顶掉原会话
+        let u1 = Uuid::new_v4();
+        let holder = Uuid::new_v4();
+        swap_device_slot(u1, "pc", holder, exp, None).await;
+        release_device_slot(u1, "pc", Uuid::new_v4()).await;
+        assert_eq!(
+            swap_device_slot(u1, "pc", Uuid::new_v4(), exp, None)
+                .await
+                .map(|(jti, _, _)| jti),
+            Some(holder)
+        );
+
+        // 持有者登出：槽位清空，后续登录不会顶掉任何人
+        let u2 = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        swap_device_slot(u2, "pc", owner, exp, None).await;
+        release_device_slot(u2, "pc", owner).await;
+        assert_eq!(
+            swap_device_slot(u2, "pc", Uuid::new_v4(), exp, None).await,
+            None
+        );
+    }
+
+    #[test]
+    fn normalize_device_maps_mobile_and_pc() {
+        assert_eq!(normalize_device(""), "pc");
+        assert_eq!(normalize_device("pc"), "pc");
+        assert_eq!(normalize_device("mobile"), "mobile");
+        assert_eq!(normalize_device("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"), "mobile");
+        assert_eq!(normalize_device("Mozilla/5.0 (Linux; Android 14)"), "mobile");
+        assert_eq!(normalize_device("Mozilla/5.0 (Windows NT 10.0) Chrome"), "pc");
     }
 }

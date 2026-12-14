@@ -9,6 +9,18 @@ import type {
   TotpStatus,
 } from '../types';
 
+/**
+ * 设备类别：桌面客户端 / 电脑浏览器 = `pc`，手机、平板浏览器 = `mobile`。
+ * 服务端按类别「后踢前」：同类别只允许一处在线，pc 与 mobile 可同时在线。
+ */
+export function deviceClass(): 'pc' | 'mobile' {
+  if (typeof window !== 'undefined' && (window as unknown as { __TAURI__?: unknown }).__TAURI__) {
+    return 'pc';
+  }
+  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
+  return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ? 'mobile' : 'pc';
+}
+
 export function login(
   username: string,
   password: string,
@@ -19,6 +31,7 @@ export function login(
     body: JSON.stringify({
       username,
       password,
+      device: deviceClass(),
       ...(totpCode ? { totp_code: totpCode } : {}),
     }),
   });

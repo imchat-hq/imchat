@@ -464,10 +464,24 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+/** 设备类别：手机/平板浏览器 = mobile，其余 = pc（服务端按类别后踢前） */
+function deviceClass(): 'pc' | 'mobile' {
+  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
+  return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ? 'mobile' : 'pc';
+}
+
 export async function login(username: string, password: string, totpCode?: string): Promise<MeInfo> {
   const resp = await api<{ token: string; user: { username: string } }>(
     LOGIN_PATH,
-    { method: 'POST', body: JSON.stringify({ username, password, totp_code: totpCode || undefined }) },
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        username,
+        password,
+        device: deviceClass(),
+        totp_code: totpCode || undefined,
+      }),
+    },
   );
   setToken(resp.token);
   return me();
