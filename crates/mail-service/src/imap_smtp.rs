@@ -1772,6 +1772,11 @@ pub fn decode_uid(id: Uuid) -> Option<(Folder, Option<u32>, u32)> {
         5 => Folder::Trash,
         _ => return None,
     };
+    // encode_uid 生成的 id 尾部 [9..16] 恒为 0；随机 UUID 大多带非零尾巴，
+    // 据此拒绝非本服务生成的 id（仅凭文件夹字节会有约 2% 误判）。
+    if b[9..16].iter().any(|x| *x != 0) {
+        return None;
+    }
     if b[5..16].iter().all(|x| *x == 0) {
         let uid = u32::from_be_bytes([b[1], b[2], b[3], b[4]]);
         return (uid > 0).then_some((folder, None, uid));
@@ -2293,7 +2298,12 @@ mod tests {
                 assert_eq!(back_uv, Some(norm_uidvalidity(uidvalidity)));
             }
         }
-        assert!(decode_uid(Uuid::new_v4()).is_none());
+        // 非本服务编码的 UUID 必须拒绝（用固定字节，避免随机 UUID 偶发命中合法前缀）
+        let mut garbage = [0u8; 16];
+        garbage[0] = 1; // 文件夹字节合法，但尾部有脏数据
+        garbage[5..16].fill(0xAB);
+        assert!(decode_uid(Uuid::from_bytes(garbage)).is_none());
+        assert!(decode_uid(Uuid::nil()).is_none());
     }
 
     #[test]
