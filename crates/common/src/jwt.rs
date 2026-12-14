@@ -15,7 +15,16 @@ pub fn issue(
     roles: &[String],
     user_id: Uuid,
 ) -> Result<(String, SessionClaims)> {
-    issue_typed(cfg, username, dept, roles, user_id, cfg.ttl_secs, "access", "")
+    issue_typed(
+        cfg,
+        username,
+        dept,
+        roles,
+        user_id,
+        cfg.ttl_secs,
+        "access",
+        "",
+    )
 }
 
 /// 签发带设备类别的 access token（`pc` / `mobile`，用于同类别「后踢前」）
@@ -48,16 +57,7 @@ pub fn issue_refresh(
     user_id: Uuid,
     ttl_secs: i64,
 ) -> Result<(String, SessionClaims)> {
-    issue_typed(
-        cfg,
-        username,
-        dept,
-        roles,
-        user_id,
-        ttl_secs,
-        "refresh",
-        "",
-    )
+    issue_typed(cfg, username, dept, roles, user_id, ttl_secs, "refresh", "")
 }
 
 /// 签发带设备类别的 refresh token（刷新时按同一设备类别轮换，避免跨端串用）
@@ -71,14 +71,7 @@ pub fn issue_refresh_with_device(
     device: &str,
 ) -> Result<(String, SessionClaims)> {
     issue_typed(
-        cfg,
-        username,
-        dept,
-        roles,
-        user_id,
-        ttl_secs,
-        "refresh",
-        device,
+        cfg, username, dept, roles, user_id, ttl_secs, "refresh", device,
     )
 }
 

@@ -113,6 +113,8 @@ pub struct AuthService {
     policy: Arc<SecurityPolicyStore>,
     /// 登录 IP 限流（审计 S6）
     ip_limiter: IpRateLimiter,
+    /// 设备会话槽位（同设备类别后踢前；Redis 可用时多副本共享）
+    slots: common::session::DeviceSlots,
 }
 
 impl AuthService {
@@ -135,6 +137,7 @@ impl AuthService {
             jwt: section.jwt.clone(),
             policy,
             ip_limiter: IpRateLimiter::new(),
+            slots: common::session::DeviceSlots::new(),
         }
     }
 
@@ -473,14 +476,16 @@ impl AuthService {
         )
         .await;
         // 后踢前：占据该设备类别槽位，旧会话的 access / refresh 立即失效
-        if let Some((old_access, old_exp, old_refresh)) = common::session::swap_device_slot(
-            user_id,
-            device,
-            claims.jti,
-            claims.exp,
-            Some(refresh_claims.jti),
-        )
-        .await
+        if let Some((old_access, old_exp, old_refresh)) = self
+            .slots
+            .swap(
+                user_id,
+                device,
+                claims.jti,
+                claims.exp,
+                Some(refresh_claims.jti),
+            )
+            .await
         {
             if rotated_refresh != old_refresh {
                 common::session::revoke_access_jti(Some(user_id), &old_access, old_exp).await;
@@ -505,7 +510,7 @@ impl AuthService {
             .map_err(|_| AuthError::InvalidCredentials)?;
         let device = common::session::normalize_device(&claims.device);
         // 该 refresh 所属会话是否已被同设备类别的新登录顶下线
-        if !common::session::is_slot_refresh(uid, device, claims.jti).await {
+        if !self.slots.is_current_refresh(uid, device, claims.jti).await {
             tracing::warn!(user = %claims.username, device, "refresh token 所属会话已被顶下线");
             return Err(AuthError::InvalidCredentials);
         }
@@ -562,12 +567,13 @@ impl AuthService {
                 common::session::revoke_access_jti(uid, &claims.jti, claims.exp).await;
                 // 释放设备槽位：登出后同类别其它设备（若有）可正常登录，不被当成旧会话
                 if let Some(uid) = uid {
-                    common::session::release_device_slot(
-                        uid,
-                        common::session::normalize_device(&claims.device),
-                        claims.jti,
-                    )
-                    .await;
+                    self.slots
+                        .release(
+                            uid,
+                            common::session::normalize_device(&claims.device),
+                            claims.jti,
+                        )
+                        .await;
                 }
             }
         }

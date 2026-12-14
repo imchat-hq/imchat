@@ -26,8 +26,6 @@ struct LocalState {
     refresh: HashMap<String, (String, i64)>,
     /// user_id → access jti 集合
     user_jtis: HashMap<String, Vec<String>>,
-    /// 设备槽位（`user:device` → `access_jti|access_exp|refresh_jti`）
-    slots: HashMap<String, String>,
 }
 
 fn local() -> &'static Mutex<LocalState> {
@@ -77,89 +75,107 @@ fn parse_slot(raw: &str) -> Option<(Uuid, i64, Option<Uuid>)> {
     Some((access, exp, refresh))
 }
 
-/// 占据设备槽位（「后踢前」的落点）。
+/// 设备槽位表：同一进程持有一份，Redis 可用时多副本共享。
 ///
-/// 同一用户同一设备类别只保留一个会话：返回被顶下线会话的
-/// `(access_jti, access_exp, refresh_jti)`，由调用方负责吊销。
-/// 返回值与本次写入的 access jti 相同（同一会话刷新轮换）时返回 None。
-pub async fn swap_device_slot(
-    user: Uuid,
-    device: &str,
-    access_jti: Uuid,
-    access_exp: i64,
-    refresh_jti: Option<Uuid>,
-) -> Option<(Uuid, i64, Option<Uuid>)> {
-    let key = slot_key(&user, device);
-    let value = format!(
-        "{access_jti}|{access_exp}|{}",
-        refresh_jti.map(|j| j.to_string()).unwrap_or_default()
-    );
-    let mut previous: Option<String> = None;
-    if let Some(client) = redis() {
-        match client.get(&key).await {
-            Ok(v) => previous = v,
-            Err(e) => tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）：降级为进程内状态"),
-        }
-        if let Err(e) = client.set_ex(&key, &value, SLOT_TTL_SECS).await {
-            tracing::warn!(err = %e, "写入设备会话槽位失败（Redis）");
-        }
-    }
-    let mut state = local().lock().await;
-    if previous.is_none() {
-        previous = state.slots.get(&key).cloned();
-    }
-    state.slots.insert(key, value);
-    previous
-        .as_deref()
-        .and_then(parse_slot)
-        .filter(|(jti, _, _)| *jti != access_jti)
+/// 单独做成实例而不是全局静态，是为了让不同服务实例（以及并行测试里的
+/// 多个 AuthService）互不干扰。
+#[derive(Default)]
+pub struct DeviceSlots {
+    local: Mutex<HashMap<String, String>>,
 }
 
-/// 该 refresh token 是否仍是所在设备槽位的有效凭证。
-///
-/// 被后来的登录顶下线后，旧 refresh 不再匹配槽位，无法续命。
-/// 槽位缺失（内存实现重启、Redis 未配置）时放行，避免正常会话无法续期。
-pub async fn is_slot_refresh(user: Uuid, device: &str, refresh_jti: Uuid) -> bool {
-    let key = slot_key(&user, device);
-    let mut raw: Option<String> = None;
-    if let Some(client) = redis() {
-        match client.get(&key).await {
-            Ok(v) => raw = v,
-            Err(e) => tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）"),
-        }
+impl DeviceSlots {
+    pub fn new() -> Self {
+        Self::default()
     }
-    if raw.is_none() {
-        raw = local().lock().await.slots.get(&key).cloned();
-    }
-    match raw.as_deref().and_then(parse_slot) {
-        Some((_, _, Some(current))) => current == refresh_jti,
-        _ => true,
-    }
-}
 
-/// 登出时释放设备槽位（仅当前会话是槽位持有者时才清，避免误删新会话）
-pub async fn release_device_slot(user: Uuid, device: &str, access_jti: Uuid) {
-    let key = slot_key(&user, device);
-    let mut current: Option<String> = None;
-    if let Some(client) = redis() {
-        if let Ok(v) = client.get(&key).await {
-            current = v;
-        }
-    }
-    let mut state = local().lock().await;
-    if current.is_none() {
-        current = state.slots.get(&key).cloned();
-    }
-    let owned = current
-        .as_deref()
-        .and_then(parse_slot)
-        .map(|(jti, _, _)| jti == access_jti)
-        .unwrap_or(false);
-    if owned {
+    /// 占据设备槽位（「后踢前」的落点）。
+    ///
+    /// 同一用户同一设备类别只保留一个会话：返回被顶下线会话的
+    /// `(access_jti, access_exp, refresh_jti)`，由调用方负责吊销。
+    /// 返回值与本次写入的 access jti 相同（同一会话刷新轮换）时返回 None。
+    pub async fn swap(
+        &self,
+        user: Uuid,
+        device: &str,
+        access_jti: Uuid,
+        access_exp: i64,
+        refresh_jti: Option<Uuid>,
+    ) -> Option<(Uuid, i64, Option<Uuid>)> {
+        let key = slot_key(&user, device);
+        let value = format!(
+            "{access_jti}|{access_exp}|{}",
+            refresh_jti.map(|j| j.to_string()).unwrap_or_default()
+        );
+        let mut previous: Option<String> = None;
         if let Some(client) = redis() {
-            let _ = client.del(&key).await;
+            match client.get(&key).await {
+                Ok(v) => previous = v,
+                Err(e) => {
+                    tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）：降级为进程内状态")
+                }
+            }
+            if let Err(e) = client.set_ex(&key, &value, SLOT_TTL_SECS).await {
+                tracing::warn!(err = %e, "写入设备会话槽位失败（Redis）");
+            }
         }
-        state.slots.remove(&key);
+        let mut local = self.local.lock().await;
+        if previous.is_none() {
+            previous = local.get(&key).cloned();
+        }
+        local.insert(key, value);
+        previous
+            .as_deref()
+            .and_then(parse_slot)
+            .filter(|(jti, _, _)| *jti != access_jti)
+    }
+
+    /// 该 refresh token 是否仍是所在设备槽位的有效凭证。
+    ///
+    /// 被后来的登录顶下线后，旧 refresh 不再匹配槽位，无法续命。
+    /// 槽位缺失（内存实现重启、Redis 未配置）时放行，避免正常会话无法续期。
+    pub async fn is_current_refresh(&self, user: Uuid, device: &str, refresh_jti: Uuid) -> bool {
+        let key = slot_key(&user, device);
+        let mut raw: Option<String> = None;
+        if let Some(client) = redis() {
+            match client.get(&key).await {
+                Ok(v) => raw = v,
+                Err(e) => tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）"),
+            }
+        }
+        if raw.is_none() {
+            raw = self.local.lock().await.get(&key).cloned();
+        }
+        match raw.as_deref().and_then(parse_slot) {
+            Some((_, _, Some(current))) => current == refresh_jti,
+            _ => true,
+        }
+    }
+
+    /// 登出时释放设备槽位（仅当前会话是槽位持有者时才清，避免误删新会话）
+    pub async fn release(&self, user: Uuid, device: &str, access_jti: Uuid) {
+        let key = slot_key(&user, device);
+        let mut current: Option<String> = None;
+        if let Some(client) = redis() {
+            if let Ok(v) = client.get(&key).await {
+                current = v;
+            }
+        }
+        let mut local = self.local.lock().await;
+        if current.is_none() {
+            current = local.get(&key).cloned();
+        }
+        let owned = current
+            .as_deref()
+            .and_then(parse_slot)
+            .map(|(jti, _, _)| jti == access_jti)
+            .unwrap_or(false);
+        if owned {
+            if let Some(client) = redis() {
+                let _ = client.del(&key).await;
+            }
+            local.remove(&key);
+        }
     }
 }
 
@@ -371,6 +387,7 @@ mod tests {
 
     #[tokio::test]
     async fn device_slot_kicks_previous_session_of_same_class() {
+        let slots = DeviceSlots::new();
         let user = Uuid::new_v4();
         let exp = chrono::Utc::now().timestamp() + 600;
         let pc_old = Uuid::new_v4();
@@ -378,40 +395,42 @@ mod tests {
         let pc_refresh = Uuid::new_v4();
 
         assert_eq!(
-            swap_device_slot(user, "pc", pc_old, exp, Some(Uuid::new_v4())).await,
+            slots
+                .swap(user, "pc", pc_old, exp, Some(Uuid::new_v4()))
+                .await,
             None
         );
-        let kicked = swap_device_slot(user, "pc", pc_new, exp, Some(pc_refresh)).await;
+        let kicked = slots.swap(user, "pc", pc_new, exp, Some(pc_refresh)).await;
         assert_eq!(kicked.map(|(jti, _, _)| jti), Some(pc_old));
 
         // 新会话的 refresh 是槽位有效凭证，旧的不再有效
-        assert!(is_slot_refresh(user, "pc", pc_refresh).await);
+        assert!(slots.is_current_refresh(user, "pc", pc_refresh).await);
     }
 
     #[tokio::test]
     async fn device_slot_keeps_mobile_and_pc_independent() {
+        let slots = DeviceSlots::new();
         let user = Uuid::new_v4();
         let exp = chrono::Utc::now().timestamp() + 600;
         let pc = Uuid::new_v4();
         let mobile = Uuid::new_v4();
-        swap_device_slot(user, "pc", pc, exp, None).await;
-        assert_eq!(
-            swap_device_slot(user, "mobile", mobile, exp, None).await,
-            None
-        );
+        slots.swap(user, "pc", pc, exp, None).await;
+        assert_eq!(slots.swap(user, "mobile", mobile, exp, None).await, None);
     }
 
     #[tokio::test]
     async fn release_device_slot_only_by_owner() {
+        let slots = DeviceSlots::new();
         let exp = chrono::Utc::now().timestamp() + 600;
 
         // 非持有者登出：槽位保留，后来者仍会顶掉原会话
         let u1 = Uuid::new_v4();
         let holder = Uuid::new_v4();
-        swap_device_slot(u1, "pc", holder, exp, None).await;
-        release_device_slot(u1, "pc", Uuid::new_v4()).await;
+        slots.swap(u1, "pc", holder, exp, None).await;
+        slots.release(u1, "pc", Uuid::new_v4()).await;
         assert_eq!(
-            swap_device_slot(u1, "pc", Uuid::new_v4(), exp, None)
+            slots
+                .swap(u1, "pc", Uuid::new_v4(), exp, None)
                 .await
                 .map(|(jti, _, _)| jti),
             Some(holder)
@@ -420,12 +439,9 @@ mod tests {
         // 持有者登出：槽位清空，后续登录不会顶掉任何人
         let u2 = Uuid::new_v4();
         let owner = Uuid::new_v4();
-        swap_device_slot(u2, "pc", owner, exp, None).await;
-        release_device_slot(u2, "pc", owner).await;
-        assert_eq!(
-            swap_device_slot(u2, "pc", Uuid::new_v4(), exp, None).await,
-            None
-        );
+        slots.swap(u2, "pc", owner, exp, None).await;
+        slots.release(u2, "pc", owner).await;
+        assert_eq!(slots.swap(u2, "pc", Uuid::new_v4(), exp, None).await, None);
     }
 
     #[test]
@@ -433,8 +449,17 @@ mod tests {
         assert_eq!(normalize_device(""), "pc");
         assert_eq!(normalize_device("pc"), "pc");
         assert_eq!(normalize_device("mobile"), "mobile");
-        assert_eq!(normalize_device("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"), "mobile");
-        assert_eq!(normalize_device("Mozilla/5.0 (Linux; Android 14)"), "mobile");
-        assert_eq!(normalize_device("Mozilla/5.0 (Windows NT 10.0) Chrome"), "pc");
+        assert_eq!(
+            normalize_device("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)"),
+            "mobile"
+        );
+        assert_eq!(
+            normalize_device("Mozilla/5.0 (Linux; Android 14)"),
+            "mobile"
+        );
+        assert_eq!(
+            normalize_device("Mozilla/5.0 (Windows NT 10.0) Chrome"),
+            "pc"
+        );
     }
 }

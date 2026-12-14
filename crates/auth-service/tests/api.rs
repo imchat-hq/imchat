@@ -801,8 +801,9 @@ async fn profile_extended_fields_flow() {
     assert_eq!(v["landline"], "");
     assert_eq!(v["department"], "");
 
-    // 重新登录（目录同步 upsert）不覆盖用户资料字段；部门同步亦不覆盖
-    let _ = login_token(&app, "zhangming", "pass123").await;
+    // 重新登录（目录同步 upsert）不覆盖用户资料字段；部门同步亦不覆盖。
+    // 同设备类别后踢前：重新登录后旧 token 已失效，后续请求改用新 token。
+    let zhang = login_token(&app, "zhangming", "pass123").await;
     let (status, _v) = api_req(
         &app,
         axum::http::Method::PUT,
@@ -815,7 +816,7 @@ async fn profile_extended_fields_flow() {
     )
     .await;
     assert_eq!(status, 200);
-    let _ = login_token(&app, "zhangming", "pass123").await;
+    let zhang = login_token(&app, "zhangming", "pass123").await;
     let (_, v) = api_req(
         &app,
         axum::http::Method::GET,
