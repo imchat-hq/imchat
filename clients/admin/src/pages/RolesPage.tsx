@@ -153,7 +153,7 @@ export default function RolesPage() {
   if (editing !== null) {
     const isNew = editing === 'new';
     return (
-      <div>
+      <div className="page-fill">
         <h2 className="page-title">{isNew ? '新建角色' : `编辑角色：${editing.name}`}</h2>
         <p className="page-desc">
           菜单权限决定该角色用户在员工端可见的功能模块；勾选「全部菜单」后新增模块自动可见。
@@ -161,7 +161,7 @@ export default function RolesPage() {
         {notice && <div className="form-notice">{notice}</div>}
         {error && <div className="form-error">{error}</div>}
 
-        <Card>
+        <Card className="page-fill-card">
           <Form layout="vertical">
             <Row gutter={16}>
               <Col span={8}>
@@ -318,7 +318,7 @@ export default function RolesPage() {
   ];
 
   return (
-    <div>
+    <div className="page-fill">
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
           <h2 className="page-title" style={{ marginBottom: 4 }}>角色管理</h2>
@@ -334,7 +334,7 @@ export default function RolesPage() {
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 
-      <Card>
+      <Card className="page-fill-card">
         <Table<Role>
           rowKey="id"
           dataSource={roles}

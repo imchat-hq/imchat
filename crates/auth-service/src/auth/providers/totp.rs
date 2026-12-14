@@ -94,32 +94,38 @@ impl TotpManager {
     }
 
     pub async fn has_seed(&self, user_id: &Uuid) -> Result<bool, crate::auth::AuthError> {
-        Ok(self
-            .store
-            .get_totp_secret(*user_id)
-            .await
-            .map_err(store_err)?
-            .is_some())
+        match self.store.get_totp_secret(*user_id).await {
+            Ok(secret) => Ok(secret.is_some()),
+            // 种子密文解不开（密钥丢失/轮换未带旧钥）：按“未绑定”处理，
+            // 让用户登录后重新绑定，避免整个账号被 500 卡死。
+            Err(UserStoreError::SecretUnreadable(e)) => {
+                tracing::warn!(user = %user_id, error = %e, "动码令种子无法解密，按未绑定处理（可重新绑定）");
+                Ok(false)
+            }
+            Err(e) => Err(store_err(e)),
+        }
     }
 
-    /// 清除种子（管理员重置动码令）
+    /// 清除种子（管理员重置动码令）；未绑定也视为成功，保证重置幂等
     pub async fn reset(&self, user_id: &Uuid) -> Result<(), crate::auth::AuthError> {
-        self.store
-            .delete_totp_secret(*user_id)
-            .await
-            .map_err(store_err)
+        match self.store.delete_totp_secret(*user_id).await {
+            Ok(()) => Ok(()),
+            Err(UserStoreError::NotFound(_)) => Ok(()),
+            Err(e) => Err(store_err(e)),
+        }
     }
 
     /// 校验验证码（含时间窗容差）。存储故障时返回 Err（fail-closed，不放行）
     pub async fn verify(&self, user_id: &Uuid, code: &str) -> Result<bool, crate::auth::AuthError> {
-        match self
-            .store
-            .get_totp_secret(*user_id)
-            .await
-            .map_err(store_err)?
-        {
-            Some(s) => Ok(self.verify_with_secret(&s, code)),
-            None => Ok(false),
+        match self.store.get_totp_secret(*user_id).await {
+            Ok(Some(s)) => Ok(self.verify_with_secret(&s, code)),
+            Ok(None) => Ok(false),
+            // 与 has_seed 保持一致：解不开的种子按未绑定处理，不因内部错误挡住登录
+            Err(UserStoreError::SecretUnreadable(e)) => {
+                tracing::warn!(user = %user_id, error = %e, "动码令种子无法解密，拒绝本次验证码");
+                Ok(false)
+            }
+            Err(e) => Err(store_err(e)),
         }
     }
 
@@ -263,6 +269,18 @@ mod tests {
     async fn verify_without_seed_fails() {
         let (m, _store) = manager();
         assert!(!m.verify(&Uuid::new_v4(), "123456").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reset_is_idempotent() {
+        let (m, store) = manager();
+        let uid = Uuid::new_v4();
+        register(&store, uid, "admin").await;
+        m.generate_setup(uid, "admin").await.unwrap();
+        m.reset(&uid).await.expect("首次重置应成功");
+        // 未绑定时再次重置也应成功（管理端重复点击/恢复流程）
+        m.reset(&uid).await.expect("重复重置应幂等");
+        assert!(!m.has_seed(&uid).await.unwrap());
     }
 
     #[tokio::test]

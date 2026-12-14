@@ -3745,6 +3745,8 @@ html.tauri-shell body { background: transparent !important; }
   box-shadow: 0 6px 24px rgba(15, 23, 42, .12);
 }
 .mfa-bind-banner .btn { flex: none; }
+/* 桌面壳有顶部标题栏时下移，避免被 36px 的窗口标题栏遮挡 */
+.app.has-titlebar .mfa-bind-banner { top: 48px; }
 
 /* ==================== 表情面板 / @提及 / 动态表情 ==================== */
 

@@ -168,6 +168,10 @@ pub enum UserStoreError {
     UsernameTaken(String),
     #[error("store backend error: {0}")]
     Backend(String),
+    /// 种子密文无法解密（密钥轮换/丢失/篡改）：调用方应视为“未绑定”并允许重新绑定，
+    /// 而不是把用户挡在登录之外。
+    #[error("totp secret unreadable: {0}")]
+    SecretUnreadable(String),
 }
 
 #[async_trait]
@@ -437,7 +441,7 @@ impl UserStore for MemoryUserStore {
                 .cipher
                 .decrypt(id, &enc)
                 .map(Some)
-                .map_err(|e| UserStoreError::Backend(e.to_string())),
+                .map_err(|e| UserStoreError::SecretUnreadable(e.to_string())),
             None => Ok(None),
         }
     }

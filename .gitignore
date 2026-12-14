@@ -33,6 +33,7 @@ data/capabilities/
 # 配置中心：内存存储落盘（含 secret 密文）与 SDK 本地缓存
 data/config-center.json
 data/.config-cache/
+data/totp-seed.key
 
 # 本地工具产物（Trae 计划草稿 / HTML 分享包）
 .trae/

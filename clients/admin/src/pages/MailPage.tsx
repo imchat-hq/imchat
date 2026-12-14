@@ -255,7 +255,7 @@ export default function MailPage() {
   }
 
   return (
-    <div>
+    <div className="page-fill">
       <h2 className="page-title">邮箱服务</h2>
       <p className="page-desc">
         员工端使用各自绑定的邮箱，邮件状态（星标、回收站、归档、标签）由服务端统一管理。
@@ -265,12 +265,12 @@ export default function MailPage() {
       {/* ==================== 用户邮箱 ==================== */}
       <Card
         title="用户邮箱"
+        className="page-fill-card"
         extra={
           <Button size="small" onClick={loadAccounts}>
             刷新
           </Button>
         }
-        style={{ marginBottom: 24 }}
       >
         {accountsError && (
           <Alert type="error" showIcon title={accountsError} style={{ marginBottom: 12 }} />

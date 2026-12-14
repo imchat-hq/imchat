@@ -76,8 +76,9 @@ async fn main() -> anyhow::Result<()> {
         auth_service::auth::crypto::validate_seed_key(seed_key)?;
     }
     let cipher = if seed_key.is_empty() {
-        tracing::warn!("未配置 totp.seed_key：使用随机密钥，动码令种子不跨重启存活（仅限开发）");
-        SeedCipher::random()
+        // 开发模式：首次生成后落盘复用，认证服务重启后已绑定的动码令仍可解密。
+        // 生产模式（production / strict）在 secure_startup 阶段已因空 seed_key 拒绝启动。
+        dev_seed_cipher()?
     } else {
         let c = SeedCipher::from_base64_with_old(seed_key, old_seed_key.as_deref())?;
         if c.has_old_key() {
@@ -241,4 +242,46 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(common::shutdown::signal())
     .await?;
     Ok(())
+}
+
+/// 开发模式 TOTP 种子密钥：落盘复用，避免认证服务重启后所有动码令绑定失效。
+///
+/// 查找顺序：`EIM_TOTP_SEED_KEY`（在 main 中优先处理）> `EIM_TOTP_SEED_KEY_FILE`
+/// > `data/totp-seed.key` > 首次生成并写入。生产模式必须显式配置密钥，
+/// 空值会在 `secure_startup` 阶段拒绝启动，不会走到这里。
+fn dev_seed_cipher() -> anyhow::Result<SeedCipher> {
+    let path = std::env::var("EIM_TOTP_SEED_KEY_FILE")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| "data/totp-seed.key".to_string());
+    let old = common::security::env_nonempty("EIM_TOTP_SEED_KEY_OLD");
+    match std::fs::read_to_string(&path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            let cipher = SeedCipher::from_base64_with_old(raw.trim(), old.as_deref())?;
+            tracing::warn!(
+                path = %path,
+                "未配置 totp.seed_key：使用开发密钥文件（认证服务重启后动码令仍可解密）"
+            );
+            Ok(cipher)
+        }
+        Ok(_) => anyhow::bail!("开发种子密钥文件 {path} 为空；删除该文件后重启会自动重新生成"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let key = SeedCipher::random_base64();
+            if let Some(dir) = std::path::Path::new(&path).parent() {
+                if !dir.as_os_str().is_empty() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| anyhow::anyhow!("创建种子密钥目录失败（{path}）: {e}"))?;
+                }
+            }
+            std::fs::write(&path, format!("{key}\n"))
+                .map_err(|e| anyhow::anyhow!("写入开发种子密钥文件失败（{path}）: {e}"))?;
+            tracing::warn!(
+                path = %path,
+                "未配置 totp.seed_key：已生成开发密钥文件（认证服务重启后动码令仍可解密）"
+            );
+            Ok(SeedCipher::from_base64_with_old(&key, old.as_deref())?)
+        }
+        Err(e) => Err(anyhow::anyhow!("读取开发种子密钥文件失败（{path}）: {e}")),
+    }
 }

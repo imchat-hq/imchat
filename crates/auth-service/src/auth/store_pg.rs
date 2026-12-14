@@ -461,7 +461,7 @@ impl UserStore for PgUserStore {
                 .cipher
                 .decrypt(id, &e)
                 .map(Some)
-                .map_err(|err| UserStoreError::Backend(err.to_string())),
+                .map_err(|err| UserStoreError::SecretUnreadable(err.to_string())),
             None => Ok(None),
         }
     }

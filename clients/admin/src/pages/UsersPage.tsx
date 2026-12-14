@@ -472,7 +472,7 @@ export default function UsersPage() {
   ];
 
   return (
-    <div>
+    <div className="page-fill">
       <h2 className="page-title">用户管理</h2>
       <p className="page-desc">
         可新增本地账号（直接启用）；LDAP/企业目录账号为只读主数据（密码回企业目录重置）。
@@ -502,7 +502,7 @@ export default function UsersPage() {
         </Button>
       </div>
 
-      <Card>
+      <Card className="page-fill-card">
         <Table<AdminUser>
           rowKey="id"
           dataSource={users}

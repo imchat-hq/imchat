@@ -213,7 +213,7 @@ export default function ModulesPage() {
   if (!modules) return <div className="page-center">加载中…</div>;
 
   return (
-    <div>
+    <div className="page-fill">
       <h2 className="page-title">菜单管理</h2>
       <p className="page-desc">
         员工端导航完全数据驱动：可新增/编辑/删除菜单、调整顺序、选择图标，保存后员工端
@@ -232,7 +232,7 @@ export default function ModulesPage() {
         </Button>
       </div>
 
-      <Card>
+      <Card className="page-fill-card">
         <Table<ModuleView>
           rowKey="id"
           dataSource={modules}

@@ -4,7 +4,8 @@
 //! AAD 绑定 user_id：种子密文不能跨用户搬运（防止把 A 的密文写到 B 行）。
 //!
 //! 密钥来源：配置 `[auth.mfa.totp].seed_key`（Base64 32 字节，生产由 Vault 注入）；
-//! 留空时开发模式生成随机密钥（种子不跨重启存活，启动日志会警告）。
+//! 留空时开发模式使用 `data/totp-seed.key`（首次自动生成，重启复用），
+//! 生产模式空值会拒绝启动。
 //!
 //! 轮换：新密钥上线后把旧密钥配置到 `EIM_TOTP_SEED_KEY_OLD`，解密时先试新密钥、
 //! 失败再试旧密钥（双解密窗口）；用户下次验证通过即完成“可解密”验证，
@@ -77,6 +78,14 @@ impl SeedCipher {
             key: arr,
             old_key: None,
         }
+    }
+
+    /// 生成随机密钥的 Base64 文本（开发模式首次落盘，后续启动复用）
+    pub fn random_base64() -> String {
+        let mut arr = [0u8; 32];
+        arr[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        arr[16..].copy_from_slice(&Uuid::new_v4().as_bytes()[..16]);
+        B64.encode(arr)
     }
 
     fn gcm(key: &[u8; 32]) -> Aes256Gcm {
@@ -257,6 +266,18 @@ mod tests {
         // 模拟另一副本 / 重启：同一 seed_key 必须解密一致
         let b = SeedCipher::from_base64(&key).unwrap();
         assert_eq!(b.decrypt(uid, &enc).unwrap(), "SHAREDSEED");
+    }
+
+    #[test]
+    fn random_base64_is_reusable_key() {
+        let key = SeedCipher::random_base64();
+        assert_eq!(B64.decode(&key).unwrap().len(), 32);
+        let uid = Uuid::new_v4();
+        let a = SeedCipher::from_base64(&key).unwrap();
+        let enc = a.encrypt(uid, "DEVSECRET").unwrap();
+        // 模拟重启：落盘密钥重新加载后仍可解密
+        let b = SeedCipher::from_base64(&key).unwrap();
+        assert_eq!(b.decrypt(uid, &enc).unwrap(), "DEVSECRET");
     }
 
     #[test]

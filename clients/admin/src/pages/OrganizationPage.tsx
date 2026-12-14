@@ -27,6 +27,7 @@ import {
   type DepartmentAuditEntry,
 } from '../api';
 import Modal from '../components/Modal';
+import Icon from '../components/Icons';
 import {
   buildDeptTree,
   collectDeptKeys,
@@ -44,6 +45,16 @@ const ACTION_LABEL: Record<string, string> = {
   delete: '删除',
   assign: '调整成员',
 };
+
+const STATUS_LABEL: Record<AdminUser['status'], string> = {
+  active: '正常',
+  disabled: '已停用',
+  pending: '待审核',
+};
+
+function initialOf(name: string): string {
+  return name.trim().slice(0, 1).toUpperCase() || '?';
+}
 
 type DeptModal =
   | { kind: 'create'; parent: DeptNode | null }
@@ -201,25 +212,76 @@ export default function OrganizationPage() {
     [tree, selectedId],
   );
 
-  const treeData = useMemo(() => {
-    const toData = (nodes: DeptNode[]): TreeDataNode[] =>
-      nodes.map((n) => {
-        const children = toData(n.children);
-        return {
-          key: n.id,
-          title: (
-            <span className="org-tree-title">
-              <span>{n.name}</span>
-              <span className="org-count">
-                {n.total_member_count ?? n.member_count ?? 0} 人
-              </span>
-            </span>
-          ),
-          ...(children.length > 0 ? { children } : {}),
-        };
-      });
-    return toData(filteredTree);
-  }, [filteredTree]);
+  const usersById = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
+
+  // 顶部概览：部门数 / 成员数 / 最大层级（成员数取根部门合计，避免逐部门请求）
+  const memberTotal = useMemo(
+    () =>
+      tree.reduce((sum, n) => sum + (n.total_member_count ?? n.member_count ?? 0), 0),
+    [tree],
+  );
+
+  const maxDepth = useMemo(() => {
+    let depth = 0;
+    const walk = (nodes: DeptNode[], level: number) => {
+      depth = Math.max(depth, level);
+      nodes.forEach((n) => walk(n.children, level + 1));
+    };
+    walk(tree, 1);
+    return depth;
+  }, [tree]);
+
+  // 成员归属：优先主部门 id；用户目录接口未回填时按部门路径/名称文本兜底
+  const members = useMemo(() => {
+    if (!selected) return [];
+    const targetPath = paths.get(selected.id) ?? selected.name;
+    return users
+      .filter((u) => {
+        if (u.department_id) return u.department_id === selected.id;
+        if (u.department_path) return u.department_path === targetPath;
+        return u.department === selected.name;
+      })
+      .sort((a, b) =>
+        (a.display_name || a.username).localeCompare(b.display_name || b.username, 'zh-Hans-CN'),
+      );
+  }, [users, selected, paths]);
+
+  function actorName(id: string | null): string {
+    if (!id) return '—';
+    const u = usersById.get(id);
+    return u ? u.display_name || u.username : id;
+  }
+
+  // 树标题：名称 + 合计人数 + 悬停「＋」快捷新建子部门
+  function deptTreeData(nodes: DeptNode[]): TreeDataNode[] {
+    return nodes.map((n) => {
+      const children = deptTreeData(n.children);
+      return {
+        key: n.id,
+        title: (
+          <span className="org-tree-title">
+            <span className="org-tree-name">{n.name}</span>
+            <span className="org-count">{n.total_member_count ?? n.member_count ?? 0} 人</span>
+            <button
+              type="button"
+              className="org-add-btn"
+              title={`在「${n.name}」下新建子部门`}
+              onClick={(e) => {
+                e.stopPropagation();
+                openCreate(n);
+              }}
+            >
+              ＋
+            </button>
+          </span>
+        ),
+        ...(children.length > 0 ? { children } : {}),
+      };
+    });
+  }
+
+  const treeData = deptTreeData(filteredTree);
+
 
   const searching = search.trim().length > 0;
   const activeExpanded = searching ? collectDeptKeys(filteredTree) : expandedKeys;
@@ -236,11 +298,9 @@ export default function OrganizationPage() {
     return toSelectNodes(excludeDeptSubtree(tree, exclude), paths);
   }, [modal, tree, paths]);
 
-  const managerLabel = (() => {
-    if (!selected?.manager_user_id) return '未设置';
-    const u = users.find((x) => x.id === selected.manager_user_id);
-    return u ? `${u.display_name}（${u.username}）` : selected.manager_user_id;
-  })();
+  const manager = selected?.manager_user_id
+    ? usersById.get(selected.manager_user_id)
+    : undefined;
 
   // ==================== 弹窗 ====================
 
@@ -427,26 +487,41 @@ export default function OrganizationPage() {
   const empty = departments.length === 0;
 
   return (
-    <div>
-      <h2 className="page-title">组织架构</h2>
-      <p className="page-desc">
-        维护企业部门树：支持多级部门、负责人、排序；节点显示含子部门合计人数。
-        删除仅限空部门；有子部门或成员时请先移动或合并。
-      </p>
+    <div className="org-page page-fill">
+      <div className="org-head">
+        <div>
+          <h2 className="page-title">组织架构</h2>
+          <p className="page-desc">
+            维护多级部门树、负责人与排序；节点数字为含子部门的合计人数。删除仅限空部门。
+          </p>
+        </div>
+        <div className="org-head-side">
+          <div className="org-stats">
+            <div className="org-stat">
+              <b>{departments.length}</b>
+              <span>部门</span>
+            </div>
+            <div className="org-stat">
+              <b>{memberTotal}</b>
+              <span>成员</span>
+            </div>
+            <div className="org-stat">
+              <b>{maxDepth}</b>
+              <span>层级</span>
+            </div>
+          </div>
+          <Space>
+            <Button onClick={() => void reload()} disabled={empty}>
+              刷新
+            </Button>
+            <Button type="primary" onClick={() => openCreate(null)}>
+              ＋ 新建根部门
+            </Button>
+          </Space>
+        </div>
+      </div>
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
-
-      <div className="page-toolbar">
-        <span className="cell-sub">同一父级下部门名称不能重复（忽略大小写）。</span>
-        <Space>
-          <Button onClick={() => void reload()} disabled={empty}>
-            刷新
-          </Button>
-          <Button type="primary" onClick={() => openCreate(null)}>
-            ＋ 新建根部门
-          </Button>
-        </Space>
-      </div>
 
       {empty ? (
         <Card>
@@ -464,92 +539,155 @@ export default function OrganizationPage() {
               placeholder="搜索部门名称"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              style={{ marginBottom: 12 }}
+              style={{ marginBottom: 10 }}
             />
-            {treeData.length === 0 ? (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的部门" />
-            ) : (
-              <Tree
-                blockNode
-                showLine
-                treeData={treeData}
-                selectedKeys={selectedId ? [selectedId] : []}
-                expandedKeys={activeExpanded}
-                onExpand={(keys) => setExpandedKeys(keys.map(String))}
-                onSelect={(keys) => {
-                  if (keys.length > 0) setSelectedId(String(keys[0]));
-                }}
-              />
-            )}
+            <div className="org-tree-scroll">
+              {treeData.length === 0 ? (
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的部门" />
+              ) : (
+                <Tree
+                  blockNode
+                  showLine
+                  treeData={treeData}
+                  selectedKeys={selectedId ? [selectedId] : []}
+                  expandedKeys={activeExpanded}
+                  onExpand={(keys) => setExpandedKeys(keys.map(String))}
+                  onSelect={(keys) => {
+                    if (keys.length > 0) setSelectedId(String(keys[0]));
+                  }}
+                />
+              )}
+            </div>
           </Card>
 
-          <Card className="org-pane">
+          <Card className="org-pane org-pane--detail">
             {!selected ? (
-              <Empty description="选择左侧部门查看详情" />
+              <div className="org-detail org-detail-empty">
+                <Empty description="选择左侧部门查看详情" />
+              </div>
             ) : (
-              <>
+              <div className="org-detail">
                 <div className="org-detail-head">
-                  <div>
-                    <div className="cell-title" style={{ fontSize: 15 }}>
-                      {selected.name}
+                  <div className="org-detail-title">
+                    <span className="org-dept-mark">
+                      <Icon name="sitemap" size="sm" />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div className="org-detail-name">{selected.name}</div>
+                      <div className="org-detail-path" title={selected.id}>
+                        {paths.get(selected.id) ?? selected.name}
+                      </div>
                     </div>
-                    <div className="cell-sub mono">{selected.id}</div>
+                  </div>
+                  <div className="org-detail-actions">
+                    <Button size="small" type="primary" onClick={() => openCreate(selected)}>
+                      ＋ 子部门
+                    </Button>
+                    <Button size="small" onClick={() => openEdit(selected)}>
+                      编辑
+                    </Button>
+                    <Button size="small" onClick={() => openMove(selected)}>
+                      移动
+                    </Button>
+                    <Button size="small" onClick={() => openMerge(selected)}>
+                      合并
+                    </Button>
+                    <Button size="small" danger onClick={() => void doDelete(selected)}>
+                      删除
+                    </Button>
                   </div>
                 </div>
 
-                <div className="org-kv">
-                  <span className="org-kv-label">路径</span>
-                  <span>{paths.get(selected.id) ?? selected.name}</span>
+                <div className="org-meta">
+                  <div className="org-meta-item">
+                    <span>直属成员</span>
+                    <b>{selected.member_count ?? 0}</b>
+                  </div>
+                  <div className="org-meta-item">
+                    <span>含子部门成员</span>
+                    <b>{selected.total_member_count ?? selected.member_count ?? 0}</b>
+                  </div>
+                  <div className="org-meta-item">
+                    <span>子部门</span>
+                    <b>{selected.children.length}</b>
+                  </div>
+                  <div className="org-meta-item">
+                    <span>排序</span>
+                    <b>{selected.sort_order ?? 0}</b>
+                  </div>
+                </div>
+
+                <div className="org-manager">
                   <span className="org-kv-label">负责人</span>
-                  <span>{managerLabel}</span>
-                  <span className="org-kv-label">人数</span>
-                  <span>
-                    直属 {selected.member_count ?? 0} · 含子部门{' '}
-                    {selected.total_member_count ?? selected.member_count ?? 0}
-                  </span>
-                  <span className="org-kv-label">子部门</span>
-                  <span>{selected.children.length} 个</span>
-                  <span className="org-kv-label">排序</span>
-                  <span>{selected.sort_order}</span>
+                  {manager ? (
+                    <span className="org-manager-name">
+                      <span className="org-member-avatar">
+                        {initialOf(manager.display_name || manager.username)}
+                      </span>
+                      <span>{manager.display_name || manager.username}</span>
+                      <span className="mono">{manager.username}</span>
+                    </span>
+                  ) : (
+                    <span className="org-manager-none">
+                      未设置
+                      {selected.manager_user_id ? `（${selected.manager_user_id}）` : ''}
+                    </span>
+                  )}
                 </div>
 
-                <div className="org-actions">
-                  <Button size="small" type="primary" onClick={() => openCreate(selected)}>
-                    ＋ 新建子部门
-                  </Button>
-                  <Button size="small" onClick={() => openEdit(selected)}>
-                    重命名
-                  </Button>
-                  <Button size="small" onClick={() => openMove(selected)}>
-                    移动
-                  </Button>
-                  <Button size="small" onClick={() => openMerge(selected)}>
-                    合并
-                  </Button>
-                  <Button size="small" danger onClick={() => void doDelete(selected)}>
-                    删除
-                  </Button>
+                <div className="org-block">
+                  <div className="org-block-head">
+                    <span className="org-block-title">
+                      部门成员<span className="org-count">{members.length} 人</span>
+                    </span>
+                    <span className="cell-sub">成员归属在「用户管理」中调整</span>
+                  </div>
+                  {members.length === 0 ? (
+                    <div className="org-empty-line">该部门暂无直属成员。</div>
+                  ) : (
+                    <div className="org-member-list">
+                      {members.map((u) => (
+                        <div className="org-member" key={u.id} title={u.username}>
+                          <span className="org-member-avatar">
+                            {initialOf(u.display_name || u.username)}
+                          </span>
+                          <div className="org-member-main">
+                            <div className="org-member-name">
+                              {u.display_name || u.username}
+                            </div>
+                            <div className="org-member-sub mono">{u.username}</div>
+                          </div>
+                          <span className={`org-status ${u.status}`}>
+                            {STATUS_LABEL[u.status]}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
-                <div className="org-audit">
-                  <div className="cell-title" style={{ fontSize: 12 }}>
-                    最近操作
+                <div className="org-block">
+                  <div className="org-block-head">
+                    <span className="org-block-title">最近操作</span>
                   </div>
                   {auditError && <div className="cell-sub">审计不可用：{auditError}</div>}
                   {!auditError && audit.length === 0 && (
-                    <div className="cell-sub">暂无记录</div>
+                    <div className="org-empty-line">暂无记录</div>
                   )}
                   {audit.slice(0, 8).map((a) => (
                     <div className="org-audit-item" key={a.id}>
                       <span>{fmtTime(a.created_at)}</span>
-                      <span>{ACTION_LABEL[a.action] ?? a.action}</span>
-                      <span className="mono">
+                      <span className="org-audit-action">
+                        {ACTION_LABEL[a.action] ?? a.action}
+                      </span>
+                      <span>{actorName(a.actor_id)}</span>
+                      <span className="mono org-audit-target">
                         {a.target_id ? (paths.get(a.target_id) ?? a.target_id) : '—'}
                       </span>
                     </div>
                   ))}
                 </div>
-              </>
+              </div>
             )}
           </Card>
         </div>
@@ -597,7 +735,9 @@ export default function OrganizationPage() {
             </Form.Item>
             <Form.Item label="负责人（可选）">{managerField}</Form.Item>
           </Form>
-          <div className="cell-sub">新部门创建后可在右侧继续添加子部门与调整成员。</div>
+          <div className="cell-sub">
+            同一父级下部门名称不能重复（忽略大小写）。创建后可在右侧继续添加子部门与调整成员。
+          </div>
         </Modal>
       )}
 
