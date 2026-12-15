@@ -356,6 +356,7 @@ spec:
           image: eim/mail-service:0.1.0
           env:
             - { name: EIM_MAIL_CONFIG, value: /app/config/mail.toml }
+            - { name: EIM_FILE_URL, value: "http://file-service:8083" }
             - name: EIM_INSTANCE_ID
               valueFrom: { fieldRef: { fieldPath: metadata.uid } }
           envFrom:

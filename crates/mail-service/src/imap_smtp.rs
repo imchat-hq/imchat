@@ -1622,10 +1622,27 @@ async fn imap_connect(c: &MailCredentials) -> Result<ImapSession, String> {
         .connect(&c.imap_host, tcp)
         .await
         .map_err(|e| format!("TLS 握手失败（{}:{}）: {e}", c.imap_host, c.imap_port))?;
-    async_imap::Client::new(stream)
+    let mut session = async_imap::Client::new(stream)
         .login(&c.username, &c.password)
         .await
-        .map_err(|(e, _)| format!("IMAP 登录失败（请检查账号/授权码）: {e}"))
+        .map_err(|(e, _)| format!("IMAP 登录失败（请检查账号/授权码）: {e}"))?;
+    // 部分 IMAP 服务在打开邮箱前要求客户端通过 ID 声明身份。
+    if session
+        .capabilities()
+        .await
+        .is_ok_and(|caps| caps.has_str("ID"))
+    {
+        if let Err(error) = session
+            .id([
+                ("name", Some("IM-Chat")),
+                ("version", Some(env!("CARGO_PKG_VERSION"))),
+            ])
+            .await
+        {
+            tracing::debug!(%error, "IMAP 客户端身份声明未获确认");
+        }
+    }
+    Ok(session)
 }
 
 /// 实际测试 IMAP 登录 + SMTP 连接，总超时 8s，返回可分类的错误。

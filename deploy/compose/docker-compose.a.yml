@@ -177,6 +177,7 @@ services:
     environment:
       <<: *common-env
       EIM_MAIL_CONFIG: /app/config/mail.toml
+      EIM_FILE_URL: http://file-service:8083
 
   meet-service:
     <<: *service
