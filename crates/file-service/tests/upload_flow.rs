@@ -521,3 +521,54 @@ async fn download_ticket_grants_headerless_access() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
+
+/// 秒传预检：磁盘后端不下发预签名 URL；内容已存在时直接登记并返回 file_id
+#[tokio::test]
+async fn precheck_instant_upload_and_disk_fallback() {
+    let dir = TempDir::new("precheck");
+    let user = Uuid::new_v4();
+    let token = issue_token(user, "张三");
+    let router = app(&dir, 1);
+
+    // 先正常上传一份 40 字节内容，拿到服务端计算的 sha256
+    let mut content = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    content.extend(std::iter::repeat_n(7u8, 32));
+    let (status, uploaded, _) = send(
+        router.clone(),
+        upload_req(Some(&token), "origin.png", &content),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sha = uploaded["sha256"].as_str().unwrap().to_string();
+    let size = uploaded["size"].as_u64().unwrap();
+
+    // 未命中：磁盘后端无预签名 URL，客户端应回退普通上传
+    let miss = "0".repeat(64);
+    let (status, body, _) = send(
+        router.clone(),
+        precheck_req(&token, "miss.bin", size, &miss),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["exists"], false);
+    assert!(body.get("put_url").is_none());
+
+    // 命中：同内容换名再传，直接秒传登记出新的 file_id
+    let (status, body, _) = send(router, precheck_req(&token, "copy.png", size, &sha)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["exists"], true);
+    assert_ne!(
+        body["file_id"].as_str().unwrap(),
+        uploaded["file_id"].as_str().unwrap()
+    );
+}
+
+fn precheck_req(token: &str, name: &str, size: u64, sha: &str) -> Request<Body> {
+    Request::post("/api/v1/files/precheck")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from(
+            serde_json::json!({ "name": name, "size": size, "sha256": sha }).to_string(),
+        ))
+        .unwrap()
+}

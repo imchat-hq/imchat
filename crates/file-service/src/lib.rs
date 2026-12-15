@@ -6,6 +6,7 @@
 
 pub mod policy;
 pub mod routes;
+pub mod s3;
 pub mod scan;
 pub mod store;
 pub mod ticket;

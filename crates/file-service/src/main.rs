@@ -3,7 +3,7 @@
 //! 启动：cargo run -p file-service
 //! 配置：EIM_FILE_CONFIG 环境变量指定 TOML 路径（默认 config/file.toml）
 
-use common::config::FileSettings;
+use common::config::{FileSettings, StorageBackend};
 use file_service::routes;
 use file_service::scan::NoopScanner;
 use file_service::store::DiskStore;
@@ -42,12 +42,24 @@ async fn main() -> anyhow::Result<()> {
         center = Some(c);
     }
 
-    let store = Arc::new(DiskStore::new(
+    let mut store = DiskStore::new(
         &settings.storage.dir,
         settings.storage.max_size_mb,
         settings.storage.blocked_exts.clone(),
         settings.storage.allow_any_file_type,
-    )?);
+    )?;
+    // 后端为对象存储时挂载 S3 客户端；元数据仍留在本地 meta/ 目录
+    if settings.storage.backend == StorageBackend::S3 {
+        let s3 = Arc::new(file_service::s3::S3Store::new(&settings.storage.s3)?);
+        tracing::info!(
+            endpoint = %settings.storage.s3.endpoint,
+            bucket = %settings.storage.s3.bucket,
+            direct_upload = settings.storage.direct_upload,
+            "对象存储后端就绪"
+        );
+        store = store.with_s3(s3);
+    }
+    let store = Arc::new(store);
     tracing::info!(dir = %settings.storage.dir, max_size_mb = settings.storage.max_size_mb, "文件存储就绪");
 
     // M7：文件策略快照；接入中心后由 overlay 驱动热更（只影响新会话）

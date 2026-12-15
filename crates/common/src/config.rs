@@ -506,6 +506,60 @@ impl ImSettings {
 
 // ==================== 文件传输（file-service） ====================
 
+/// 文件本体存放位置：本地磁盘（默认，单机/开发）或 S3 兼容对象存储（MinIO）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    #[default]
+    Disk,
+    S3,
+}
+
+/// S3 兼容对象存储（MinIO）连接参数。
+///
+/// 仅在后端为 `s3` 时生效；密钥建议通过环境变量或配置文件权限保护，
+/// 并按 `EIM_ENV=production` 的弱口令校验拒绝默认值。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Config {
+    /// 服务地址，如 `http://minio:9000`（含协议）
+    pub endpoint: String,
+    /// 区域标识，MinIO 不校验内容但签名必须一致，默认 us-east-1
+    pub region: String,
+    /// 桶名（需预先创建，保持私有）
+    pub bucket: String,
+    pub access_key: String,
+    pub secret_key: String,
+    /// MinIO 必须使用路径风格（`/bucket/key`）访问
+    pub force_path_style: bool,
+    /// 预签名 URL 有效期（秒），默认 900
+    pub presign_ttl_secs: u64,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "eim-files".into(),
+            access_key: String::new(),
+            secret_key: String::new(),
+            force_path_style: true,
+            presign_ttl_secs: 900,
+        }
+    }
+}
+
+impl S3Config {
+    /// 必填项是否齐全（缺任一项视为未启用对象存储）
+    pub fn is_configured(&self) -> bool {
+        !self.endpoint.is_empty()
+            && !self.bucket.is_empty()
+            && !self.access_key.is_empty()
+            && !self.secret_key.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FileStorageConfig {
@@ -528,6 +582,12 @@ pub struct FileStorageConfig {
     pub upload_ttl_hours: u64,
     /// 下载票据有效期（秒），30-3600，默认 300
     pub download_ticket_ttl_secs: u64,
+    /// 文件本体存放位置：disk（默认）或 s3（MinIO 预签名直传）
+    pub backend: StorageBackend,
+    /// 是否允许客户端拿到预签名 URL 直传（仅 backend = s3 生效）；false 时仍经服务端中转
+    pub direct_upload: bool,
+    /// S3 兼容对象存储参数
+    pub s3: S3Config,
 }
 
 impl Default for FileStorageConfig {
@@ -564,6 +624,9 @@ impl Default for FileStorageConfig {
             max_concurrency: 3,
             upload_ttl_hours: 24,
             download_ticket_ttl_secs: 300,
+            backend: StorageBackend::Disk,
+            direct_upload: false,
+            s3: S3Config::default(),
         }
     }
 }

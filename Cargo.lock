@@ -1608,6 +1608,7 @@ dependencies = [
  "chrono",
  "common",
  "hex",
+ "hmac",
  "http-body-util",
  "jsonwebtoken",
  "protocol",

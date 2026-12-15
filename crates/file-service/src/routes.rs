@@ -52,6 +52,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/files/{id}", get(download_file))
         .route("/api/v1/files/{id}/meta", get(file_meta))
         .route("/api/v1/files/{id}/download-ticket", get(download_ticket))
+        // 秒传预检 + 预签名直传（后端为对象存储时下发直传 URL）
+        .route("/api/v1/files/precheck", post(precheck_upload))
         // ---- 分片上传会话（M1）----
         .route("/api/v1/files/uploads", post(create_upload))
         .route(
@@ -575,6 +577,122 @@ async fn download_ticket(
     }))
 }
 
+#[derive(Deserialize)]
+struct PrecheckRequest {
+    name: String,
+    size: u64,
+    /// 客户端计算的整文件 sha256（hex，64 位）
+    sha256: String,
+    #[serde(default)]
+    conversation_id: Option<Uuid>,
+    #[serde(default)]
+    meeting_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct PrecheckResponse {
+    /// true 表示内容已存在，直接复用（秒传）
+    exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_id: Option<Uuid>,
+    /// 未命中且支持直传时返回，用于后续 complete
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upload_id: Option<Uuid>,
+    /// 预签名直传 URL；缺失表示客户端应回退到普通上传
+    #[serde(skip_serializing_if = "Option::is_none")]
+    put_url: Option<String>,
+    /// 预签名有效期（秒）
+    expires_in: u64,
+}
+
+/// 秒传预检：命中则直接登记元数据；未命中且启用对象存储直传时返回预签名 URL。
+///
+/// 直传模式下服务端看不到文件流，只能校验「对象存在且大小一致」，
+/// 内容哈希由客户端声明，真实性依赖后续异步复核；因此这里额外要求
+/// 调用方是会话/会议成员，避免任意用户借直传探测或污染存储。
+async fn precheck_upload(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<PrecheckRequest>,
+) -> Result<Json<PrecheckResponse>, ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let sha = req.sha256.trim().to_ascii_lowercase();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError::msg(ErrorCode::BadRequest, "sha256 非法"));
+    }
+    if req.size == 0 {
+        return Err(ApiError::msg(ErrorCode::BadRequest, "空文件"));
+    }
+    if req.size > state.store.max_size() {
+        return Err(ApiError::msg(ErrorCode::FileTooLarge, "文件超出上限"));
+    }
+    // 归属校验与普通上传同口径：非成员返回 404，避免泄露会话/会议是否存在
+    if let Some(conv) = req.conversation_id {
+        if !conversation_member(conv, uploader).await {
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+    if let Some(meeting) = req.meeting_id {
+        if !meeting_member(meeting, uploader).await {
+            return Err(ApiError::new(ErrorCode::NotFound));
+        }
+    }
+
+    if state.store.exists_blob(&sha).await == Some(req.size) {
+        let meta = state
+            .store
+            .register_existing(
+                &req.name,
+                req.size,
+                &sha,
+                uploader,
+                req.conversation_id,
+                req.meeting_id,
+            )
+            .await
+            .map_err(ApiError::new)?;
+        tracing::info!(file_id = %meta.file_id, sha256 = %&sha[..12], "秒传命中");
+        return Ok(Json(PrecheckResponse {
+            exists: true,
+            file_id: Some(meta.file_id),
+            upload_id: None,
+            put_url: None,
+            expires_in: 0,
+        }));
+    }
+
+    let (Some(s3), true) = (state.store.s3(), state.settings.storage.direct_upload) else {
+        // 磁盘后端或关闭直传：客户端按原有 multipart 上传流程继续
+        return Ok(Json(PrecheckResponse {
+            exists: false,
+            file_id: None,
+            upload_id: None,
+            put_url: None,
+            expires_in: 0,
+        }));
+    };
+
+    let session = crate::upload::create_direct_session(
+        &state.store,
+        &req.name,
+        req.size,
+        &sha,
+        uploader,
+        req.conversation_id,
+        req.meeting_id,
+    )
+    .await
+    .map_err(ApiError::new)?;
+    Ok(Json(PrecheckResponse {
+        exists: false,
+        file_id: None,
+        upload_id: Some(session.upload_id),
+        put_url: Some(s3.presign_put(&sha)),
+        expires_in: s3.presign_ttl().as_secs(),
+    }))
+}
+
 /// 下载：位图 inline（网页预览）；SVG/HTML/其余一律 attachment；中文文件名走 RFC 5987。
 /// ACL（审计 S-03）：上传者本人、会话成员或会议成员可下载，其余返回 404。
 async fn download_file(
@@ -590,6 +708,23 @@ async fn download_file(
         .await
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
     ensure_access(&claims, &meta).await?;
+
+    // 对象存储后端：签发短时直链，让浏览器直连对象存储（Range 由存储侧处理）
+    if let Some(s3) = state.store.s3() {
+        let kind = if inline_allowed(&meta.mime) {
+            "inline"
+        } else {
+            "attachment"
+        };
+        let disposition = format!(
+            "{kind}; filename=\"{}\"; filename*=UTF-8''{}",
+            ascii_fallback(&meta.name),
+            pct_encode(&meta.name)
+        );
+        let url = s3.presign_get(&meta.sha256, Some(&disposition));
+        return Ok(axum::response::Redirect::temporary(&url).into_response());
+    }
+
     let blob = state
         .store
         .blob_path(&meta)

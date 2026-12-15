@@ -1,17 +1,30 @@
-//! 本地磁盘存储（M2 开发版）
+//! 文件元数据与索引（磁盘 sidecar）+ 文件本体后端（本地磁盘 / S3 兼容对象存储）
 //!
 //! 布局：`<dir>/blobs/<sha256 前 2 位>/<sha256>`（内容寻址，天然去重）
 //! + `<dir>/meta/<file_id>.json`（元数据 sidecar）+ `<dir>/.tmp/`（上传暂存）。
 //!
-//! 生产切换：MinIO 预签名直传（ADR-02，文件流不过业务服务器）——届时
-//! finalize 改为「秒传判定 → 登记 PG 元数据 → 异步扫描/缩略图」。
-//! blob 按 sha256 内容寻址且不可变，秒传 = blob 已存在则跳过写入。
+//! 对象键与磁盘相对路径完全一致（`blobs/<前 2 位>/<sha256>`），因此切换到
+//! MinIO 时存量数据可直接 `mc mirror` 平移，元数据与索引无需改动。
+//! 后端为对象存储时：秒传 = 对象已存在则跳过写入；直传 = 只校验对象大小后登记元数据。
 
+use crate::s3::S3Store;
 use crate::scan::{check_extension, check_magic, extension_of, mime_of, sanitize_name};
 use protocol::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
+
+/// 对象键（同时是磁盘相对路径）：`blobs/<sha 前 2 位>/<sha>`
+pub fn object_key(sha: &str) -> String {
+    format!("blobs/{}/{}", sha.get(..2).unwrap_or("00"), sha)
+}
+
+/// 文件本体后端：本地磁盘（默认）或 S3 兼容对象存储
+enum BlobBackend {
+    Disk,
+    S3(Arc<S3Store>),
+}
 
 /// 文件元数据（sidecar JSON 持久化）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +55,8 @@ pub struct DiskStore {
     max_size: u64,
     blocked_exts: Vec<String>,
     allow_any_file_type: bool,
+    /// 文件本体存放位置（元数据始终在本地 `meta/`）
+    blob: BlobBackend,
 }
 
 impl DiskStore {
@@ -68,7 +83,34 @@ impl DiskStore {
             max_size: max_size_mb.saturating_mul(1024 * 1024),
             blocked_exts,
             allow_any_file_type,
+            blob: BlobBackend::Disk,
         })
+    }
+
+    /// 启用对象存储后端（配置 `storage.backend = "s3"` 时由入口调用）
+    pub fn with_s3(mut self, s3: Arc<S3Store>) -> Self {
+        self.blob = BlobBackend::S3(s3);
+        self
+    }
+
+    /// 对象存储客户端（磁盘后端返回 None）
+    pub fn s3(&self) -> Option<&Arc<S3Store>> {
+        match &self.blob {
+            BlobBackend::S3(s3) => Some(s3),
+            BlobBackend::Disk => None,
+        }
+    }
+
+    /// 内容是否已存在；返回已存字节数（仅对象存储后端可跨文件判定）
+    pub async fn exists_blob(&self, sha: &str) -> Option<u64> {
+        match &self.blob {
+            BlobBackend::S3(s3) => s3.head(sha).await,
+            BlobBackend::Disk => self.root.join(object_key(sha)).exists().then(|| {
+                std::fs::metadata(self.root.join(object_key(sha)))
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            }),
+        }
     }
 
     pub fn max_size(&self) -> u64 {
@@ -156,20 +198,33 @@ impl DiskStore {
             check_magic(&ext, head)?;
         }
 
-        let blob_rel = format!("blobs/{}/{}", &sha[..2], sha);
-        let blob_path = self.root.join(&blob_rel);
-        if blob_path.exists() {
-            // 秒传：内容已存在，丢弃暂存文件
-            let _ = tokio::fs::remove_file(tmp).await;
-        } else {
-            if let Some(parent) = blob_path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|_| ErrorCode::Internal)?;
+        match &self.blob {
+            BlobBackend::Disk => {
+                let blob_path = self.root.join(object_key(sha));
+                if blob_path.exists() {
+                    // 秒传：内容已存在，丢弃暂存文件
+                    let _ = tokio::fs::remove_file(tmp).await;
+                } else {
+                    if let Some(parent) = blob_path.parent() {
+                        tokio::fs::create_dir_all(parent)
+                            .await
+                            .map_err(|_| ErrorCode::Internal)?;
+                    }
+                    tokio::fs::rename(tmp, &blob_path)
+                        .await
+                        .map_err(|_| ErrorCode::Internal)?;
+                }
             }
-            tokio::fs::rename(tmp, &blob_path)
-                .await
-                .map_err(|_| ErrorCode::Internal)?;
+            BlobBackend::S3(s3) => {
+                if s3.head(sha).await == Some(size) {
+                    // 秒传：对象已存在且大小一致，丢弃暂存文件
+                    let _ = tokio::fs::remove_file(tmp).await;
+                } else {
+                    // 服务端中转上传（阶段一；阶段二改为客户端 Multipart 直传）
+                    s3.put_file(sha, tmp, size).await?;
+                    let _ = tokio::fs::remove_file(tmp).await;
+                }
+            }
         }
 
         let meta = FileMeta {
@@ -183,6 +238,47 @@ impl DiskStore {
             meeting_id,
             created_at: chrono::Utc::now().timestamp_millis(),
         };
+        self.persist_meta(meta).await
+    }
+
+    /// 直传完成后登记元数据：对象已在存储中，只校验大小，不再搬运字节。
+    ///
+    /// 内容哈希由客户端声明（直传时服务端看不到文件流），因此这里校验的是
+    /// 「对象存在且大小一致」；哈希真实性由 complete 后的异步复核任务保证。
+    pub async fn register_existing(
+        &self,
+        raw_name: &str,
+        size: u64,
+        sha: &str,
+        uploader: Uuid,
+        conversation_id: Option<Uuid>,
+        meeting_id: Option<Uuid>,
+    ) -> Result<FileMeta, ErrorCode> {
+        if self.exists_blob(sha).await != Some(size) {
+            return Err(ErrorCode::NotFound);
+        }
+        let name = sanitize_name(raw_name);
+        let ext = if self.allow_any_file_type {
+            extension_of(&name)
+        } else {
+            check_extension(&name, &self.blocked_exts)?
+        };
+        let meta = FileMeta {
+            file_id: Uuid::new_v4(),
+            name,
+            size,
+            mime: mime_of(&ext).to_string(),
+            sha256: sha.to_string(),
+            uploader,
+            conversation_id,
+            meeting_id,
+            created_at: chrono::Utc::now().timestamp_millis(),
+        };
+        self.persist_meta(meta).await
+    }
+
+    /// 写元数据（tmp + rename）并建上传者索引；索引失败回滚元数据
+    async fn persist_meta(&self, meta: FileMeta) -> Result<FileMeta, ErrorCode> {
         let meta_path = self.meta_path(meta.file_id);
         let text = serde_json::to_string(&meta).map_err(|_| ErrorCode::Internal)?;
         let root = self.root.clone();

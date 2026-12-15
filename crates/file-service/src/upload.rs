@@ -60,6 +60,9 @@ pub struct UploadSession {
     pub file_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// 直传会话：客户端持预签名 URL 直连对象存储，complete 只做校验与登记
+    #[serde(default)]
+    pub direct: bool,
 }
 
 /// 查询会话返回体（含已收分片，供续传计算）
@@ -182,6 +185,61 @@ pub async fn create_session(
         status: UploadStatus::Uploading,
         file_id: None,
         error: None,
+        direct: false,
+    };
+    write_session(store, &session).await?;
+    Ok(session)
+}
+
+/// 创建直传会话：只登记意图，不建 chunks 目录，也不接收字节。
+///
+/// 大小、文件名、扩展名与分片上传同口径校验；`sha` 为客户端声明的整文件哈希，
+/// 预签名 URL 直接指向内容寻址的对象键，因此同内容天然复用同一个对象。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_direct_session(
+    store: &DiskStore,
+    raw_name: &str,
+    size: u64,
+    sha: &str,
+    uploader: Uuid,
+    conversation_id: Option<Uuid>,
+    meeting_id: Option<Uuid>,
+) -> Result<UploadSession, ErrorCode> {
+    if size == 0 {
+        return Err(ErrorCode::BadRequest);
+    }
+    if size > store.max_size() {
+        return Err(ErrorCode::FileTooLarge);
+    }
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ErrorCode::BadRequest);
+    }
+    let name = sanitize_name(raw_name);
+    if !store.allow_any_file_type() {
+        check_extension(&name, store.blocked_exts())?;
+    }
+
+    let upload_id = Uuid::new_v4();
+    tokio::fs::create_dir_all(upload_dir(store, upload_id))
+        .await
+        .map_err(|_| ErrorCode::Internal)?;
+
+    let session = UploadSession {
+        upload_id,
+        name,
+        size,
+        // 直传不切分片；字段保留是为了复用会话结构与清理任务
+        chunk_size: size.max(1),
+        chunk_count: 1,
+        uploader,
+        conversation_id,
+        meeting_id,
+        expected_sha256: Some(sha.to_ascii_lowercase()),
+        created_at: now_ms(),
+        status: UploadStatus::Uploading,
+        file_id: None,
+        error: None,
+        direct: true,
     };
     write_session(store, &session).await?;
     Ok(session)
@@ -285,6 +343,42 @@ pub async fn cancel(store: &DiskStore, id: Uuid, uploader: Uuid) -> Result<(), E
 }
 
 // ==================== 完成上传（M2） ====================
+
+/// 直传收尾：对象已在存储中，校验大小后登记元数据（不搬运字节）
+async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, String)> {
+    let session = load_session(store, id)
+        .await
+        .map_err(|c| (c, "会话不存在".to_string()))?;
+    if session.status == UploadStatus::Done {
+        return Ok(());
+    }
+    let Some(sha) = session.expected_sha256.clone() else {
+        return Err((ErrorCode::BadRequest, "会话缺少内容哈希".to_string()));
+    };
+    let meta = store
+        .register_existing(
+            &session.name,
+            session.size,
+            &sha,
+            session.uploader,
+            session.conversation_id,
+            session.meeting_id,
+        )
+        .await
+        .map_err(|c| (c, "对象不存在或大小不符".to_string()))?;
+
+    let mut done = load_session(store, id)
+        .await
+        .map_err(|c| (c, "会话状态丢失".to_string()))?;
+    done.status = UploadStatus::Done;
+    done.file_id = Some(meta.file_id);
+    done.error = None;
+    write_session(store, &done)
+        .await
+        .map_err(|c| (c, "会话状态写入失败".to_string()))?;
+    tracing::info!(upload_id = %id, file_id = %meta.file_id, size = meta.size, "直传文件登记完成");
+    Ok(())
+}
 
 /// 合并锁：持有期间独占组装；进程崩溃后由「超 10 分钟」接管
 pub struct CompleteLock {
@@ -560,8 +654,17 @@ async fn session_expired(store: &DiskStore, id: Uuid, dir: &Path, ttl_ms: i64, n
 
 /// 后台执行合并；失败时把错误写入会话状态
 pub async fn run_complete(store: Arc<DiskStore>, scanner: Arc<dyn VirusScanner>, id: Uuid) {
-    if let Err((code, msg)) = complete_inner(&store, scanner.as_ref(), id).await {
-        tracing::warn!(upload_id = %id, code = code.code(), %msg, "分片上传合并失败");
+    let direct = load_session(&store, id)
+        .await
+        .map(|s| s.direct)
+        .unwrap_or(false);
+    let result = if direct {
+        complete_direct(&store, id).await
+    } else {
+        complete_inner(&store, scanner.as_ref(), id).await
+    };
+    if let Err((code, msg)) = result {
+        tracing::warn!(upload_id = %id, code = code.code(), %msg, "上传完成处理失败");
         if let Ok(mut session) = load_session(&store, id).await {
             session.status = UploadStatus::Failed;
             session.error = Some(msg);

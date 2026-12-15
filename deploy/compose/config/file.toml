@@ -19,3 +19,17 @@ chunk_threshold_mb = 8
 max_concurrency = 3
 upload_ttl_hours = 24
 download_ticket_ttl_secs = 300
+
+# 后端选择：disk（默认，本地磁盘）或 s3（MinIO 预签名直传）
+# backend = "s3"
+# 直传开关：true 时下发预签名 URL，客户端直连对象存储（仅 backend = "s3" 生效）
+# direct_upload = true
+#
+# [storage.s3]
+# endpoint = "http://minio:9000"
+# region = "us-east-1"
+# bucket = "eim-files"
+# access_key = "eim"
+# secret_key = "change-me"
+# force_path_style = true
+# presign_ttl_secs = 900
