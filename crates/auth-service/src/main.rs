@@ -9,7 +9,8 @@
 //! 动码令绑定、用户目录、个人信息、管理用户 API（供 admin-service 代理）。
 
 use auth_service::auth::crypto::SeedCipher;
-use auth_service::auth::service::{build_provider, seed_directory, AuthService};
+use auth_service::auth::providers::registry::{build_provider, ProviderSpec};
+use auth_service::auth::service::{seed_directory, AuthService};
 use auth_service::auth::store::{MemoryUserStore, UserStore};
 use auth_service::auth::store_pg::PgUserStore;
 use auth_service::contact_groups::{
@@ -21,7 +22,9 @@ use auth_service::user_preferences::{
     MemoryUserPreferenceStore, PgUserPreferenceStore, UserPreferenceStore,
 };
 use common::config::AuthSettings;
-use common::runtime_config::{SecurityPolicy, SecurityPolicyStore};
+use common::runtime_config::{
+    LdapConfigStore, LdapProviderKind, SecurityPolicy, SecurityPolicyStore,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -43,10 +46,18 @@ async fn main() -> anyhow::Result<()> {
     if let Some(v) = common::security::env_nonempty("EIM_AUTH_PRIMARY") {
         settings.auth.primary = v;
     }
+    // 多协议并存清单（逗号分隔），例如 ldap,local
+    if let Some(v) = common::security::env_nonempty("EIM_AUTH_PROVIDERS") {
+        settings.auth.providers = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
     if let Some(v) = common::security::env_nonempty("EIM_DATABASE_URL") {
         settings.auth.database.url = v;
     }
-    // 审计 S1：严格模式拒绝默认弱密钥 / 演示目录
+    // 审计 S1：严格模式拒绝默认弱密钥
     common::security::secure_startup(
         "auth-service",
         &[
@@ -57,14 +68,37 @@ async fn main() -> anyhow::Result<()> {
             ),
         ],
     )?;
-    if common::security::strict_security() && settings.auth.primary == "mock_ldap" {
+    // LDAP 配置：与 admin-service 共享同一份 data/ldap-config.json，
+    // 管理端保存后本进程热加载（无需重启）
+    let ldap_store = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
+    let spec = ProviderSpec {
+        primary: settings.auth.primary.clone(),
+        providers: settings.auth.providers.clone(),
+        ldap_store: Some(ldap_store.clone()),
+    };
+    // 审计 S1：严格模式禁止演示目录
+    if common::security::strict_security() && spec.names().iter().any(|n| n == "mock_ldap") {
         anyhow::bail!(
             "[安全] 生产模式禁止使用 mock_ldap 演示目录（内置演示账号 admin123/pass123）"
         );
     }
 
-    let provider = build_provider(&settings.auth.primary)?;
-    tracing::info!(provider = %settings.auth.primary, mfa = settings.auth.mfa.enabled, "认证中心启动");
+    let provider = build_provider(&spec)?;
+    if spec.names().iter().any(|n| n == "ldap" || n == "ad") {
+        let cfg = ldap_store.get();
+        if cfg.provider != LdapProviderKind::Ldap || cfg.base_dn.trim().is_empty() {
+            tracing::warn!(
+                "已启用 LDAP provider，但 LDAP 连接参数尚未配置完整（管理端「LDAP 服务配置」-> data/ldap-config.json）"
+            );
+        } else {
+            tracing::info!(url = %cfg.url, base_dn = %cfg.base_dn, "LDAP 目录已启用");
+        }
+    }
+    tracing::info!(
+        providers = %spec.names().join("+"),
+        mfa = settings.auth.mfa.enabled,
+        "认证中心启动（登录顺序：本地账号优先，本地不存在再走企业目录）"
+    );
     tracing::warn!("CORS 当前为全开（开发联调 Web 端用），生产部署应配置来源白名单");
 
     // 种子加密密钥：生产强制固定 seed_key（多副本解密一致/重启后已绑定用户可用）；
@@ -203,6 +237,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut details = BTreeMap::new();
     details.insert("primary".into(), settings.auth.primary.clone());
+    details.insert("providers".into(), spec.names().join("+"));
     details.insert(
         "lockout".into(),
         format!(

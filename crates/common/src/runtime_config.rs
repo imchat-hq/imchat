@@ -404,6 +404,7 @@ mod tests {
                 bind_pass: Some("s3cret".into()),
                 user_filter: Some("(sAMAccountName={username})".into()),
                 timeout_secs: Some(8),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(v.provider, LdapProviderKind::Ldap);

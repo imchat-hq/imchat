@@ -27,6 +27,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 sqlx.workspace = true
 async-trait.workspace = true
+tokio-native-tls.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

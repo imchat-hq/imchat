@@ -112,6 +112,10 @@ impl Default for LockoutConfig {
 pub struct AuthSection {
     /// 主认证 provider："mock_ldap"（开发用）| "local"（仅本地注册账号）| "ldap" | "oidc"
     pub primary: String,
+    /// 多协议并存：按顺序尝试的 provider 列表（空 = 仅 primary）。
+    /// 支持 mix 例如 ["ldap", "local"]；"qr"（扫码登录）已预留，待 APP 端接入。
+    #[serde(default)]
+    pub providers: Vec<String>,
     pub mfa: MfaConfig,
     pub lockout: LockoutConfig,
     pub jwt: JwtConfig,
@@ -123,6 +127,7 @@ impl Default for AuthSection {
     fn default() -> Self {
         Self {
             primary: "mock_ldap".into(),
+            providers: Vec::new(),
             mfa: MfaConfig::default(),
             lockout: LockoutConfig::default(),
             jwt: JwtConfig::default(),
@@ -161,6 +166,14 @@ impl AuthSettings {
         let text = std::fs::read_to_string(path)?;
         let cfg: Self = toml::from_str(&text)?;
         Ok(cfg)
+    }
+
+    /// LDAP 配置路径（与 admin-service 共享同一份 data/ldap-config.json）
+    pub fn ldap_config_path(&self) -> PathBuf {
+        match std::env::var("EIM_LDAP_CONFIG") {
+            Ok(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+            _ => PathBuf::from("data/ldap-config.json"),
+        }
     }
 }
 

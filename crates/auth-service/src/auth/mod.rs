@@ -1,6 +1,7 @@
 //! 认证模块：错误定义、Provider 抽象、用户存储、种子加密、密码哈希
 
 pub mod crypto;
+pub mod ldap;
 pub mod lockout;
 pub mod password;
 pub mod providers;

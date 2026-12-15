@@ -1,4 +1,4 @@
-//! 认证编排服务：锁定检查 → 主认证（LDAP/OIDC + 本地账号兜底）→ 状态门控
+//! 认证编排服务：锁定检查 → 主认证（先本地账号，本地不存在再走 LDAP）→ 状态门控
 //! → MFA（动码令）→ 签发 JWT
 
 mod mfa;
@@ -6,7 +6,6 @@ use super::lockout::LockoutRegistry;
 use super::providers::totp::TotpManager;
 use super::store::{StoredUser, UserStore, UserStoreError};
 use super::{password, AuthError, AuthProvider, UserProfile};
-use crate::auth::providers::mock_ldap::MockLdapProvider;
 use common::config::{AuthSection, JwtConfig};
 use common::runtime_config::SecurityPolicyStore;
 use protocol::api::{
@@ -142,52 +141,48 @@ impl AuthService {
         }
     }
 
-    /// 混合主认证：provider（LDAP/OIDC/mock）优先，未命中回退本地注册账号。
-    /// 返回 (画像, 是否来自 provider)；两条路径失败都返回 None（不泄露用户是否存在）。
+    /// 混合主认证（2026-12 策略）：**先本地账号，本地不存在才走企业目录（LDAP）**。
+    ///
+    /// - 本地账号存在（source=local 且有密码哈希）→ 只用本地密码校验；
+    ///   密码错误直接判定失败，不再回退目录（避免同名账号绕开本地锁定策略）；
+    /// - 本地无该账号（或来源为 LDAP 同步账号，密码本就不在本地）→ 走 provider。
+    ///
+    /// 返回 (画像, 是否来自 provider)；失败统一返回 None（不泄露用户是否存在）。
     async fn verify_hybrid(
         &self,
         username: &str,
         password: &str,
     ) -> Result<Option<(UserProfile, bool)>, AuthError> {
-        if let Some(p) = self.provider.verify(username, password).await? {
-            return Ok(Some((p, true)));
-        }
-        Ok(self
-            .verify_local(username, password)
-            .await?
-            .map(|p| (p, false)))
-    }
-
-    /// 本地账号认证：仅处理 source=local 且已设密码哈希的账号
-    async fn verify_local(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<Option<UserProfile>, AuthError> {
-        let Some(u) = self
+        let stored = self
             .users
             .get_by_username(username)
             .await
-            .map_err(|e| AuthError::Internal(e.to_string()))?
-        else {
-            return Ok(None);
-        };
-        if u.source != protocol::api::UserSource::Local {
-            return Ok(None);
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        if let Some(u) = stored {
+            if u.source == protocol::api::UserSource::Local {
+                let Some(hash) = u.password_hash.as_deref() else {
+                    return Ok(None);
+                };
+                if !password::verify_password(password, hash) {
+                    return Ok(None);
+                }
+                return Ok(Some((
+                    UserProfile {
+                        id: u.id,
+                        username: u.username.clone(),
+                        display_name: u.display_name.clone(),
+                        department: u.department.clone(),
+                        roles: u.roles.clone(),
+                    },
+                    false,
+                )));
+            }
         }
-        let Some(hash) = u.password_hash.as_deref() else {
-            return Ok(None);
-        };
-        if !password::verify_password(password, hash) {
-            return Ok(None);
-        }
-        Ok(Some(UserProfile {
-            id: u.id,
-            username: u.username.clone(),
-            display_name: u.display_name.clone(),
-            department: u.department.clone(),
-            roles: u.roles.clone(),
-        }))
+        Ok(self
+            .provider
+            .verify(username, password)
+            .await?
+            .map(|p| (p, true)))
     }
 
     /// 自助注册：创建本地账号（待审核，管理员批准后启用）
@@ -628,22 +623,21 @@ impl AuthService {
     }
 }
 
-/// 按配置名构造 provider（main 与测试共用）
+/// 按 provider 名构造单个 provider（main 与测试共用；多协议装配见 `providers::registry`）
 pub fn build_provider(name: &str) -> anyhow::Result<Arc<dyn AuthProvider>> {
-    match name {
-        "mock_ldap" => Ok(Arc::new(MockLdapProvider::demo())),
-        // 生产过渡：仅本地注册账号，不使用演示目录
-        "local" => Ok(Arc::new(crate::auth::providers::local::LocalProvider)),
-        other => anyhow::bail!(
-            "不支持的认证 provider: {other}（当前支持 mock_ldap / local；ldap/oidc/radius 后续迭代）"
-        ),
-    }
+    crate::auth::providers::registry::build_provider(
+        &crate::auth::providers::registry::ProviderSpec {
+            primary: name.to_string(),
+            providers: Vec::new(),
+            ldap_store: None,
+        },
+    )
 }
 
 /// 启动时预填充用户目录：把 provider 目录同步进用户存储（best-effort，失败不阻断启动）。
 ///
 /// - Web 端联系人选择器依赖完整目录（/api/v1/users），不能只靠登录时同步
-/// - mock_ldap：演示用户表；真实 LDAP（M2）：base search 全员
+/// - mock_ldap：演示用户表；真实 LDAP：base search 全员（支持分页）
 /// - 无法枚举的 provider（OIDC 等）：trait 默认空实现，直接跳过
 ///
 /// 返回成功同步的用户数。
@@ -657,6 +651,16 @@ pub async fn seed_directory(store: &Arc<dyn UserStore>, provider: &dyn AuthProvi
     };
     let mut ok = 0;
     for p in profiles {
+        // 本地账号优先：同名本地账号存在时不同步目录记录，
+        // 避免出现同用户名的两条记录导致登录绕过本地密码
+        match store.get_by_username(&p.username).await {
+            Ok(Some(u)) if u.source == protocol::api::UserSource::Local => {
+                tracing::debug!(user = %p.username, "同名本地账号存在，跳过目录同步");
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(user = %p.username, "目录同步前查询失败: {e}"),
+        }
         match store.upsert_profile(&StoredUser::from_profile(&p)).await {
             Ok(()) => ok += 1,
             Err(e) => tracing::warn!(user = %p.username, "目录用户同步失败: {e}"),
@@ -669,12 +673,14 @@ pub async fn seed_directory(store: &Arc<dyn UserStore>, provider: &dyn AuthProvi
 mod tests {
     use super::*;
     use crate::auth::crypto::SeedCipher;
+    use crate::auth::providers::mock_ldap::MockLdapProvider;
     use crate::auth::store::MemoryUserStore;
     use common::config::{DatabaseConfig, LockoutConfig, MfaConfig, TotpConfig};
 
     fn section(mfa_enabled: bool) -> AuthSection {
         AuthSection {
             primary: "mock_ldap".into(),
+            providers: Vec::new(),
             mfa: MfaConfig {
                 enabled: mfa_enabled,
                 totp: TotpConfig {
@@ -746,6 +752,31 @@ mod tests {
             device: String::new(),
             totp_code: code.map(|s| s.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn local_account_takes_precedence_over_directory() {
+        // 2026-12 策略：先本地账号，本地不存在才走 LDAP
+        let store = mem_store();
+        let hash = crate::auth::password::hash_password("localpass").unwrap();
+        let mut user = StoredUser::new_local(Uuid::new_v4(), "admin", "本地管理员", "IT", hash);
+        user.status = UserStatus::Active;
+        store.create_local(&user).await.unwrap();
+        let svc = service_with_store(false, store);
+
+        // 本地密码 → 成功
+        let resp = svc
+            .login(&login_req("admin", "localpass", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.user.username, "admin");
+        assert_eq!(resp.user.display_name, "本地管理员");
+
+        // 目录演示密码 → 拒绝：本地同名账号存在时不再回退 LDAP
+        assert!(matches!(
+            svc.login(&login_req("admin", "admin123", None)).await,
+            Err(AuthError::InvalidCredentials)
+        ));
     }
 
     #[tokio::test]
@@ -924,6 +955,22 @@ mod tests {
         assert!(all
             .iter()
             .any(|u| u.username == "zhangming" && u.display_name == "张明"));
+    }
+
+    #[tokio::test]
+    async fn seed_directory_keeps_local_accounts_untouched() {
+        // 本地账号优先：目录同步不得覆盖/复制同名本地账号
+        let store = mem_store();
+        let hash = password::hash_password("localpass").unwrap();
+        let mut local = StoredUser::new_local(Uuid::new_v4(), "admin", "本地管理员", "IT", hash);
+        local.status = UserStatus::Active;
+        store.create_local(&local).await.unwrap();
+
+        let n = seed_directory(&store, &MockLdapProvider::demo()).await;
+        assert_eq!(n, 2, "同名本地账号应跳过，只同步其余 2 个目录用户");
+        let u = store.get_by_username("admin").await.unwrap().unwrap();
+        assert_eq!(u.source, protocol::api::UserSource::Local);
+        assert_eq!(u.display_name, "本地管理员");
     }
 
     #[tokio::test]
