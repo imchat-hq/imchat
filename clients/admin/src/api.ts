@@ -875,6 +875,7 @@ export interface CcEntry {
 }
 
 export interface CcRelease {
+  targets?: Record<string, number | null> | null;
   id: number;
   app_id: string;
   env: string;
@@ -906,7 +907,11 @@ export interface CcInstance {
   app_id: string;
   env: string;
   revision: string;
-  delivery?: { received: string; pending_restart: string[] };
+  delivery?: {
+    received: string;
+    pending_restart: string[];
+    runtime?: { source: string; backup_revision: number; backup_failed: boolean; apply_failed: boolean };
+  };
   applied_ok: boolean;
   last_error?: string | null;
   heartbeat_at: number;
@@ -953,8 +958,8 @@ export function ccDeleteEntry(
   return api(`${CC}/entries?${q}`, { method: 'DELETE' });
 }
 
-export function ccReleases(app: string, env: string): Promise<CcRelease[]> {
-  return api(`${CC}/releases?app=${encodeURIComponent(app)}&env=${env}`);
+export function ccReleases(app: string, env: string, activeOnly = false): Promise<CcRelease[]> {
+  return api(`${CC}/releases?app=${encodeURIComponent(app)}&env=${env}&active_only=${activeOnly}`);
 }
 
 export function ccRollback(body: {

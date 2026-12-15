@@ -40,6 +40,7 @@ impl CenterOptions {
         let env = crate::security::env_mode();
         let env = match env.as_str() {
             "production" => "prod".to_string(),
+            "development" => "dev".to_string(),
             other => other.to_string(),
         };
         let instance_id = crate::security::env_nonempty("EIM_INSTANCE_ID")
@@ -107,6 +108,15 @@ pub(crate) fn append_stats(details: &mut BTreeMap<String, String>) {
         .and_then(std::sync::Weak::upgrade);
     let base = BASE.get().copied().unwrap_or("BUILTIN");
     details.insert("config_base".into(), base.into());
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let id = INSTANCE.get_or_init(|| {
+        crate::security::env_nonempty("EIM_INSTANCE_ID")
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
+    });
+    details.insert(
+        "config_instance_id".into(),
+        center.as_ref().map_or(id, |c| &c.opts.instance_id).clone(),
+    );
     let status = if let Some(center) = center {
         details.insert("config_env".into(), center.opts.env.clone());
         center.status()

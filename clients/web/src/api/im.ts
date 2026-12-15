@@ -52,6 +52,7 @@ export function markRead(convId: string, seq: number): Promise<void> {
   return api<void>(`/api/v1/conversations/${convId}/read`, {
     method: 'POST',
     body: JSON.stringify({ seq }),
+    signal: AbortSignal.timeout(10000),
     // 刷新/关闭页面时请求不被浏览器中断（避免控制台 ERR_ABORTED）
     keepalive: true,
   });

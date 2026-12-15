@@ -182,6 +182,7 @@ export interface ChatMessage {
   ts: number;
   /** 本地乐观消息标记（尚未收到服务端回显） */
   pending?: boolean;
+  failed?: boolean;
 }
 
 export interface WsFrame {

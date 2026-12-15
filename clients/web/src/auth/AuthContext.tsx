@@ -11,11 +11,14 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  ApiError,
   clearToken,
   getRefreshToken,
   getToken,
   setRefreshToken,
-  setToken,
+  beginLogin,
+  loginMarker,
+  sessionGeneration,
   TOKEN_REFRESHED_EVENT,
   UNAUTHORIZED_EVENT,
 } from '../api/client';
@@ -29,6 +32,8 @@ import { clearDesktopSession, pushSession } from '../api/tauriBridge';
 import { clearMailCache, forgetMailCacheKey } from '../api/mailCache';
 import { clearChatCache } from '../api/chatCache';
 import { forgetChatStores } from '../api/chatStore';
+import { clearUploads } from '../uploadStore';
+import { startQueue, stopQueue } from '../api/outbox';
 import { setImSelfId, startImSocket, stopImSocket } from '../api/imSocket';
 import type { MeInfo } from '../types';
 
@@ -68,17 +73,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setMfaBindRemaining(null);
   }, []);
 
+  // 另一标签页切换账号时不能用新令牌重放旧页面操作。正常续期不会改变标识。
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key !== loginMarker()) return;
+      clearUploads();
+      stopQueue();
+      stopImSocket();
+      window.location.reload();
+    };
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+
   // 启动时：有 token 则静默恢复会话
   useEffect(() => {
+    const initial = sessionGeneration();
     let cancelled = false;
-    (async () => {
+    let retry: number | undefined;
+    const restore = async () => {
+      if (cancelled || initial !== sessionGeneration()) return;
       if (!getToken()) {
         setLoading(false);
         return;
       }
       try {
         const info = await fetchMe();
-        if (!cancelled) {
+        if (!cancelled && initial === sessionGeneration()) {
           setMe(info);
           // 桌面客户端：会话恢复也推送给原生层（后台消息通知）
           const token = getToken();
@@ -98,13 +119,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             /* 状态查询失败不影响登录 */
           }
         }
-      } catch {
-        clearToken();
+      } catch (err) {
+        if (!cancelled && initial === sessionGeneration() && err instanceof ApiError) {
+          if (err.status === 401) clearToken();
+          else if (err.status === 503 || err.status === 0) retry = window.setTimeout(restore, 15000);
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
-    })();
+    };
+    void restore();
     return () => {
+      window.clearTimeout(retry);
       cancelled = true;
     };
   }, []);
@@ -113,8 +139,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!me) return;
     setImSelfId(me.user_id);
+    startQueue(me.user_id);
     startImSocket();
-  }, [me]);
+    return () => {
+      clearUploads();
+      stopQueue();
+      stopImSocket();
+    };
+  }, [me?.user_id]);
 
   // access token 自动刷新后，同步给桌面原生通知器（后台 WS 用新 token 重连）
   useEffect(() => {
@@ -141,7 +173,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (username: string, password: string, totpCode?: string) => {
     const resp = await apiLogin(username, password, totpCode);
-    setToken(resp.token);
+    beginLogin(resp.token);
     setRefreshToken(resp.refresh_token);
     // 以网关 /api/v1/me 为准（roles/department 权威来源）
     const info = await fetchMe();

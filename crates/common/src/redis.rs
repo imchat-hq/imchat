@@ -364,7 +364,7 @@ impl RedisClient {
         Err(last_err.unwrap_or_else(|| anyhow!("Redis 命令执行失败")))
     }
 
-    async fn int_cmd(&self, parts: &[&[u8]]) -> anyhow::Result<i64> {
+    pub(crate) async fn int_cmd(&self, parts: &[&[u8]]) -> anyhow::Result<i64> {
         match self.send(parts).await? {
             Resp::Int(n) => Ok(n),
             Resp::Simple(s) => Ok(s.parse().unwrap_or(0)),
@@ -372,6 +372,41 @@ impl RedisClient {
             Resp::Error(e) => Err(anyhow!(e)),
             other => Err(anyhow!("Redis 响应类型不符：{other:?}")),
         }
+    }
+
+    /// Redis 6.2+ 单命令替换并取回旧值，TTL 与新值一同提交。
+    pub async fn swap_ex(
+        &self,
+        key: &str,
+        value: &str,
+        secs: u64,
+    ) -> anyhow::Result<Option<String>> {
+        let ttl = secs.max(1).to_string();
+        match self
+            .send(&[
+                b"SET",
+                key.as_bytes(),
+                value.as_bytes(),
+                b"EX",
+                ttl.as_bytes(),
+                b"GET",
+            ])
+            .await?
+        {
+            Resp::Bulk(v) => Ok(v.map(|v| String::from_utf8_lossy(&v).into_owned())),
+            Resp::Error(e) => Err(anyhow!(e)),
+            _ => Err(anyhow!("Redis SET GET 响应异常")),
+        }
+    }
+
+    /// 校验所有者和删除必须在同一次 Redis 执行中完成。
+    pub async fn del_if_prefix(&self, key: &str, prefix: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(!prefix.is_empty());
+        const SCRIPT:&[u8]=b"local v=redis.call('GET',KEYS[1]); if v and string.sub(v,1,#ARGV[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0";
+        Ok(self
+            .int_cmd(&[b"EVAL", SCRIPT, b"1", key.as_bytes(), prefix.as_bytes()])
+            .await?
+            == 1)
     }
 
     /// SET key value EX seconds

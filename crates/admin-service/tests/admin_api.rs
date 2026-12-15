@@ -1473,6 +1473,7 @@ async fn brand_and_ldap_config_endpoints() {
     )
     .await;
     assert_eq!(status, 200);
+    assert_eq!(v["app_name"], "企业通讯助手");
     let (status, v) = api_req(
         &app,
         axum::http::Method::PUT,
@@ -1770,6 +1771,7 @@ async fn config_runtime_is_independent_of_center_api() {
     ] {
         let row = rows.iter().find(|s| s["name"] == name).unwrap();
         assert_eq!(row["details"]["config_connection"], "DISABLED");
+        assert!(row["details"]["config_instance_id"].is_string());
         assert!(row["details"]
             .as_object()
             .unwrap()

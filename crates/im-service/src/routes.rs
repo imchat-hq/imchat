@@ -193,6 +193,18 @@ async fn system_stats(
     }
     // WS 连接与慢消费者指标（审计 P-02：慢客户端被断开且可观测）
     let ws = state.registry.stats();
+    details.insert(
+        "im_delivery_attempts".into(),
+        DELIVERIES
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+    );
+    details.insert(
+        "im_delivery_deferred".into(),
+        DEFERRED
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .to_string(),
+    );
     details.insert("ws_users".into(), ws.users.to_string());
     details.insert("ws_connections".into(), ws.connections.to_string());
     details.insert("ws_dropped_slow".into(), ws.dropped_slow.to_string());
@@ -355,13 +367,19 @@ async fn send_message(
     }
 }
 
+static DELIVERIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFERRED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// HTTP、WS 与撤回均在持久化之后调用。重试只重新读取成员，不重复写入消息。
 pub(crate) async fn broadcast_stored(state: &AppState, msg: &StoredMessage) {
+    DELIVERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tracing::debug!(conv_id=%msg.conv_id,client_msg_id=%msg.client_msg_id,msg_id=%msg.msg_id,seq=msg.seq,"消息已持久化，开始投递");
     let frame = crate::ws::chat_frame_from_stored(msg);
     let Some(members) = delivery_members(msg.conv_id, || state.store.members(msg.conv_id)).await
     else {
         // 不猜测收件人。仅向实际发送者确认持久化，其余客户端按会话序号对账。
-        tracing::error!(conv_id=%msg.conv_id,seq=msg.seq,"成员查询失败，保留已存储消息等待客户端对账");
+        DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::error!(conv_id=%msg.conv_id,client_msg_id=%msg.client_msg_id,msg_id=%msg.msg_id,seq=msg.seq,"成员查询失败，保留已存储消息等待客户端对账");
         state.registry.send(&msg.sender_id, &frame);
         return;
     };

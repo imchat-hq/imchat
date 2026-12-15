@@ -1648,3 +1648,67 @@ async fn preferences_validation_rules() {
         assert_eq!(v["message"], "偏好键格式非法");
     }
 }
+
+#[tokio::test]
+#[ignore = "run separately with isolated Redis and EIM_SESSION_STRICT=1"]
+async fn strict_two_issuers_rotate_once() {
+    use axum::http::Method;
+    use serde_json::json;
+    assert!(common::session::strict_issuance());
+    assert_eq!(
+        std::env::var("EIM_REDIS_URL").unwrap(),
+        std::env::var("EIM_TEST_REDIS_URL").unwrap()
+    );
+    let a = app(false).await;
+    let b = app(false).await;
+    let login = json!({"username":"zhangming","password":"pass123","device":"pc"});
+    let (status, v) = api_req(
+        &a,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(login.clone()),
+    )
+    .await;
+    assert_eq!(status, 200, "login failed");
+    let refresh = json!({"refresh_token":v["refresh_token"]});
+    let path = "/api/v1/auth/refresh";
+    let (left, right) = tokio::join!(
+        api_req(&a, Method::POST, path, None, Some(refresh.clone())),
+        api_req(&b, Method::POST, path, None, Some(refresh))
+    );
+    let (winner, loser) = if left.0 == 200 {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    assert_eq!((winner.0, loser.0), (200, 401));
+    let (status, new) = api_req(&b, Method::POST, "/api/v1/auth/login", None, Some(login)).await;
+    assert_eq!(status, 200);
+    let stale = json!({"refresh_token":winner.1["refresh_token"]});
+    assert_eq!(
+        api_req(&a, Method::POST, path, None, Some(stale)).await.0,
+        401
+    );
+    let current = json!({"refresh_token":new["refresh_token"]});
+    assert_eq!(
+        api_req(&a, Method::POST, path, None, Some(current)).await.0,
+        200
+    );
+}
+
+#[tokio::test]
+#[ignore = "run separately with strict sessions and no Redis"]
+async fn strict_unavailable_issuer_returns_503() {
+    assert!(common::session::strict_issuance());
+    let (status, body) = api_req(
+        &app(false).await,
+        axum::http::Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({"username":"zhangming","password":"pass123"})),
+    )
+    .await;
+    assert_eq!(status, 503);
+    assert_eq!(body["code"], 5003);
+}

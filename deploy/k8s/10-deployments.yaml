@@ -113,6 +113,8 @@ spec:
         - name: im-service
           image: eim/im-service:0.1.0
           env:
+            - name: EIM_INSTANCE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.uid } }
             - { name: EIM_IM_CONFIG, value: /app/config/im.toml }
             # 能力配置轮询（部署模式=cluster / 总线=Redis）
             - { name: EIM_ADMIN_URL, value: "http://admin-service:8090" }
@@ -298,7 +300,10 @@ spec:
       containers:
         - name: task-service
           image: eim/task-service:0.1.0
-          env: [{ name: EIM_TASK_CONFIG, value: /app/config/task.toml }]
+          env:
+            - { name: EIM_TASK_CONFIG, value: /app/config/task.toml }
+            - name: EIM_INSTANCE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.uid } }
           envFrom:
             - configMapRef: { name: eim-env }
             - secretRef: { name: eim-secrets }
@@ -349,7 +354,10 @@ spec:
       containers:
         - name: mail-service
           image: eim/mail-service:0.1.0
-          env: [{ name: EIM_MAIL_CONFIG, value: /app/config/mail.toml }]
+          env:
+            - { name: EIM_MAIL_CONFIG, value: /app/config/mail.toml }
+            - name: EIM_INSTANCE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.uid } }
           envFrom:
             - configMapRef: { name: eim-env }
             - secretRef: { name: eim-secrets }
@@ -477,7 +485,9 @@ spec:
         - name: admin-service
           image: eim/admin-service:0.1.0
           env:
+            - { name: EIM_DISCOVER_PODS, value: "1" }
             - { name: EIM_ADMIN_CONFIG, value: /app/config/admin.toml }
+            - { name: EIM_ADMIN_URL, value: "http://admin-service:8090" }
             # 配置中心接入（M2-4）：订阅 platform 品牌配置；面板保存经写透发布到中心
             - { name: EIM_CONFIG_URL, value: "http://config-service:8088" }
             - name: EIM_INSTANCE_ID
@@ -533,6 +543,8 @@ spec:
         - name: gateway
           image: eim/gateway:0.1.0
           env:
+            - name: EIM_INSTANCE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.uid } }
             - { name: EIM_GATEWAY_CONFIG, value: /app/config/gateway.toml }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }
@@ -597,6 +609,8 @@ spec:
         - name: config-service
           image: eim/config-service:0.1.0
           env:
+            - name: EIM_INSTANCE_ID
+              valueFrom: { fieldRef: { fieldPath: metadata.uid } }
             - { name: EIM_CONFIG_SERVICE_CONFIG, value: /app/config/config-service.toml }
             - name: EIM_INTERNAL_TOKEN
               valueFrom: { secretKeyRef: { name: eim-internal, key: EIM_INTERNAL_TOKEN } }

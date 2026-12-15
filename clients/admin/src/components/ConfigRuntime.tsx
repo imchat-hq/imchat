@@ -68,24 +68,25 @@ export default function ConfigRuntime() {
     void collect();
     return () => { disposed = true; window.clearTimeout(timer); };
   }, []);
-  const issues = rows.filter(({ up, enabled, details: d }) => enabled !== false && (
-    !up || !d?.config_source || d.config_connection === 'DISCONNECTED' || d.config_source === 'BACKUP' ||
-    d.config_backup_failed === 'true' || d.config_apply_failed === 'true' || Number(d.config_pending_restart) > 0
+  const issues = rows.filter(({ up, enabled, label, details: d }) => enabled !== false && (
+    !up || label?.startsWith('实例发现失败') || !d?.config_source || d.config_connection === 'DISCONNECTED' || d.config_source === 'BACKUP' ||
+    Number(d.config_revision) > Number(d.config_backup_revision) || d.config_backup_failed === 'true' || d.config_apply_failed === 'true' || Number(d.config_pending_restart) > 0
   )).length;
   return (
     <Card size="small" style={{ marginBottom: 16 }}
       title="服务实际配置"
       extra={<Button type="link" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
-        {expanded ? '收起' : '查看全部实例'}
+        {expanded ? '收起' : '查看采集结果'}
       </Button>}>
       {error ? <Tag color="red">{updated ? '采集失败，以下为上次结果' : '无法采集，请检查管理服务版本和连接'}</Tag> :
-        <Tag color={issues ? 'orange' : 'blue'}>{updated ? rows.length + ' 个实例 · ' + issues + ' 个需关注' : '采集中'}</Tag>}
-      <span className="cell-sub">直接采集本部署的服务状态，独立于下方应用和环境筛选。{updated && ' 上次采集 ' + updated}</span>
+        <Tag color={issues ? 'orange' : 'blue'}>{updated ? rows.length + ' 个服务地址 · ' + issues + ' 个需关注' : '采集中'}</Tag>}
+      <span className="cell-sub">Pod 地址逐个采集。服务地址仅代表一次采样，发现失败时不能确认全部副本状态。{updated && ' 上次采集 ' + updated}</span>
       {expanded && <Table<ServiceStatusView>
-        size="small" pagination={false} style={{ marginTop: 12 }} scroll={{ x: 790 }}
+        size="small" pagination={false} style={{ marginTop: 12 }} scroll={{ x: 1050 }}
         rowKey={(s) => JSON.stringify([s.name, s.url])} dataSource={rows}
         columns={[
-          { title: '服务实例', render: (_, r) => <>{r.name}<div className="cell-sub">{r.label || r.url}</div></> },
+          { title: '服务地址', render: (_, r) => <>{r.name}<div className="cell-sub">{r.label || r.url}</div></> },
+          { title: '响应实例', render: (_, r) => r.details?.config_instance_id || '—' },
           { title: '来源', render: (_, r) => <ConfigSource row={r} /> },
           { title: '中心连接', render: (_, r) => connection(r) },
           { title: '生效版本', render: (_, r) => <>

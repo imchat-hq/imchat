@@ -102,6 +102,9 @@ pub struct Release {
     pub created_by: String,
     pub created_at: i64,
     pub active: bool,
+    /// 发布时仍在线的实例，值为首次完整确认的时间。旧版本无目标清单。
+    #[serde(default)]
+    pub targets: Option<BTreeMap<String, Option<i64>>>,
 }
 
 /// 发布请求（base_revision 乐观锁：不匹配 → 冲突）
@@ -198,5 +201,20 @@ mod tests {
         assert!(validate_key("Upper.case").is_err());
         assert!(validate_key("a..b").is_err());
         assert!(validate_key("a.").is_err());
+    }
+}
+
+impl InstanceState {
+    pub fn confirmed_revision(&self) -> Option<i64> {
+        let d = self.delivery.as_ref()?;
+        if !self.applied_ok
+            || self.last_error.is_some()
+            || d.get("received")?.as_str()? != self.revision
+            || !d.get("pending_restart")?.as_array()?.is_empty()
+            || d.pointer("/runtime/apply_failed").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        self.revision.parse().ok()
     }
 }

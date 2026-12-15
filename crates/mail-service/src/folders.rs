@@ -174,7 +174,7 @@ pub struct FolderRoleStore {
 impl FolderRoleStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        common::pg::apply_schema(&pool, SCHEMA).await?;
         tracing::info!("邮件文件夹角色 / 标签表结构已就绪");
         Ok(Self { pool })
     }

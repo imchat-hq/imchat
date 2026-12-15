@@ -171,7 +171,15 @@ impl ConfigStore for MemStore {
         {
             r.active = false;
         }
+        let now = now_secs();
+        let targets = s
+            .instances
+            .iter()
+            .filter(|i| i.app_id == req.app_id && i.env == req.env && i.heartbeat_at >= now - 60)
+            .map(|i| (i.instance_id.clone(), None))
+            .collect();
         let rel = Release {
+            targets: Some(targets),
             id: Self::next_id(&mut s),
             app_id: req.app_id,
             env: req.env,
@@ -181,7 +189,7 @@ impl ConfigStore for MemStore {
             commit_sha: req.commit_sha,
             note: req.note,
             created_by: req.actor,
-            created_at: now_secs(),
+            created_at: now,
             active: true,
         };
         s.releases.push(rel.clone());
@@ -219,6 +227,23 @@ impl ConfigStore for MemStore {
     async fn upsert_instance(&self, inst: InstanceState) -> StoreResult<()> {
         let mut current_state = lock(&self.inner);
         let mut s = current_state.clone();
+        if let Some(rev) = inst.confirmed_revision() {
+            if let Some(stamp) = s
+                .releases
+                .iter_mut()
+                .find(|r| {
+                    r.active
+                        && r.app_id == inst.app_id
+                        && r.env == inst.env
+                        && r.revision == rev
+                        && inst.heartbeat_at >= r.created_at
+                })
+                .and_then(|r| r.targets.as_mut())
+                .and_then(|m| m.get_mut(&inst.instance_id))
+            {
+                stamp.get_or_insert(inst.heartbeat_at);
+            }
+        }
         match s
             .instances
             .iter_mut()

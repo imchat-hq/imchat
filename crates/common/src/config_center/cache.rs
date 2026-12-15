@@ -1,4 +1,4 @@
-//! 启动容灾副本。只有启动时读取；静态配置不会因长时间没有发布而过期。
+//! 仅冷启动用备份恢复业务配置。共享卷写入时额外检查磁盘版本，防止旧副本覆盖。
 use aes_gcm::{
     aead::{Aead, AeadCore, OsRng, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -115,11 +115,56 @@ pub(super) fn write_backup(
         valid_name(&c.app_id) && valid_name(&c.env) && c.revision > 0,
         "配置备份标识无效"
     );
-    let key = cipher(dir, true)?;
+    let shared = std::env::var("EIM_CONFIG_SHARED_CACHE").is_ok_and(|v| v == "1");
+    write_snapshot(dir, c, previous, shared)
+}
+
+fn write_snapshot(
+    dir: &Path,
+    c: &CacheFile,
+    previous: Option<&CacheFile>,
+    shared: bool,
+) -> anyhow::Result<()> {
+    use std::fs::OpenOptions;
+    std::fs::create_dir_all(dir)?;
     let path = cache_path(dir, &c.app_id, &c.env);
-    // 仅使用进程内已验证的旧快照，即使最新文件被损坏也不会覆盖有效的上一版。
-    if let Some(old) = previous.filter(|old| old.revision != c.revision) {
-        crate::fsutil::write_private(&path.with_extension("previous"), &encrypt(&key, old)?)?;
+    // 多副本共用卷时，锁覆盖版本检查和两份文件的轮换。争用时交给 SDK 重试。
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock()?;
+    let key = cipher(dir, true)?;
+    // 只在写备份时核验共享卷上的版本，绝不把读到的配置交给运行中的业务。
+    let disk = if shared {
+        load(dir, &c.app_id, &c.env)
+    } else {
+        None
+    };
+    if let Some(latest) = &disk {
+        anyhow::ensure!(
+            latest.revision <= c.revision,
+            "磁盘备份版本较新，拒绝旧实例覆盖"
+        );
+        if latest.revision == c.revision {
+            anyhow::ensure!(
+                latest.values == c.values && latest.reload == c.reload,
+                "同版本配置内容不一致"
+            );
+        }
+    }
+    let prior = disk
+        .as_ref()
+        .into_iter()
+        .chain(previous)
+        .filter(|v| v.revision < c.revision)
+        .max_by_key(|v| v.revision);
+    if disk.as_ref().is_none_or(|v| v.revision != c.revision) {
+        if let Some(old) = prior {
+            crate::fsutil::write_private(&path.with_extension("previous"), &encrypt(&key, old)?)?;
+        }
     }
     crate::fsutil::write_private(&path, &encrypt(&key, c)?)?;
     Ok(())
@@ -145,6 +190,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn shared_rotation_rejects_stale_writes_and_preserves_disk_predecessor() {
+        let dir = std::env::temp_dir().join(format!("cc-shared-{}", uuid::Uuid::new_v4()));
+        let snapshot = |revision| CacheFile {
+            app_id: "auth".into(),
+            env: "prod".into(),
+            revision,
+            saved_at: chrono::Utc::now().timestamp(),
+            values: Default::default(),
+            reload: Default::default(),
+        };
+        write_snapshot(&dir, &snapshot(1), None, true).unwrap();
+        write_snapshot(&dir, &snapshot(2), None, true).unwrap();
+        let path = cache_path(&dir, "auth", "prod");
+        let lock = std::fs::File::open(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(write_snapshot(&dir, &snapshot(3), None, true).is_err());
+        drop(lock);
+        write_snapshot(&dir, &snapshot(3), Some(&snapshot(1)), true).unwrap();
+        assert!(write_snapshot(&dir, &snapshot(2), None, true).is_err());
+        assert_eq!(
+            candidates(&dir, "auth", "prod")
+                .map(|s| s.revision)
+                .collect::<Vec<_>>(),
+            vec![3, 2]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn roundtrip_and_previous() {
         let dir = std::env::temp_dir().join(format!("cc-test-{}", uuid::Uuid::new_v4()));
         let c = CacheFile {
@@ -167,6 +241,8 @@ mod tests {
         assert_eq!(load(&dir, "auth", "dev").unwrap().revision, 4);
         let path = cache_path(&dir, "auth", "dev");
         write_backup(&dir, &next, Some(&next)).unwrap();
+        assert!(write_snapshot(&dir, &loaded, None, true).is_err());
+        assert_eq!(load(&dir, "auth", "dev").unwrap().revision, 4);
         let mut bytes = std::fs::read(&path).unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("mfa_force"));
         bytes[18] ^= 1;

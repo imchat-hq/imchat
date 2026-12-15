@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS config_instance (
     PRIMARY KEY (instance_id, app_id)
 );
 ALTER TABLE config_instance ADD COLUMN IF NOT EXISTS delivery JSONB;
+ALTER TABLE config_release ADD COLUMN IF NOT EXISTS targets JSONB;
 "#;
 
 fn err(e: sqlx::Error) -> StoreError {
@@ -89,8 +90,7 @@ fn sens_from(s: &str) -> Sensitivity {
 
 impl PgStore {
     pub async fn connect(pool: PgPool) -> StoreResult<Self> {
-        sqlx::raw_sql(MIGRATIONS)
-            .execute(&pool)
+        common::pg::apply_schema(&pool, MIGRATIONS)
             .await
             .map_err(err)?;
         Ok(Self { pool })
@@ -112,6 +112,9 @@ impl PgStore {
 
     fn release_from_row(r: &sqlx::postgres::PgRow) -> Release {
         Release {
+            targets: r
+                .get::<Option<sqlx::types::Json<_>>, _>("targets")
+                .map(|v| v.0),
             id: r.get("id"),
             app_id: r.get("app_id"),
             env: r.get("env"),
@@ -242,6 +245,7 @@ impl ConfigStore for PgStore {
 
     async fn publish(&self, req: PublishReq) -> StoreResult<Release> {
         let mut tx = self.pool.begin().await.map_err(err)?;
+        common::pg::schema_read_guard(&mut tx).await.map_err(err)?;
         // 同一 app+env 的发布串行化（咨询锁随事务释放）
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(format!("{}|{}", req.app_id, req.env))
@@ -270,8 +274,10 @@ impl ConfigStore for PgStore {
             .await
             .map_err(err)?;
         let row = sqlx::query(
-            "INSERT INTO config_release(app_id,env,revision,snapshot,source,commit_sha,note,created_by,created_at,active)
-             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,true) RETURNING *",
+            "INSERT INTO config_release(app_id,env,revision,snapshot,source,commit_sha,note,created_by,created_at,active,targets)
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,true,
+             COALESCE((SELECT jsonb_object_agg(instance_id, 'null'::jsonb) FROM config_instance
+              WHERE app_id=$1 AND env=$2 AND heartbeat_at >= $9::bigint-60),'{}'::jsonb)) RETURNING *",
         )
         .bind(&req.app_id).bind(&req.env).bind(cur_rev + 1)
         .bind(Value::Object(req.snapshot.clone().into_iter().collect()))
@@ -337,6 +343,8 @@ impl ConfigStore for PgStore {
     }
 
     async fn upsert_instance(&self, i: InstanceState) -> StoreResult<()> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        common::pg::schema_read_guard(&mut tx).await.map_err(err)?;
         sqlx::query(
             "INSERT INTO config_instance(instance_id,app_id,env,revision,applied_ok,last_error,heartbeat_at,delivery)
              VALUES($1,$2,$3,$4,$5,$6,$7,$8)
@@ -352,9 +360,17 @@ impl ConfigStore for PgStore {
         .bind(&i.last_error)
         .bind(i.heartbeat_at)
         .bind(&i.delivery)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(err)?;
+        if let Some(rev) = i.confirmed_revision() {
+            sqlx::query("UPDATE config_release SET targets=jsonb_set(targets,ARRAY[$4::text],to_jsonb($5::bigint),false)
+              WHERE app_id=$1 AND env=$2 AND revision=$3 AND active AND created_at <= $5
+                AND targets -> $4::text = 'null'::jsonb")
+                .bind(&i.app_id).bind(&i.env).bind(rev).bind(&i.instance_id).bind(i.heartbeat_at)
+                .execute(&mut *tx).await.map_err(err)?;
+        }
+        tx.commit().await.map_err(err)?;
         Ok(())
     }
 

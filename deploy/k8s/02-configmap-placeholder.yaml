@@ -25,6 +25,8 @@ metadata:
 data:
   EIM_ENV: "production"
   # 与各 Deployment replicas 保持一致；IM/会议使用文件存储时该值 >1 会拒绝启动
+  # 多副本共享 eim-data，备份轮换前在文件锁内核验版本
+  EIM_CONFIG_SHARED_CACHE: "1"
   EIM_REPLICAS: "2"
   # 生产禁用 mock_ldap 演示账号；local = 仅本地注册账号（LDAP/OIDC 后续迭代）。
   # 首次部署需在 PG 中准备并激活管理员账号，或在接入目录服务后改为 ldap。

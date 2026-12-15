@@ -63,7 +63,7 @@ pub struct PgContactGroupStore {
 impl PgContactGroupStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        common::pg::apply_schema(&pool, SCHEMA).await?;
         tracing::info!("PostgreSQL 通讯录分组表已就绪");
         Ok(Self { pool })
     }

@@ -69,8 +69,18 @@ pub async fn request_id(
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty() && v.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if let Ok(value) = HeaderValue::from_str(&id) {
+        req.headers_mut().insert("x-request-id", value);
+    }
     req.extensions_mut().insert(RequestId(id.clone()));
+    let start = std::time::Instant::now();
+    let method = req.method().clone();
     let mut response = next.run(req).await;
+    let ms = start.elapsed().as_millis() as u64;
+    crate::metrics::record_http(response.status().as_u16(), ms);
+    if response.status().is_server_error() || ms >= 1000 {
+        tracing::warn!(request_id=%id,%method,status=response.status().as_u16(),elapsed_ms=ms,"上游错误或慢请求");
+    }
     if let Ok(value) = HeaderValue::from_str(&id) {
         response.headers_mut().insert("x-request-id", value);
     }
@@ -88,6 +98,30 @@ mod tests {
     use axum::routing::get;
     use axum::Router;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn generated_id_reaches_upstream_and_response() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|h: axum::http::HeaderMap| async move {
+                    h["x-request-id"].to_str().unwrap().to_string()
+                }),
+            )
+            .layer(axum::middleware::from_fn(request_id));
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let id = resp.headers()["x-request-id"].clone();
+        let echoed = axum::body::to_bytes(resp.into_body(), 128).await.unwrap();
+        assert_eq!(echoed.as_ref(), id.as_bytes());
+    }
 
     async fn call(origin: &str, raw_origins: &str) -> Option<String> {
         let app = Router::new()

@@ -116,7 +116,7 @@ impl PgStore {
     /// 连接数据库并初始化表结构
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        common::pg::apply_schema(&pool, SCHEMA).await?;
         tracing::info!("PostgreSQL 表结构已就绪");
         Ok(Self { pool })
     }

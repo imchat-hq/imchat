@@ -79,6 +79,65 @@ fn parse_slot(raw: &str) -> Option<(Uuid, i64, Option<Uuid>)> {
     Some((access, exp, refresh))
 }
 
+/// 可选强一致签发。仅在所有认证实例同时启用且连接同一个 Redis 主库时使用。
+pub fn strict_issuance() -> bool {
+    std::env::var("EIM_SESSION_STRICT").as_deref() == Ok("1")
+}
+
+pub async fn check_issuer() -> anyhow::Result<()> {
+    if strict_issuance() {
+        redis()
+            .ok_or_else(|| anyhow::anyhow!("缺少会话存储"))?
+            .ping()
+            .await?;
+    }
+    Ok(())
+}
+
+pub struct SessionGrant {
+    pub user: Uuid,
+    pub access: Uuid,
+    pub expires: i64,
+    pub refresh: Uuid,
+    pub refresh_ttl: u64,
+}
+
+/// 校验旧凭证、消费、登记新会话及更新槽位使用一次 Redis 操作。
+/// 返回 false 表示旧会话已被替换，存储异常通过 Err 单独报告。
+pub async fn commit_grant(
+    grant: SessionGrant,
+    device: &str,
+    rotating: Option<Uuid>,
+) -> anyhow::Result<bool> {
+    let client = redis().ok_or_else(|| anyhow::anyhow!("缺少会话存储"))?;
+    let now = chrono::Utc::now().timestamp();
+    let ttl = (grant.expires - now).max(1) as u64;
+    let value = format!("{}|{}|{}", grant.access, grant.expires, grant.refresh);
+    let slot = slot_key(&grant.user, device);
+    let refresh = refresh_key(&grant.refresh);
+    let index = user_jti_key(&grant.user);
+    let user = grant.user.to_string();
+    let expected = rotating.map(|r| r.to_string()).unwrap_or_default();
+    let result = client
+        .int_cmd(&[
+            b"EVAL",
+            include_bytes!("session_grant.lua"),
+            b"3",
+            slot.as_bytes(),
+            refresh.as_bytes(),
+            index.as_bytes(),
+            value.as_bytes(),
+            user.as_bytes(),
+            expected.as_bytes(),
+            grant.access.to_string().as_bytes(),
+            ttl.to_string().as_bytes(),
+            grant.refresh_ttl.to_string().as_bytes(),
+            now.to_string().as_bytes(),
+        ])
+        .await?;
+    Ok(result == 1)
+}
+
 /// 设备槽位表：同一进程持有一份，Redis 可用时多副本共享。
 ///
 /// 单独做成实例而不是全局静态，是为了让不同服务实例（以及并行测试里的
@@ -111,23 +170,20 @@ impl DeviceSlots {
             "{access_jti}|{access_exp}|{}",
             refresh_jti.map(|j| j.to_string()).unwrap_or_default()
         );
-        let mut previous: Option<String> = None;
-        if let Some(client) = redis() {
-            match client.get(&key).await {
-                Ok(v) => previous = v,
+        // 只在没有 Redis 或 Redis 故障时使用本地旧值，不能把共享槽位空值误判为故障。
+        let shared = if let Some(client) = redis() {
+            match client.swap_ex(&key, &value, SLOT_TTL_SECS).await {
+                Ok(v) => Some(v),
                 Err(e) => {
-                    tracing::warn!(err = %e, "读取设备会话槽位失败（Redis）：降级为进程内状态")
+                    tracing::warn!(err=%e,"替换设备会话失败，降级到本实例");
+                    None
                 }
             }
-            if let Err(e) = client.set_ex(&key, &value, SLOT_TTL_SECS).await {
-                tracing::warn!(err = %e, "写入设备会话槽位失败（Redis）");
-            }
-        }
-        let mut local = self.local.lock().await;
-        if previous.is_none() {
-            previous = local.get(&key).cloned();
-        }
-        local.insert(key, value);
+        } else {
+            None
+        };
+        let old = self.local.lock().await.insert(key, value);
+        let previous = shared.unwrap_or(old);
         previous
             .as_deref()
             .and_then(parse_slot)
@@ -159,25 +215,14 @@ impl DeviceSlots {
     /// 登出时释放设备槽位（仅当前会话是槽位持有者时才清，避免误删新会话）
     pub async fn release(&self, user: Uuid, device: &str, access_jti: Uuid) {
         let key = slot_key(&user, device);
-        let mut current: Option<String> = None;
+        let prefix = format!("{access_jti}|");
         if let Some(client) = redis() {
-            if let Ok(v) = client.get(&key).await {
-                current = v;
+            if let Err(e) = client.del_if_prefix(&key, &prefix).await {
+                tracing::warn!(err=%e,"释放设备会话失败");
             }
         }
         let mut local = self.local.lock().await;
-        if current.is_none() {
-            current = local.get(&key).cloned();
-        }
-        let owned = current
-            .as_deref()
-            .and_then(parse_slot)
-            .map(|(jti, _, _)| jti == access_jti)
-            .unwrap_or(false);
-        if owned {
-            if let Some(client) = redis() {
-                let _ = client.del(&key).await;
-            }
+        if local.get(&key).is_some_and(|v| v.starts_with(&prefix)) {
             local.remove(&key);
         }
     }
@@ -322,32 +367,29 @@ pub async fn store_refresh(jti: Uuid, user: Uuid, ttl_secs: u64) {
     );
 }
 
-/// 消费 refresh token（GET + DEL）：返回 user_id；不存在/已轮换返回 None
+/// 共享存储的空结果代表已被消费，不能用本地镜像再次兑换。
 pub async fn take_refresh(jti: Uuid) -> Option<Uuid> {
-    let mut claimed: Option<String> = None;
-    if let Some(client) = redis() {
-        match client.get(&refresh_key(&jti)).await {
-            Ok(v) => claimed = v,
-            Err(e) => tracing::warn!(err = %e, "读取 refresh token 失败（Redis）"),
-        }
-        let _ = client.del(&refresh_key(&jti)).await;
-    }
-    {
-        let mut state = local().lock().await;
-        if claimed.is_none() {
-            if let Some((uid, until)) = state.refresh.remove(&jti.to_string()) {
-                if until > chrono::Utc::now().timestamp() {
-                    claimed = Some(uid);
-                }
+    let shared = if let Some(client) = redis() {
+        match client.getdel(&refresh_key(&jti)).await {
+            Ok(value) => Some(value),
+            Err(e) => {
+                tracing::warn!(err=%e,"共享刷新凭证不可用");
+                None
             }
-        } else {
-            state.refresh.remove(&jti.to_string());
         }
-    }
-    claimed.and_then(|s| Uuid::parse_str(&s).ok())
+    } else {
+        None
+    };
+    let mirror = local().lock().await.refresh.remove(&jti.to_string());
+    shared
+        .unwrap_or_else(|| {
+            mirror
+                .filter(|(_, until)| *until > chrono::Utc::now().timestamp())
+                .map(|(uid, _)| uid)
+        })
+        .and_then(|uid| Uuid::parse_str(&uid).ok())
 }
 
-/// 主动作废 refresh token（登出）
 pub async fn revoke_refresh(jti: Uuid) {
     if let Some(client) = redis() {
         let _ = client.del(&refresh_key(&jti)).await;

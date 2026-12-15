@@ -137,7 +137,7 @@ fn release_json(r: &crate::domain::Release, state: &ConfigState) -> Value {
         "id": r.id, "app_id": r.app_id, "env": r.env, "revision": r.revision,
         "snapshot": snapshot, "source": r.source, "commit_sha": r.commit_sha,
         "note": r.note, "created_by": r.created_by, "created_at": r.created_at,
-        "active": r.active,
+        "active": r.active, "targets":r.targets,
     })
 }
 
@@ -246,7 +246,10 @@ async fn system_stats(
 async fn metrics() -> Response {
     (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        "config_service_up 1\n",
+        format!(
+            "config_service_up 1\n{}",
+            common::metrics::prometheus_text()
+        ),
     )
         .into_response()
 }

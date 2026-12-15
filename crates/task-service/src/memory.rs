@@ -223,6 +223,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total2, 1);
+        assert_eq!(list2[0].id, t.id);
         let c = Uuid::new_v4();
         let (_, total3) = s
             .list(

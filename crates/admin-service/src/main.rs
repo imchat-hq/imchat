@@ -110,11 +110,13 @@ async fn main() -> anyhow::Result<()> {
     // 服务实例注册表：首次启动用静态配置上游做种子（之后以文件为准，
     // 管理后台新增的扩容节点跨重启存活；网关轮询本服务获取路由）
     let u = &settings.upstream;
-    // 0.0.0.0 监听地址转为回环地址（注册表条目用于采集/路由，需可直连）
-    let self_url = format!(
-        "http://{}",
-        settings.server.addr.replace("0.0.0.0", "127.0.0.1")
-    );
+    // 容器部署优先使用网关可访问的管理服务地址。同机部署保留回环地址。
+    let self_url = common::security::env_nonempty("EIM_ADMIN_URL").unwrap_or_else(|| {
+        format!(
+            "http://{}",
+            settings.server.addr.replace("0.0.0.0", "127.0.0.1")
+        )
+    });
     let seed = vec![
         ("gateway", &u.gateway_url),
         ("auth-service", &u.auth_url),

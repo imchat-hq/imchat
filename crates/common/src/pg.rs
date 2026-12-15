@@ -15,6 +15,27 @@ use std::time::Duration;
 
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
+/// 多表写入先取得共享锁，避免其他副本启动时 DDL 升级表锁与写事务交叉等待。
+pub async fn schema_read_guard(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(192713, 1)")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// PostgreSQL 的 CREATE IF NOT EXISTS 不能消除同时建表的目录冲突。
+/// 只在启动迁移期间串行化同一数据库内的本项目 DDL，提交或回滚即释放。
+pub async fn apply_schema(pool: &PgPool, ddl: &str) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(192713, 1)")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::raw_sql(ddl).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
 /// 连接最长存活时间：早于公网 NAT 的空闲回收阈值，主动轮换而不是被动承接到死连接上
 pub const POOL_MAX_LIFETIME: Duration = Duration::from_secs(240);
 /// 空闲连接回收时间：闲置 1 分钟即释放，避免长时间不用的连接变陈旧

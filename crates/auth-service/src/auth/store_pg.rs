@@ -143,7 +143,7 @@ impl PgUserStore {
         cipher: SeedCipher,
     ) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        common::pg::apply_schema(&pool, SCHEMA).await?;
         tracing::info!("PostgreSQL users 表已就绪");
         Ok(Self { pool, cipher })
     }

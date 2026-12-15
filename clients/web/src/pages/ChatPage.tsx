@@ -6,7 +6,7 @@
  *
  * 数据流：
  * - 会话列表 / 联系人：REST（经网关代理）
- * - 消息收发：WebSocket 直连 im-service（token 走查询参数）
+ * - 消息收发：全局 WebSocket + 持久化待发队列，确认超时后以原消息 ID 走 HTTP 重试
  * - 可靠性：conv_seq 有序 + client_msg_id 幂等 + msg_id 全局去重
  *   （服务端连接时按 last_read_seq 补发，广播含发送者回显）
  * - 已读：打开会话 / 活跃会话收到新消息 → POST /read 推进位点
@@ -32,12 +32,10 @@ import { useNavigate, useSearchParams } from 'react-router-dom';
 import { getBrand } from '../config/brand';
 import { useAuth } from '../auth/AuthContext';
 import { createMessageSync, mergeMessages } from '../api/messageSync';
+import { confirmMessage, enqueue, onConfirmed, onPendingChange, pendingFor, reportRead, retryMessage } from '../api/outbox';
 import { getToken } from '../api/client';
 import {
   imSocketStatus,
-  sendImFrame,
-  setImSelfId,
-  startImSocket,
   subscribeImFrames,
   subscribeImOpen,
   subscribeImStatus,
@@ -49,7 +47,6 @@ import {
   leaveGroup,
   listConversations,
   recallMessage,
-  sendMessage,
 } from '../api/im';
 import { fmtSize } from '../api/files';
 import { chatStore, type ConvPreview } from '../api/chatStore';
@@ -367,16 +364,13 @@ export default function ChatPage() {
   const seenRef = store.seenRef;
   /** “当前消息区属于哪个会话”：回写数据层时用它挡住切换会话那一帧的旧消息 */
   const msgOwnerRef = useRef<string | null>(null);
-  /** 每个会话已上报的已读序号（去重，避免重复帧） */
-  const reportedReadRef = useRef<Record<string, number>>({});
-  /** WS 尚未就绪时暂存的已读位点，连接建立后统一补发 */
-  const pendingReadRef = useRef<Record<string, number>>({});
-  /** 本地已发送、等待回显的 client_msg_id 集合（用于区分"自己的回显"与"对方发来"） */
-  const pendingCmidRef = useRef<Set<string>>(new Set());
-  /** 未收到回显的消息（client_msg_id → 内容）：重连后幂等重发，避免永远停留在“发送中” */
-  const pendingOutRef = useRef<Map<string, { convId: string; payload: MsgPayload; ts: number }>>(
-    new Map(),
-  );
+  const sending = useRef(false);
+  useEffect(() => onPendingChange(() => {
+    const conv = activeRef.current;
+    if (!conv) return;
+    const out = pendingFor(meId, conv);
+    setMessages(prev => [...prev.filter(m => !m.pending), ...out]);
+  }), [meId]);
   /** 会话元信息解析器（applyFrame 定义在前，用 ref 桥接）：提醒/气泡显示名 + 是否群聊 */
   const convMetaResolver = useRef<(convId: string) => { name: string; isGroup: boolean }>(
     () => ({ name: '新消息', isGroup: false }),
@@ -443,37 +437,6 @@ export default function ChatPage() {
     return () => timers.current.forEach((t) => window.clearTimeout(t));
   }, []);
 
-  /**
-   * 上报已读：走 WebSocket（协议已定义 read_receipt），不再产生 HTTP 请求，
-   * 避免刷新/关闭页面时被浏览器取消（net::ERR_ABORTED）。
-   * WS 未就绪时先暂存，连接建立后补发。
-   */
-  const flushReads = useCallback(() => {
-    if (imSocketStatus() !== 'open') return;
-    const pending = pendingReadRef.current;
-    pendingReadRef.current = {};
-    for (const [convId, seq] of Object.entries(pending)) {
-      sendImFrame({
-        msg_type: 'read_receipt',
-        conv_id: convId,
-        conv_seq: seq,
-        payload: {},
-      });
-    }
-  }, []);
-
-  const reportRead = useCallback(
-    (convId: string, seq: number) => {
-      if (!convId || seq <= 0) return;
-      const last = reportedReadRef.current[convId] ?? 0;
-      if (seq <= last) return;
-      reportedReadRef.current[convId] = seq;
-      pendingReadRef.current[convId] = seq;
-      flushReads();
-    },
-    [flushReads],
-  );
-
   /** 服务端聊天帧 → 状态更新（全局 msg_id 去重；活跃会话对账乐观消息） */
   const applyFrame = useCallback(
     (frame: WsFrame) => {
@@ -498,12 +461,7 @@ export default function ChatPage() {
         return next;
       });
       const isActive = activeRef.current === convId;
-      // 是否为自己刚发消息的回显（匹配本地 pending 集合）
-      const isEcho = frame.sender_id === meId && !!frame.client_msg_id && pendingCmidRef.current.has(frame.client_msg_id);
-      if (isEcho && frame.client_msg_id) {
-        pendingOutRef.current.delete(frame.client_msg_id);
-        pendingCmidRef.current.delete(frame.client_msg_id);
-      }
+      const isEcho = frame.sender_id === meId && !!frame.client_msg_id;
       const incoming: ChatMessage = {
         msg_id: msgId,
         conv_id: convId,
@@ -675,7 +633,7 @@ export default function ChatPage() {
   // 本页只订阅状态 / 帧 / 重连事件，连接本身由 api/imSocket 模块持有
   useEffect(() => {
     if (!me) return;
-    setImSelfId(me.user_id);
+
     const offStatus = subscribeImStatus((s) => setWsStatus(s));
     const offFrames = subscribeImFrames((frame) => {
       if (frame.msg_type === 'error') {
@@ -684,27 +642,18 @@ export default function ChatPage() {
       }
       applyFrameRef.current(frame);
     });
-    // 连接建立（含重连成功）：刷新会话列表、补发暂存已读与未回显消息
-    const offOpen = subscribeImOpen(() => {
-      void refreshConvs();
-      flushReads();
-      pendingOutRef.current.forEach((item, cmid) => {
-        sendImFrame({
-          msg_type: 'chat',
-          conv_id: item.convId,
-          client_msg_id: cmid,
-          payload: item.payload,
-          ts: item.ts,
-        });
-      });
-    });
-    startImSocket();
+    const offOpen = subscribeImOpen(() => { void refreshConvs(); });
+    const offConfirmed = onConfirmed(m => applyFrameRef.current({
+      msg_type: 'chat', msg_id: m.msg_id, conv_id: m.conv_id, conv_seq: m.seq,
+      sender_id: m.sender_id, client_msg_id: m.client_msg_id, payload: m.payload, ts: m.ts,
+    }));
     return () => {
+      offConfirmed();
       offStatus();
       offFrames();
       offOpen();
     };
-  }, [me, refreshConvs, flushReads]);
+  }, [me, refreshConvs]);
 
   // Pub/Sub 丢掉最后一条时不会再出现序号跳跃，定期只查会话摘要，不刷新通讯录。
   useEffect(() => {
@@ -774,7 +723,8 @@ export default function ChatPage() {
     // 先显示数据层里已有的该会话消息（切换会话不用等网络），服务器历史返回后再校正
     const cached = activeId ? store.messagesOf(activeId) : undefined;
     const paging = activeId ? store.pagingOf(activeId) : undefined;
-    setMessages(cached ?? []);
+    const real = (cached ?? []).filter(m => !m.pending);
+    setMessages(activeId ? [...real, ...pendingFor(meId, activeId)] : real);
     setHasMore(paging?.hasMore ?? false);
     setOldestSeq(paging?.oldestSeq ?? null);
     if (!activeId) return;
@@ -785,10 +735,7 @@ export default function ChatPage() {
       if (cancelled || !page.length) return;
       for (const m of page) {
         seenRef.current.add(m.msg_id);
-        if (m.sender_id === meId && m.client_msg_id) {
-          pendingCmidRef.current.delete(m.client_msg_id);
-          pendingOutRef.current.delete(m.client_msg_id);
-        }
+        confirmMessage(m);
       }
       setMessages(prev => mergeMessages(prev, page, meId));
       const last = page[page.length - 1];
@@ -954,7 +901,7 @@ export default function ChatPage() {
     }
   }, [activeId, loadingMore]);
 
-  const doSend = () => {
+  const doSend = async () => {
     const text = draft.trim();
     if (!activeId || !me) return;
 
@@ -973,11 +920,12 @@ export default function ChatPage() {
     }
 
     if (!text) return;
-    if (!sendPayload(quote ? { text, quote } : { text })) {
-      setNotice('连接已断开，正在重连，请稍后重试');
-      return;
-    }
-    setDraft('');
+    if (sending.current) return;
+    sending.current = true;
+    const saved = await sendPayload(quote ? { text, quote } : { text });
+    sending.current = false;
+    if (!saved || activeRef.current !== activeId) return;
+    setDraft(current => current === draft ? '' : current);
     setEmojiOpen(false);
     setMention(null);
     setQuote(null);
@@ -1056,9 +1004,13 @@ export default function ChatPage() {
     }
     setForwarding(true);
     try {
-      await sendMessage(conv.id, payload);
+      const id = crypto.randomUUID();
+      if (!await enqueue({
+        msg_id: 'tmp-' + id, client_msg_id: id, sender_id: meId,
+        conv_id: conv.id, ts: Date.now(), payload, pending: true, seq: 0,
+      })) throw new Error('无法保存待转发消息');
       setForwardMsg(null);
-      setNotice(`已转发到「${convName(conv)}」`);
+      setNotice(`已加入待发队列，目标「${convName(conv)}」`);
     } catch (e) {
       setNotice(errMessage(e));
     } finally {
@@ -1248,12 +1200,9 @@ export default function ChatPage() {
    * @returns false 表示连接未就绪，未发送
    */
   const sendPayload = useCallback(
-    (payload: MsgPayload): boolean => {
+    async (payload: MsgPayload): Promise<boolean> => {
       if (!activeId || !me) return false;
-      if (imSocketStatus() !== 'open') return false;
       const cmid = crypto.randomUUID();
-      pendingCmidRef.current.add(cmid);
-      pendingOutRef.current.set(cmid, { convId: activeId, payload, ts: Date.now() });
       const local: ChatMessage = {
         msg_id: `tmp-${cmid}`,
         conv_id: activeId,
@@ -1264,18 +1213,13 @@ export default function ChatPage() {
         ts: Date.now(),
         pending: true,
       };
-      setMessages((prev) => [...prev, local]);
-      setPreviews((prev) => ({
-        ...prev,
-        [activeId]: { text: previewOf(payload), ts: local.ts },
+      if (!await enqueue(local)) {
+        setNotice('无法保存待发消息，请检查浏览器存储权限和剩余空间');
+        return false;
+      }
+      setPreviews(prev => ({
+        ...prev, [activeId]: { text: previewOf(payload), ts: local.ts },
       }));
-      sendImFrame({
-        msg_type: 'chat',
-        conv_id: activeId,
-        client_msg_id: cmid,
-        payload,
-        ts: local.ts,
-      });
       const burst = findAnimatedEmoji(payload.text);
       if (burst) triggerEmojiBurst(burst.char, burst.anim);
       return true;
@@ -1390,13 +1334,13 @@ export default function ChatPage() {
     setPending((prev) => prev.filter((p) => p.id !== id));
   };
 
-  /** 上传文件（全局任务：切换页面不中断，完成后用 REST 发消息） */
+  /** 上传文件（全局任务：切换页面不中断，完成后加入待发队列） */
   const sendFile = useCallback(
     (file: File, text?: string) => {
       if (!activeId) return;
-      startUpload(file, activeId, text);
+      startUpload(file, activeId, meId, text);
     },
-    [activeId],
+    [activeId, meId],
   );
 
   /** 工具栏文件/图片选择回调 */
@@ -1737,12 +1681,8 @@ export default function ChatPage() {
   }, [activeId]);
 
   /** 抖一抖：窗口抖动动画 + 向当前会话发送 shake 消息 */
-  const triggerShake = useCallback(() => {
-    if (!activeConv) return;
-    if (!sendPayload({ shake: true, text: '[抖一抖]' })) {
-      setNotice('连接未就绪，稍后再试');
-      return;
-    }
+  const triggerShake = useCallback(async () => {
+    if (!activeConv || !await sendPayload({ shake: true, text: '[抖一抖]' })) return;
     setShaking(true);
     window.setTimeout(() => setShaking(false), 600);
   }, [activeConv, sendPayload]);
@@ -1870,6 +1810,11 @@ export default function ChatPage() {
         continue;
       }
       const mine = m.sender_id === meId;
+      if (m.failed && m.client_msg_id) {
+        nodes.push(<div className="sysmsg" key={'retry-' + m.msg_id}>
+          <button type="button" onClick={() => retryMessage(m.client_msg_id!)}>发送失败，点击重试</button>
+        </div>);
+      }
       if (m.payload.shake === true) {
         prevTs = m.ts;
         prevDay = new Date(m.ts).toDateString();

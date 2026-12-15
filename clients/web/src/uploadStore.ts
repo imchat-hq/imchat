@@ -3,18 +3,21 @@
  *
  * - 任务与 XHR 由模块级 store 持有，路由切换不影响；
  * - 进度在聊天历史区以“上传中消息气泡”呈现；
- * - 完成后用 REST 发消息（不依赖 ChatPage 的 WebSocket 生命周期）；
+ * - 上传完成后将文件消息交给持久化待发队列；
  * - 上传中可取消；失败（上传或发送）保留任务，可重试/移除。
  */
 import { useSyncExternalStore } from 'react';
 import { uploadFile, type FileMeta, type UploadPhase } from './api/files';
-import { sendMessage } from './api/im';
+import { enqueue } from './api/outbox';
+import { sessionGeneration } from './api/client';
 import { locateLocalFile } from './api/tauriBridge';
 import { rememberSentPath } from './sentFilesStore';
 import type { MsgPayload } from './types';
 
 export interface UploadTask {
   id: string;
+  userId: string;
+  owner: string;
   convId: string;
   name: string;
   size: number;
@@ -57,6 +60,7 @@ async function run(task: UploadTask) {
         task.convId,
         task.controller.signal,
       ));
+    if (task.controller.signal.aborted || task.owner !== sessionGeneration()) return;
     task.meta = meta;
     patch(task.id, { stage: 'send', pct: 100, phase: 'assembling' });
 
@@ -64,10 +68,14 @@ async function run(task: UploadTask) {
       file: { file_id: meta.file_id, name: meta.name, size: meta.size, mime: meta.mime },
       ...(task.text ? { text: task.text } : {}),
     };
-    await sendMessage(task.convId, payload);
+    const saved = await enqueue({
+      msg_id: 'tmp-' + task.id, client_msg_id: task.id, sender_id: task.userId,
+      conv_id: task.convId, ts: Date.now(), payload, pending: true, seq: 0,
+    });
+    if (!saved) throw new Error('文件已上传，消息保存失败，请重试');
     remove(task.id);
     void locateLocalFile(meta.name, meta.size).then((path) => {
-      if (path) rememberSentPath(meta.file_id, path);
+      if (path && task.owner === sessionGeneration()) rememberSentPath(meta.file_id, path);
     });
   } catch (e) {
     if (task.controller.signal.aborted) {
@@ -79,9 +87,16 @@ async function run(task: UploadTask) {
   }
 }
 
-export function startUpload(file: File, convId: string, text?: string): string {
+export function clearUploads() {
+  for (const task of tasks) task.controller.abort();
+  tasks = [];
+  emit();
+}
+
+export function startUpload(file: File, convId: string, userId: string, text?: string): string {
   const task: UploadTask = {
     id: crypto.randomUUID(),
+    userId, owner: sessionGeneration(),
     convId,
     name: file.name,
     size: file.size,

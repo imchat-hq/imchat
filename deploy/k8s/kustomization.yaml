@@ -12,6 +12,7 @@ resources:
   - 05-capabilities.yaml
   - 10-deployments.yaml
   - 20-services.yaml
+  - 21-monitoring.yaml
   - 30-hpa.yaml
   - 40-ingress.yaml
   - 50-pdb.yaml

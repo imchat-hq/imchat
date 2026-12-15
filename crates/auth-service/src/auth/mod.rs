@@ -35,6 +35,8 @@ pub enum AuthError {
     UsernameTaken,
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("session store unavailable")]
+    SessionUnavailable,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -54,6 +56,7 @@ impl AuthError {
             AuthError::AccountPending => E::AccountPending,
             AuthError::UsernameTaken => E::UsernameTaken,
             AuthError::BadRequest(_) => E::BadRequest,
+            AuthError::SessionUnavailable => E::ServiceUnavailable,
             AuthError::Internal(_) => E::Internal,
         }
     }

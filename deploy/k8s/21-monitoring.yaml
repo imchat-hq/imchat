@@ -1,0 +1,110 @@
+# 仅用于管理端发现 Pod 地址。普通业务流量继续使用原有 ClusterIP。
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-gateway
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: gateway }
+  ports: [{ name: http, port: 8080, targetPort: 8080 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-auth-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: auth-service }
+  ports: [{ name: http, port: 8081, targetPort: 8081 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-im-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: im-service }
+  ports: [{ name: http, port: 8082, targetPort: 8082 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-file-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: file-service }
+  ports: [{ name: http, port: 8083, targetPort: 8083 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-ai-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: ai-service }
+  ports: [{ name: http, port: 8084, targetPort: 8084 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-task-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: task-service }
+  ports: [{ name: http, port: 8085, targetPort: 8085 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-mail-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: mail-service }
+  ports: [{ name: http, port: 8086, targetPort: 8086 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-meet-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: meet-service }
+  ports: [{ name: http, port: 8087, targetPort: 8087 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-admin-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: admin-service }
+  ports: [{ name: http, port: 8090, targetPort: 8090 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: observe-config-service
+  namespace: eim
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: { app: config-service }
+  ports: [{ name: http, port: 8088, targetPort: 8088 }]

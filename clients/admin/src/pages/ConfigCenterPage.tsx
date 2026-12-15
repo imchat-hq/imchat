@@ -1,5 +1,5 @@
 import ConfigRuntime from '../components/ConfigRuntime';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Button,
   Card,
@@ -85,6 +85,10 @@ export default function ConfigCenterPage() {
   const [activeRev, setActiveRev] = useState<number | null>(null);
   const [releases, setReleases] = useState<CcRelease[]>([]);
   const [audit, setAudit] = useState<CcAudit[]>([]);
+  // 监控目标独立于编辑时读取的版本，不能用轮询结果推进乐观锁。
+  const [target, setTarget] = useState<number | null>(null);
+  const [stale, setStale] = useState(true);
+  const sample = useRef(0);
   const [instances, setInstances] = useState<CcInstance[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -101,6 +105,7 @@ export default function ConfigCenterPage() {
   }, []);
 
   const reload = useCallback(async () => {
+    const request = ++sample.current;
     setError('');
     try {
       const [its, ents, rels, aud, insts] = await Promise.all([
@@ -110,33 +115,58 @@ export default function ConfigCenterPage() {
         ccAudit(app, env),
         ccInstances(app, env),
       ]);
+      if (request !== sample.current) return;
       setItems(its);
       setEntries(ents.entries);
       setActiveRev(ents.active_revision);
       setReleases(rels);
       setAudit(aud);
+      setTarget(ents.active_revision);
+      setStale(false);
       setInstances(insts);
     } catch (e) {
+      if (request !== sample.current) return;
+      setStale(true);
       setError(e instanceof Error ? e.message : '加载失败');
     }
   }, [app, env]);
 
   useEffect(() => {
-    reload();
+    setInstances([]);
+    setTarget(null);
+    setStale(true);
+    void reload();
+    return () => { sample.current++; };
   }, [reload]);
 
-  // 只刷新实例状态，避免覆盖正在编辑的配置。
   useEffect(() => {
     let disposed = false;
-    const timer = window.setInterval(() => {
-      void ccInstances(app, env).then(v => {
-        if (!disposed) setInstances(v);
-      }).catch(() => {
-        if (!disposed) setInstances(prev => [...prev]);
-      });
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      const request = sample.current;
+      try {
+        const [rows, versions] = await Promise.all([ccInstances(app, env), ccReleases(app, env, true)]);
+        if (!disposed && request === sample.current) {
+          setInstances(rows);
+          const live = versions[0];
+          if (live) setReleases(prev => [live, ...prev.filter(v => v.id !== live.id)
+            .map(v => v.active ? { ...v, active: false } : v)]);
+          setTarget(versions.find(v => v.active)?.revision ?? null);
+          setStale(false);
+        }
+      } catch {
+        if (!disposed && request === sample.current) setStale(true);
+      } finally { busy = false; }
     }, 15000);
     return () => { disposed = true; window.clearInterval(timer); };
   }, [app, env]);
+
+  const applied = (r: CcInstance) => target != null && r.revision === String(target) &&
+    r.applied_ok && !r.last_error && !r.delivery?.runtime?.apply_failed && r.delivery?.received === r.revision &&
+    !r.delivery?.pending_restart?.length && Date.now() / 1000 - r.heartbeat_at <= 60;
+  const complete = instances.filter(applied).length;
 
   const rows: Row[] = (() => {
     const byKey = new Map(entries.map((e) => [e.key, e]));
@@ -385,6 +415,19 @@ export default function ConfigCenterPage() {
         </>
       ),
     },
+    {
+      title: '发布时在线实例确认', width: 172,
+      render: (_: unknown, row: CcRelease) => {
+        if (!row.targets) return '无历史记录';
+        const entries = Object.entries(row.targets);
+        if (!entries.length) return '发布时无心跳';
+        const missing = entries.filter(([, at]) => at == null);
+        const count = entries.length - missing.length;
+        return <Tooltip title={missing.length ? '未确认 ' + missing.map(([id]) => id).join(', ') : '全部目标均已确认过此版本'}>
+          <Tag color={missing.length ? 'orange' : 'green'}>{count}/{entries.length} · {Math.floor(100 * count / entries.length)}%</Tag>
+        </Tooltip>;
+      },
+    },
     { title: '来源', dataIndex: 'source', width: 90 },
     { title: '说明', dataIndex: 'note', ellipsis: true },
     { title: '操作人', dataIndex: 'created_by', width: 110 },
@@ -432,6 +475,14 @@ export default function ConfigCenterPage() {
     { title: '接收版本', render: (_: unknown, r: CcInstance) => r.delivery?.received ?? '—', width: 100 },
     { title: '热更版本', dataIndex: 'revision', width: 100 },
     {
+      title: '冷备版本', width: 120,
+      render: (_: unknown, r: CcInstance) => {
+        const runtime = r.delivery?.runtime;
+        if (!runtime) return '—';
+        return <>{runtime.backup_revision || '—'} {runtime.backup_failed && <Tag color="red">备份失败</Tag>}</>;
+      },
+    },
+    {
       title: '状态',
       dataIndex: 'applied_ok',
       width: 130,
@@ -442,8 +493,11 @@ export default function ConfigCenterPage() {
         if (r.delivery.pending_restart?.length) {
           return <Tooltip title={r.delivery.pending_restart.join(', ')}><Tag color="orange">待重启</Tag></Tooltip>;
         }
+        if (r.delivery.runtime?.apply_failed) return <Tag color="red">应用失败</Tag>;
         if (r.revision === '0') return <Tag>本地基线</Tag>;
-        if (ok && r.revision === r.delivery.received) return <Tag color="green">已生效</Tag>;
+        if (stale) return <Tag>待重新采集</Tag>;
+        if (target != null && r.revision !== String(target)) return <Tag color="orange">版本不一致</Tag>;
+        if (ok && applied(r)) return <Tag color="green">已生效</Tag>;
         return <Tag>待确认</Tag>;
       },
     },
@@ -460,7 +514,7 @@ export default function ConfigCenterPage() {
       <h2 className="page-title">统一配置中心</h2>
       <p className="page-desc">
         保存即发布新版本。运行时断开连接会保留内存配置，重启时才尝试恢复备份。
-        {activeRev != null && <Tag style={{ marginLeft: 8 }}>当前线上 r{activeRev}</Tag>}
+        {activeRev != null && <Tag style={{ marginLeft: 8 }}>编辑基线 r{activeRev}</Tag>}
       </p>
       <ConfigRuntime />
       {notice && <div className="form-notice">{notice}</div>}
@@ -537,6 +591,15 @@ export default function ConfigCenterPage() {
             key: 'instances',
             label: `实例状态（${instances.length}）`,
             children: (
+              <>
+              <p>
+                {stale ? <Tag color="red">采集未完成或已中断，无法确认进度</Tag> :
+                  target == null ? '尚未发布' : !instances.length ? '暂无实例上报' :
+                  <Tag color={complete === instances.length ? 'green' : 'orange'}>
+                    目标 r{target} · 已生效 {complete}/{instances.length}（{Math.floor(100 * complete / instances.length)}%）
+                  </Tag>}
+                仅统计已上报实例，心跳超过 60 秒或待重启的实例不计入已生效。
+              </p>
               <Table
                 rowKey="instance_id"
                 size="small"
@@ -544,6 +607,7 @@ export default function ConfigCenterPage() {
                 dataSource={instances}
                 pagination={false}
               />
+              </>
             ),
           },
         ]}

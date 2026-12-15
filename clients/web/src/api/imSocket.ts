@@ -6,7 +6,7 @@
  * - 频道未挂载页面时收到新消息，用桌面通知兜底提醒
  * - 心跳 25s、75s 无帧主动断开重连，指数退避 + 抖动
  */
-import { getToken, wsTicketUrl } from './client';
+import { getToken, sessionGeneration, wsTicketUrl } from './client';
 import type { WsFrame } from '../types';
 
 export type ImSocketStatus = 'connecting' | 'open' | 'reconnecting';
@@ -19,6 +19,7 @@ let socket: WebSocket | null = null;
 let status: ImSocketStatus = 'connecting';
 /** 是否希望保持连接（登录期间为 true，登出置 false） */
 let wanted = false;
+let ticket: AbortController | null = null;
 let retry = 0;
 let retryTimer: number | null = null;
 let heartbeatTimer: number | null = null;
@@ -61,14 +62,20 @@ export function subscribeImOpen(fn: OpenListener): () => void {
 
 /** 登录用户变化时调用（null = 登出） */
 export function setImSelfId(id: string | null) {
+  if (id !== selfId) stopImSocket();
   selfId = id;
 }
 
 /** 连接可用时发送一帧；返回 false 表示未就绪（调用方据此提示或暂存） */
 export function sendImFrame(frame: Omit<WsFrame, 'ts'> & { ts?: number }): boolean {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-  socket.send(JSON.stringify({ ...frame, ts: frame.ts ?? Date.now() }));
-  return true;
+  try {
+    socket.send(JSON.stringify({ ...frame, ts: frame.ts ?? Date.now() }));
+    return true;
+  } catch {
+    socket.close();
+    return false;
+  }
 }
 
 function isReady(): boolean {
@@ -127,18 +134,25 @@ async function connect() {
   if (!wanted) return;
   if (!getToken()) return;
   setStatus(retry === 0 ? 'connecting' : 'reconnecting');
-  let url: string;
+  const owner = sessionGeneration();
+  const request = new AbortController();
+  ticket = request;
+  const timeout = window.setTimeout(() => request.abort(), 10000);
+  let sock: WebSocket;
   try {
-    url = await wsTicketUrl();
+    const url = await wsTicketUrl(request.signal);
+    if (ticket !== request || !wanted || owner !== sessionGeneration()) return;
+    sock = new WebSocket(url);
   } catch {
-    scheduleReconnect();
+    if (ticket === request) scheduleReconnect();
     return;
+  } finally {
+    window.clearTimeout(timeout);
+    if (ticket === request) ticket = null;
   }
-  if (!wanted) return;
-  const sock = new WebSocket(url);
   socket = sock;
   sock.onopen = () => {
-    if (!wanted) {
+    if (!wanted || socket !== sock || owner !== sessionGeneration()) {
       sock.close();
       return;
     }
@@ -149,6 +163,7 @@ async function connect() {
     openListeners.forEach((fn) => fn());
   };
   sock.onmessage = (ev) => {
+    if (socket !== sock || !wanted || owner !== sessionGeneration()) return;
     lastFrameAt = Date.now();
     let frame: WsFrame;
     try {
@@ -160,13 +175,16 @@ async function connect() {
     fallbackNotify(frame);
   };
   sock.onclose = () => {
-    if (socket === sock) socket = null;
+    if (socket !== sock) return;
+    socket = null;
+    stopHeartbeat();
     if (wanted) scheduleReconnect();
   };
 }
 
 /** 进入登录态后调用（幂等）：连接或复用已有连接 */
 export function startImSocket() {
+  if (ticket || retryTimer !== null) return;
   wanted = true;
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return;
@@ -178,6 +196,8 @@ export function startImSocket() {
 /** 登出时调用：关闭连接并清空重连定时器 */
 export function stopImSocket() {
   wanted = false;
+  ticket?.abort();
+  ticket = null;
   if (retryTimer !== null) {
     window.clearTimeout(retryTimer);
     retryTimer = null;

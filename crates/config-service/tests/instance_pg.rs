@@ -39,3 +39,83 @@ async fn postgres_instance_delivery_roundtrip() {
         .await
         .unwrap();
 }
+
+async fn frozen_release_targets(store: &dyn ConfigStore) {
+    use config_service::domain::{now_secs, PublishReq};
+    let app = uuid::Uuid::new_v4().to_string();
+    let mut a = InstanceState {
+        app_id: app.clone(),
+        env: "dev".into(),
+        instance_id: "live".into(),
+        revision: "0".into(),
+        applied_ok: true,
+        last_error: None,
+        delivery: None,
+        heartbeat_at: now_secs(),
+    };
+    let mut b = a.clone();
+    b.instance_id = "offline".into();
+    b.heartbeat_at -= 90;
+    store.upsert_instance(a.clone()).await.unwrap();
+    store.upsert_instance(b.clone()).await.unwrap();
+    let publish = PublishReq {
+        app_id: app.clone(),
+        env: "dev".into(),
+        source: "ui".into(),
+        snapshot: Default::default(),
+        actor: "test".into(),
+        note: String::new(),
+        commit_sha: None,
+        base_revision: None,
+    };
+    let first = store.publish(publish.clone()).await.unwrap();
+    let targets = first.targets.unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets["live"], None);
+    a.revision = "1".into();
+    a.heartbeat_at = now_secs();
+    a.delivery = Some(json!({"received":"1","pending_restart":["server.addr"]}));
+    store.upsert_instance(a.clone()).await.unwrap();
+    assert_eq!(
+        store
+            .active_release(&app, "dev")
+            .await
+            .unwrap()
+            .unwrap()
+            .targets
+            .unwrap()["live"],
+        None
+    );
+    a.delivery = Some(json!({"received":"1","pending_restart":[]}));
+    a.heartbeat_at = now_secs();
+    store.upsert_instance(a.clone()).await.unwrap();
+    b.heartbeat_at = now_secs();
+    store.upsert_instance(b).await.unwrap();
+    assert_eq!(
+        store.publish(publish).await.unwrap().targets.unwrap().len(),
+        2
+    );
+    let historical = store
+        .get_release(&app, "dev", 1)
+        .await
+        .unwrap()
+        .unwrap()
+        .targets
+        .unwrap();
+    assert_eq!(historical.len(), 1);
+    assert_eq!(historical["live"], Some(a.heartbeat_at));
+}
+
+#[tokio::test]
+async fn memory_release_targets() {
+    frozen_release_targets(&config_service::store_mem::MemStore::load(None).unwrap()).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated EIM_TEST_DATABASE_URL"]
+async fn pg_release_targets() {
+    let pool = common::pg::pg_pool(&std::env::var("EIM_TEST_DATABASE_URL").unwrap(), 2)
+        .await
+        .unwrap();
+    frozen_release_targets(&PgStore::connect(pool).await.unwrap()).await;
+}

@@ -119,7 +119,7 @@ async fn fetch_service(
 ) -> ServiceStatusView {
     let stats_url = format!("{}/api/v1/system/stats", base_url.trim_end_matches('/'));
     let fut = {
-        let mut req = client.get(&stats_url);
+        let mut req = client.get(&stats_url).timeout(Duration::from_secs(3));
         if let Some(token) = common::security::internal_token() {
             req = req.header("x-internal-token", token);
         }
@@ -149,6 +149,85 @@ pub async fn collect_overview(state: &AdminState) -> SystemOverview {
     collect(state, state.registry.list()).await
 }
 
+/// 只对部署模板中的默认地址启用只读发现，不改变注册表和业务转发路径。
+fn discovery_target(inst: &ServiceInstance) -> Option<(String, u16)> {
+    if !inst.enabled || !matches!(inst.kind, ServiceKind::Http) {
+        return None;
+    }
+    let port = match inst.service.as_str() {
+        "gateway" => 8080,
+        "auth-service" => 8081,
+        "im-service" => 8082,
+        "file-service" => 8083,
+        "ai-service" => 8084,
+        "task-service" => 8085,
+        "mail-service" => 8086,
+        "meet-service" => 8087,
+        "admin-service" => 8090,
+        "config-service" => 8088,
+        _ => return None,
+    };
+    let base = inst.url.trim_end_matches('/');
+    if base != format!("http://{}:{port}", inst.service)
+        && !(inst.service == "admin-service" && base == "http://127.0.0.1:8090")
+    {
+        return None;
+    }
+    Some((format!("observe-{}", inst.service), port))
+}
+
+fn pod_rows(
+    mut inst: ServiceInstance,
+    addresses: Vec<std::net::SocketAddr>,
+) -> Vec<ServiceInstance> {
+    let unique: std::collections::BTreeSet<_> = addresses.into_iter().collect();
+    if unique.is_empty() {
+        inst.label = Some("实例发现失败，仅采样服务地址".into());
+        return vec![inst];
+    }
+    unique
+        .into_iter()
+        .map(|addr| ServiceInstance {
+            label: Some(format!("Pod {addr}")),
+            url: format!("http://{addr}"),
+            ..inst.clone()
+        })
+        .collect()
+}
+
+async fn discover(instances: Vec<ServiceInstance>) -> Vec<ServiceInstance> {
+    if std::env::var("EIM_DISCOVER_PODS").as_deref() != Ok("1") {
+        return instances;
+    }
+    let mut result = Vec::new();
+    let mut jobs = tokio::task::JoinSet::new();
+    for inst in instances {
+        if let Some((name, port)) = discovery_target(&inst) {
+            jobs.spawn(async move {
+                let addresses = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tokio::net::lookup_host((name.as_str(), port)),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs.collect(),
+                    _ => vec![],
+                };
+                pod_rows(inst, addresses)
+            });
+        } else {
+            result.push(inst);
+        }
+    }
+    while let Some(rows) = jobs.join_next().await {
+        match rows {
+            Ok(rows) => result.extend(rows),
+            Err(err) => tracing::warn!(%err,"实例发现异常"),
+        }
+    }
+    result
+}
+
 /// 直接拉服务指标，不依赖配置服务的实例心跳。补齐旧注册表缺少的静态服务，不修改路由。
 pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
     let mut instances = state.registry.list();
@@ -172,7 +251,7 @@ pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
             });
         }
     }
-    let mut rows = collect(state, instances).await.services;
+    let mut rows = collect(state, discover(instances).await).await.services;
     for row in &mut rows {
         row.host = None;
         row.error = None;
@@ -180,7 +259,8 @@ pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
             details.retain(|k, _| {
                 matches!(
                     k.as_str(),
-                    "config_base"
+                    "config_instance_id"
+                        | "config_base"
                         | "config_env"
                         | "config_source"
                         | "config_connection"
@@ -255,5 +335,40 @@ fn kind_rank(kind: ServiceKind) -> u8 {
         ServiceKind::Rtmp => 2,
         ServiceKind::AsrWorker => 3,
         ServiceKind::Redis => 4,
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    #[test]
+    fn expands_only_default_targets_and_marks_dns_failure() {
+        let mut inst = ServiceInstance {
+            service: "auth-service".into(),
+            url: "http://auth-service:8081".into(),
+            enabled: true,
+            kind: ServiceKind::Http,
+            label: None,
+            region: None,
+            zone: None,
+            weight: None,
+        };
+        assert_eq!(
+            discovery_target(&inst),
+            Some(("observe-auth-service".to_string(), 8081))
+        );
+        let a = "127.0.0.1:8081".parse().unwrap();
+        let b = "[::1]:8081".parse().unwrap();
+        let rows = pod_rows(inst.clone(), vec![a, b, a]);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.url == "http://[::1]:8081"));
+        let fallback = pod_rows(inst.clone(), vec![]);
+        assert_eq!(fallback[0].url, inst.url);
+        assert!(fallback[0].label.as_deref().unwrap().contains("失败"));
+        inst.enabled = false;
+        assert_eq!(discovery_target(&inst), None);
+        inst.enabled = true;
+        inst.url = "https://custom.example.test".to_string();
+        assert_eq!(discovery_target(&inst), None);
     }
 }

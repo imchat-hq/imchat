@@ -238,14 +238,28 @@ pub fn snapshot(
     }
 }
 
+use std::sync::atomic::{AtomicU64 as Counter, Ordering::Relaxed};
+static REQUESTS: Counter = Counter::new(0);
+static ERRORS: Counter = Counter::new(0);
+static SLOW: Counter = Counter::new(0);
+pub(crate) fn record_http(status: u16, ms: u64) {
+    REQUESTS.fetch_add(1, Relaxed);
+    if status >= 500 {
+        ERRORS.fetch_add(1, Relaxed);
+    }
+    if ms >= 1000 {
+        SLOW.fetch_add(1, Relaxed);
+    }
+}
+
 /// Prometheus 文本格式指标（审计 D1：每个服务暴露 /metrics）
 ///
-/// 仅暴露进程/宿主基础指标，供 Prometheus 抓取与告警；业务指标后续按需补充。
-pub async fn prometheus() -> impl axum::response::IntoResponse {
+/// 进程、宿主、请求和配置指标，不带账号或请求标识等高基数标签。
+pub fn prometheus_text() -> String {
     let m = global();
     let host = m.host_stats();
     let proc = m.process_stats();
-    let body = format!(
+    let mut body = format!(
         "# HELP eim_process_rss_bytes 进程常驻内存（字节）\n\
          # TYPE eim_process_rss_bytes gauge\n\
          eim_process_rss_bytes {}\n\
@@ -275,6 +289,39 @@ pub async fn prometheus() -> impl axum::response::IntoResponse {
         host.mem_total_bytes,
         host.host_uptime_secs
     );
+    for (name, value) in [
+        ("http_requests", &REQUESTS),
+        ("http_server_errors", &ERRORS),
+        ("http_slow_requests", &SLOW),
+    ] {
+        body.push_str(&format!(
+            "# TYPE eim_{name}_total counter\neim_{name}_total {}\n",
+            value.load(Relaxed)
+        ));
+    }
+    let mut details = BTreeMap::new();
+    crate::config_center::append_stats(&mut details);
+    for key in [
+        "config_revision",
+        "config_backup_revision",
+        "config_pending_restart",
+        "config_apply_failed",
+        "config_backup_failed",
+    ] {
+        if let Some(value) = details.get(key) {
+            let number = match value.as_str() {
+                "true" => "1",
+                "false" => "0",
+                other => other,
+            };
+            body.push_str(&format!("# TYPE eim_{key} gauge\neim_{key} {number}\n"));
+        }
+    }
+    body
+}
+
+pub async fn prometheus() -> impl axum::response::IntoResponse {
+    let body = prometheus_text();
     (
         [(
             axum::http::header::CONTENT_TYPE,

@@ -16,7 +16,8 @@ name: eim-a
 # 强随机 EIM_JWT_SECRET、EIM_TOTP_SEED_KEY、EIM_LIVEKIT_API_SECRET，
 # 同时把 auth.toml 的 primary 改为 local/ldap（mock_ldap 在生产会被拒绝启动）。
 x-common-env: &common-env
-  EIM_ENV: ${EIM_ENV:-development}
+  EIM_ENV: ${EIM_ENV:-dev}
+  EIM_CONFIG_SHARED_CACHE: "1"
   EIM_JWT_SECRET: ${EIM_JWT_SECRET:-dev-only-secret-change-me}
   EIM_TOTP_SEED_KEY: ${EIM_TOTP_SEED_KEY:-}
   EIM_DATABASE_URL: ${EIM_DATABASE_URL:-postgres://eim:eim@postgres:5432/eim}
@@ -206,6 +207,7 @@ services:
     environment:
       <<: *common-env
       EIM_ADMIN_CONFIG: /app/config/admin.toml
+      EIM_ADMIN_URL: http://admin-service:8090
       EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
       # 配置中心接入（M2-4）：订阅 platform 品牌配置热更；面板品牌保存经写透发布到中心
       EIM_CONFIG_URL: http://config-service:8088
