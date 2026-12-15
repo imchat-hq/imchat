@@ -21,6 +21,10 @@ use uuid::Uuid;
 pub const DEFAULT_CHUNK_SIZE: u64 = 5 * 1024 * 1024;
 /// 会话有效期（M6 清理任务使用）
 pub const UPLOAD_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+/// S3 分片下限：除最后一片外小于 5 MiB 会被对象存储拒绝（EntityTooSmall）
+pub const MIN_PART_SIZE: u64 = 5 * 1024 * 1024;
+/// S3 单次分片上传的分片数上限
+pub const MAX_PARTS: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -63,6 +67,9 @@ pub struct UploadSession {
     /// 直传会话：客户端持预签名 URL 直连对象存储，complete 只做校验与登记
     #[serde(default)]
     pub direct: bool,
+    /// 分片直传会话：对象存储分配的 Multipart uploadId（为 Some 表示走分片直传）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_upload_id: Option<String>,
 }
 
 /// 查询会话返回体（含已收分片，供续传计算）
@@ -186,6 +193,7 @@ pub async fn create_session(
         file_id: None,
         error: None,
         direct: false,
+        s3_upload_id: None,
     };
     write_session(store, &session).await?;
     Ok(session)
@@ -240,6 +248,73 @@ pub async fn create_direct_session(
         file_id: None,
         error: None,
         direct: true,
+        s3_upload_id: None,
+    };
+    write_session(store, &session).await?;
+    Ok(session)
+}
+
+/// 创建分片直传会话：在对象存储发起 Multipart，前端按会话内 `chunk_size` 切片直传。
+///
+/// 分片大小不低于 5 MiB（S3 除末片外的硬性下限），因此这里取
+/// `max(策略分片大小, MIN_PART_SIZE)` 并冻结进 session.json。
+#[allow(clippy::too_many_arguments)]
+pub async fn create_multipart_session(
+    store: &DiskStore,
+    policy: &FilePolicy,
+    raw_name: &str,
+    size: u64,
+    sha: &str,
+    uploader: Uuid,
+    conversation_id: Option<Uuid>,
+    meeting_id: Option<Uuid>,
+) -> Result<UploadSession, ErrorCode> {
+    if size == 0 {
+        return Err(ErrorCode::BadRequest);
+    }
+    if size > store.max_size() {
+        return Err(ErrorCode::FileTooLarge);
+    }
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ErrorCode::BadRequest);
+    }
+    let name = sanitize_name(raw_name);
+    if !store.allow_any_file_type() {
+        check_extension(&name, store.blocked_exts())?;
+    }
+    let Some(s3) = store.s3() else {
+        return Err(ErrorCode::Internal);
+    };
+
+    let chunk_size = policy.chunk_size.max(MIN_PART_SIZE);
+    let chunk_count =
+        u32::try_from(size.div_ceil(chunk_size)).map_err(|_| ErrorCode::FileTooLarge)?;
+    if chunk_count > MAX_PARTS {
+        return Err(ErrorCode::FileTooLarge);
+    }
+
+    let s3_upload_id = s3.create_multipart(sha).await?;
+    let upload_id = Uuid::new_v4();
+    tokio::fs::create_dir_all(upload_dir(store, upload_id))
+        .await
+        .map_err(|_| ErrorCode::Internal)?;
+
+    let session = UploadSession {
+        upload_id,
+        name,
+        size,
+        chunk_size,
+        chunk_count,
+        uploader,
+        conversation_id,
+        meeting_id,
+        expected_sha256: Some(sha.to_ascii_lowercase()),
+        created_at: now_ms(),
+        status: UploadStatus::Uploading,
+        file_id: None,
+        error: None,
+        direct: true,
+        s3_upload_id: Some(s3_upload_id),
     };
     write_session(store, &session).await?;
     Ok(session)
@@ -306,6 +381,24 @@ async fn received_chunks(store: &DiskStore, id: Uuid) -> Vec<u32> {
     out
 }
 
+/// 已收到的分片序号（0 基）：磁盘会话读目录，分片直传会话问对象存储
+pub async fn received_parts(store: &DiskStore, session: &UploadSession) -> Vec<u32> {
+    let Some(s3_upload_id) = &session.s3_upload_id else {
+        return received_chunks(store, session.upload_id).await;
+    };
+    let (Some(s3), Some(sha)) = (store.s3(), session.expected_sha256.as_ref()) else {
+        return Vec::new();
+    };
+    match s3.list_parts(sha, s3_upload_id).await {
+        // S3 分片序号从 1 开始，对外统一 0 基
+        Ok(parts) => parts
+            .iter()
+            .filter_map(|p| p.number.checked_sub(1))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// 查询会话（仅创建者），返回已收分片与状态
 pub async fn view(
     store: &DiskStore,
@@ -317,13 +410,14 @@ pub async fn view(
     if session.uploader != uploader {
         return Err(ErrorCode::NotFound);
     }
+    let received = received_parts(store, &session).await;
     Ok(UploadView {
         upload_id: session.upload_id,
         name: session.name,
         size: session.size,
         chunk_size: session.chunk_size,
         chunk_count: session.chunk_count,
-        received: received_chunks(store, id).await,
+        received,
         status: session.status,
         file_id: session.file_id,
         error: session.error,
@@ -331,15 +425,34 @@ pub async fn view(
     })
 }
 
-/// 取消上传：删除整个会话目录（仅创建者）
+/// 取消上传：删除整个会话目录（仅创建者）；分片直传先放弃存储侧 Multipart
 pub async fn cancel(store: &DiskStore, id: Uuid, uploader: Uuid) -> Result<(), ErrorCode> {
     let session = load_session(store, id).await?;
     if session.uploader != uploader {
         return Err(ErrorCode::NotFound);
     }
+    abort_multipart_if_any(store, &session).await;
     tokio::fs::remove_dir_all(upload_dir(store, id))
         .await
         .map_err(|_| ErrorCode::Internal)
+}
+
+/// 放弃存储侧未合并的分片（尽力而为：失败只告警，TTL 到期仍会整体清理）
+async fn abort_multipart_if_any(store: &DiskStore, session: &UploadSession) {
+    let (Some(upload_id), Some(sha), Some(s3)) = (
+        session.s3_upload_id.as_ref(),
+        session.expected_sha256.as_ref(),
+        store.s3(),
+    ) else {
+        return;
+    };
+    if let Err(code) = s3.abort_multipart(sha, upload_id).await {
+        tracing::warn!(
+            upload_id = %session.upload_id,
+            code = code.code(),
+            "放弃分片上传失败"
+        );
+    }
 }
 
 // ==================== 完成上传（M2） ====================
@@ -355,6 +468,9 @@ async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, 
     let Some(sha) = session.expected_sha256.clone() else {
         return Err((ErrorCode::BadRequest, "会话缺少内容哈希".to_string()));
     };
+    if let Some(s3_upload_id) = session.s3_upload_id.clone() {
+        complete_multipart_object(store, &session, &sha, &s3_upload_id).await?;
+    }
     let meta = store
         .register_existing(
             &session.name,
@@ -378,6 +494,41 @@ async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, 
         .map_err(|c| (c, "会话状态写入失败".to_string()))?;
     tracing::info!(upload_id = %id, file_id = %meta.file_id, size = meta.size, "直传文件登记完成");
     Ok(())
+}
+
+/// 校验分片齐全且大小一致后合并。
+///
+/// ETag 一律以服务端 ListParts 为准（不采信客户端回传），序号必须从 1 连续，
+/// 每片字节数必须与切分规则一致，避免缺片/错位被合并成脏对象。
+async fn complete_multipart_object(
+    store: &DiskStore,
+    session: &UploadSession,
+    sha: &str,
+    s3_upload_id: &str,
+) -> Result<(), (ErrorCode, String)> {
+    let Some(s3) = store.s3() else {
+        return Err((ErrorCode::Internal, "对象存储未启用".to_string()));
+    };
+    let parts = s3
+        .list_parts(sha, s3_upload_id)
+        .await
+        .map_err(|_| (ErrorCode::Internal, "分片列表读取失败".to_string()))?;
+    if parts.len() != session.chunk_count as usize {
+        return Err((
+            ErrorCode::BadRequest,
+            format!("分片未全部上传（{}/{}）", parts.len(), session.chunk_count),
+        ));
+    }
+    for (position, part) in parts.iter().enumerate() {
+        let index =
+            u32::try_from(position).map_err(|_| (ErrorCode::Internal, "分片过多".into()))?;
+        if part.number != index + 1 || part.size != expected_len(session, index) {
+            return Err((ErrorCode::BadRequest, "分片序号或大小不符".to_string()));
+        }
+    }
+    s3.complete_multipart(sha, s3_upload_id, &parts)
+        .await
+        .map_err(|_| (ErrorCode::Internal, "分片合并失败".to_string()))
 }
 
 /// 合并锁：持有期间独占组装；进程崩溃后由「超 10 分钟」接管
@@ -610,6 +761,10 @@ async fn cleanup_expired_at(store: &DiskStore, ttl_ms: i64, now: i64) -> (usize,
         if !session_expired(store, id, &path, ttl_ms, now).await {
             kept += 1;
             continue;
+        }
+        // 分片直传会话：先放弃存储侧未合并分片，避免对象存储侧垃圾长期滞留
+        if let Ok(session) = load_session(store, id).await {
+            abort_multipart_if_any(store, &session).await;
         }
         if tokio::fs::create_dir_all(&trash).await.is_err() {
             kept += 1;

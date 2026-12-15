@@ -61,6 +61,8 @@ pub fn router(state: AppState) -> Router {
             get(get_upload).delete(cancel_upload),
         )
         .route("/api/v1/files/uploads/{id}/complete", post(complete_upload))
+        // 分片直传：按需下发分片预签名 URL（续传时只要缺失分片）
+        .route("/api/v1/files/uploads/{id}/parts", get(list_upload_parts))
         .route(
             "/api/v1/files/uploads/{id}/chunks/{index}",
             put(upload_chunk).layer(axum::extract::DefaultBodyLimit::max(MAX_CHUNK_BODY)),
@@ -530,6 +532,8 @@ struct FileConfigResponse {
     chunk_threshold: u64,
     /// 前端并发分片数
     max_concurrency: u32,
+    /// 是否启用预签名直传（后端为对象存储且 storage.direct_upload = true）
+    direct_upload: bool,
 }
 
 /// 上传策略下发：前端据此决定分片阈值、分片大小与并发，避免硬编码（M7）
@@ -539,6 +543,7 @@ async fn file_config(State(state): State<AppState>) -> Json<FileConfigResponse> 
         chunk_size: p.chunk_size,
         chunk_threshold: p.chunk_threshold,
         max_concurrency: p.max_concurrency,
+        direct_upload: state.settings.storage.direct_upload && state.store.s3().is_some(),
     })
 }
 
@@ -598,9 +603,14 @@ struct PrecheckResponse {
     /// 未命中且支持直传时返回，用于后续 complete
     #[serde(skip_serializing_if = "Option::is_none")]
     upload_id: Option<Uuid>,
-    /// 预签名直传 URL；缺失表示客户端应回退到普通上传
+    /// 单对象预签名直传 URL（小文件）；缺失时看 chunk_count 是否走分片直传
     #[serde(skip_serializing_if = "Option::is_none")]
     put_url: Option<String>,
+    /// 分片直传的切片大小（字节）；与 chunk_count 同时出现表示 Multipart
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chunk_count: Option<u32>,
     /// 预签名有效期（秒）
     expires_in: u64,
 }
@@ -658,6 +668,8 @@ async fn precheck_upload(
             file_id: Some(meta.file_id),
             upload_id: None,
             put_url: None,
+            chunk_size: None,
+            chunk_count: None,
             expires_in: 0,
         }));
     }
@@ -669,26 +681,126 @@ async fn precheck_upload(
             file_id: None,
             upload_id: None,
             put_url: None,
+            chunk_size: None,
+            chunk_count: None,
             expires_in: 0,
         }));
     };
 
-    let session = crate::upload::create_direct_session(
-        &state.store,
-        &req.name,
-        req.size,
-        &sha,
-        uploader,
-        req.conversation_id,
-        req.meeting_id,
-    )
-    .await
-    .map_err(ApiError::new)?;
+    let policy = state.policy.current();
+    // 小文件单次 PUT；大文件走 Multipart 分片直传
+    let single_limit = policy.chunk_threshold.max(policy.chunk_size);
+    let session = if req.size <= single_limit {
+        crate::upload::create_direct_session(
+            &state.store,
+            &req.name,
+            req.size,
+            &sha,
+            uploader,
+            req.conversation_id,
+            req.meeting_id,
+        )
+        .await
+        .map_err(ApiError::new)?
+    } else {
+        crate::upload::create_multipart_session(
+            &state.store,
+            &policy,
+            &req.name,
+            req.size,
+            &sha,
+            uploader,
+            req.conversation_id,
+            req.meeting_id,
+        )
+        .await
+        .map_err(ApiError::new)?
+    };
+    let multipart = session.s3_upload_id.is_some();
     Ok(Json(PrecheckResponse {
         exists: false,
         file_id: None,
         upload_id: Some(session.upload_id),
-        put_url: Some(s3.presign_put(&sha)),
+        put_url: (!multipart).then(|| s3.presign_put(&sha)),
+        chunk_size: multipart.then_some(session.chunk_size),
+        chunk_count: multipart.then_some(session.chunk_count),
+        expires_in: s3.presign_ttl().as_secs(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct PartsQuery {
+    /// 指定要签发的分片序号（0 基，逗号分隔）；缺省为全部未收到分片
+    #[serde(default)]
+    numbers: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PartUrl {
+    /// 分片序号（0 基，与续传口径一致）
+    index: u32,
+    url: String,
+}
+
+#[derive(Serialize)]
+struct PartsResponse {
+    upload_id: Uuid,
+    chunk_size: u64,
+    chunk_count: u32,
+    /// 已收到的分片序号（0 基），客户端只需补缺失分片
+    received: Vec<u32>,
+    parts: Vec<PartUrl>,
+    expires_in: u64,
+}
+
+/// 下发分片直传 URL：仅创建者、仅分片直传会话
+async fn list_upload_parts(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    axum::extract::Query(query): axum::extract::Query<PartsQuery>,
+) -> Result<Json<PartsResponse>, ApiError> {
+    let uploader =
+        Uuid::parse_str(&claims.sub).map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let session = crate::upload::load_session(&state.store, id)
+        .await
+        .map_err(ApiError::new)?;
+    if session.uploader != uploader {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    let (Some(s3), Some(s3_upload_id), Some(sha)) = (
+        state.store.s3(),
+        session.s3_upload_id.as_ref(),
+        session.expected_sha256.as_ref(),
+    ) else {
+        return Err(ApiError::msg(ErrorCode::BadRequest, "会话不是分片直传"));
+    };
+
+    let received = crate::upload::received_parts(&state.store, &session).await;
+    let wanted: Vec<u32> = match query.numbers.as_deref() {
+        Some(raw) => raw
+            .split(',')
+            .filter_map(|v| v.trim().parse::<u32>().ok())
+            .filter(|index| *index < session.chunk_count)
+            .collect(),
+        None => (0..session.chunk_count)
+            .filter(|index| !received.contains(index))
+            .collect(),
+    };
+    let parts = wanted
+        .into_iter()
+        .map(|index| PartUrl {
+            index,
+            // S3 分片序号从 1 开始，内部索引 0 基
+            url: s3.presign_upload_part(sha, s3_upload_id, index + 1),
+        })
+        .collect();
+    Ok(Json(PartsResponse {
+        upload_id: id,
+        chunk_size: session.chunk_size,
+        chunk_count: session.chunk_count,
+        received,
+        parts,
         expires_in: s3.presign_ttl().as_secs(),
     }))
 }

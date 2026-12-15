@@ -1,6 +1,7 @@
 /** 文件传输 API（经网关代理到 file-service） */
 import { api, ApiError, getToken } from './client';
 import { downloadFileNative, isDesktopShell } from './tauriBridge';
+import { sha256File } from './sha256';
 
 export interface FileMeta {
   file_id: string;
@@ -20,12 +21,15 @@ export interface FileConfig {
   chunk_threshold: number;
   /** 并发分片数 */
   max_concurrency: number;
+  /** 是否启用预签名直传（后端为对象存储）；false 时不走预检 */
+  direct_upload: boolean;
 }
 
 const FALLBACK_CONFIG: FileConfig = {
   chunk_size: 5 * 1024 * 1024,
   chunk_threshold: 8 * 1024 * 1024,
   max_concurrency: 3,
+  direct_upload: false,
 };
 
 let configPromise: Promise<FileConfig> | null = null;
@@ -41,6 +45,8 @@ export function getFileConfig(): Promise<FileConfig> {
 /**
  * 上传文件（阈值内单次 XHR；超过阈值走分片 + 断点续传）。
  * 阈值/并发由服务端策略下发，前端不硬编码。
+ * 服务端启用预签名直传时优先走直传（秒传 → 小文件单次 PUT → 大文件分片直传），
+ * 文件流不过业务服务器；未启用时回退原有的服务端中转链路。
  * @param onProgress 0-100 进度回调
  * @param conversationId 聊天文件所属会话（下载 ACL 依据；文件页面留空）
  */
@@ -54,6 +60,21 @@ export async function uploadFile(
   signal?: AbortSignal,
 ): Promise<FileMeta> {
   const cfg = await getFileConfig();
+  if (cfg.direct_upload) {
+    // 直传的对象键与秒传判定都依赖整文件哈希，先增量算完再预检
+    const sha256 = await sha256File(file);
+    if (signal?.aborted) throw new ApiError('上传已取消', 0, 0);
+    const plan = await precheck(file, sha256, conversationId);
+    if (plan.exists && plan.file_id) {
+      return api<FileMeta>(`/api/v1/files/${plan.file_id}/meta`);
+    }
+    if (plan.upload_id && plan.put_url) {
+      return directPut(file, plan.upload_id, plan.put_url, onProgress, signal);
+    }
+    if (plan.upload_id && plan.chunk_size && plan.chunk_count) {
+      return directParts(file, plan, onProgress, cfg, signal);
+    }
+  }
   if (file.size > cfg.chunk_threshold) {
     return uploadChunked(file, onProgress, conversationId, cfg, signal);
   }
@@ -176,6 +197,237 @@ async function getUploadView(uploadId: string): Promise<UploadView | null> {
   if (resp.status === 404 || resp.status === 410) return null;
   if (!resp.ok) throw await errorOf(resp);
   return (await resp.json()) as UploadView;
+}
+
+// ==================== 预签名直传（S3 / MinIO） ====================
+
+interface PrecheckPlan {
+  exists: boolean;
+  file_id?: string;
+  upload_id?: string;
+  put_url?: string;
+  chunk_size?: number;
+  chunk_count?: number;
+  expires_in: number;
+}
+
+interface PartsPlan {
+  upload_id: string;
+  chunk_size: number;
+  chunk_count: number;
+  received: number[];
+  parts: { index: number; url: string }[];
+}
+
+/** 秒传预检：命中直接复用；未命中下发单文件直传 URL 或分片直传参数 */
+async function precheck(
+  file: File,
+  sha256: string,
+  conversationId?: string,
+): Promise<PrecheckPlan> {
+  const resp = await fetch('/api/v1/files/precheck', {
+    method: 'POST',
+    headers: authHeaders({ 'content-type': 'application/json' }),
+    body: JSON.stringify({
+      name: file.name,
+      size: file.size,
+      sha256,
+      ...(conversationId ? { conversation_id: conversationId } : {}),
+    }),
+  });
+  if (!resp.ok) throw await errorOf(resp);
+  return (await resp.json()) as PrecheckPlan;
+}
+
+/** 取分片直传 URL：缺省只要未收到的分片；`numbers` 用于补签过期 URL */
+async function fetchParts(uploadId: string, numbers?: number[]): Promise<PartsPlan> {
+  const query = numbers?.length ? `?numbers=${numbers.join(',')}` : '';
+  const resp = await fetch(`/api/v1/files/uploads/${uploadId}/parts${query}`, {
+    headers: authHeaders(),
+  });
+  if (!resp.ok) throw await errorOf(resp);
+  return (await resp.json()) as PartsPlan;
+}
+
+/** 直连对象存储 PUT（预签名 URL 自带签名，不再带业务 token） */
+function putBlob(
+  url: string,
+  blob: Blob,
+  signal?: AbortSignal,
+  onProgress?: (loaded: number) => void,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress?.(e.loaded);
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve();
+        return;
+      }
+      let code = xhr.status;
+      let message = `直传失败（HTTP ${xhr.status}）`;
+      try {
+        const body = JSON.parse(xhr.responseText) as { message?: string };
+        if (body.message) message = body.message;
+      } catch {
+        /* 对象存储错误体不是 JSON */
+      }
+      reject(new ApiError(message, code, xhr.status));
+    };
+    xhr.onerror = () => reject(new ApiError('直传失败：网络错误', 0, 0));
+    xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+    const onAbort = () => xhr.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
+    xhr.send(blob);
+  });
+}
+
+/** 单文件直传：一次 PUT 到对象存储，再交给服务端收尾登记 */
+async function directPut(
+  file: File,
+  uploadId: string,
+  putUrl: string,
+  onProgress: UploadProgress | undefined,
+  signal?: AbortSignal,
+): Promise<FileMeta> {
+  await putBlob(putUrl, file, signal, (loaded) => {
+    onProgress?.(Math.min(95, Math.floor((loaded / file.size) * 100)), 'uploading');
+  });
+  return finishUpload(uploadId, onProgress);
+}
+
+/** 分片大小：末片为余数，其余等于会话冻结的 chunk_size */
+function partLen(index: number, count: number, chunkSize: number, size: number): number {
+  return index + 1 === count ? size - chunkSize * (count - 1) : chunkSize;
+}
+
+/** 并发池：按 limit 并发执行，任一失败立即终止并抛出 */
+function runPool<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let cursor = 0;
+    let active = 0;
+    let failed = false;
+    const pump = () => {
+      if (failed) return;
+      if (signal?.aborted) {
+        failed = true;
+        reject(new ApiError('上传已取消', 0, 0));
+        return;
+      }
+      if (cursor >= items.length) {
+        if (active === 0) resolve();
+        return;
+      }
+      while (active < Math.max(1, limit) && cursor < items.length) {
+        const item = items[cursor++];
+        active += 1;
+        worker(item)
+          .then(() => {
+            active -= 1;
+            pump();
+          })
+          .catch((err: unknown) => {
+            failed = true;
+            reject(err instanceof Error ? err : new ApiError('分片上传失败', 0, 0));
+          });
+      }
+    };
+    pump();
+  });
+}
+
+/** 分片直传：取未收分片 URL → 并发直传 → 服务端合并 */
+async function directParts(
+  file: File,
+  plan: PrecheckPlan,
+  onProgress: UploadProgress | undefined,
+  cfg: FileConfig,
+  signal?: AbortSignal,
+): Promise<FileMeta> {
+  const uploadId = plan.upload_id as string;
+  const first = await fetchParts(uploadId);
+  const received = new Set(first.received);
+  const urls = new Map(first.parts.map((p) => [p.index, p.url]));
+  const chunkSize = first.chunk_size;
+  const chunkCount = first.chunk_count;
+  const pending = Array.from({ length: chunkCount }, (_, i) => i).filter((i) => !received.has(i));
+
+  let completedBytes = 0;
+  for (const index of received) {
+    completedBytes += partLen(index, chunkCount, chunkSize, file.size);
+  }
+  const loaded = new Map<number, number>();
+  const report = () => {
+    if (!onProgress) return;
+    let bytes = completedBytes;
+    for (const n of loaded.values()) bytes += n;
+    onProgress(Math.min(95, Math.floor((bytes / file.size) * 100)), 'uploading');
+  };
+
+  const sendPart = async (index: number) => {
+    const start = index * chunkSize;
+    const end = Math.min(start + chunkSize, file.size);
+    const blob = file.slice(start, end);
+    const track = (n: number) => {
+      loaded.set(index, n);
+      report();
+    };
+    let url = urls.get(index);
+    if (!url) throw new ApiError(`分片 ${index + 1} 缺少直传地址`, 0, 0);
+    try {
+      await putBlob(url, blob, signal, track);
+    } catch (err) {
+      // 预签名过期（403）或长时间上传后重试：补签一次
+      if (!(err instanceof ApiError) || err.status !== 403) throw err;
+      const fresh = await fetchParts(uploadId, [index]);
+      url = fresh.parts.find((p) => p.index === index)?.url;
+      if (!url) throw err;
+      await putBlob(url, blob, signal, track);
+    }
+    loaded.delete(index);
+    completedBytes += end - start;
+    report();
+  };
+
+  await runPool(pending, cfg.max_concurrency, sendPart, signal);
+  return finishUpload(uploadId, onProgress);
+}
+
+/** 触发服务端收尾（合并/登记）并轮询到 done；直传与分片共用 */
+async function finishUpload(
+  uploadId: string,
+  onProgress?: UploadProgress,
+): Promise<FileMeta> {
+  onProgress?.(95, 'assembling');
+  const resp = await fetch(`/api/v1/files/uploads/${uploadId}/complete`, {
+    method: 'POST',
+    headers: authHeaders(),
+  });
+  if (!resp.ok && resp.status !== 202) throw await errorOf(resp);
+
+  const deadline = Date.now() + COMPLETE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const state = await getUploadView(uploadId);
+    if (!state) throw new ApiError('上传会话已失效，请重新上传', 3004, 410);
+    if (state.status === 'done' && state.file_id) {
+      onProgress?.(100, 'assembling');
+      return api<FileMeta>(`/api/v1/files/${state.file_id}/meta`);
+    }
+    if (state.status === 'failed') {
+      throw new ApiError(state.error ?? '文件收尾失败', 500, 500);
+    }
+    await new Promise((r) => setTimeout(r, COMPLETE_POLL_MS));
+  }
+  throw new ApiError('文件收尾超时，请稍后在文件列表确认', 504, 504);
 }
 
 async function uploadChunked(
@@ -330,30 +582,10 @@ async function uploadChunked(
   });
 
   if (signal?.aborted) throw new ApiError('上传已取消', 0, 0);
-  onProgress?.(95, 'assembling');
   // 5. 触发合并并轮询结果（202 → assembling → done/failed）
-  const resp = await fetch(`/api/v1/files/uploads/${uploadId}/complete`, {
-    method: 'POST',
-    headers: authHeaders(),
-  });
-  if (!resp.ok && resp.status !== 202) throw await errorOf(resp);
-
-  const deadline = Date.now() + COMPLETE_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const state = await getUploadView(uploadId);
-    if (!state) throw new ApiError('上传会话已失效，请重新上传', 3004, 410);
-    if (state.status === 'done' && state.file_id) {
-      localStorage.removeItem(key);
-      onProgress?.(100, 'assembling');
-      return api<FileMeta>(`/api/v1/files/${state.file_id}/meta`);
-    }
-    if (state.status === 'failed') {
-      throw new ApiError(state.error ?? '文件合并失败', 500, 500);
-    }
-    if (state.status === 'assembling') onProgress?.(95, 'assembling');
-    await new Promise((r) => setTimeout(r, COMPLETE_POLL_MS));
-  }
-  throw new ApiError('文件合并超时，请稍后在文件列表确认', 504, 504);
+  const meta = await finishUpload(uploadId, onProgress);
+  localStorage.removeItem(key);
+  return meta;
 }
 
 /** 图片预览大小上限：超过则提示下载后查看，避免把超大文件读进内存 */
