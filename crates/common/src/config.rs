@@ -534,6 +534,10 @@ pub struct S3Config {
     pub force_path_style: bool,
     /// 预签名 URL 有效期（秒），默认 900
     pub presign_ttl_secs: u64,
+    /// 桶 CORS 允许的站点来源（`https://im.example.com`，可含 `*` 通配）；
+    /// 留空表示不下发，沿用对象存储默认策略
+    #[serde(default)]
+    pub cors_origins: Vec<String>,
 }
 
 impl Default for S3Config {
@@ -546,6 +550,7 @@ impl Default for S3Config {
             secret_key: String::new(),
             force_path_style: true,
             presign_ttl_secs: 900,
+            cors_origins: Vec::new(),
         }
     }
 }

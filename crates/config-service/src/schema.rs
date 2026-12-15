@@ -457,6 +457,22 @@ pub fn registry() -> Vec<ItemMeta> {
             m.max = Some(604800);
             m
         },
+        {
+            let mut m = item(
+                "file",
+                "storage.s3.cors_origins",
+                "桶 CORS 允许来源",
+                "文件",
+                "json",
+                Value::Array(Vec::new()),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.description =
+                "浏览器直传的站点 Origin 列表（如 [\"https://im.example.com\"]，支持 * 通配）；启动时下发桶 CORS。留空不动桶策略；MinIO 不支持桶级 CORS（501 仅告警），收敛来源请用 MINIO_API_CORS_ALLOW_ORIGIN"
+                    .into();
+            m
+        },
         // ---- ai-service：LLM 后端热更 4 项；向量化/知识库为重启项（影响已有向量与请求体上限） ----
         item(
             "ai",

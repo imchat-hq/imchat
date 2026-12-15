@@ -51,6 +51,16 @@ async fn main() -> anyhow::Result<()> {
     // 后端为对象存储时挂载 S3 客户端；元数据仍留在本地 meta/ 目录
     if settings.storage.backend == StorageBackend::S3 {
         let s3 = Arc::new(file_service::s3::S3Store::new(&settings.storage.s3)?);
+        // 直传是跨域 PUT：按配置下发桶 CORS。失败只告警，不阻断启动（桶可能未建或权限受限）
+        let origins = &settings.storage.s3.cors_origins;
+        if !origins.is_empty() {
+            match s3.put_bucket_cors(origins).await {
+                Ok(()) => tracing::info!(origins = ?origins, "已下发桶 CORS"),
+                Err(_) => {
+                    tracing::warn!(origins = ?origins, "桶 CORS 下发失败，请检查桶权限或手动配置")
+                }
+            }
+        }
         tracing::info!(
             endpoint = %settings.storage.s3.endpoint,
             bucket = %settings.storage.s3.bucket,

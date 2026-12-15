@@ -259,6 +259,92 @@ impl S3Store {
         Ok(())
     }
 
+    /// 下发桶 CORS 规则（S3 `PutBucketCors`）。
+    ///
+    /// 浏览器直传是跨域 PUT，需要对象存储放行站点 Origin 并暴露 ETag；
+    /// MinIO 默认放行任意 Origin，收紧白名单或换 AWS S3 时才需要显式下发。
+    /// `origins` 为空时不动桶策略。
+    pub async fn put_bucket_cors(&self, origins: &[String]) -> Result<(), ErrorCode> {
+        let origins: Vec<&str> = origins
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let mut allowed = String::new();
+        for origin in origins.iter().take(100) {
+            allowed.push_str(&format!(
+                "<AllowedOrigin>{}</AllowedOrigin>",
+                escape_xml(origin)
+            ));
+        }
+        let body = format!(
+            "<CORSConfiguration><CORSRule>{allowed}\
+             <AllowedMethod>GET</AllowedMethod><AllowedMethod>PUT</AllowedMethod>\
+             <AllowedMethod>HEAD</AllowedMethod><AllowedHeader>*</AllowedHeader>\
+             <ExposeHeader>ETag</ExposeHeader><MaxAgeSeconds>3600</MaxAgeSeconds>\
+             </CORSRule></CORSConfiguration>"
+        );
+        self.signed_put(&format!("/{}", self.bucket), "cors=", &body)
+            .await
+    }
+
+    /// 桶级 PUT（SigV4 头签名，载荷参与签名）；用于 CORS 这类非对象请求
+    async fn signed_put(&self, path: &str, query: &str, body: &str) -> Result<(), ErrorCode> {
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date = now.format("%Y%m%d").to_string();
+        let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let payload_hash = hex::encode(Sha256::digest(body.as_bytes()));
+        let canonical_headers = format!(
+            "host:{}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n",
+            self.host
+        );
+        let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+        let canonical_request =
+            format!("PUT\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            hex::encode(Sha256::digest(canonical_request.as_bytes()))
+        );
+        let signature = hex::encode(hmac(&self.signing_key(&date), string_to_sign.as_bytes()));
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            self.access_key
+        );
+        let resp = self
+            .http
+            .put(format!("{}{path}?{query}", self.endpoint))
+            .header("x-amz-date", &amz_date)
+            .header("x-amz-content-sha256", &payload_hash)
+            .header(reqwest::header::AUTHORIZATION, authorization)
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .body(body.to_string())
+            .send()
+            .await
+            .map_err(|_| ErrorCode::Internal)?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            if status == reqwest::StatusCode::NOT_IMPLEMENTED {
+                // MinIO 不实现桶级 CORS：跨域由其全局策略统一放行
+                tracing::warn!(
+                    "对象存储不支持桶级 CORS（PutBucketCors 501），跨域请用部署侧配置（MinIO: MINIO_API_CORS_ALLOW_ORIGIN）"
+                );
+            } else {
+                tracing::warn!(
+                    %status,
+                    body = %text.chars().take(300).collect::<String>(),
+                    "桶 CORS 下发失败"
+                );
+            }
+            return Err(ErrorCode::Internal);
+        }
+        Ok(())
+    }
+
     /// 生成含查询串签名的 URL
     fn presign(&self, method: &str, key: &str, extra: &[(&str, String)]) -> String {
         let now = Utc::now();
@@ -297,14 +383,7 @@ impl S3Store {
             hex::encode(Sha256::digest(canonical_request.as_bytes()))
         );
 
-        let k_date = hmac(
-            format!("AWS4{}", self.secret_key).as_bytes(),
-            date.as_bytes(),
-        );
-        let k_region = hmac(&k_date, self.region.as_bytes());
-        let k_service = hmac(&k_region, b"s3");
-        let k_signing = hmac(&k_service, b"aws4_request");
-        let signature = hex::encode(hmac(&k_signing, string_to_sign.as_bytes()));
+        let signature = hex::encode(hmac(&self.signing_key(&date), string_to_sign.as_bytes()));
 
         format!(
             "{}/{}/{}?{}&X-Amz-Signature={}",
@@ -314,6 +393,17 @@ impl S3Store {
             canonical_query,
             signature
         )
+    }
+
+    /// 派生签名密钥：AWS4 + 日期 / 区域 / 服务 / 终止串四层 HMAC
+    fn signing_key(&self, date: &str) -> Vec<u8> {
+        let k_date = hmac(
+            format!("AWS4{}", self.secret_key).as_bytes(),
+            date.as_bytes(),
+        );
+        let k_region = hmac(&k_date, self.region.as_bytes());
+        let k_service = hmac(&k_region, b"s3");
+        hmac(&k_service, b"aws4_request")
     }
 }
 
@@ -370,6 +460,22 @@ fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// XML 文本转义（来源只允许通配域名，仍需防止配置里的特殊字符破坏文档）
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// RFC 3986 非保留字符以外一律百分号编码（大写十六进制）
 fn uri_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -406,6 +512,7 @@ mod tests {
             secret_key: "sk".into(),
             force_path_style: true,
             presign_ttl_secs: 900,
+            cors_origins: Vec::new(),
         }
     }
 

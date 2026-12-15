@@ -50,6 +50,7 @@ const GROUPS: { title: string; hint: string; keys: string[] }[] = [
       'storage.s3.secret_key',
       'storage.s3.force_path_style',
       'storage.s3.presign_ttl_secs',
+      'storage.s3.cors_origins',
     ],
   },
   {
@@ -282,7 +283,7 @@ export default function FileServicePage() {
           showIcon
           style={{ marginBottom: 16 }}
           message="对象存储后端已启用"
-          description="浏览器直传要求对象存储允许本站 Origin 与 PUT/GET/HEAD 并暴露 ETag（MinIO 需单独配置 CORS），否则上传会被浏览器拦截。"
+          description="浏览器直传是跨域请求：MinIO 默认放行任意 Origin 并暴露 ETag；AWS S3 等需要桶 CORS，可在「桶 CORS 允许来源」里下发（MinIO 不支持该桶级 API，收敛来源请用 MINIO_API_CORS_ALLOW_ORIGIN）。"
         />
       )}
 

@@ -28,7 +28,52 @@ fn env_cfg() -> Option<S3Config> {
         secret_key: std::env::var("EIM_TEST_S3_SECRET_KEY").ok()?,
         force_path_style: true,
         presign_ttl_secs: 300,
+        cors_origins: Vec::new(),
     })
+}
+
+/// 桶 CORS：下发配置后跨域预检仍放行（MinIO 不支持桶级 CORS，跨域靠其全局默认策略）
+#[tokio::test]
+async fn bucket_cors_does_not_break_preflight() {
+    let Some(cfg) = env_cfg() else { return };
+    let s3 = S3Store::new(&cfg).expect("构造 S3 客户端");
+
+    // 空列表表示不动桶策略，直接成功
+    s3.put_bucket_cors(&[] as &[String])
+        .await
+        .expect("空来源应直接返回成功");
+    // 支持 PutBucketCors 的实现会生效；MinIO 返回 501 属预期，不影响后续直传
+    let _ = s3
+        .put_bucket_cors(&["https://cors.eim.test".to_string()])
+        .await;
+
+    let url = s3.presign_put(&"0".repeat(64));
+    let resp = reqwest::Client::new()
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", "https://cors.eim.test")
+        .header("Access-Control-Request-Method", "PUT")
+        .send()
+        .await
+        .expect("预检请求失败");
+    assert!(
+        resp.status().is_success() || resp.status() == reqwest::StatusCode::NO_CONTENT,
+        "预检状态异常：{}",
+        resp.status()
+    );
+    let header = |name: &str| {
+        resp.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let allow = header("access-control-allow-origin");
+    assert!(
+        allow == "*" || allow == "https://cors.eim.test",
+        "预检未放行来源：{allow}"
+    );
+    let methods = header("access-control-allow-methods");
+    assert!(methods.contains("PUT"), "未放行 PUT：{methods}");
 }
 
 /// 预签名 PUT → HEAD → 预签名 GET 全链路（直传与秒传的真实依赖）
@@ -268,7 +313,7 @@ async fn multipart_primitives_roundtrip() {
 
     // 末片可为任意大小，其余片必须 ≥ 5 MiB
     let mut payload = vec![0x5au8; 5 * 1024 * 1024];
-    payload.extend_from_slice(b"eim-multipart-tail");
+    payload.extend_from_slice(format!("eim-multipart-tail-{}", Uuid::new_v4()).as_bytes());
     let sha = hex::encode(Sha256::digest(&payload));
     assert_eq!(s3.head(&sha).await, None, "随机内容不应已存在");
 
@@ -348,7 +393,7 @@ async fn http_multipart_direct_flow_end_to_end() {
 
     // 超过分片阈值（默认 8 MiB）→ 走 Multipart
     let mut payload = vec![0x33u8; 8 * 1024 * 1024];
-    payload.extend_from_slice(b"tail");
+    payload.extend_from_slice(format!("tail-{}", Uuid::new_v4()).as_bytes());
     let sha = hex::encode(Sha256::digest(&payload));
 
     let req = Request::post("/api/v1/files/precheck")
