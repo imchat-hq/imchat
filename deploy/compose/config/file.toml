@@ -21,6 +21,7 @@ upload_ttl_hours = 24
 download_ticket_ttl_secs = 300
 
 # 后端选择：disk（默认，本地磁盘）或 s3（MinIO 预签名直传）
+# 以下存储项均可在后台「统一配置中心 → 文件传输」修改（后端切换与对象存储参数为重启生效）
 # backend = "s3"
 # 直传开关：true 时下发预签名 URL，客户端直连对象存储（仅 backend = "s3" 生效）
 # 浏览器直连需给桶配置 CORS：允许本站 Origin 与 PUT/GET/HEAD，

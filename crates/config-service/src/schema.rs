@@ -356,6 +356,107 @@ pub fn registry() -> Vec<ItemMeta> {
             m.max = Some(3600);
             m
         },
+        // 存储后端与对象存储接入：切换后端要重建存储与客户端，均为重启项
+        {
+            let mut m = item(
+                "file",
+                "storage.backend",
+                "文件存储后端",
+                "文件",
+                "enum",
+                Value::from("disk"),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.options = vec!["disk".into(), "s3".into()];
+            m.description = "disk=本地磁盘；s3=S3 兼容对象存储（MinIO 等），重启生效".into();
+            m
+        },
+        item(
+            "file",
+            "storage.direct_upload",
+            "启用预签名直传",
+            "文件",
+            "bool",
+            Value::Bool(false),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.s3.endpoint",
+            "对象存储服务地址",
+            "文件",
+            "url",
+            Value::from("http://127.0.0.1:9000"),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.s3.region",
+            "对象存储 Region",
+            "文件",
+            "string",
+            Value::from("us-east-1"),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.s3.bucket",
+            "对象存储桶名",
+            "文件",
+            "string",
+            Value::from("eim-files"),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.s3.access_key",
+            "对象存储 Access Key",
+            "文件",
+            "string",
+            Value::from(""),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        item(
+            "file",
+            "storage.s3.secret_key",
+            "对象存储 Secret Key",
+            "文件",
+            "secret",
+            Value::from(""),
+            Reload::Restart,
+            Sensitivity::Secret,
+        ),
+        item(
+            "file",
+            "storage.s3.force_path_style",
+            "路径风格访问（MinIO 必开）",
+            "文件",
+            "bool",
+            Value::Bool(true),
+            Reload::Restart,
+            Sensitivity::Internal,
+        ),
+        {
+            let mut m = item(
+                "file",
+                "storage.s3.presign_ttl_secs",
+                "预签名有效期（秒）",
+                "文件",
+                "int",
+                Value::from(900),
+                Reload::Restart,
+                Sensitivity::Internal,
+            );
+            m.min = Some(30);
+            m.max = Some(604800);
+            m
+        },
         // ---- ai-service：LLM 后端热更 4 项；向量化/知识库为重启项（影响已有向量与请求体上限） ----
         item(
             "ai",
@@ -586,6 +687,40 @@ mod tests {
         let base_url = reg.iter().find(|m| m.key == "llm.base_url").unwrap();
         assert!(validate_value(base_url, &Value::from("http://10.0.0.9:8000/v1")).is_ok());
         assert!(validate_value(base_url, &Value::from("10.0.0.9:8000")).is_err());
+    }
+
+    /// 文件存储后端与对象存储接入项：枚举/URL/secret 校验与重启生效标记
+    #[test]
+    fn file_storage_backend_items() {
+        let reg = registry();
+        let backend = reg.iter().find(|m| m.key == "storage.backend").unwrap();
+        assert_eq!(backend.reload, Reload::Restart);
+        assert!(validate_value(backend, &Value::from("s3")).is_ok());
+        assert!(validate_value(backend, &Value::from("minio")).is_err());
+
+        let endpoint = reg.iter().find(|m| m.key == "storage.s3.endpoint").unwrap();
+        assert!(validate_value(endpoint, &Value::from("http://minio:9000")).is_ok());
+        assert!(validate_value(endpoint, &Value::from("minio:9000")).is_err());
+
+        let secret = reg
+            .iter()
+            .find(|m| m.key == "storage.s3.secret_key")
+            .unwrap();
+        assert_eq!(secret.sensitivity, Sensitivity::Secret);
+        assert!(validate_value(secret, &Value::from("s3cr3t")).is_ok());
+
+        let ttl = reg
+            .iter()
+            .find(|m| m.key == "storage.s3.presign_ttl_secs")
+            .unwrap();
+        assert!(validate_value(ttl, &Value::from(900)).is_ok());
+        assert!(validate_value(ttl, &Value::from(10)).is_err());
+
+        // 切换后端要重建存储与 S3 客户端，s3.* 一项都不能是热更
+        assert!(reg
+            .iter()
+            .filter(|m| m.key.starts_with("storage.s3."))
+            .all(|m| m.reload == Reload::Restart));
     }
 
     #[test]
