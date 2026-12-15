@@ -124,9 +124,14 @@ async fn main() -> anyhow::Result<()> {
         ("file-service", &u.file_url),
         ("ai-service", &u.ai_url),
         ("meet-service", &u.meet_url),
+        ("task-service", &u.task_url),
+        ("mail-service", &u.mail_url),
+        ("config-service", &u.config_url),
         ("admin-service", &self_url),
     ]
     .into_iter()
+    // 未配置地址的服务不落注册表，避免出现永远不可达的空实例
+    .filter(|(_, url)| !url.is_empty())
     .map(|(service, url)| ServiceInstance {
         service: service.to_string(),
         url: url.clone(),

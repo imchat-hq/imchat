@@ -1009,7 +1009,8 @@ struct ServiceUpsertRequest {
 /// 服务实例列表（管理后台"服务管理"页）
 async fn admin_list_services(State(state): State<AdminState>) -> Json<ServicesResponse> {
     Json(ServicesResponse {
-        instances: state.registry.list(),
+        // 与监控同源：注册表 + 静态配置补齐（task/mail/config 历史未进种子）
+        instances: crate::system::registry_with_static(&state),
     })
 }
 
@@ -1035,7 +1036,7 @@ async fn admin_upsert_service(
         })
         .map_err(|e| ApiErr::bad_request(e.to_string()))?;
     Ok(Json(ServicesResponse {
-        instances: state.registry.list(),
+        instances: crate::system::registry_with_static(&state),
     }))
 }
 
@@ -1126,7 +1127,7 @@ async fn admin_delete_service(
         return Err(ApiErr(ErrorCode::NotFound, None));
     }
     Ok(Json(ServicesResponse {
-        instances: state.registry.list(),
+        instances: crate::system::registry_with_static(&state),
     }))
 }
 

@@ -85,8 +85,8 @@ fn test_state(auth_url: &str) -> AdminState {
         settings.security_policy_path(),
         SecurityPolicy::default(),
     ));
-    // 注册表种子：6 个服务指向 mock（含 admin-service，与生产种子一致；
-    // 监控列表严格与注册表同源，不再额外兜底）
+    // 注册表种子：6 个服务指向 mock（含 admin-service，与生产种子一致）；
+    // 服务管理与监控同源：注册表 + 静态配置补齐的 task/mail/config 共 9 条
     let u = &settings.upstream;
     let seed = vec![
         ("gateway", u.gateway_url.clone()),
@@ -355,8 +355,8 @@ async fn system_overview_aggregates_mock_services() {
     assert_eq!(status, 200);
     assert!(v["host"]["cpu_count"].as_u64().unwrap_or(0) > 0);
     let services = v["services"].as_array().unwrap();
-    // gateway/auth/im/file/ai 全部指向 mock（up）+ admin-service 自身
-    assert_eq!(services.len(), 6);
+    // gateway/auth/im/file/ai/meet/admin（注册表）+ task/mail/config（静态配置补齐）
+    assert_eq!(services.len(), 9);
     assert!(services.iter().all(|s| s["up"] == true));
     assert!(services.iter().any(|s| s["name"] == "admin-service"));
 }
@@ -962,7 +962,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     let admin = token_for("admin", &["admin"]);
     let zhang = token_for("zhangming", &[]);
 
-    // 种子列表（6 个服务指向 mock，含 admin-service）
+    // 种子列表（注册表 6 个 + 静态配置补齐 task/mail/config，共 9 条）
     let (status, v) = api_req(
         &app,
         axum::http::Method::GET,
@@ -972,7 +972,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(v["instances"].as_array().unwrap().len(), 6);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 9);
 
     // 非 admin → 403
     let (status, _) = api_req(
@@ -1000,7 +1000,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     .await;
     assert_eq!(status, 200);
     let instances = v["instances"].as_array().unwrap();
-    assert_eq!(instances.len(), 7);
+    assert_eq!(instances.len(), 10);
     let added = instances
         .iter()
         .find(|i| i["url"] == format!("{mock}/node2"))
@@ -1032,11 +1032,11 @@ async fn service_registry_crud_and_internal_endpoint() {
     assert_eq!(status, 200);
     assert_eq!(v["instances"].as_array().unwrap().len(), 7);
 
-    // 监控总览：6 个 mock 实例 + 新实例 = 7（与注册表同源，无兜底）
+    // 监控总览：服务管理同源（9 条）+ 新实例 = 10
     let (status, v) = overview_all_up(&app, &admin).await;
     assert_eq!(status, 200);
     let services = v["services"].as_array().unwrap();
-    assert_eq!(services.len(), 7);
+    assert_eq!(services.len(), 10);
     let file_nodes: Vec<_> = services
         .iter()
         .filter(|s| s["name"] == "file-service")
@@ -1058,7 +1058,7 @@ async fn service_registry_crud_and_internal_endpoint() {
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(v["instances"].as_array().unwrap().len(), 6);
+    assert_eq!(v["instances"].as_array().unwrap().len(), 9);
 
     // 删除不存在 → 404
     let (status, _) = api_req(

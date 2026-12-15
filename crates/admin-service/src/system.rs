@@ -146,7 +146,8 @@ async fn fetch_service(
 /// 数据源 = 服务实例注册表（与注册列表严格同源：注册表有几条，监控列表就有几条；
 /// 停用实例保留在列表中并标记“已停用”，不参与探测）。
 pub async fn collect_overview(state: &AdminState) -> SystemOverview {
-    collect(state, state.registry.list()).await
+    // 与服务管理同源：注册表 + 静态配置补齐（task/mail/config）
+    collect(state, registry_with_static(state)).await
 }
 
 /// 只对部署模板中的默认地址启用只读发现，不改变注册表和业务转发路径。
@@ -228,10 +229,13 @@ async fn discover(instances: Vec<ServiceInstance>) -> Vec<ServiceInstance> {
     result
 }
 
-/// 直接拉服务指标，不依赖配置服务的实例心跳。补齐旧注册表缺少的静态服务，不修改路由。
-pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
+/// 注册表实例 + 静态配置兜底。
+///
+/// task/mail/config 三个服务只在 upstream 静态配置里有地址，历史上未进入
+/// 注册表种子；旧部署的 `service-registry.json` 因此只有 7 项。这里按「注册表
+/// 优先、静态配置补缺」生成视图：不写回文件，也不复活被运营删除的实例。
+pub fn registry_with_static(state: &AdminState) -> Vec<ServiceInstance> {
     let mut instances = state.registry.list();
-    instances.retain(|s| matches!(s.kind, ServiceKind::Http));
     let u = &state.settings.upstream;
     for (name, url) in [
         ("task-service", &u.task_url),
@@ -251,6 +255,14 @@ pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
             });
         }
     }
+    instances.sort_by(|a, b| (&a.service, &a.url).cmp(&(&b.service, &b.url)));
+    instances
+}
+
+/// 直接拉服务指标，不依赖配置服务的实例心跳。补齐旧注册表缺少的静态服务，不修改路由。
+pub async fn config_status(state: &AdminState) -> Vec<ServiceStatusView> {
+    let mut instances = registry_with_static(state);
+    instances.retain(|s| matches!(s.kind, ServiceKind::Http));
     let mut rows = collect(state, discover(instances).await).await.services;
     for row in &mut rows {
         row.host = None;
