@@ -11,6 +11,7 @@ import {
   Select,
   Space,
   Switch,
+  Table,
   Tag,
 } from 'antd';
 import {
@@ -72,6 +73,48 @@ const GROUPS: { title: string; hint: string; keys: string[] }[] = [
 ];
 
 const MASK = '******';
+
+/**
+ * 对象存储兼容性：按文件服务实际用到的 S3 API 逐项列出，
+ * 让运营在配置页就能判断某个服务能不能接、哪些能力会降级。
+ */
+const COMPAT_ROWS = [
+  {
+    key: 'put',
+    ability: '单文件直传（秒传后）',
+    api: 'PutObject（预签名 URL）',
+    minio: true,
+    other: true,
+  },
+  {
+    key: 'mp',
+    ability: '大文件分片直传',
+    api: 'CreateMultipartUpload / UploadPart / ListParts / Complete / Abort',
+    minio: true,
+    other: true,
+  },
+  {
+    key: 'head',
+    ability: '秒传判定与大小校验',
+    api: 'HeadObject',
+    minio: true,
+    other: true,
+  },
+  {
+    key: 'get',
+    ability: '下载直链（含 Range 断点）',
+    api: 'GetObject（预签名 URL）',
+    minio: true,
+    other: true,
+  },
+  {
+    key: 'cors',
+    ability: '桶级 CORS 下发',
+    api: 'PutBucketCors',
+    minio: false,
+    other: true,
+  },
+];
 
 function same(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
@@ -273,6 +316,46 @@ export default function FileServicePage() {
           </Button>
           {env === 'prod' && <Tag color="red">生产环境：写入需二次确认</Tag>}
         </Space>
+      </Card>
+
+      <Card
+        title="对象存储兼容性（S3 协议）"
+        style={{ marginBottom: 16 }}
+        extra={<span style={{ opacity: 0.6, fontSize: 12 }}>按文件服务实际调用的接口列出</span>}
+      >
+        <p style={{ opacity: 0.65, fontSize: 12, marginTop: 0 }}>
+          支持任意实现 S3 协议的对象存储：MinIO、AWS S3、Ceph RGW、OSS/COS 的 S3 兼容模式等。
+          当前固定使用路径风格（path-style）与静态 AK/SK；不支持 Virtual-Host 风格、STS 临时凭证
+          以及非 S3 协议存储（Swift、NFS 等）。
+        </p>
+        <Table
+          size="small"
+          pagination={false}
+          rowKey="key"
+          dataSource={COMPAT_ROWS}
+          columns={[
+            { title: '能力', dataIndex: 'ability', width: 220 },
+            { title: '依赖接口', dataIndex: 'api' },
+            {
+              title: 'MinIO',
+              dataIndex: 'minio',
+              width: 130,
+              render: (ok: boolean) =>
+                ok ? <Tag color="green">支持</Tag> : <Tag color="orange">501 不支持</Tag>,
+            },
+            {
+              title: 'AWS S3 / 其他实现',
+              dataIndex: 'other',
+              width: 170,
+              render: (ok: boolean) =>
+                ok ? <Tag color="green">支持</Tag> : <Tag color="orange">不支持</Tag>,
+            },
+          ]}
+        />
+        <p style={{ opacity: 0.65, fontSize: 12, marginBottom: 0 }}>
+          MinIO 未实现 PutBucketCors（返回 501），跨域由其全局策略决定：默认放行任意 Origin 并暴露
+          ETag；要收敛来源需给 MinIO 设置 MINIO_API_CORS_ALLOW_ORIGIN。
+        </p>
       </Card>
 
       {notice && <div className="form-notice">{notice}</div>}
