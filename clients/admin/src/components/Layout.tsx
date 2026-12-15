@@ -19,6 +19,7 @@ const NAV_CONFIG = [
   { to: '/config/security', label: '动码令服务', icon: 'shield' },
   { to: '/config/ldap', label: 'LDAP 服务', icon: 'folder' },
   { to: '/config/meet', label: '会议服务', icon: 'video' },
+  { to: '/config/file', label: '文件服务', icon: 'file' },
   { to: '/config/deployment', label: '部署与总线', icon: 'split' },
   { to: '/config/brand', label: '客户端配置', icon: 'palette' },
   { to: '/config/config-center', label: '配置中心', icon: 'database' },

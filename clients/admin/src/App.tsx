@@ -14,6 +14,7 @@ import SecurityPage from './pages/SecurityPage';
 import MailPage from './pages/MailPage';
 import LdapPage from './pages/LdapPage';
 import MeetPage from './pages/MeetPage';
+import FileServicePage from './pages/FileServicePage';
 import BrandPage from './pages/BrandPage';
 import DeploymentPage from './pages/DeploymentPage';
 import ConfigCenterPage from './pages/ConfigCenterPage';
@@ -84,6 +85,7 @@ export default function App() {
           <Route path="config/security" element={<SecurityPage />} />
           <Route path="config/ldap" element={<LdapPage />} />
           <Route path="config/meet" element={<MeetPage />} />
+          <Route path="config/file" element={<FileServicePage />} />
           <Route path="config/deployment" element={<DeploymentPage />} />
           <Route path="config/brand" element={<BrandPage />} />
           <Route path="config/config-center" element={<ConfigCenterPage />} />
