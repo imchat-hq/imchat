@@ -180,6 +180,8 @@ pub struct LdapConfig {
     pub url: String,
     /// 搜索基准 DN（如 dc=corp,dc=example,dc=com）
     pub base_dn: String,
+    /// 可选固定目录标识。配置后在切换同目录的 LDAP 地址或搜索范围时保持此值。
+    pub directory_id: String,
     /// 目录查询用绑定账号（只读 DN；留空 = 匿名绑定）
     pub bind_dn: String,
     /// 绑定密码（只写；GET 不回传，仅 bind_pass_set 标记）
@@ -204,10 +206,21 @@ pub struct LdapConfig {
     pub page_size: u32,
     /// 用户所属组属性（AD/OpenLDAP 通常为 memberOf）
     pub group_attr: String,
-    /// 组 → 角色映射（键为组 DN 或其中的 CN，大小写不敏感包含匹配）
+    /// 组 → 首次建档角色映射（完整组 DN，大小写不敏感；管理员权限由应用分配）
     pub group_role_map: BTreeMap<String, String>,
     /// 跳过 TLS 证书校验（仅自签证书的内网测试环境；生产禁止）
     pub tls_skip_verify: bool,
+}
+
+impl LdapConfig {
+    pub fn directory_key(&self) -> String {
+        let id = self.directory_id.trim();
+        if id.is_empty() {
+            format!("base:{}", self.base_dn.trim().to_lowercase())
+        } else {
+            format!("id:{id}")
+        }
+    }
 }
 
 impl Default for LdapConfig {
@@ -216,6 +229,7 @@ impl Default for LdapConfig {
             provider: LdapProviderKind::default(),
             url: default_ldap_url(),
             base_dn: String::new(),
+            directory_id: String::new(),
             bind_dn: String::new(),
             bind_pass: String::new(),
             user_filter: default_user_filter(),
@@ -240,6 +254,7 @@ pub struct LdapConfigView {
     pub provider: LdapProviderKind,
     pub url: String,
     pub base_dn: String,
+    pub directory_id: String,
     pub bind_dn: String,
     /// 是否已设置绑定密码（永不回传密码本身）
     pub bind_pass_set: bool,
@@ -263,6 +278,7 @@ impl From<&LdapConfig> for LdapConfigView {
             provider: c.provider,
             url: c.url.clone(),
             base_dn: c.base_dn.clone(),
+            directory_id: c.directory_id.clone(),
             bind_dn: c.bind_dn.clone(),
             bind_pass_set: !c.bind_pass.is_empty(),
             user_filter: c.user_filter.clone(),
@@ -287,6 +303,7 @@ pub struct LdapConfigPatch {
     pub provider: Option<LdapProviderKind>,
     pub url: Option<String>,
     pub base_dn: Option<String>,
+    pub directory_id: Option<String>,
     pub bind_dn: Option<String>,
     pub bind_pass: Option<String>,
     pub user_filter: Option<String>,
@@ -368,14 +385,19 @@ impl LdapConfigStore {
 
     /// 部分更新并持久化；校验失败返回 Err（消息可直接展示给用户）
     pub fn apply_patch(&self, patch: &LdapConfigPatch) -> anyhow::Result<LdapConfigView> {
+        self.reload_if_changed();
+        let mut inner = lock(&self.inner);
+        let mut candidate = inner.data.clone();
         {
-            let mut inner = lock(&self.inner);
-            let c = &mut inner.data;
+            let c = &mut candidate;
             if let Some(v) = patch.provider {
                 c.provider = v;
             }
             if let Some(v) = &patch.url {
                 c.url = v.trim().to_string();
+            }
+            if let Some(id) = &patch.directory_id {
+                c.directory_id = id.trim().to_string();
             }
             if let Some(v) = &patch.base_dn {
                 c.base_dn = v.trim().to_string();
@@ -434,8 +456,7 @@ impl LdapConfigStore {
         }
         // 组合校验（provider 与连接参数必须同时合法）
         {
-            let inner = lock(&self.inner);
-            let c = &inner.data;
+            let c = &candidate;
             if c.provider != LdapProviderKind::Mock {
                 let ok_url = (c.url.starts_with("ldap://") || c.url.starts_with("ldaps://"))
                     && c.url.trim_end_matches('/').chars().count() > "ldap://x".len();
@@ -452,10 +473,7 @@ impl LdapConfigStore {
                     anyhow::bail!("选择真实目录服务时需填写搜索基准 DN（Base DN）");
                 }
             }
-            if !c.user_filter.is_empty()
-                && !c.user_filter.contains("{username}")
-                && c.provider != LdapProviderKind::Mock
-            {
+            if c.provider == LdapProviderKind::Ldap && !c.user_filter.contains("{username}") {
                 anyhow::bail!("用户过滤器模板需包含 {{username}} 占位符");
             }
             if c.group_attr.is_empty() && !c.group_role_map.is_empty() {
@@ -466,22 +484,35 @@ impl LdapConfigStore {
                 anyhow::bail!("生产模式禁止跳过 LDAP TLS 证书校验（tls_skip_verify 必须为 false）");
             }
         }
-        self.persist()?;
-        Ok(self.view())
-    }
-
-    fn persist(&self) -> anyhow::Result<()> {
+        if crate::security::strict_security() && candidate.provider == LdapProviderKind::Ldap {
+            if !candidate.url.starts_with("ldaps://") || candidate.tls_skip_verify {
+                anyhow::bail!("生产 LDAP 必须使用校验证书的 LDAPS");
+            }
+            if patch
+                .bind_pass
+                .as_ref()
+                .is_some_and(|password| !password.is_empty())
+            {
+                anyhow::bail!("生产 LDAP 绑定密码通过 EIM_LDAP_BIND_PASSWORD 配置");
+            }
+            candidate.bind_pass.clear();
+        }
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         // 审计 S9：bind_pass 落盘加密，内存仍保留明文供 LDAP 客户端使用
-        let mut on_disk = lock(&self.inner).data.clone();
+        let mut on_disk = candidate.clone();
         on_disk.bind_pass = encrypt_bind_pass(&self.path, &on_disk.bind_pass)?;
         let text = serde_json::to_string_pretty(&on_disk)?;
-        crate::fsutil::write_private(&self.path, text.as_bytes())?;
-        lock(&self.inner).mtime = file_mtime(&self.path);
+        if file_mtime(&self.path) != inner.mtime
+            || !crate::fsutil::write_if_unchanged(&self.path, text.as_bytes(), inner.mtime)?
+        {
+            anyhow::bail!("LDAP 配置已被其他实例更新，请刷新后重试");
+        }
+        inner.mtime = file_mtime(&self.path);
+        inner.data = candidate;
         tracing::debug!(path = %self.path.display(), "LDAP 配置已持久化");
-        Ok(())
+        Ok(LdapConfigView::from(&inner.data))
     }
 }
 

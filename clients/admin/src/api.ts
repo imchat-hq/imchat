@@ -766,6 +766,8 @@ export interface LdapConfigView {
   provider: LdapProvider;
   url: string;
   base_dn: string;
+  directory_id: string;
+  directory_filter: string;
   bind_dn: string;
   /** 是否已设置绑定密码（密码本身永不回传） */
   bind_pass_set: boolean;
@@ -777,6 +779,8 @@ export interface LdapConfigPatch {
   provider?: LdapProvider;
   url?: string;
   base_dn?: string;
+  directory_id?: string;
+  directory_filter?: string;
   bind_dn?: string;
   /** 空串 = 不修改 */
   bind_pass?: string;
@@ -799,6 +803,28 @@ export function setLdap(patch: LdapConfigPatch): Promise<LdapConfigView> {
 
 export function testLdap(): Promise<LdapTestResult> {
   return api('/api/v1/admin/ldap/test', { method: 'POST' });
+}
+
+export interface LdapSyncStatus {
+  enabled: boolean;
+  report: {
+    last_attempt_at: number | null;
+    last_success_at: number | null;
+    seen: number;
+    applied: number;
+    conflicts: number;
+    disabled: number;
+    absence_paused: boolean;
+    error: string | null;
+  };
+}
+
+export function getLdapSyncStatus(): Promise<LdapSyncStatus> {
+  return api('/api/v1/admin/ldap/sync');
+}
+
+export function triggerLdapSync(): Promise<void> {
+  return api('/api/v1/admin/ldap/sync', { method: 'POST' });
 }
 
 // ==================== 服务配置：会议服务（LiveKit） ====================

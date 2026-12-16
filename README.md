@@ -413,13 +413,22 @@ openssl rand -base64 32
 | `roles.json` | 角色权限 | auth（登录时读取） |
 | `modules.json` / `modules-overrides.json` | 菜单注册表与覆盖 | 员工端导航 |
 | `brand.json` | 品牌（名称/LOGO） | 员工端登录前公开读取 |
-| `ldap-config.json` | LDAP 连接参数 | admin |
+| `ldap-config.json` | LDAP 连接参数 | admin 写入，auth 后台加载 |
 | `mail-config.json` | 邮件配置页展示 | admin |
 | `meet-config.json` | 会议配置 | meet（mtime 热加载） |
 | `service-registry.json` | 服务实例注册表 | gateway（3s 轮询）、admin |
 | `capabilities/*.json` | 部署模式与总线配置 | im（5s 轮询） |
 | `config-center.json` | 配置中心内存存储落盘（开发/单机） | config-service |
 | `im.json` / `meetings.json` | 开发期文件存储 | im / meet |
+
+### LDAP / AD 人员同步
+
+部署时以 `EIM_AUTH_PRIMARY=ldap` 启用认证服务中的 LDAP，后台「LDAP 服务配置」维护连接和人员搜索范围。生产环境使用 `ldaps://`、只读绑定账号和 `EIM_LDAP_BIND_PASSWORD`。私有 CA 可通过 `EIM_LDAP_CA_FILE` 指定 PEM 证书。多实例部署共用 PostgreSQL 和 Redis，LDAP 配置文件须在管理与认证实例之间共享。
+
+- 认证服务启动后在后台执行首次同步。后续默认每 900 秒运行，`EIM_LDAP_SYNC_INTERVAL_SECS` 可调整，后台也可手动触发。
+- OpenLDAP 使用 `entryUUID`，AD 使用 `objectGUID`。目录标识默认由 Base DN 推导。首次同步前可以指定固定的目录标识。更换同一目录的搜索范围时保持该标识，并在目录更名或迁移前运行一次成功同步以绑定已有用户。
+- 同步刷新姓名和部门文本，保留 IM-Chat 用户 ID、应用角色、动码令和历史消息。AD 明确停用后撤销在线会话。目录范围内连续两轮完整同步均缺失的账号也会被停用。空结果保留旧状态，超过半数已关联账号缺失且涉及的在册目录达到 20 人时暂停按缺失停用。
+- 管理后台展示最近尝试、最近成功、读取和停用数量。目录不可用时，企业账号登录返回服务暂时不可用。
 
 ### 存储切换
 

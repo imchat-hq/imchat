@@ -448,6 +448,8 @@ mod tests {
             })
             .unwrap();
 
+        let original = store.get();
+
         // 真实 provider：url 必须 ldap(s):// 开头
         assert!(store
             .apply_patch(&LdapConfigPatch {
@@ -485,9 +487,13 @@ mod tests {
         // 过滤器必须含 {username}
         assert!(store
             .apply_patch(&LdapConfigPatch {
+                provider: Some(LdapProviderKind::Ldap),
+                url: Some("ldaps://dc.corp:636".into()),
+                base_dn: Some("dc=corp".into()),
                 user_filter: Some("(uid=*)".into()),
                 ..Default::default()
             })
             .is_err());
+        assert_eq!(store.get(), original);
     }
 }

@@ -75,6 +75,15 @@ async fn main() -> anyhow::Result<()> {
     // LDAP 配置：与 admin-service 共享同一份 data/ldap-config.json，
     // 管理端保存后本进程热加载（无需重启）
     let ldap_store = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
+    let ldap_reload = ldap_store.clone();
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(2));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticks.tick().await;
+            ldap_reload.reload_if_changed();
+        }
+    });
     let spec = ProviderSpec {
         primary: settings.auth.primary.clone(),
         providers: settings.auth.providers.clone(),
@@ -197,9 +206,10 @@ async fn main() -> anyhow::Result<()> {
         security.clone(),
     ));
 
-    // 用户目录预填充：Web 端联系人选择器依赖完整目录（best-effort，不阻断启动）
-    let seeded = seed_directory(&user_store, provider.as_ref()).await;
-    tracing::info!(count = seeded, "用户目录预填充完成");
+    if !service.supports_ldap_sync() {
+        let seeded = seed_directory(&user_store, provider.as_ref()).await;
+        tracing::info!(count = seeded, "用户目录预填充完成");
+    }
 
     // 企业部门树：PG 用独立连接池 + 幂等 DDL；无 PG 时从已 seed 的用户目录种子化。
     let departments: Arc<dyn DepartmentStore> = if using_memory {
@@ -267,6 +277,20 @@ async fn main() -> anyhow::Result<()> {
             "postgres".into()
         },
     );
+
+    if service.supports_ldap_sync() {
+        let worker = service.clone();
+        tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(std::time::Duration::from_secs(10));
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticks.tick().await;
+                if let Err(error) = worker.sync_ldap(false).await {
+                    tracing::warn!(%error, "LDAP 后台同步失败");
+                }
+            }
+        });
+    }
 
     let state = AppState {
         service,

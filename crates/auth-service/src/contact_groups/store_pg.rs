@@ -331,6 +331,7 @@ mod tests {
             username: username.into(),
             display_name: username.into(),
             department: String::new(),
+            ldap: None,
             roles: vec![],
         };
         store

@@ -11,7 +11,7 @@
 
 use super::client::{LdapClient, LdapEntry, LdapError};
 use super::filter;
-use crate::auth::{AuthError, AuthProvider, UserProfile};
+use crate::auth::{AuthError, AuthProvider, LdapIdentity, LdapSnapshot, UserProfile};
 use async_trait::async_trait;
 use common::runtime_config::{LdapConfig, LdapConfigStore};
 use std::collections::BTreeSet;
@@ -29,10 +29,7 @@ impl ConfigSource {
     fn current(&self) -> LdapConfig {
         match self {
             ConfigSource::Static(c) => c.clone(),
-            ConfigSource::Hot(store) => {
-                store.reload_if_changed();
-                store.get()
-            }
+            ConfigSource::Hot(store) => store.get(),
         }
     }
 }
@@ -69,16 +66,19 @@ impl AuthProvider for LdapProvider {
         password: &str,
     ) -> Result<Option<UserProfile>, AuthError> {
         let cfg = self.source.current();
-        ensure_configured(&cfg)?;
         let username = username.trim();
         // 空密码会被 LDAP 当作匿名绑定（必然成功），必须先拦截
         if username.is_empty() || password.is_empty() || username.chars().count() > 128 {
             return Ok(None);
         }
+        ensure_configured(&cfg)?;
 
         let mut client = LdapClient::connect(&cfg).await.map_err(ldap_err)?;
         bind_service(&mut client, &cfg).await?;
-        let filter = user_filter(&cfg, username)?;
+        let mut filter = user_filter(&cfg, username)?;
+        if !cfg.directory_filter.trim().is_empty() {
+            filter = filter::Filter::And(vec![filter, directory_filter(&cfg)?]);
+        }
         let attrs = wanted_attrs(&cfg);
         let entries = client
             .search(
@@ -86,50 +86,48 @@ impl AuthProvider for LdapProvider {
                 cfg.scope.as_search_scope(),
                 &filter,
                 &attrs,
-                10,
-                cfg.page_size,
+                2,
+                0,
             )
             .await
             .map_err(ldap_err)?;
-        let Some(entry) = entries.into_iter().next() else {
+        let [entry] = entries.as_slice() else {
             let _ = client.unbind().await;
             return Ok(None);
         };
+        let profile = profile_from_entry(&cfg, entry)?;
         // 用户 DN 二次绑定：同一连接换身份，密码错误返回 49
-        let (code, detail) = client.bind(&entry.dn, password).await.map_err(ldap_err)?;
+        let (code, _) = client.bind(&entry.dn, password).await.map_err(ldap_err)?;
         let _ = client.unbind().await;
-        if code != 0 {
-            tracing::debug!(user = %username, code, detail = %detail, "LDAP 用户绑定失败");
-            return Ok(None);
+        match code {
+            0 if profile.ldap.as_ref().is_some_and(|ldap| ldap.disabled) => {
+                Err(AuthError::AccountDisabled)
+            }
+            0 => Ok(Some(profile)),
+            49 => Ok(None),
+            _ => {
+                tracing::warn!(code, "LDAP 用户绑定异常");
+                Err(AuthError::DirectoryUnavailable)
+            }
         }
-        if account_disabled(&entry) {
-            tracing::info!(user = %username, "LDAP 账号已停用（userAccountControl）");
-            return Ok(None);
-        }
-        Ok(Some(profile_from_entry(&cfg, &entry, Some(username))))
     }
 
-    async fn directory(&self) -> Result<Vec<UserProfile>, AuthError> {
+    fn supports_ldap_sync(&self) -> bool {
+        true
+    }
+
+    async fn ldap_snapshot(&self) -> Result<Option<LdapSnapshot>, AuthError> {
         let cfg = self.source.current();
-        if cfg.url.trim().is_empty() || cfg.base_dn.trim().is_empty() {
-            return Ok(Vec::new());
-        }
+        ensure_configured(&cfg)?;
         let mut client = LdapClient::connect(&cfg).await.map_err(ldap_err)?;
         bind_service(&mut client, &cfg).await?;
-        // 目录过滤器：显式配置优先；否则把用户模板里的 {username} 换成通配符
-        let text = if cfg.directory_filter.trim().is_empty() {
-            filter::substitute(&cfg.user_filter, "*")
-        } else {
-            cfg.directory_filter.clone()
-        };
-        let parsed = filter::parse(&text)
-            .map_err(|e| AuthError::Internal(format!("LDAP 目录过滤器非法：{e}")))?;
+        let filter = directory_filter(&cfg)?;
         let attrs = wanted_attrs(&cfg);
         let entries = client
             .search(
                 &cfg.base_dn,
                 cfg.scope.as_search_scope(),
-                &parsed,
+                &filter,
                 &attrs,
                 0,
                 cfg.page_size,
@@ -137,40 +135,55 @@ impl AuthProvider for LdapProvider {
             .await
             .map_err(ldap_err)?;
         let _ = client.unbind().await;
-        let mut out = Vec::new();
-        for entry in entries {
-            if account_disabled(&entry) {
-                continue;
-            }
-            let profile = profile_from_entry(&cfg, &entry, None);
-            if !profile.username.is_empty() {
-                out.push(profile);
-            }
-        }
-        tracing::info!(count = out.len(), "LDAP 目录枚举完成");
-        Ok(out)
+        let profiles = entries
+            .iter()
+            .map(|entry| profile_from_entry(&cfg, entry))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(LdapSnapshot {
+            directory: cfg.directory_key(),
+            profiles,
+        }))
     }
 }
 
+fn directory_filter(cfg: &LdapConfig) -> Result<filter::Filter, AuthError> {
+    let text = if cfg.directory_filter.trim().is_empty() {
+        cfg.user_filter.replace("{username}", "*")
+    } else {
+        cfg.directory_filter.clone()
+    };
+    filter::parse(&text).map_err(|e| {
+        tracing::warn!(err = %e, "LDAP 目录过滤器无效");
+        AuthError::DirectoryUnavailable
+    })
+}
+
 fn ensure_configured(cfg: &LdapConfig) -> Result<(), AuthError> {
-    if cfg.url.trim().is_empty() || cfg.base_dn.trim().is_empty() {
-        return Err(AuthError::Internal(
-            "LDAP 尚未配置服务器地址或 Base DN（管理端「LDAP 服务配置」）".into(),
-        ));
+    if cfg.provider != common::runtime_config::LdapProviderKind::Ldap
+        || cfg.url.trim().is_empty()
+        || cfg.base_dn.trim().is_empty()
+    {
+        return Err(AuthError::DirectoryUnavailable);
     }
     Ok(())
 }
 
 async fn bind_service(client: &mut LdapClient, cfg: &LdapConfig) -> Result<(), AuthError> {
-    let (code, detail) = client
-        .bind(&cfg.bind_dn, &cfg.bind_pass)
+    let password = std::env::var("EIM_LDAP_BIND_PASSWORD").ok();
+    let password = password.as_deref().unwrap_or(&cfg.bind_pass);
+    if cfg.bind_dn.is_empty() != password.is_empty()
+        || (common::security::strict_security()
+            && (cfg.bind_dn.is_empty() || std::env::var_os("EIM_LDAP_BIND_PASSWORD").is_none()))
+    {
+        return Err(AuthError::DirectoryUnavailable);
+    }
+    let (code, _) = client
+        .bind(&cfg.bind_dn, password)
         .await
         .map_err(ldap_err)?;
     if code != 0 {
-        tracing::warn!(code, detail = %detail, "LDAP 服务账号绑定失败（检查绑定 DN/密码）");
-        return Err(AuthError::Internal(format!(
-            "LDAP 服务账号绑定失败（result={code}）：{detail}"
-        )));
+        tracing::warn!(code, "LDAP 服务账号绑定失败");
+        return Err(AuthError::DirectoryUnavailable);
     }
     Ok(())
 }
@@ -197,6 +210,8 @@ fn wanted_attrs(cfg: &LdapConfig) -> Vec<&str> {
             push_unique(&mut out, name);
         }
     }
+    push_unique(&mut out, "entryUUID");
+    push_unique(&mut out, "objectGUID");
     push_unique(&mut out, "userAccountControl");
     push_unique(&mut out, "cn");
     out
@@ -211,7 +226,7 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, value: &'a str) {
 
 fn ldap_err(e: LdapError) -> AuthError {
     tracing::warn!(err = %e, "LDAP 交互失败");
-    AuthError::Internal(format!("LDAP 交互失败：{e}"))
+    AuthError::DirectoryUnavailable
 }
 
 /// 逗号分隔的属性名按顺序取首个非空值
@@ -231,28 +246,36 @@ fn first_attr(entry: &LdapEntry, spec: &str) -> Option<String> {
     None
 }
 
-fn profile_from_entry(
-    cfg: &LdapConfig,
-    entry: &LdapEntry,
-    login_name: Option<&str>,
-) -> UserProfile {
-    let username = login_name
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| first_attr(entry, &cfg.attr_uid))
-        .unwrap_or_default();
+fn profile_from_entry(cfg: &LdapConfig, entry: &LdapEntry) -> Result<UserProfile, AuthError> {
+    let Some(username) = first_attr(entry, &cfg.attr_uid) else {
+        return Err(AuthError::DirectoryUnavailable);
+    };
+    let object_id = entry.object_guid.or_else(|| {
+        entry
+            .first("entryUUID")
+            .and_then(|value| Uuid::parse_str(value).ok())
+    });
+    let Some(object_id) = object_id.filter(|id| !id.is_nil()) else {
+        tracing::warn!("LDAP 条目缺少有效的 objectGUID 或 entryUUID");
+        return Err(AuthError::DirectoryUnavailable);
+    };
     let display_name = first_attr(entry, &cfg.attr_name)
         .or_else(|| first_attr(entry, "cn"))
         .unwrap_or_else(|| username.clone());
     let department =
         first_attr(entry, &cfg.attr_department).unwrap_or_else(|| department_from_dn(&entry.dn));
-    UserProfile {
-        id: stable_uuid(&entry.dn, &username),
+    Ok(UserProfile {
+        id: legacy_uuid(&entry.dn, &username),
         username,
         display_name,
         department,
         roles: roles_from_entry(cfg, entry),
-    }
+        ldap: Some(LdapIdentity {
+            directory: cfg.directory_key(),
+            object_id,
+            disabled: account_disabled(entry),
+        }),
+    })
 }
 
 fn roles_from_entry(cfg: &LdapConfig, entry: &LdapEntry) -> Vec<String> {
@@ -264,13 +287,10 @@ fn roles_from_entry(cfg: &LdapConfig, entry: &LdapEntry) -> Vec<String> {
     for (key, role) in &cfg.group_role_map {
         let needle = key.trim().to_lowercase();
         let role = role.trim();
-        if needle.is_empty() || role.is_empty() {
+        if needle.is_empty() || role.is_empty() || role.eq_ignore_ascii_case("admin") {
             continue;
         }
-        if groups
-            .iter()
-            .any(|g| g.to_lowercase().contains(needle.as_str()))
-        {
+        if groups.iter().any(|g| g.trim().to_lowercase() == needle) {
             roles.insert(role.to_string());
         }
     }
@@ -300,7 +320,7 @@ fn account_disabled(entry: &LdapEntry) -> bool {
 
 /// LDAP 用户稳定 UUID：同一 DN 在登录与目录预填充时必须是同一 id
 /// （动码令种子、JWT 主体都绑定该 id）。这里用 FNV-1a 128 生成，跨进程/重启稳定。
-fn stable_uuid(dn: &str, username: &str) -> Uuid {
+fn legacy_uuid(dn: &str, username: &str) -> Uuid {
     const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     let key = if dn.trim().is_empty() {
@@ -327,6 +347,7 @@ mod tests {
     fn entry(dn: &str, attrs: &[(&str, &[&str])]) -> LdapEntry {
         LdapEntry {
             dn: dn.into(),
+            object_guid: Some(Uuid::from_u128(123)),
             attrs: attrs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.iter().map(|s| s.to_string()).collect()))
@@ -343,7 +364,10 @@ mod tests {
             group_attr: "memberOf".into(),
             group_role_map: [
                 ("CN=im-admin".to_string(), "admin".to_string()),
-                ("CN=im-hr".to_string(), "hr".to_string()),
+                (
+                    "CN=im-hr,OU=Groups,DC=corp,DC=example,DC=com".into(),
+                    "hr".into(),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -357,15 +381,18 @@ mod tests {
                 ("department", &["产品部"]),
                 (
                     "memberOf",
-                    &["CN=im-admin,OU=Groups,DC=corp,DC=example,DC=com"],
+                    &[
+                        "CN=im-admin,OU=Groups,DC=corp,DC=example,DC=com",
+                        "CN=im-hr,OU=Groups,DC=corp,DC=example,DC=com",
+                    ],
                 ),
             ],
         );
-        let p = profile_from_entry(&cfg, &e, None);
+        let p = profile_from_entry(&cfg, &e).unwrap();
         assert_eq!(p.username, "zhangming");
         assert_eq!(p.display_name, "张明");
         assert_eq!(p.department, "产品部");
-        assert_eq!(p.roles, vec!["admin".to_string()]);
+        assert_eq!(p.roles, vec!["hr".to_string()]);
     }
 
     #[test]
@@ -375,7 +402,7 @@ mod tests {
             "uid=wangfang,ou=人事部,dc=corp,dc=com",
             &[("uid", &["wangfang"]), ("cn", &["王芳"])],
         );
-        let p = profile_from_entry(&cfg, &e, None);
+        let p = profile_from_entry(&cfg, &e).unwrap();
         assert_eq!(p.username, "wangfang");
         assert_eq!(p.display_name, "王芳");
         assert_eq!(p.department, "人事部");
@@ -384,10 +411,10 @@ mod tests {
 
     #[test]
     fn stable_uuid_is_reproducible_and_versioned() {
-        let a = stable_uuid("uid=zhang,dc=corp", "zhang");
-        let b = stable_uuid("UID=Zhang,DC=corp", "zhang");
+        let a = legacy_uuid("uid=zhang,dc=corp", "zhang");
+        let b = legacy_uuid("UID=Zhang,DC=corp", "zhang");
         assert_eq!(a, b);
-        assert_ne!(a, stable_uuid("uid=li,dc=corp", "li"));
+        assert_ne!(a, legacy_uuid("uid=li,dc=corp", "li"));
         assert_eq!(a.get_version_num(), 4);
     }
 
@@ -415,13 +442,24 @@ mod tests {
     }
 
     #[test]
-    fn misconfigured_provider_returns_internal_error() {
+    fn misconfigured_provider_reports_directory_unavailable() {
         // 默认配置没有 Base DN：登录应明确报「未配置」而不是当成密码错误
         let p = LdapProvider::new(LdapConfig::default());
         let rt = tokio::runtime::Runtime::new().unwrap();
         assert!(matches!(
             rt.block_on(p.verify("zhang", "pass123")),
-            Err(AuthError::Internal(_))
+            Err(AuthError::DirectoryUnavailable)
         ));
+    }
+    #[test]
+    fn default_directory_filter_checks_attribute_presence() {
+        let config = LdapConfig {
+            user_filter: "(uid={username})".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            directory_filter(&config).unwrap(),
+            filter::Filter::Present { attr: "uid".into() }
+        );
     }
 }

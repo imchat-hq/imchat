@@ -38,6 +38,8 @@ pub enum AuthError {
     RegistrationDisabled,
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("directory unavailable")]
+    DirectoryUnavailable,
     #[error("session store unavailable")]
     SessionUnavailable,
     #[error("internal error: {0}")]
@@ -60,7 +62,9 @@ impl AuthError {
             AuthError::UsernameTaken => E::UsernameTaken,
             AuthError::RegistrationDisabled => E::Forbidden,
             AuthError::BadRequest(_) => E::BadRequest,
-            AuthError::SessionUnavailable => E::ServiceUnavailable,
+            AuthError::SessionUnavailable | AuthError::DirectoryUnavailable => {
+                E::ServiceUnavailable
+            }
             AuthError::Internal(_) => E::Internal,
         }
     }
@@ -74,6 +78,19 @@ pub struct UserProfile {
     pub display_name: String,
     pub department: String,
     pub roles: Vec<String>,
+    pub ldap: Option<LdapIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LdapIdentity {
+    pub directory: String,
+    pub object_id: Uuid,
+    pub disabled: bool,
+}
+
+pub struct LdapSnapshot {
+    pub directory: String,
+    pub profiles: Vec<UserProfile>,
 }
 
 /// 主认证 Provider（LDAP / OIDC / 开发用 mock）
@@ -92,6 +109,14 @@ pub trait AuthProvider: Send + Sync {
         username: &str,
         password: &str,
     ) -> Result<Option<UserProfile>, AuthError>;
+
+    fn supports_ldap_sync(&self) -> bool {
+        false
+    }
+
+    async fn ldap_snapshot(&self) -> Result<Option<LdapSnapshot>, AuthError> {
+        Ok(None)
+    }
 
     /// 目录枚举：启动时预填充用户目录用（Web 端联系人选择器依赖完整目录）。
     /// 默认空实现——无法枚举的 provider（如 OIDC）无需覆盖；

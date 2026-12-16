@@ -322,29 +322,37 @@ pub async fn revoke_access_jti(user: Option<Uuid>, jti: &Uuid, exp: i64) {
 
 /// 吊销某用户的全部 access token（禁用/降权时调用）
 pub async fn revoke_user_access(user: Uuid, fallback_ttl_secs: i64) {
+    if let Err(error) = try_revoke_user_access(user, fallback_ttl_secs).await {
+        tracing::warn!(%error, "撤销用户会话失败");
+    }
+}
+
+/// 保留尚未成功撤销的 Redis 集合成员，供后续重试。
+pub async fn try_revoke_user_access(user: Uuid, fallback_ttl_secs: i64) -> anyhow::Result<()> {
     let now = chrono::Utc::now().timestamp();
-    let mut targets: Vec<String> = Vec::new();
-    if let Some(client) = redis() {
-        match client.smembers(&user_jti_key(&user)).await {
-            Ok(list) => targets.extend(list),
-            Err(e) => tracing::warn!(err = %e, "读取用户会话集合失败（Redis）"),
-        }
-        let _ = client.del(&user_jti_key(&user)).await;
-    }
-    {
-        let mut state = local().lock().await;
-        if let Some(list) = state.user_jtis.remove(&user.to_string()) {
-            targets.extend(list);
+    let mut state = local().lock().await;
+    if let Some(local_jtis) = state.user_jtis.remove(&user.to_string()) {
+        for jti in local_jtis {
+            state.revoked.insert(jti, now + fallback_ttl_secs);
         }
     }
-    targets.sort();
-    targets.dedup();
-    for jti in targets {
-        if let Ok(jti) = Uuid::parse_str(&jti) {
-            // access token 最长不超过 fallback_ttl_secs；吊销记录保留同样时长
-            revoke_access_jti(None, &jti, now + fallback_ttl_secs).await;
+    drop(state);
+
+    let Some(client) = redis() else {
+        anyhow::ensure!(!strict_issuance(), "缺少 Redis 会话存储");
+        return Ok(());
+    };
+    let key = user_jti_key(&user);
+    let targets = client.smembers(&key).await?;
+    for value in targets {
+        if let Ok(jti) = Uuid::parse_str(&value) {
+            client
+                .set_ex(&revoked_key(&jti), "1", fallback_ttl_secs.max(1) as u64)
+                .await?;
         }
+        client.srem(&key, &value).await?;
     }
+    Ok(())
 }
 
 /// 保存 refresh token（一次性凭证，TTL 后自动失效）

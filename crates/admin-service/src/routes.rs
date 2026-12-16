@@ -102,6 +102,7 @@ pub fn router(state: AdminState) -> Router {
             get(admin_get_ldap).put(admin_set_ldap),
         )
         .route("/api/v1/admin/ldap/test", post(admin_test_ldap))
+        .route("/api/v1/admin/ldap/sync", any(crate::proxy::proxy_to_auth))
         // 会议服务（LiveKit 接入）：保存 + 连通测试
         .route(
             "/api/v1/admin/meet",
@@ -999,7 +1000,7 @@ async fn admin_set_ldap(
         .map_err(|e| ApiErr::bad_request(e.to_string()))
 }
 
-/// 连通测试：对配置的 LDAP 地址做 TCP 可达探测（真实绑定/搜索检测待 Provider 接入）
+/// 连通测试：探测 TCP 端口。绑定与检索由认证服务的目录同步验证。
 async fn admin_test_ldap(State(state): State<AdminState>) -> Result<Json<LdapTestResult>, ApiErr> {
     let cfg = state.ldap.get();
     if cfg.provider == LdapProviderKind::Mock {
@@ -1023,7 +1024,7 @@ async fn admin_test_ldap(State(state): State<AdminState>) -> Result<Json<LdapTes
         })),
         Ok(Ok(_)) => Ok(Json(LdapTestResult {
             reachable: true,
-            detail: format!("TCP 可达 {addr}（账号绑定/目录搜索检测待真实 Provider 接入后补充）"),
+            detail: format!("TCP 可达 {addr}（绑定和搜索状态见人员同步）"),
         })),
     }
 }

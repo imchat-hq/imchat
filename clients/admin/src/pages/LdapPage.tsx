@@ -14,11 +14,14 @@ import {
 } from 'antd';
 import {
   getLdap,
+  getLdapSyncStatus,
+  triggerLdapSync,
   setLdap,
   testLdap,
   type LdapConfigPatch,
   type LdapConfigView,
   type LdapProvider,
+  type LdapSyncStatus,
   type LdapTestResult,
 } from '../api';
 
@@ -39,7 +42,7 @@ const PROVIDERS: { id: LdapProvider; icon: string; name: string; desc: string }[
     id: 'oidc',
     icon: '🌐',
     name: 'OIDC',
-    desc: '企业统一身份认证（OAuth2 / OIDC 兼容）',
+    desc: '待接入',
   },
 ];
 
@@ -51,6 +54,9 @@ export default function LdapPage() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<LdapSyncStatus | null>(null);
+  const [syncError, setSyncError] = useState('');
+  const [submittingSync, setSubmittingSync] = useState(false);
   const [testResult, setTestResult] = useState<LdapTestResult | null>(null);
 
   useEffect(() => {
@@ -58,6 +64,46 @@ export default function LdapPage() {
       .then(setCfg)
       .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
   }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    let pending = false;
+    async function refresh() {
+      if (pending) return;
+      pending = true;
+      try {
+        const status = await getLdapSyncStatus();
+        if (mounted) {
+          setSyncStatus(status);
+          setSyncError('');
+        }
+      } catch (e) {
+        if (mounted) setSyncError(e instanceof Error ? e.message : '无法读取同步状态');
+      } finally {
+        pending = false;
+      }
+    }
+    void refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  async function syncNow() {
+    setSubmittingSync(true);
+    setError('');
+    setNotice('');
+    try {
+      await triggerLdapSync();
+      setNotice('已发送同步请求，运行结果将在下方更新');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '无法触发同步');
+    } finally {
+      setSubmittingSync(false);
+    }
+  }
 
   function patch(p: LdapConfigPatch) {
     if (!cfg) return;
@@ -74,6 +120,8 @@ export default function LdapPage() {
         provider: cfg.provider,
         url: cfg.url,
         base_dn: cfg.base_dn,
+        directory_id: cfg.directory_id,
+        directory_filter: cfg.directory_filter,
         bind_dn: cfg.bind_dn,
         // 空串 = 不修改已存密码
         bind_pass: pass,
@@ -113,8 +161,7 @@ export default function LdapPage() {
     <div>
       <h2 className="page-title">LDAP 服务配置</h2>
       <p className="page-desc">
-        企业目录（LDAP / OIDC）账号校验的连接参数。切换为真实目录后，登录将按
-        「绑定服务账号 → 按过滤器搜索用户 → 映射角色」流程校验企业账号。
+        配置 LDAP/AD 的连接参数、登录搜索和人员同步范围。
       </p>
       {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
       {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
@@ -122,7 +169,7 @@ export default function LdapPage() {
       {/* ---------- 目录服务类型 ---------- */}
       <Card title="目录服务类型" style={{ marginBottom: 16 }}>
         <div className="section-desc">
-          选择登录账号的校验来源。生产环境建议使用 LDAP（ldaps 加密）或 OIDC。
+          认证服务通过启动配置启用 LDAP。这里维护目录连接参数。
         </div>
         <Radio.Group
           value={cfg.provider}
@@ -134,6 +181,7 @@ export default function LdapPage() {
               <Col key={p.id} xs={24} lg={8}>
                 <Radio
                   value={p.id}
+                  disabled={p.id === 'oidc'}
                   className={`provider-card${cfg.provider === p.id ? ' sel' : ''}`}
                   style={{
                     marginInlineEnd: 0,
@@ -159,7 +207,7 @@ export default function LdapPage() {
             showIcon
             style={{ marginTop: 14 }}
             title="当前使用内置演示目录"
-            description="演示账号 admin / zhangming / wangfang（密码 pass123，admin 为 admin123）。真实 LDAP/OIDC Provider 将在后续迭代接入，届时下方保存的连接参数将直接用于登录校验。"
+            description="演示目录用于开发联调。生产部署请配置企业目录和只读绑定账号。"
           />
         )}
       </Card>
@@ -168,7 +216,7 @@ export default function LdapPage() {
       {real && (
         <Card title="连接参数" style={{ marginBottom: 16 }}>
           <div className="section-desc">
-            目录服务器连接信息。生产环境建议使用 <span className="mono">ldaps://</span>
+            生产环境要求使用 <span className="mono">ldaps://</span>
             （TLS 加密，默认 636 端口）。
           </div>
 
@@ -218,7 +266,7 @@ export default function LdapPage() {
                   )}
                 </span>
               }
-              extra="密码仅存于服务器本地，界面永不回显"
+              extra="生产环境通过 EIM_LDAP_BIND_PASSWORD 注入，开发环境可在此填写"
             >
               <Input
                 type="password"
@@ -247,6 +295,13 @@ export default function LdapPage() {
               />
             </Form.Item>
 
+            <Form.Item label="目录标识" extra="留空时使用 Base DN。已同步的目录应保持同一标识。">
+              <Input value={cfg.directory_id} onChange={(e) => patch({ directory_id: e.target.value })} />
+            </Form.Item>
+            <Form.Item label="人员范围过滤器" extra="留空时按登录模板派生。填写后，登录与同步均遵守此范围。">
+              <Input value={cfg.directory_filter} onChange={(e) => patch({ directory_filter: e.target.value })} />
+            </Form.Item>
+
             <Row gutter={16}>
               <Col xs={24} lg={12}>
                 <Form.Item label="连接超时（秒）" extra="1~30 秒，默认 5">
@@ -271,7 +326,7 @@ export default function LdapPage() {
             <div className="form-label">连通测试</div>
             <div className="form-sub">
               {real
-                ? '对已保存的服务器地址做 TCP 可达探测（账号绑定/搜索检测待 Provider 接入后补充）'
+                ? '检查已保存地址的 TCP 端口。账号绑定和人员搜索结果可在目录同步中查看。'
                 : '演示目录无需连接测试'}
             </div>
           </Col>
@@ -298,6 +353,36 @@ export default function LdapPage() {
             showIcon
             title={testResult.detail}
           />
+        )}
+      </Card>
+      <Card title="人员同步" style={{ marginTop: 16 }} extra={
+        <Button onClick={syncNow} disabled={!syncStatus?.enabled} loading={submittingSync}>
+          立即同步
+        </Button>
+      }>
+        {syncError && <Alert type="warning" showIcon title={syncError} />}
+        {syncStatus && (
+          <Space orientation="vertical">
+            <Tag color={syncStatus.enabled ? 'success' : 'default'}>
+              {syncStatus.enabled ? '认证服务已启用 LDAP' : '认证服务尚未启用 LDAP'}
+            </Tag>
+            {syncStatus.report.error && <Alert type="error" showIcon title={syncStatus.report.error} />}
+            {syncStatus.report.absence_paused && (
+              <Alert type="warning" showIcon title="同步结果中缺失人数异常，已暂停按缺失停用" />
+            )}
+            {syncStatus.report.last_attempt_at && (
+              <div>最近尝试 {new Date(syncStatus.report.last_attempt_at * 1000).toLocaleString()}</div>
+            )}
+            {syncStatus.report.last_success_at ? (
+              <>
+                <div>最近成功 {new Date(syncStatus.report.last_success_at * 1000).toLocaleString()}</div>
+                <div>
+                  读取 {syncStatus.report.seen} 人，写入 {syncStatus.report.applied} 人，
+                  冲突 {syncStatus.report.conflicts} 人，停用 {syncStatus.report.disabled} 人
+                </div>
+              </>
+            ) : <div>暂无成功同步记录</div>}
+          </Space>
         )}
       </Card>
     </div>

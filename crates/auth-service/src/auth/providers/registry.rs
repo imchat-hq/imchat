@@ -130,6 +130,23 @@ impl AuthProvider for ProviderChain {
         Ok(None)
     }
 
+    fn supports_ldap_sync(&self) -> bool {
+        self.providers
+            .iter()
+            .any(|provider| provider.supports_ldap_sync())
+    }
+
+    async fn ldap_snapshot(&self) -> Result<Option<crate::auth::LdapSnapshot>, AuthError> {
+        match self
+            .providers
+            .iter()
+            .find(|provider| provider.supports_ldap_sync())
+        {
+            Some(provider) => provider.ldap_snapshot().await,
+            None => Ok(None),
+        }
+    }
+
     async fn directory(&self) -> Result<Vec<UserProfile>, AuthError> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();

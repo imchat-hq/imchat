@@ -178,6 +178,7 @@ impl AuthService {
                         username: u.username.clone(),
                         display_name: u.display_name.clone(),
                         department: u.department.clone(),
+                        ldap: None,
                         roles: u.roles.clone(),
                     },
                     false,
@@ -304,62 +305,47 @@ impl AuthService {
                 }
             };
 
-        // 3. 目录记录：状态门控（停用/待审核）+ 角色以目录为准（管理员可改）
-        let stored = self
-            .users
-            .get_by_username(&req.username)
-            .await
-            .map_err(|e| AuthError::Internal(e.to_string()))?;
-        let profile = match &stored {
-            Some(u) => {
-                match u.status {
-                    UserStatus::Disabled => {
-                        tracing::warn!(user = %req.username, "登录被拒：账号已停用");
-                        return Err(AuthError::AccountDisabled);
-                    }
-                    UserStatus::Pending => {
-                        tracing::info!(user = %req.username, "登录被拒：账号待审核");
-                        return Err(AuthError::AccountPending);
-                    }
-                    UserStatus::Active => {}
-                }
-                let mut p = profile;
-                p.roles = u.roles.clone();
-                p
+        // 权限和动码令必须使用同一个已经落库的应用用户 ID。
+        let stored = if profile.ldap.is_some() {
+            self.users
+                .upsert_ldap(&profile)
+                .await
+                .map_err(|e| match e {
+                    UserStoreError::UsernameTaken(_) => AuthError::InvalidCredentials,
+                    other => AuthError::Internal(other.to_string()),
+                })?
+        } else {
+            let stored = self
+                .users
+                .get_by_id(profile.id)
+                .await
+                .map_err(|e| AuthError::Internal(e.to_string()))?;
+            if let Some(user) = stored {
+                user
+            } else if from_provider {
+                let user = StoredUser::from_profile(&profile);
+                self.users
+                    .upsert_profile(&user)
+                    .await
+                    .map_err(|e| AuthError::Internal(e.to_string()))?;
+                user
+            } else {
+                return Err(AuthError::InvalidCredentials);
             }
-            // 首次登录的 LDAP 用户：目录尚无记录，默认启用
-            None => profile,
         };
+        check_account_status(&stored)?;
 
-        // 4. MFA：动码令（按用户策略优先，未配置则跟随管理端全局策略；策略文件变更热加载）
-        //
-        // 登录策略（2026-12 调整）：
-        // - 未要求动码令 → 只验密码；
-        // - 要求但尚未绑定 → 放行登录，返回 mfa_bind_required=true，客户端登录后提示绑定；
-        //   提醒次数用尽后登录将被拒绝（MfaRequired），需管理员下发绑定信息；
-        // - 已绑定 → 必须携带并校验 6 位验证码。
-        //
-        // 首次登录的 LDAP 账号尚未落目录：先建档，绑定提醒计数才能持久化。
-        if stored.is_none() {
-            let rec = StoredUser::from_profile(&profile);
-            if let Err(e) = self.users.upsert_profile(&rec).await {
-                tracing::warn!("首次登录建档失败（不影响登录）: {e}");
-            }
-        }
         let policy = self.policy.current();
-        let mfa_needed = stored
-            .as_ref()
-            .and_then(|u| u.mfa_required)
-            .unwrap_or(policy.mfa_force);
+        let mfa_needed = stored.mfa_required.unwrap_or(policy.mfa_force);
         let mut mfa_bind_required = false;
         let mut mfa_bind_prompts_remaining = 0u32;
         if mfa_needed {
-            if !self.totp.has_seed(&profile.id).await? {
+            if !self.totp.has_seed(&stored.id).await? {
                 let limit = policy.totp.bind_prompt_limit;
-                let used = stored.as_ref().map(|u| u.mfa_bind_prompts).unwrap_or(0);
+                let used = stored.mfa_bind_prompts;
                 if used >= limit {
                     tracing::warn!(
-                        user = %profile.username,
+                        user = %stored.username,
                         used,
                         limit,
                         "动码令绑定提醒次数已用完：强制绑定后才能登录"
@@ -368,12 +354,12 @@ impl AuthService {
                 }
                 let used = self
                     .users
-                    .incr_bind_prompts(profile.id)
+                    .incr_bind_prompts(stored.id)
                     .await
                     .map_err(|e| AuthError::Internal(e.to_string()))?;
                 mfa_bind_prompts_remaining = limit.saturating_sub(used);
                 mfa_bind_required = true;
-                tracing::info!(user = %profile.username, remaining = mfa_bind_prompts_remaining, "已要求动码令但未绑定：放行登录并提示绑定");
+                tracing::info!(user = %stored.username, remaining = mfa_bind_prompts_remaining, "已要求动码令但未绑定：放行登录并提示绑定");
             } else {
                 // 密码通过后客户端才展示动态口令输入框；未提交口令时仍拒绝登录，但不计为猜错。
                 match req
@@ -383,7 +369,7 @@ impl AuthService {
                     .filter(|c| !c.is_empty())
                 {
                     None => return Err(AuthError::InvalidMfaCode),
-                    Some(code) if self.totp.verify(&profile.id, code).await? => {}
+                    Some(code) if self.totp.verify(&stored.id, code).await? => {}
                     _ => {
                         self.lockouts.record_failure(&key).await;
                         return Err(AuthError::InvalidMfaCode);
@@ -392,28 +378,20 @@ impl AuthService {
             }
         }
 
-        // 5. 成功：清除失败计数（登录 IP 计数同步清零）；LDAP 账号同步目录（本地账号已在库中），签发 JWT
-        self.lockouts.clear(&key).await;
-        if let Some(ip) = ip {
-            self.ip_limiter.clear(ip).await;
-        }
-        if from_provider {
-            if let Err(e) = self
-                .users
+        if from_provider && profile.ldap.is_none() {
+            self.users
                 .upsert_profile(&StoredUser::from_profile(&profile))
                 .await
-            {
-                tracing::warn!("用户目录同步失败（不影响登录）: {e}");
-            }
+                .map_err(|e| AuthError::Internal(e.to_string()))?;
         }
-        let roles = profile.roles.clone();
+        let roles = stored.roles.clone();
         let device = common::session::normalize_device(&req.device);
         // 会话时长按管理端安全策略签发（access 短 TTL + refresh 轮换，审计 S-01）
         let (token, expires_at, refresh_token, refresh_expires_at) = self
             .issue_tokens(
-                profile.id,
-                &profile.username,
-                &profile.department,
+                stored.id,
+                &stored.username,
+                &stored.department,
                 &roles,
                 i64::from(policy.session_ttl_hours) * 3600,
                 device,
@@ -421,22 +399,77 @@ impl AuthService {
             )
             .await?;
 
-        tracing::info!(user = %profile.username, mfa = mfa_needed, bind_required = mfa_bind_required, "登录成功");
+        self.check_ldap_session_after_issue(&stored, &token, &refresh_token)
+            .await?;
+        self.lockouts.clear(&key).await;
+        if let Some(ip) = ip {
+            self.ip_limiter.clear(ip).await;
+        }
+        tracing::info!(user = %stored.username, mfa = mfa_needed, bind_required = mfa_bind_required, "登录成功");
         Ok(LoginResponse {
             token,
             expires_at,
             refresh_token: Some(refresh_token),
             refresh_expires_at,
             user: UserInfo {
-                id: profile.id,
-                username: profile.username,
-                display_name: profile.display_name,
-                department: profile.department,
+                id: stored.id,
+                username: stored.username,
+                display_name: stored.display_name,
+                department: stored.department,
                 roles,
             },
             mfa_bind_required,
             mfa_bind_prompts_remaining,
         })
+    }
+
+    async fn check_ldap_session_after_issue(
+        &self,
+        user: &StoredUser,
+        access: &str,
+        refresh: &str,
+    ) -> Result<(), AuthError> {
+        if user.ldap.is_none() {
+            return Ok(());
+        }
+        let current = self
+            .users
+            .get_by_id(user.id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?
+            .ok_or(AuthError::InvalidCredentials)?;
+        if current.effective_status() != UserStatus::Active
+            || current.ldap_revoked_at != user.ldap_revoked_at
+        {
+            if let Ok(claims) = common::jwt::decode(&self.jwt, access) {
+                common::session::revoke_access_jti(Some(user.id), &claims.jti, claims.exp).await;
+            }
+            if let Ok(claims) = common::jwt::decode(&self.jwt, refresh) {
+                common::session::revoke_refresh(claims.jti).await;
+            }
+            return Err(AuthError::AccountDisabled);
+        }
+        Ok(())
+    }
+
+    pub fn supports_ldap_sync(&self) -> bool {
+        self.provider.supports_ldap_sync()
+    }
+
+    pub async fn sync_ldap(&self, force: bool) -> Result<bool, UserStoreError> {
+        let interval = std::env::var("EIM_LDAP_SYNC_INTERVAL_SECS")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(900)
+            .clamp(10, 86_400);
+        let outcome = self
+            .users
+            .run_ldap_sync(self.provider.as_ref(), interval, force)
+            .await;
+        if let Err(error) = self.users.flush_ldap_revocations().await {
+            tracing::warn!(%error, "LDAP 停用会话撤销待重试");
+        }
+        outcome
     }
 
     /// access token TTL：默认 30 分钟，可由 `EIM_ACCESS_TTL_SECS` 覆盖；
@@ -571,10 +604,9 @@ impl AuthService {
             .await
             .map_err(|e| AuthError::Internal(e.to_string()))?
             .ok_or(AuthError::UserNotFound)?;
-        match user.status {
-            UserStatus::Disabled => return Err(AuthError::AccountDisabled),
-            UserStatus::Pending => return Err(AuthError::AccountPending),
-            UserStatus::Active => {}
+        check_account_status(&user)?;
+        if user.ldap_revoked_at > 0 && claims.iat <= user.ldap_revoked_at / 1000 {
+            return Err(AuthError::InvalidCredentials);
         }
         let policy = self.policy.current();
         let (token, expires_at, new_refresh, refresh_expires_at) = self
@@ -587,6 +619,8 @@ impl AuthService {
                 device,
                 Some(claims.jti),
             )
+            .await?;
+        self.check_ldap_session_after_issue(&user, &token, &new_refresh)
             .await?;
         Ok(LoginResponse {
             token,
@@ -666,6 +700,14 @@ pub fn build_provider(name: &str) -> anyhow::Result<Arc<dyn AuthProvider>> {
 /// - 无法枚举的 provider（OIDC 等）：trait 默认空实现，直接跳过
 ///
 /// 返回成功同步的用户数。
+fn check_account_status(user: &StoredUser) -> Result<(), AuthError> {
+    match user.effective_status() {
+        UserStatus::Active => Ok(()),
+        UserStatus::Disabled => Err(AuthError::AccountDisabled),
+        UserStatus::Pending => Err(AuthError::AccountPending),
+    }
+}
+
 pub async fn seed_directory(store: &Arc<dyn UserStore>, provider: &dyn AuthProvider) -> usize {
     let profiles = match provider.directory().await {
         Ok(p) => p,
@@ -778,6 +820,47 @@ mod tests {
             device: String::new(),
             totp_code: code.map(|s| s.into()),
         }
+    }
+
+    #[tokio::test]
+    async fn ldap_offboarding_revokes_existing_access_and_refresh() {
+        use crate::auth::store::ldap_tests::{person, Directory};
+        let users = mem_store();
+        let id = Uuid::new_v4().to_string();
+        let mut employee = person(&id, "employee");
+        let directory = Arc::new(Directory {
+            profiles: std::sync::Mutex::new(Some(vec![employee.clone()])),
+        });
+        let svc = AuthService::new(
+            &section(false),
+            directory.clone(),
+            users,
+            policy_store(false),
+        );
+        let login = svc
+            .login(&login_req("employee", "test-only-password", None))
+            .await
+            .unwrap();
+        let access = common::jwt::decode(svc.jwt_config(), &login.token).unwrap();
+
+        employee.ldap.as_mut().unwrap().disabled = true;
+        *directory.profiles.lock().unwrap() = Some(vec![employee.clone()]);
+        assert!(svc.sync_ldap(true).await.unwrap());
+        assert!(common::session::is_revoked(&access.jti).await);
+        assert!(matches!(
+            svc.refresh(login.refresh_token.as_deref().unwrap()).await,
+            Err(AuthError::AccountDisabled)
+        ));
+
+        employee.ldap.as_mut().unwrap().disabled = false;
+        *directory.profiles.lock().unwrap() = Some(vec![employee]);
+        assert!(svc.sync_ldap(true).await.unwrap());
+        let new_login = svc
+            .login(&login_req("employee", "test-only-password", None))
+            .await
+            .unwrap();
+        assert_eq!(new_login.user.id, login.user.id);
+        assert!(common::session::is_revoked(&access.jti).await);
     }
 
     #[tokio::test]
@@ -1280,6 +1363,7 @@ mod tests {
             username: username.into(),
             display_name: display_name.into(),
             department: dept.into(),
+            ldap: None,
             roles,
         }
     }

@@ -767,6 +767,7 @@ mod tests {
             username: username.into(),
             display_name: username.into(),
             department: department.into(),
+            ldap: None,
             roles: vec![],
         });
         u.source = UserSource::Ldap;

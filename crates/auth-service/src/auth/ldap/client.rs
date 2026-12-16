@@ -68,6 +68,7 @@ impl From<ber::BerError> for LdapError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LdapEntry {
     pub dn: String,
+    pub object_guid: Option<uuid::Uuid>,
     /// (属性名, 值列表)
     pub attrs: Vec<(String, Vec<String>)>,
 }
@@ -118,6 +119,9 @@ impl LdapClient {
             tracing::warn!(url = %cfg.url, "LDAP 跳过 TLS 证书校验（仅限内网测试，生产模式将拒绝）");
         }
         let (tls, host, port) = parse_url(&cfg.url)?;
+        if common::security::strict_security() && (!tls || cfg.tls_skip_verify) {
+            return Err(LdapError::Tls("生产 LDAP 必须使用校验证书的 LDAPS".into()));
+        }
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 30));
         let stream = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))
             .await
@@ -128,6 +132,14 @@ impl LdapClient {
             let mut builder = tokio_native_tls::native_tls::TlsConnector::builder();
             if cfg.tls_skip_verify {
                 builder.danger_accept_invalid_certs(true);
+            }
+            if let Some(path) = std::env::var_os("EIM_LDAP_CA_FILE") {
+                let pem = tokio::fs::read(path)
+                    .await
+                    .map_err(|error| LdapError::Tls(error.to_string()))?;
+                let certificate = tokio_native_tls::native_tls::Certificate::from_pem(&pem)
+                    .map_err(|error| LdapError::Tls(error.to_string()))?;
+                builder.add_root_certificate(certificate);
             }
             let connector = builder.build().map_err(|e| LdapError::Tls(e.to_string()))?;
             let connector = tokio_native_tls::TlsConnector::from(connector);
@@ -192,8 +204,7 @@ impl LdapClient {
             let op = ber::tlv(0x63, &content);
             self.send(&op, controls.as_deref()).await?;
 
-            let mut page_cookie = Vec::new();
-            loop {
+            let page_cookie = loop {
                 let resp = self.read_message().await?;
                 match resp.op_tag {
                     // SearchResultEntry
@@ -202,18 +213,21 @@ impl LdapClient {
                             entries.push(e);
                         }
                     }
-                    // SearchResultReference：忽略转介
-                    0x73 => {}
+                    // A referral leaves the configured search scope incomplete.
+                    0x73 => {
+                        return Err(LdapError::Protocol("LDAP 检索包含未解析的目录转介".into()))
+                    }
                     // SearchResultDone
                     0x65 => {
                         let (code, message) = parse_result(&resp.op_content)?;
                         if code != 0 {
                             return Err(LdapError::Result { code, message });
                         }
-                        if let Some(c) = resp.controls.as_deref() {
-                            page_cookie = parse_paged_cookie(c).unwrap_or_default();
+                        let next_cookie = resp.controls.as_deref().and_then(parse_paged_cookie);
+                        if !cookie.is_empty() && next_cookie.is_none() {
+                            return Err(LdapError::Protocol("LDAP 分页响应缺少游标".into()));
                         }
-                        break;
+                        break next_cookie.unwrap_or_default();
                     }
                     other => {
                         return Err(LdapError::Protocol(format!(
@@ -221,13 +235,13 @@ impl LdapClient {
                         )))
                     }
                 }
-            }
+            };
 
-            if page_size == 0 || page_cookie.is_empty() {
-                break;
-            }
             if entries.len() > 200_000 {
                 return Err(LdapError::Protocol("目录条目超过 20 万条，已中止".into()));
+            }
+            if page_size == 0 || page_cookie.is_empty() {
+                break;
             }
             cookie = page_cookie;
         }
@@ -387,6 +401,7 @@ fn parse_entry(content: &[u8]) -> Result<Option<LdapEntry>, LdapError> {
     };
     let dn = String::from_utf8_lossy(dn_el.content).to_string();
     let mut attrs = Vec::new();
+    let mut object_guid = None;
     if let Some(list) = els.get(1) {
         for attr in ber::parse_all(list.content)? {
             let parts = ber::parse_all(attr.content)?;
@@ -397,13 +412,23 @@ fn parse_entry(content: &[u8]) -> Result<Option<LdapEntry>, LdapError> {
             let mut vals = Vec::new();
             if let Some(set) = parts.get(1) {
                 for v in ber::parse_all(set.content)? {
-                    vals.push(String::from_utf8_lossy(v.content).to_string());
+                    if name.eq_ignore_ascii_case("objectGUID") {
+                        if let Ok(bytes) = <[u8; 16]>::try_from(v.content) {
+                            object_guid = Some(uuid::Uuid::from_bytes_le(bytes));
+                        }
+                    } else {
+                        vals.push(String::from_utf8_lossy(v.content).to_string());
+                    }
                 }
             }
             attrs.push((name, vals));
         }
     }
-    Ok(Some(LdapEntry { dn, attrs }))
+    Ok(Some(LdapEntry {
+        dn,
+        object_guid,
+        attrs,
+    }))
 }
 
 /// 分页控件（RFC 2696）：Controls 的内容（Control 元素串接，不含外层 SEQUENCE）
@@ -509,6 +534,7 @@ mod tests {
                                 ("uid", &["zhang"]),
                                 ("displayName", &["张明"]),
                                 ("department", &["产品部"]),
+                                ("entryUUID", &["6fd9049b-0f7c-40b3-aa94-e735b0f92575"]),
                                 ("mail", &["zhang@corp.example"]),
                                 ("memberOf", &["CN=im-admin,OU=Groups,DC=corp"]),
                             ],
@@ -524,9 +550,10 @@ mod tests {
                         let mut body = ber::integer(id as i64);
                         body.extend_from_slice(&op);
                         // 第一页返回 cookie，第二页 cookie 为空（验证分页循环）
-                        if page_calls == 1 && els.iter().any(|e| e.tag == 0xa0) {
+                        if els.iter().any(|e| e.tag == 0xa0) {
                             let mut v = ber::integer(500);
-                            v.extend_from_slice(&ber::octet_string(b"page-2"));
+                            let cookie: &[u8] = if page_calls == 1 { b"page-2" } else { b"" };
+                            v.extend_from_slice(&ber::octet_string(cookie));
                             let mut ctrl = ber::octet_string(OID_PAGED_RESULTS);
                             ctrl.extend_from_slice(&ber::boolean(false));
                             ctrl.extend_from_slice(&ber::octet_string(&ber::sequence(&v)));
@@ -640,5 +667,20 @@ mod tests {
         // 服务端两页各回一条 → 分页循环生效
         assert_eq!(entries.len(), 2);
         client.unbind().await.unwrap();
+    }
+    #[tokio::test]
+    async fn real_provider_verifies_login_through_ldap_protocol() {
+        use crate::auth::{ldap::LdapProvider, AuthProvider};
+        let port = spawn_mock_ldap().await;
+        let result = LdapProvider::new(cfg(port))
+            .verify("zhang", "goodpass")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.username, "zhang");
+        assert_eq!(
+            result.ldap.unwrap().object_id.to_string(),
+            "6fd9049b-0f7c-40b3-aa94-e735b0f92575"
+        );
     }
 }

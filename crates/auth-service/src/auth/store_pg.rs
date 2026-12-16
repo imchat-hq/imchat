@@ -4,7 +4,11 @@
 //! 集成测试门控：环境变量 `EIM_TEST_DATABASE_URL`（与 im-service 共用或分库均可）
 
 use crate::auth::crypto::SeedCipher;
-use crate::auth::store::{StoredUser, UserStore, UserStoreError};
+use crate::auth::store::{
+    fetch_ldap_snapshot, merge_ldap_profile, pause_bulk_absence, LdapSyncReport, StoredUser,
+    UserStore, UserStoreError,
+};
+use crate::auth::{AuthProvider, LdapIdentity, UserProfile};
 use async_trait::async_trait;
 use protocol::api::AdminUserPatch;
 use protocol::api::{UserSource, UserStatus};
@@ -45,10 +49,23 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS title TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bio TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar TEXT NOT NULL DEFAULT '';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_color TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_directory TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_object_id UUID;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_disabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_missing_runs INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_revoked_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_revoke_pending BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ldap_identity ON users (ldap_directory, ldap_object_id);
+CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (lower(username));
+CREATE INDEX IF NOT EXISTS idx_users_ldap_revocations ON users (id) WHERE ldap_revoke_pending;
+CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
+    id INT PRIMARY KEY,
+    report JSONB NOT NULL
+);
 "#;
 
 /// SELECT 列清单（UserRow 字段顺序与之对应）
-const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at";
+const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at, ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending";
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -73,6 +90,12 @@ struct UserRow {
     avatar_color: String,
     created_at: i64,
     updated_at: i64,
+    ldap_directory: Option<String>,
+    ldap_object_id: Option<Uuid>,
+    ldap_disabled: bool,
+    ldap_missing_runs: i32,
+    ldap_revoked_at: i64,
+    ldap_revoke_pending: bool,
 }
 
 impl TryFrom<UserRow> for StoredUser {
@@ -92,6 +115,17 @@ impl TryFrom<UserRow> for StoredUser {
             roles,
             source,
             status,
+            ldap: r
+                .ldap_directory
+                .zip(r.ldap_object_id)
+                .map(|(directory, object_id)| LdapIdentity {
+                    directory,
+                    object_id,
+                    disabled: r.ldap_disabled,
+                }),
+            ldap_missing_runs: r.ldap_missing_runs,
+            ldap_revoked_at: r.ldap_revoked_at,
+            ldap_revoke_pending: r.ldap_revoke_pending,
             mfa_required: r.mfa_required,
             mfa_bind_prompts: r.mfa_bind_prompts.max(0) as u32,
             password_hash: r.password_hash,
@@ -165,6 +199,78 @@ impl PgUserStore {
             .map_err(backend_err)?;
         row.map(StoredUser::try_from).transpose()
     }
+}
+
+async fn lock_ldap_users(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), UserStoreError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(191615, 1)")
+        .execute(&mut **tx)
+        .await
+        .map_err(backend_err)?;
+    Ok(())
+}
+
+async fn apply_ldap_profile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile: &UserProfile,
+    authoritative: bool,
+) -> Result<(StoredUser, bool), UserStoreError> {
+    let ldap = profile
+        .ldap
+        .as_ref()
+        .ok_or_else(|| backend_err("LDAP identity missing"))?;
+    let sql = format!(
+        "SELECT {USER_COLS} FROM users WHERE
+        (ldap_directory = $1 AND ldap_object_id = $2) OR id = $3 OR lower(username) = lower($4)
+        FOR UPDATE"
+    );
+    let rows = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql.as_str()))
+        .bind(&ldap.directory)
+        .bind(ldap.object_id)
+        .bind(profile.id)
+        .bind(&profile.username)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(backend_err)?;
+    let candidates = rows
+        .into_iter()
+        .map(StoredUser::try_from)
+        .collect::<Result<Vec<_>, _>>()?;
+    let user = merge_ldap_profile(profile, candidates.iter(), authoritative)?;
+    let newly_disabled = user.ldap_revoke_pending
+        && candidates
+            .iter()
+            .find(|old| old.id == user.id)
+            .is_none_or(|old| !old.ldap.as_ref().is_some_and(|link| link.disabled));
+
+    let link = user.ldap.as_ref().expect("merged LDAP identity");
+    sqlx::query("INSERT INTO users
+        (id, username, display_name, department, roles, source, status, created_at, updated_at,
+         ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending)
+        VALUES ($1, $2, $3, $4, $5, 'ldap', 'active', $6, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (id) DO UPDATE SET
+           username = EXCLUDED.username, display_name = EXCLUDED.display_name, department = EXCLUDED.department,
+           updated_at = EXCLUDED.updated_at, ldap_directory = EXCLUDED.ldap_directory,
+           ldap_object_id = EXCLUDED.ldap_object_id, ldap_disabled = EXCLUDED.ldap_disabled,
+           ldap_missing_runs = EXCLUDED.ldap_missing_runs, ldap_revoked_at = EXCLUDED.ldap_revoked_at,
+           ldap_revoke_pending = EXCLUDED.ldap_revoke_pending")
+        .bind(user.id).bind(&user.username).bind(&user.display_name).bind(&user.department)
+        .bind(serde_json::to_value(&user.roles).map_err(backend_err)?)
+        .bind(user.updated_at).bind(&link.directory).bind(link.object_id).bind(link.disabled)
+        .bind(user.ldap_missing_runs).bind(user.ldap_revoked_at).bind(user.ldap_revoke_pending)
+        .execute(&mut **tx).await.map_err(backend_err)?;
+    Ok((user, newly_disabled))
+}
+
+async fn read_sync_report(conn: &mut sqlx::PgConnection) -> Result<LdapSyncReport, UserStoreError> {
+    let report = sqlx::query_scalar::<_, sqlx::types::Json<LdapSyncReport>>(
+        "SELECT report FROM auth_ldap_sync_status WHERE id = 1",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(backend_err)?;
+    Ok(report.map(|report| report.0).unwrap_or_default())
 }
 
 #[async_trait]
@@ -287,11 +393,164 @@ impl UserStore for PgUserStore {
         Ok(())
     }
 
+    async fn upsert_ldap(&self, profile: &UserProfile) -> Result<StoredUser, UserStoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        lock_ldap_users(&mut tx).await?;
+        let (user, _) = apply_ldap_profile(&mut tx, profile, false).await?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(user)
+    }
+
+    async fn run_ldap_sync(
+        &self,
+        provider: &dyn AuthProvider,
+        interval_secs: i64,
+        force: bool,
+    ) -> Result<bool, UserStoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(191615, 2)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+        if !locked {
+            return Ok(false);
+        }
+        let mut report = read_sync_report(&mut tx).await?;
+        if !force && !report.due(interval_secs, chrono::Utc::now().timestamp()) {
+            return Ok(false);
+        }
+        report.start();
+        match fetch_ldap_snapshot(provider).await {
+            Ok(snapshot) => {
+                lock_ldap_users(&mut tx).await?;
+                let mut applied = 0;
+                let mut disabled = 0;
+                let mut seen = Vec::with_capacity(snapshot.profiles.len());
+                let sync_time = chrono::Utc::now().timestamp_millis();
+                for profile in &snapshot.profiles {
+                    let link = profile.ldap.as_ref().expect("validated snapshot");
+                    seen.push(link.object_id);
+                    match apply_ldap_profile(&mut tx, profile, true).await {
+                        Ok((_, revoked)) => {
+                            applied += 1;
+                            disabled += usize::from(revoked);
+                        }
+                        Err(UserStoreError::UsernameTaken(_)) => {
+                            let affected = sqlx::query("UPDATE users
+                                SET ldap_disabled = ldap_disabled OR $3, ldap_missing_runs = 0,
+                                    ldap_revoked_at = CASE WHEN $3 AND NOT ldap_disabled THEN $4 ELSE ldap_revoked_at END,
+                                    ldap_revoke_pending = ldap_revoke_pending OR ($3 AND NOT ldap_disabled)
+                                WHERE ldap_directory = $1 AND ldap_object_id = $2
+                                RETURNING ldap_revoked_at")
+                                .bind(&link.directory).bind(link.object_id).bind(link.disabled)
+                                .bind(sync_time)
+                                .fetch_optional(&mut *tx).await.map_err(backend_err)?;
+                            if affected.is_some_and(|row: sqlx::postgres::PgRow| {
+                                use sqlx::Row;
+                                row.get::<i64, _>("ldap_revoked_at") == sync_time
+                            }) {
+                                disabled += 1;
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+
+                let (managed, missing): (i64, i64) = sqlx::query_as(
+                    "SELECT count(*),
+                    count(*) FILTER (WHERE ldap_object_id <> ALL($2))
+                    FROM users WHERE ldap_directory = $1 AND NOT ldap_disabled",
+                )
+                .bind(&snapshot.directory)
+                .bind(&seen)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(backend_err)?;
+                report.absence_paused = pause_bulk_absence(managed as usize, missing as usize);
+                if !report.absence_paused {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    let affected = sqlx::query(
+                        "UPDATE users
+                    SET ldap_disabled = TRUE, ldap_missing_runs = 2,
+                        ldap_revoked_at = $3, ldap_revoke_pending = TRUE
+                    WHERE ldap_directory = $1 AND ldap_object_id <> ALL($2)
+                     AND ldap_missing_runs >= 1 AND NOT ldap_disabled",
+                    )
+                    .bind(&snapshot.directory)
+                    .bind(&seen)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(backend_err)?;
+                    disabled += affected.rows_affected() as usize;
+                    sqlx::query("UPDATE users SET ldap_missing_runs = 1
+                    WHERE ldap_directory = $1 AND ldap_object_id <> ALL($2) AND ldap_missing_runs = 0")
+                    .bind(&snapshot.directory).bind(&seen)
+                    .execute(&mut *tx).await.map_err(backend_err)?;
+                }
+                report.complete(seen.len(), applied, seen.len() - applied, disabled);
+            }
+            Err(error) => report.error = Some(error),
+        }
+        sqlx::query(
+            "INSERT INTO auth_ldap_sync_status (id, report) VALUES (1, $1)
+            ON CONFLICT (id) DO UPDATE SET report = EXCLUDED.report",
+        )
+        .bind(sqlx::types::Json(report))
+        .execute(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(true)
+    }
+
+    async fn ldap_sync_report(&self) -> Result<LdapSyncReport, UserStoreError> {
+        let mut conn = self.pool.acquire().await.map_err(backend_err)?;
+        read_sync_report(&mut conn).await
+    }
+
+    async fn flush_ldap_revocations(&self) -> Result<(), UserStoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        let locked = sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_xact_lock(191615, 3)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+        if !locked {
+            return Ok(());
+        }
+
+        let pending: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE ldap_revoke_pending ORDER BY id LIMIT 32 FOR UPDATE SKIP LOCKED",
+        ).fetch_all(&mut *tx).await.map_err(backend_err)?;
+        let mut error = None;
+        for id in pending {
+            if let Err(failure) = common::session::try_revoke_user_access(id, 12 * 3600).await {
+                error = Some(backend_err(failure));
+                break;
+            }
+            sqlx::query("UPDATE users SET ldap_revoke_pending = FALSE WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(backend_err)?;
+        }
+        tx.commit().await.map_err(backend_err)?;
+        error.map_or(Ok(()), Err)
+    }
+
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError> {
         let roles = serde_json::to_value(&user.roles)
             .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
         let source = source_str(user.source);
         let status = status_str(user.status);
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        lock_ldap_users(&mut tx).await?;
+        let ldap_collision = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower($1) AND ldap_object_id IS NOT NULL)",
+        ).bind(&user.username).fetch_one(&mut *tx).await.map_err(backend_err)?;
+        if ldap_collision {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
         let now = chrono::Utc::now().timestamp_millis();
         // username 唯一约束冲突 → DO NOTHING → 0 行 → UsernameTaken
         let affected = sqlx::query(
@@ -309,13 +568,14 @@ impl UserStore for PgUserStore {
         .bind(&user.password_hash)
         .bind(user.created_at)
         .bind(now)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(backend_err)?
         .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::UsernameTaken(user.username.clone()));
         }
+        tx.commit().await.map_err(backend_err)?;
         Ok(())
     }
 
@@ -565,6 +825,10 @@ mod tests {
             roles: vec!["user".into(), "admin".into()],
             source: UserSource::Ldap,
             status: UserStatus::Active,
+            ldap: None,
+            ldap_missing_runs: 0,
+            ldap_revoked_at: 0,
+            ldap_revoke_pending: false,
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: None,
@@ -580,6 +844,32 @@ mod tests {
             created_at: 1000,
             updated_at: 1000,
         }
+    }
+
+    #[tokio::test]
+    async fn ldap_lifecycle_postgres() {
+        let Some(store) = pg_or_skip().await else {
+            return;
+        };
+        crate::auth::store::ldap_tests::check_ldap_lifecycle(&store).await;
+    }
+
+    #[tokio::test]
+    async fn ldap_sync_workers_share_database_lock() {
+        let Some(store) = pg_or_skip().await else {
+            return;
+        };
+        let mut lock = store.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(191615, 2)")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let provider = crate::auth::store::ldap_tests::Directory {
+            profiles: std::sync::Mutex::new(None),
+        };
+        assert!(!store.run_ldap_sync(&provider, 900, true).await.unwrap());
+        lock.rollback().await.unwrap();
+        assert!(store.run_ldap_sync(&provider, 900, true).await.unwrap());
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@
 //! （display_name/department/username），**不覆盖**管理员可改字段。
 
 use crate::auth::crypto::SeedCipher;
+use crate::auth::{AuthProvider, LdapIdentity, LdapSnapshot, UserProfile};
 use async_trait::async_trait;
 use protocol::api::{AdminUserPatch, UserSource, UserStatus};
 use std::collections::HashMap;
@@ -32,6 +33,10 @@ pub struct StoredUser {
     pub source: UserSource,
     /// 账号状态（active/disabled/pending）
     pub status: UserStatus,
+    pub ldap: Option<LdapIdentity>,
+    pub ldap_missing_runs: i32,
+    pub ldap_revoked_at: i64,
+    pub ldap_revoke_pending: bool,
     /// 动码令策略：None = 跟随管理端全局策略；Some(true) = 强制接入；Some(false) = 豁免
     pub mfa_required: Option<bool>,
     /// 动码令绑定提醒已用次数（要求接入但未绑定时递增；绑定成功后清零）
@@ -62,6 +67,32 @@ pub struct StoredUser {
 }
 
 impl StoredUser {
+    pub fn effective_status(&self) -> UserStatus {
+        if self.ldap_revoke_pending || self.ldap.as_ref().is_some_and(|link| link.disabled) {
+            UserStatus::Disabled
+        } else {
+            self.status
+        }
+    }
+
+    pub(crate) fn set_directory_disabled(&mut self, disabled: bool) -> bool {
+        let Some(ldap) = &mut self.ldap else {
+            return false;
+        };
+        let changed = disabled && !ldap.disabled;
+        ldap.disabled = disabled;
+        if changed {
+            self.ldap_revoked_at = chrono::Utc::now().timestamp_millis();
+            self.ldap_revoke_pending = true;
+        }
+        changed
+    }
+
+    pub(crate) fn record_ldap_absence(&mut self) -> bool {
+        self.ldap_missing_runs = (self.ldap_missing_runs + 1).min(2);
+        self.ldap_missing_runs >= 2 && self.set_directory_disabled(true)
+    }
+
     /// 从主认证返回的画像构造目录条目（时间戳取当前；LDAP 来源默认启用）
     pub fn from_profile(p: &crate::auth::UserProfile) -> Self {
         let now = chrono::Utc::now().timestamp_millis();
@@ -73,6 +104,10 @@ impl StoredUser {
             roles: p.roles.clone(),
             source: UserSource::Ldap,
             status: UserStatus::Active,
+            ldap: p.ldap.clone(),
+            ldap_missing_runs: 0,
+            ldap_revoked_at: 0,
+            ldap_revoke_pending: false,
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: None,
@@ -107,6 +142,10 @@ impl StoredUser {
             roles: Vec::new(),
             source: UserSource::Local,
             status: UserStatus::Pending,
+            ldap: None,
+            ldap_missing_runs: 0,
+            ldap_revoked_at: 0,
+            ldap_revoke_pending: false,
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: Some(password_hash),
@@ -174,6 +213,139 @@ pub enum UserStoreError {
     SecretUnreadable(String),
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct LdapSyncReport {
+    pub last_attempt_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub seen: usize,
+    pub applied: usize,
+    pub conflicts: usize,
+    pub disabled: usize,
+    #[serde(default)]
+    pub absence_paused: bool,
+    pub error: Option<String>,
+}
+
+impl LdapSyncReport {
+    pub(crate) fn due(&self, interval_secs: i64, now: i64) -> bool {
+        let interval = if self.error.is_some() {
+            interval_secs.min(60)
+        } else {
+            interval_secs
+        };
+        self.last_attempt_at
+            .is_none_or(|last| now.saturating_sub(last) >= interval)
+    }
+
+    pub(crate) fn start(&mut self) {
+        self.last_attempt_at = Some(chrono::Utc::now().timestamp());
+        self.error = None;
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        seen: usize,
+        applied: usize,
+        conflicts: usize,
+        disabled: usize,
+    ) {
+        self.last_success_at = Some(chrono::Utc::now().timestamp());
+        self.seen = seen;
+        self.applied = applied;
+        self.conflicts = conflicts;
+        self.disabled = disabled;
+    }
+}
+
+pub(crate) fn pause_bulk_absence(managed: usize, missing: usize) -> bool {
+    managed >= 20 && missing > managed / 2
+}
+
+pub(crate) async fn fetch_ldap_snapshot(
+    provider: &dyn AuthProvider,
+) -> Result<LdapSnapshot, String> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        provider.ldap_snapshot(),
+    )
+    .await
+    {
+        Ok(Ok(Some(snapshot))) if !snapshot.profiles.is_empty() => {
+            let mut seen = std::collections::HashSet::new();
+            for profile in &snapshot.profiles {
+                let valid = profile.ldap.as_ref().is_some_and(|link| {
+                    link.directory == snapshot.directory && seen.insert(link.object_id)
+                });
+                if !valid {
+                    return Err("目录检索返回重复或无效的对象标识".into());
+                }
+            }
+            Ok(snapshot)
+        }
+        Ok(Ok(_)) => Err("目录检索为空，已保留上一轮人员状态".into()),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "LDAP 同步检索失败");
+            Err("目录检索失败，请检查连接、绑定权限和搜索范围".into())
+        }
+        Err(_) => Err("目录检索超时".into()),
+    }
+}
+
+pub(crate) fn merge_ldap_profile<'a>(
+    profile: &UserProfile,
+    candidates: impl Iterator<Item = &'a StoredUser> + Clone,
+    from_snapshot: bool,
+) -> Result<StoredUser, UserStoreError> {
+    let link = profile
+        .ldap
+        .as_ref()
+        .ok_or_else(|| UserStoreError::Backend("LDAP identity missing".into()))?;
+    let matched = candidates.clone().find(|user| {
+        user.ldap.as_ref().is_some_and(|saved| {
+            saved.directory == link.directory && saved.object_id == link.object_id
+        })
+    });
+    let legacy = candidates.clone().find(|user| user.id == profile.id);
+    let existing = matched.or_else(|| {
+        legacy.filter(|user| {
+            user.ldap.is_none()
+                && user.source == UserSource::Ldap
+                && user.username.eq_ignore_ascii_case(&profile.username)
+        })
+    });
+    if candidates.clone().any(|user| {
+        user.username.eq_ignore_ascii_case(&profile.username)
+            && existing.is_none_or(|current| user.id != current.id)
+    }) || (matched.is_none() && legacy.is_some() && existing.is_none())
+    {
+        return Err(UserStoreError::UsernameTaken(profile.username.clone()));
+    }
+
+    let mut user = if let Some(user) = existing {
+        user.clone()
+    } else {
+        let mut user = StoredUser::from_profile(profile);
+        user.id = Uuid::new_v4();
+        user
+    };
+    let was_disabled = existing
+        .and_then(|user| user.ldap.as_ref())
+        .is_some_and(|ldap| ldap.disabled);
+    user.username.clone_from(&profile.username);
+    user.display_name.clone_from(&profile.display_name);
+    user.department.clone_from(&profile.department);
+    user.ldap = Some(LdapIdentity {
+        disabled: was_disabled,
+        ..link.clone()
+    });
+    if from_snapshot {
+        user.ldap_missing_runs = 0;
+        user.set_directory_disabled(link.disabled);
+    }
+    user.updated_at = chrono::Utc::now().timestamp_millis();
+    Ok(user)
+}
+
 #[async_trait]
 pub trait UserStore: Send + Sync {
     async fn get_by_id(&self, id: Uuid) -> Result<Option<StoredUser>, UserStoreError>;
@@ -196,6 +368,18 @@ pub trait UserStore: Send + Sync {
     /// 写入/更新用户目录条目（主认证通过后调用，保持目录与 LDAP 同步）。
     /// 已存在时只刷新目录字段，不覆盖 roles/status/source/password_hash。
     async fn upsert_profile(&self, user: &StoredUser) -> Result<(), UserStoreError>;
+
+    async fn upsert_ldap(&self, profile: &UserProfile) -> Result<StoredUser, UserStoreError>;
+
+    async fn run_ldap_sync(
+        &self,
+        provider: &dyn AuthProvider,
+        interval_secs: i64,
+        force: bool,
+    ) -> Result<bool, UserStoreError>;
+
+    async fn ldap_sync_report(&self) -> Result<LdapSyncReport, UserStoreError>;
+    async fn flush_ldap_revocations(&self) -> Result<(), UserStoreError>;
 
     /// 创建本地注册账号（用户名冲突返回 UsernameTaken）
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError>;
@@ -241,6 +425,9 @@ pub struct MemoryUserStore {
     users: Mutex<HashMap<Uuid, StoredUser>>,
     /// user_id → 加密种子（base64）—— 内存中也保持密文形态
     secrets: Mutex<HashMap<Uuid, String>>,
+    ldap_sync: tokio::sync::Mutex<()>,
+    ldap_revocations: tokio::sync::Mutex<()>,
+    ldap_report: Mutex<LdapSyncReport>,
 }
 
 impl MemoryUserStore {
@@ -249,6 +436,9 @@ impl MemoryUserStore {
             cipher,
             users: Mutex::new(HashMap::new()),
             secrets: Mutex::new(HashMap::new()),
+            ldap_sync: tokio::sync::Mutex::new(()),
+            ldap_revocations: tokio::sync::Mutex::new(()),
+            ldap_report: Mutex::default(),
         }
     }
 
@@ -337,9 +527,125 @@ impl UserStore for MemoryUserStore {
         Ok(())
     }
 
+    async fn upsert_ldap(&self, profile: &UserProfile) -> Result<StoredUser, UserStoreError> {
+        let mut users = self.users.lock().unwrap();
+        let user = merge_ldap_profile(profile, users.values(), false)?;
+        users.insert(user.id, user.clone());
+        Ok(user)
+    }
+
+    async fn run_ldap_sync(
+        &self,
+        provider: &dyn AuthProvider,
+        interval_secs: i64,
+        force: bool,
+    ) -> Result<bool, UserStoreError> {
+        let Ok(_guard) = self.ldap_sync.try_lock() else {
+            return Ok(false);
+        };
+        let mut report = self.ldap_report.lock().unwrap().clone();
+        if !force && !report.due(interval_secs, chrono::Utc::now().timestamp()) {
+            return Ok(false);
+        }
+        report.start();
+        match fetch_ldap_snapshot(provider).await {
+            Ok(snapshot) => {
+                let mut users = self.users.lock().unwrap();
+                let mut applied = 0;
+                let mut disabled = 0;
+                let mut seen = std::collections::HashSet::new();
+                for profile in &snapshot.profiles {
+                    let link = profile.ldap.as_ref().expect("validated snapshot");
+                    seen.insert(link.object_id);
+                    match merge_ldap_profile(profile, users.values(), true) {
+                        Ok(user) => {
+                            disabled += usize::from(
+                                user.ldap_revoke_pending
+                                    && users.get(&user.id).is_none_or(|old| {
+                                        !old.ldap.as_ref().is_some_and(|ldap| ldap.disabled)
+                                    }),
+                            );
+                            users.insert(user.id, user);
+                            applied += 1;
+                        }
+                        Err(UserStoreError::UsernameTaken(_)) => {
+                            if let Some(user) = users.values_mut().find(|user| {
+                                user.ldap.as_ref().is_some_and(|existing| {
+                                    existing.directory == link.directory
+                                        && existing.object_id == link.object_id
+                                })
+                            }) {
+                                user.ldap_missing_runs = 0;
+                                if link.disabled && user.set_directory_disabled(true) {
+                                    disabled += 1;
+                                }
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                let mut managed = 0;
+                let mut missing = 0;
+                for link in users.values().filter_map(|user| user.ldap.as_ref()) {
+                    if link.directory == snapshot.directory && !link.disabled {
+                        managed += 1;
+                        missing += usize::from(!seen.contains(&link.object_id));
+                    }
+                }
+                report.absence_paused = pause_bulk_absence(managed, missing);
+                if !report.absence_paused {
+                    for user in users.values_mut() {
+                        if user.ldap.as_ref().is_some_and(|link| {
+                            link.directory == snapshot.directory && !seen.contains(&link.object_id)
+                        }) && user.record_ldap_absence()
+                        {
+                            disabled += 1;
+                        }
+                    }
+                }
+                report.complete(seen.len(), applied, seen.len() - applied, disabled);
+            }
+            Err(error) => report.error = Some(error),
+        }
+        *self.ldap_report.lock().unwrap() = report;
+        Ok(true)
+    }
+
+    async fn ldap_sync_report(&self) -> Result<LdapSyncReport, UserStoreError> {
+        Ok(self.ldap_report.lock().unwrap().clone())
+    }
+
+    async fn flush_ldap_revocations(&self) -> Result<(), UserStoreError> {
+        let Ok(_guard) = self.ldap_revocations.try_lock() else {
+            return Ok(());
+        };
+        let pending: Vec<_> = self
+            .users
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|user| user.ldap_revoke_pending)
+            .map(|user| (user.id, user.ldap_revoked_at))
+            .collect();
+        for (id, revoked_at) in pending {
+            common::session::try_revoke_user_access(id, 12 * 3600)
+                .await
+                .map_err(|error| UserStoreError::Backend(error.to_string()))?;
+            if let Some(user) = self.users.lock().unwrap().get_mut(&id) {
+                if user.ldap_revoked_at == revoked_at {
+                    user.ldap_revoke_pending = false;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError> {
         let mut users = self.users.lock().unwrap();
-        if users.values().any(|u| u.username == user.username) {
+        if users.values().any(|u| {
+            u.username == user.username
+                || (u.ldap.is_some() && u.username.eq_ignore_ascii_case(&user.username))
+        }) {
             return Err(UserStoreError::UsernameTaken(user.username.clone()));
         }
         let now = chrono::Utc::now().timestamp_millis();
@@ -481,6 +787,177 @@ impl UserStore for MemoryUserStore {
 }
 
 #[cfg(test)]
+pub(crate) mod ldap_tests {
+    use super::*;
+    use crate::auth::AuthError;
+
+    pub struct Directory {
+        pub profiles: Mutex<Option<Vec<UserProfile>>>,
+    }
+
+    #[async_trait]
+    impl AuthProvider for Directory {
+        fn name(&self) -> &str {
+            "test_ldap"
+        }
+
+        fn supports_ldap_sync(&self) -> bool {
+            true
+        }
+
+        async fn verify(&self, username: &str, _: &str) -> Result<Option<UserProfile>, AuthError> {
+            let profiles = self.profiles.lock().unwrap();
+            let profiles = profiles.as_ref().ok_or(AuthError::DirectoryUnavailable)?;
+            Ok(profiles
+                .iter()
+                .find(|profile| profile.username == username)
+                .cloned())
+        }
+
+        async fn ldap_snapshot(&self) -> Result<Option<LdapSnapshot>, AuthError> {
+            let profiles = self
+                .profiles
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(AuthError::DirectoryUnavailable)?;
+            let directory = profiles
+                .first()
+                .and_then(|profile| profile.ldap.as_ref())
+                .map(|link| link.directory.clone())
+                .unwrap_or_default();
+            Ok(Some(LdapSnapshot {
+                directory,
+                profiles,
+            }))
+        }
+    }
+
+    pub fn person(directory: &str, username: &str) -> UserProfile {
+        UserProfile {
+            id: Uuid::new_v4(),
+            username: username.into(),
+            display_name: username.into(),
+            department: "Finance".into(),
+            roles: vec!["employee".into()],
+            ldap: Some(LdapIdentity {
+                directory: directory.into(),
+                object_id: Uuid::new_v4(),
+                disabled: false,
+            }),
+        }
+    }
+
+    pub async fn check_ldap_lifecycle(store: &dyn UserStore) {
+        let directory_id = Uuid::new_v4().to_string();
+        let mut alice = person(&directory_id, &format!("alice-{directory_id}"));
+        let bob = person(&directory_id, &format!("bob-{directory_id}"));
+        let carol = person(&directory_id, &format!("carol-{directory_id}"));
+        let old_id = alice.id;
+        let mut legacy = alice.clone();
+        legacy.ldap = None;
+        store
+            .upsert_profile(&StoredUser::from_profile(&legacy))
+            .await
+            .unwrap();
+        store
+            .put_totp_secret(old_id, "JBSWY3DPEHPK3PXP")
+            .await
+            .unwrap();
+
+        let provider = Directory {
+            profiles: Mutex::new(Some(vec![alice.clone(), bob.clone(), carol.clone()])),
+        };
+        assert!(store.run_ldap_sync(&provider, 900, true).await.unwrap());
+        assert!(!store.run_ldap_sync(&provider, 900, false).await.unwrap());
+        assert_eq!(store.ldap_sync_report().await.unwrap().seen, 3);
+        let bob_user = store.get_by_username(&bob.username).await.unwrap().unwrap();
+
+        alice.id = Uuid::new_v4();
+        alice.username = format!("alice-renamed-{directory_id}");
+        alice.department = "Engineering".into();
+        alice.roles.clear();
+        let renamed = store.upsert_ldap(&alice).await.unwrap();
+        assert_eq!(renamed.id, old_id);
+        assert_eq!(renamed.roles, ["employee"]);
+        assert_eq!(renamed.department, "Engineering");
+        assert_eq!(
+            store.get_totp_secret(old_id).await.unwrap().unwrap(),
+            "JBSWY3DPEHPK3PXP"
+        );
+
+        let impostor = person(&directory_id, &alice.username);
+        assert!(matches!(
+            store.upsert_ldap(&impostor).await,
+            Err(UserStoreError::UsernameTaken(_))
+        ));
+
+        *provider.profiles.lock().unwrap() = Some(vec![alice.clone(), carol.clone()]);
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        assert_eq!(
+            store
+                .get_by_id(bob_user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .effective_status(),
+            UserStatus::Active
+        );
+
+        for unavailable in [None, Some(Vec::new())] {
+            *provider.profiles.lock().unwrap() = unavailable;
+            store.run_ldap_sync(&provider, 900, true).await.unwrap();
+            assert!(store.ldap_sync_report().await.unwrap().error.is_some());
+            assert_eq!(
+                store
+                    .get_by_id(bob_user.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .ldap_missing_runs,
+                1
+            );
+        }
+
+        alice.ldap.as_mut().unwrap().disabled = true;
+        *provider.profiles.lock().unwrap() = Some(vec![alice.clone(), carol.clone()]);
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        assert_eq!(store.ldap_sync_report().await.unwrap().disabled, 2);
+        for user_id in [old_id, bob_user.id] {
+            let user = store.get_by_id(user_id).await.unwrap().unwrap();
+            assert_eq!(user.effective_status(), UserStatus::Disabled);
+            assert!(user.ldap_revoke_pending);
+        }
+        store.flush_ldap_revocations().await.unwrap();
+
+        store
+            .apply_admin_patch(
+                old_id,
+                &AdminUserPatch {
+                    status: Some(UserStatus::Disabled),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        alice.ldap.as_mut().unwrap().disabled = false;
+        *provider.profiles.lock().unwrap() = Some(vec![alice, bob, carol]);
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        let alice = store.get_by_id(old_id).await.unwrap().unwrap();
+        assert!(!alice.ldap.unwrap().disabled);
+        assert_eq!(alice.status, UserStatus::Disabled);
+        let bob = store.get_by_id(bob_user.id).await.unwrap().unwrap();
+        assert_eq!(bob.effective_status(), UserStatus::Active);
+        assert!(bob.ldap_revoked_at > 0);
+    }
+
+    #[tokio::test]
+    async fn ldap_lifecycle_memory() {
+        check_ldap_lifecycle(&MemoryUserStore::new(SeedCipher::random())).await;
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -494,6 +971,7 @@ mod tests {
             username: username.into(),
             display_name: format!("{username} display"),
             department: "IT".into(),
+            ldap: None,
             roles: vec!["user".into()],
         }
     }
@@ -698,6 +1176,7 @@ mod mfa_patch_tests {
             username: "u1".into(),
             display_name: "U1".into(),
             department: "IT".into(),
+            ldap: None,
             roles: vec![],
         }))
         .await

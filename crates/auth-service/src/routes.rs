@@ -133,6 +133,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/admin/users/{id}/departments",
             put(admin_set_user_departments),
         )
+        .route(
+            "/api/v1/admin/ldap/sync",
+            get(ldap_sync_status).post(trigger_ldap_sync),
+        )
         // 管理用户管理（admin-service 代理调用；admin 角色校验见各 handler）
         .route(
             "/api/v1/admin/users",
@@ -952,6 +956,46 @@ async fn update_profile(
 
 // ==================== 管理用户管理（admin-service 代理；需 admin 角色） ====================
 
+async fn ldap_sync_status(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<impl IntoResponse, CodeError> {
+    require_admin(&claims)?;
+    let report = state
+        .service
+        .user_store()
+        .ldap_sync_report()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "读取 LDAP 同步状态失败");
+            CodeError(ErrorCode::Internal, None)
+        })?;
+    Ok(Json(serde_json::json!({
+        "enabled": state.service.supports_ldap_sync(),
+        "report": report,
+    })))
+}
+
+async fn trigger_ldap_sync(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<StatusCode, CodeError> {
+    require_admin(&claims)?;
+    if !state.service.supports_ldap_sync() {
+        return Err(CodeError::bad_request("认证服务尚未启用 LDAP"));
+    }
+    tokio::spawn(async move {
+        match state.service.sync_ldap(true).await {
+            Ok(true) => tracing::info!(administrator = %claims.username, "管理员触发 LDAP 同步"),
+            Ok(false) => tracing::info!(administrator = %claims.username, "正在执行 LDAP 同步"),
+            Err(error) => {
+                tracing::warn!(administrator = %claims.username, %error, "手动 LDAP 同步失败")
+            }
+        }
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
 fn admin_view(u: &crate::auth::store::StoredUser) -> AdminUserView {
     AdminUserView {
         id: u.id,
@@ -959,7 +1003,7 @@ fn admin_view(u: &crate::auth::store::StoredUser) -> AdminUserView {
         display_name: u.display_name.clone(),
         department: u.department.clone(),
         source: u.source,
-        status: u.status,
+        status: u.effective_status(),
         roles: u.roles.clone(),
         mfa_required: u.mfa_required,
         created_at: u.created_at,
