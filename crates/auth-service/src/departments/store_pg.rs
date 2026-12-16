@@ -109,7 +109,7 @@ impl PgDepartmentStore {
 
     async fn departments_pool(&self) -> Result<Vec<Department>, DepartmentError> {
         let sql = format!("SELECT {DEPT_COLS} FROM departments");
-        sqlx::query_as::<_, Department>(&sql)
+        sqlx::query_as::<_, Department>(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(map_pg)
@@ -119,7 +119,7 @@ impl PgDepartmentStore {
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<Vec<Department>, DepartmentError> {
         let sql = format!("SELECT {DEPT_COLS} FROM departments");
-        sqlx::query_as::<_, Department>(&sql)
+        sqlx::query_as::<_, Department>(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&mut **tx)
             .await
             .map_err(map_pg)
@@ -226,7 +226,7 @@ impl DepartmentStore for PgDepartmentStore {
 
     async fn get(&self, id: Uuid) -> Result<Option<Department>, DepartmentError> {
         let sql = format!("SELECT {DEPT_COLS} FROM departments WHERE id = $1");
-        sqlx::query_as::<_, Department>(&sql)
+        sqlx::query_as::<_, Department>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_optional(&self.pool)
             .await

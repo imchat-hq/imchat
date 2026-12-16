@@ -200,7 +200,7 @@ impl PgStore {
             "conversation_members",
             "conversations",
         ] {
-            sqlx::query(&format!("DELETE FROM {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                 .execute(&self.pool)
                 .await
                 .map_err(PgStore::err)?;

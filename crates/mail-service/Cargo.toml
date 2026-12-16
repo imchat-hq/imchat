@@ -34,7 +34,7 @@ ammonia = "4"
 # 中文邮件乱码修复：按字符集解码（GB18030 / GBK 等）
 encoding_rs = "0.8"
 native-tls = "0.2.18"
-lettre = { version = "0.11.25", features = ["tokio1-native-tls", "builder"] }
+lettre = { version = "0.11.26", features = ["tokio1-native-tls", "builder"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
 [dev-dependencies]

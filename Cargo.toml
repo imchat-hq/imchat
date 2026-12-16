@@ -29,7 +29,7 @@ protocol = { path = "crates/protocol" }
 common = { path = "crates/common" }
 
 # ---- data ----
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json", "macros"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json", "macros"] }
 
 # ---- web / async ----
 axum = { version = "0.8", features = ["ws", "multipart"] }

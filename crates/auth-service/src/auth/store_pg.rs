@@ -158,7 +158,7 @@ impl PgUserStore {
     }
 
     async fn fetch_one(&self, sql: &str, id: Uuid) -> Result<Option<StoredUser>, UserStoreError> {
-        let row = sqlx::query_as::<_, UserRow>(sql)
+        let row = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .fetch_optional(&self.pool)
             .await
@@ -176,7 +176,7 @@ impl UserStore for PgUserStore {
 
     async fn get_by_username(&self, username: &str) -> Result<Option<StoredUser>, UserStoreError> {
         let sql = format!("SELECT {USER_COLS} FROM users WHERE username = $1");
-        let row = sqlx::query_as::<_, UserRow>(&sql)
+        let row = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(username)
             .fetch_optional(&self.pool)
             .await
@@ -186,7 +186,7 @@ impl UserStore for PgUserStore {
 
     async fn list_all(&self) -> Result<Vec<StoredUser>, UserStoreError> {
         let sql = format!("SELECT {USER_COLS} FROM users ORDER BY username");
-        let rows = sqlx::query_as::<_, UserRow>(&sql)
+        let rows = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql.as_str()))
             .fetch_all(&self.pool)
             .await
             .map_err(backend_err)?;
@@ -216,7 +216,7 @@ impl UserStore for PgUserStore {
                      WHERE username ILIKE $1 ESCAPE '\\' OR display_name ILIKE $1 ESCAPE '\\' \
                      ORDER BY username LIMIT $2 OFFSET $3"
                 );
-                let rows = sqlx::query_as::<_, UserRow>(&sql)
+                let rows = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(&pattern)
                     .bind(limit)
                     .bind(offset)
@@ -236,7 +236,7 @@ impl UserStore for PgUserStore {
             None => {
                 let sql =
                     format!("SELECT {USER_COLS} FROM users ORDER BY username LIMIT $1 OFFSET $2");
-                let rows = sqlx::query_as::<_, UserRow>(&sql)
+                let rows = sqlx::query_as::<_, UserRow>(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(limit)
                     .bind(offset)
                     .fetch_all(&self.pool)

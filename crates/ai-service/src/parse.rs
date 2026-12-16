@@ -81,7 +81,12 @@ fn parse_pptx(bytes: &[u8]) -> Result<String, ErrorCode> {
         ErrorCode::BadRequest
     })?;
     let mut names: Vec<String> = (0..archive.len())
-        .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+        .filter_map(|i| {
+            archive
+                .by_index(i)
+                .ok()
+                .and_then(|f| f.name().ok().map(|n| n.into_owned()))
+        })
         .filter(|n| n.starts_with("ppt/slides/slide") && n.ends_with(".xml"))
         .collect();
     names.sort();
@@ -223,8 +228,11 @@ mod tests {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
             let mut zw = zip::ZipWriter::new(&mut buf);
-            zw.start_file("word/document.xml", zip::write::FileOptions::default())
-                .unwrap();
+            zw.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
             zw.write_all(
                 r#"<?xml version="1.0"?><w:document><w:body>
                 <w:p><w:r><w:t>企业通讯助手</w:t></w:r></w:p>

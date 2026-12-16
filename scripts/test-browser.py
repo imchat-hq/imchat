@@ -97,7 +97,6 @@ def messaging(browser):
           if (tickets.length !== 1) throw Error('duplicate ticket');
           channel.stopImSocket();
           client.beginLogin('test-b');
-          client.setRefreshToken('refresh-b');
           channel.setImSelfId('b');
           channel.startImSocket();
           tickets[1](Response.json({ticket:'new'}));

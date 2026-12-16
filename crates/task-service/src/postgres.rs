@@ -114,9 +114,9 @@ impl PgStore {
 #[async_trait]
 impl TaskStore for PgStore {
     async fn create(&self, task: Task) -> StoreResult<Task> {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO eim_tasks ({COLS}) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)"
-        ))
+        )))
         .bind(task.id)
         .bind(&task.title)
         .bind(&task.description)
@@ -145,11 +145,13 @@ impl TaskStore for PgStore {
     }
 
     async fn get(&self, id: Uuid) -> StoreResult<Option<Task>> {
-        let row = sqlx::query(&format!("SELECT {COLS} FROM eim_tasks WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(Self::db_err)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLS} FROM eim_tasks WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::db_err)?;
         row.as_ref().map(map_row).transpose().map_err(Self::db_err)
     }
 
@@ -213,7 +215,7 @@ impl TaskStore for PgStore {
             .map_err(Self::db_err)?;
         let count_sql = format!("SELECT COUNT(*) AS c FROM eim_tasks {where_sql}");
         let total: i64 = {
-            let mut q = sqlx::query(&count_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(count_sql));
             for a in &args {
                 q = q.bind(a.clone());
             }
@@ -239,7 +241,7 @@ impl TaskStore for PgStore {
             filter.limit, filter.offset
         );
         let rows = {
-            let mut q = sqlx::query(&page_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(page_sql));
             for a in &args {
                 q = q.bind(a.clone());
             }
@@ -336,7 +338,7 @@ impl TaskStore for PgStore {
         let sql = format!(
             "UPDATE eim_tasks SET status=$2, done_at=$3, updated_at=$4 WHERE id=$1 RETURNING {COLS}"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(id)
             .bind(status.as_str())
             .bind(done_at)

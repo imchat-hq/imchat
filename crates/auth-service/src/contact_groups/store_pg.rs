@@ -183,7 +183,7 @@ impl ContactGroupStore for PgContactGroupStore {
         Self::ensure_owner(&mut tx, owner, id).await?;
 
         let sql = format!("SELECT {GROUP_COLS} FROM contact_groups WHERE id = $1");
-        let existing = sqlx::query_as::<_, ContactGroup>(&sql)
+        let existing = sqlx::query_as::<_, ContactGroup>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .fetch_one(&mut *tx)
             .await

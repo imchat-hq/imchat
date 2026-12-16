@@ -149,9 +149,9 @@ impl PgStore {
     }
 
     async fn get_by_room(&self, room_name: &str) -> StoreResult<Option<Meeting>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLS} FROM eim_meetings WHERE room_name = $1"
-        ))
+        )))
         .bind(room_name)
         .fetch_optional(&self.pool)
         .await
@@ -168,10 +168,10 @@ impl PgStore {
 impl MeetingStore for PgStore {
     async fn create(&self, meeting: Meeting) -> StoreResult<Meeting> {
         let mut tx = self.pool.begin().await.map_err(Self::db_err)?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO eim_meetings ({COLS}) \
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL,$15,$16,$17,$18)"
-        ))
+        )))
         .bind(meeting.id)
         .bind(&meeting.meeting_no)
         .bind(&meeting.title)
@@ -215,11 +215,13 @@ impl MeetingStore for PgStore {
     }
 
     async fn get(&self, id: Uuid) -> StoreResult<Option<Meeting>> {
-        let row = sqlx::query(&format!("SELECT {COLS} FROM eim_meetings WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(Self::db_err)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLS} FROM eim_meetings WHERE id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Self::db_err)?;
         let Some(row) = row else { return Ok(None) };
         let mut meeting = map_row(&row).map_err(Self::db_err)?;
         self.load_participants(std::slice::from_mut(&mut meeting))
@@ -233,7 +235,7 @@ impl MeetingStore for PgStore {
         from: Option<i64>,
         to: Option<i64>,
     ) -> StoreResult<Vec<Meeting>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {COLS} FROM eim_meetings m \
              WHERE (m.organizer_user_id = $1 OR EXISTS ( \
                  SELECT 1 FROM eim_meeting_participants p \
@@ -241,7 +243,7 @@ impl MeetingStore for PgStore {
                AND ($2::BIGINT IS NULL OR m.start_at >= $2) \
                AND ($3::BIGINT IS NULL OR m.start_at <= $3) \
              ORDER BY m.start_at ASC, m.created_at ASC"
-        ))
+        )))
         .bind(user_id)
         .bind(from)
         .bind(to)
