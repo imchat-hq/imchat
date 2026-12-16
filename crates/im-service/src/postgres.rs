@@ -793,8 +793,8 @@ impl ImStore for PgStore {
         // 若目标是管理员，同步从 admins JSONB 中移除
         if admins.contains(&target) {
             let new_admins: Vec<Uuid> = admins.into_iter().filter(|&u| u != target).collect();
-            let val = serde_json::to_value(&new_admins)
-                .map_err(|e| StoreError::Backend(Box::new(e)))?;
+            let val =
+                serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
             sqlx::query("UPDATE conversations SET admins = $1 WHERE id = $2")
                 .bind(val)
                 .bind(conv_id)
@@ -880,7 +880,8 @@ impl ImStore for PgStore {
         if !new_admins.contains(&requester) {
             new_admins.push(requester);
         }
-        let val = serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        let val =
+            serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
         sqlx::query("UPDATE conversations SET owner = $1, admins = $2 WHERE id = $3")
             .bind(new_owner)
             .bind(val)
@@ -928,7 +929,8 @@ impl ImStore for PgStore {
         } else {
             new_admins.retain(|&u| u != target);
         }
-        let val = serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        let val =
+            serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
         sqlx::query("UPDATE conversations SET admins = $1 WHERE id = $2")
             .bind(val)
             .bind(conv_id)

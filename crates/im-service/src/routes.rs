@@ -65,10 +65,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/conversations/{id}/announcement",
             patch(set_announcement),
         )
-        .route(
-            "/api/v1/conversations/{id}/transfer",
-            post(transfer_owner),
-        )
+        .route("/api/v1/conversations/{id}/transfer", post(transfer_owner))
         .route(
             "/api/v1/conversations/{id}/admins/{target}",
             post(set_group_admin),
