@@ -371,6 +371,94 @@ impl ImStore for FileStore {
         }
         Ok(())
     }
+
+    // ============== 群管理（委托 inner + 落盘快照） ==============
+
+    async fn invite_members(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_member_ids: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let mut failed = self.begin_write().await?;
+        let added = self
+            .inner
+            .invite_members(conv_id, requester, new_member_ids)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(added)
+    }
+
+    async fn remove_group_member(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
+        self.inner
+            .remove_group_member(conv_id, requester, target)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(())
+    }
+
+    async fn rename_group(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_title: String,
+    ) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
+        self.inner
+            .rename_group(conv_id, requester, new_title)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(())
+    }
+
+    async fn set_announcement(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        announcement: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
+        self.inner
+            .set_announcement(conv_id, requester, announcement)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(())
+    }
+
+    async fn transfer_owner(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_owner: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
+        self.inner
+            .transfer_owner(conv_id, requester, new_owner)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(())
+    }
+
+    async fn set_group_admin(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+        add: bool,
+    ) -> Result<(), StoreError> {
+        let mut failed = self.begin_write().await?;
+        self.inner
+            .set_group_admin(conv_id, requester, target, add)
+            .await?;
+        self.check_write(&mut failed, self.save_snapshot().await)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

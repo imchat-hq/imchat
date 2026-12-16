@@ -8,11 +8,12 @@ use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Json, Router};
 use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
+use protocol::ws::WsFrame;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -51,6 +52,27 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         .route("/api/v1/conversations/{id}/leave", post(leave_group))
+        .route(
+            "/api/v1/conversations/{id}/invite",
+            post(invite_group_members),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members/{target}",
+            delete(remove_group_member),
+        )
+        .route("/api/v1/conversations/{id}", patch(rename_group))
+        .route(
+            "/api/v1/conversations/{id}/announcement",
+            patch(set_announcement),
+        )
+        .route(
+            "/api/v1/conversations/{id}/transfer",
+            post(transfer_owner),
+        )
+        .route(
+            "/api/v1/conversations/{id}/admins/{target}",
+            post(set_group_admin),
+        )
         // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
@@ -155,6 +177,32 @@ fn default_limit() -> usize {
 #[derive(Debug, Deserialize)]
 pub struct MarkReadRequest {
     pub seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InviteMembersRequest {
+    #[serde(default)]
+    pub member_ids: Vec<Uuid>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RenameGroupRequest {
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnnouncementRequest {
+    pub announcement: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TransferOwnerRequest {
+    pub new_owner: Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetGroupAdminRequest {
+    pub add: bool,
 }
 
 // ==================== Handler ====================
@@ -490,6 +538,190 @@ async fn leave_group(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn invite_group_members(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<InviteMembersRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let added = state
+        .store
+        .invite_members(id, me, req.member_ids)
+        .await
+        .map_err(ApiError::from_store)?;
+    // 广播：通知群里所有人（包括新加入者）
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let payload = serde_json::json!({
+            "action": "invited",
+            "added": added,
+            "requester": me,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(conv.members, frame))
+            .await;
+    }
+    Ok(Json(serde_json::json!({ "added": added })))
+}
+
+async fn remove_group_member(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((id, target)): Path<(Uuid, Uuid)>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let conv_before = state
+        .store
+        .get_conversation(id)
+        .await
+        .ok_or(ApiError(ErrorCode::ConversationNotFound))?;
+    let was_admin = conv_before.admins.contains(&target);
+    state
+        .store
+        .remove_group_member(id, me, target)
+        .await
+        .map_err(ApiError::from_store)?;
+    // 广播：通知被移除者 + 群里剩下的人
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let mut receivers = conv.members.clone();
+        receivers.push(target); // 被移除者也要收到
+        let payload = serde_json::json!({
+            "action": "removed",
+            "target": target,
+            "requester": me,
+            "was_admin": was_admin,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(receivers, frame))
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rename_group(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<RenameGroupRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    state
+        .store
+        .rename_group(id, me, req.title.clone())
+        .await
+        .map_err(ApiError::from_store)?;
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let payload = serde_json::json!({
+            "action": "renamed",
+            "new_title": req.title,
+            "requester": me,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(conv.members, frame))
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_announcement(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<AnnouncementRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    state
+        .store
+        .set_announcement(id, me, req.announcement.clone())
+        .await
+        .map_err(ApiError::from_store)?;
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let payload = serde_json::json!({
+            "action": "announcement_set",
+            "announcement": req.announcement,
+            "requester": me,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(conv.members, frame))
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn transfer_owner(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<TransferOwnerRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    state
+        .store
+        .transfer_owner(id, me, req.new_owner)
+        .await
+        .map_err(ApiError::from_store)?;
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let payload = serde_json::json!({
+            "action": "owner_transferred",
+            "new_owner": req.new_owner,
+            "requester": me,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(conv.members, frame))
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn set_group_admin(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path((id, target)): Path<(Uuid, Uuid)>,
+    Json(req): Json<SetGroupAdminRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    state
+        .store
+        .set_group_admin(id, me, target, req.add)
+        .await
+        .map_err(ApiError::from_store)?;
+    if let Some(conv) = state.store.get_conversation(id).await {
+        let payload = serde_json::json!({
+            "action": if req.add { "admin_added" } else { "admin_removed" },
+            "target": target,
+            "requester": me,
+        });
+        let frame = WsFrame::system_notice(id, payload);
+        let _ = state
+            .bus
+            .publish(crate::bus::BusEvent::notice(conv.members, frame))
+            .await;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ==================== 错误映射 ====================
 
 pub struct ApiError(ErrorCode);
@@ -501,6 +733,12 @@ impl ApiError {
                 ApiError(ErrorCode::ConversationNotFound)
             }
             crate::store::StoreError::NotMember => ApiError(ErrorCode::Forbidden),
+            crate::store::StoreError::NotGroupOwnerOrAdmin
+            | crate::store::StoreError::NotGroupOwner => ApiError(ErrorCode::Forbidden),
+            crate::store::StoreError::NotGroup
+            | crate::store::StoreError::TargetNotMember
+            | crate::store::StoreError::CannotRemoveOwner => ApiError(ErrorCode::BadRequest),
+            crate::store::StoreError::AlreadyMember => ApiError(ErrorCode::Conflict),
             crate::store::StoreError::Backend(inner) => {
                 tracing::error!("存储后端错误: {inner}");
                 ApiError(ErrorCode::Internal)

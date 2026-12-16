@@ -125,6 +125,12 @@ export interface Conversation {
   last_msg_ts?: number;
   /** 当前用户未读数（服务端下发，仅会话列表接口） */
   unread?: number;
+  /** 群主 user_id（仅 group 会话有值；dm 为 null） */
+  owner?: string | null;
+  /** 群公告（仅 group 会话） */
+  announcement?: string | null;
+  /** 管理员 user_id 列表（仅 group 会话；不含群主） */
+  admins?: string[];
 }
 
 /** 会议邀请卡片（IM 消息 payload） */

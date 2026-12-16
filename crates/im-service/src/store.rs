@@ -53,6 +53,15 @@ pub struct Conversation {
     /// 当前用户在此会话的未读数（仅会话列表接口填充，其他场景为 0）
     #[serde(default)]
     pub unread: u64,
+    /// 群主（仅 group 有值；dm 为 None）。群聊的最高权限，可转让。
+    #[serde(default)]
+    pub owner: Option<Uuid>,
+    /// 群公告（仅 group；dm 为 None）
+    #[serde(default)]
+    pub announcement: Option<String>,
+    /// 群管理员（仅 group；不含群主自己）
+    #[serde(default)]
+    pub admins: Vec<Uuid>,
 }
 
 /// 离线补发的分页游标：按 (ts, conv_id, seq) 升序推进
@@ -82,6 +91,18 @@ pub enum StoreError {
     ConversationNotFound,
     #[error("not a member of conversation")]
     NotMember,
+    #[error("target is not a member of conversation")]
+    TargetNotMember,
+    #[error("not a group conversation")]
+    NotGroup,
+    #[error("not the group owner or admin")]
+    NotGroupOwnerOrAdmin,
+    #[error("not the group owner (admins cannot perform this action)")]
+    NotGroupOwner,
+    #[error("target is already a member")]
+    AlreadyMember,
+    #[error("cannot remove the group owner")]
+    CannotRemoveOwner,
     #[error("storage backend error")]
     Backend(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
@@ -92,6 +113,12 @@ impl PartialEq for StoreError {
         match (self, other) {
             (Self::ConversationNotFound, Self::ConversationNotFound) => true,
             (Self::NotMember, Self::NotMember) => true,
+            (Self::TargetNotMember, Self::TargetNotMember) => true,
+            (Self::NotGroup, Self::NotGroup) => true,
+            (Self::NotGroupOwnerOrAdmin, Self::NotGroupOwnerOrAdmin) => true,
+            (Self::NotGroupOwner, Self::NotGroupOwner) => true,
+            (Self::AlreadyMember, Self::AlreadyMember) => true,
+            (Self::CannotRemoveOwner, Self::CannotRemoveOwner) => true,
             (Self::Backend(a), Self::Backend(b)) => a.to_string() == b.to_string(),
             _ => false,
         }
@@ -167,4 +194,59 @@ pub trait ImStore: Send + Sync {
 
     /// 退出群聊：将用户从群成员中移除（非群/非成员报错）
     async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError>;
+
+    // ============== 群管理（仅 group，dm 返回 NotGroup） ==============
+
+    /// 邀请成员入群。requester 必须是群主或管理员；
+    /// 重复/已存在成员跳过；dm 会话返回 NotGroup。
+    async fn invite_members(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_member_ids: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, StoreError>;
+
+    /// 群主/管理员移除成员。群主可移除任何人；管理员只能移除普通成员；
+    /// 不能移除群主；不能移除自己（自己退群走 remove_member）。
+    async fn remove_group_member(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// 群主/管理员修改群标题
+    async fn rename_group(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_title: String,
+    ) -> Result<(), StoreError>;
+
+    /// 群主/管理员设置/清空群公告；传 None 表示清空
+    async fn set_announcement(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        announcement: Option<String>,
+    ) -> Result<(), StoreError>;
+
+    /// 群主转让（必须是当前群主自己操作）。目标必须是群成员。
+    /// 转让后原群主保留成员身份并自动降级为管理员。
+    async fn transfer_owner(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_owner: Uuid,
+    ) -> Result<(), StoreError>;
+
+    /// 群主增删管理员。admins 不含群主自己。
+    /// add=true 加入管理员列表；add=false 移除。
+    async fn set_group_admin(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+        add: bool,
+    ) -> Result<(), StoreError>;
 }

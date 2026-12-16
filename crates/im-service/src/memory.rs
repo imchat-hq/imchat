@@ -174,6 +174,9 @@ impl ImStore for MemoryStore {
             last_seq: 0,
             last_msg_ts: 0,
             unread: 0,
+            owner: None,
+            announcement: None,
+            admins: vec![],
         };
         self.dm_index.write().await.insert(key, conv.id);
         self.convs.write().await.insert(conv.id, conv.clone());
@@ -201,6 +204,9 @@ impl ImStore for MemoryStore {
             last_seq: 0,
             last_msg_ts: 0,
             unread: 0,
+            owner: Some(creator),
+            announcement: None,
+            admins: vec![],
         };
         self.convs.write().await.insert(conv.id, conv.clone());
         Ok(conv)
@@ -432,6 +438,184 @@ impl ImStore for MemoryStore {
         // 最后一名成员退出后会话失去意义，直接删除
         if conv.members.is_empty() {
             convs.remove(&conv_id);
+        }
+        Ok(())
+    }
+
+    async fn invite_members(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_member_ids: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if !conv.members.contains(&requester) {
+            return Err(StoreError::NotMember);
+        }
+        let is_owner = conv.owner == Some(requester);
+        let is_admin = conv.admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        let mut added = Vec::new();
+        for m in new_member_ids {
+            if m == requester {
+                continue;
+            }
+            if !conv.members.contains(&m) {
+                conv.members.push(m);
+                added.push(m);
+            }
+        }
+        Ok(added)
+    }
+
+    async fn remove_group_member(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if !conv.members.contains(&requester) {
+            return Err(StoreError::NotMember);
+        }
+        let is_owner = conv.owner == Some(requester);
+        let is_admin = conv.admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        if conv.owner == Some(target) {
+            return Err(StoreError::CannotRemoveOwner);
+        }
+        if !is_owner && conv.admins.contains(&target) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        if !conv.members.contains(&target) {
+            return Err(StoreError::TargetNotMember);
+        }
+        conv.members.retain(|m| *m != target);
+        conv.admins.retain(|u| *u != target);
+        Ok(())
+    }
+
+    async fn rename_group(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_title: String,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if !conv.members.contains(&requester) {
+            return Err(StoreError::NotMember);
+        }
+        let is_owner = conv.owner == Some(requester);
+        let is_admin = conv.admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        conv.title = Some(new_title);
+        Ok(())
+    }
+
+    async fn set_announcement(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        announcement: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if !conv.members.contains(&requester) {
+            return Err(StoreError::NotMember);
+        }
+        let is_owner = conv.owner == Some(requester);
+        let is_admin = conv.admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        conv.announcement = announcement;
+        Ok(())
+    }
+
+    async fn transfer_owner(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_owner: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if conv.owner != Some(requester) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        if !conv.members.contains(&new_owner) {
+            return Err(StoreError::TargetNotMember);
+        }
+        conv.owner = Some(new_owner);
+        if !conv.admins.contains(&requester) {
+            conv.admins.push(requester);
+        }
+        Ok(())
+    }
+
+    async fn set_group_admin(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+        add: bool,
+    ) -> Result<(), StoreError> {
+        let mut convs = self.convs.write().await;
+        let conv = convs
+            .get_mut(&conv_id)
+            .ok_or(StoreError::ConversationNotFound)?;
+        if conv.kind != ConversationKind::Group {
+            return Err(StoreError::NotGroup);
+        }
+        if conv.owner != Some(requester) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        if conv.owner == Some(target) {
+            return Err(StoreError::CannotRemoveOwner);
+        }
+        if !conv.members.contains(&target) {
+            return Err(StoreError::TargetNotMember);
+        }
+        if add {
+            if !conv.admins.contains(&target) {
+                conv.admins.push(target);
+            }
+        } else {
+            conv.admins.retain(|u| *u != target);
         }
         Ok(())
     }

@@ -44,9 +44,15 @@ import {
   createDm,
   createGroup,
   getHistory,
+  inviteGroupMembers,
   leaveGroup,
   listConversations,
   recallMessage,
+  removeGroupMember,
+  renameGroup,
+  setAnnouncement,
+  setGroupAdmin,
+  transferOwner,
 } from '../api/im';
 import { fmtSize } from '../api/files';
 import { chatStore, type ConvPreview } from '../api/chatStore';
@@ -297,6 +303,23 @@ export default function ChatPage() {
   const [showInfo, setShowInfo] = useState(false);
   /** 群成员搜索关键词 */
   const [infoQuery, setInfoQuery] = useState('');
+  /** 群管理：编辑群名 */
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [editTitleValue, setEditTitleValue] = useState('');
+  /** 群管理：编辑公告 */
+  const [editingAnnouncement, setEditingAnnouncement] = useState(false);
+  const [editAnnouncementValue, setEditAnnouncementValue] = useState('');
+  /** 群管理：邀请成员弹窗 */
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviting, setInviting] = useState(false);
+  /** 群管理右键菜单（群信息抽屉内：群级 / 成员级） */
+  const [groupMenu, setGroupMenu] = useState<{
+    x: number;
+    y: number;
+    member: UserSummary | null;
+  } | null>(null);
+  /** 群管理：转让群主目标选择弹窗 */
+  const [transferPickOpen, setTransferPickOpen] = useState(false);
   /** 进行中的文件上传（已迁移到全局 store） */
   // 兼容旧引用：状态由 useUploads 提供，见上方 uploads
   /** 文件拖拽悬停（聊天区投放遮罩） */
@@ -1287,9 +1310,32 @@ export default function ChatPage() {
     }
   };
 
+  /** 打开「邀请成员」：复用建群弹层的组织架构/分组筛选，清空选择 */
+  const openInviteDialog = () => {
+    setInviteOpen(true);
+    setGroupSel(new Set());
+    setGroupSide('all');
+    setGroupTab('dept');
+    setContactQuery('');
+    setSideMembers(null);
+    if (deptTree.length === 0) {
+      getDepartmentTree()
+        .then((r) => {
+          setDeptTree(r.nodes);
+          setOpenDepts(new Set(r.nodes.map((n) => n.id)));
+        })
+        .catch(() => setDeptTree([]));
+    }
+    if (myGroups.length === 0) {
+      listContactGroups()
+        .then((r) => setMyGroups(r.groups))
+        .catch(() => setMyGroups([]));
+    }
+  };
+
   /** 按左栏选中项拉成员；搜索时用全量通讯录，否则按节点过滤 */
   useEffect(() => {
-    if (!showGroup || groupSide === 'all') {
+    if ((!showGroup && !inviteOpen) || groupSide === 'all') {
       setSideMembers(null);
       return;
     }
@@ -1315,7 +1361,7 @@ export default function ChatPage() {
     return () => {
       alive = false;
     };
-  }, [groupSide, showGroup]);
+  }, [groupSide, showGroup, inviteOpen]);
 
   /** 图片放入输入框（不立即发送，可补充文字） */
   const addPending = useCallback((file: File) => {
@@ -1608,7 +1654,7 @@ export default function ChatPage() {
     e.preventDefault();
     e.stopPropagation();
     const width = 160;
-    const height = 92;
+    const height = conv.kind === 'group' ? 300 : 92;
     const x = Math.min(e.clientX, window.innerWidth - width - 8);
     const y = Math.min(e.clientY, window.innerHeight - height - 8);
     setConvMenu({ x: Math.max(8, x), y: Math.max(8, y), conv });
@@ -1623,6 +1669,31 @@ export default function ChatPage() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [convMenu]);
+
+  /** 打开群管理右键菜单：member 为 null 表示群级菜单，否则为成员级菜单 */
+  const openGroupMenu = (e: ReactMouseEvent, member: UserSummary | null) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('input, textarea, [contenteditable]')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const width = 160;
+    const height = member ? 200 : 190;
+    setGroupMenu({
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - height - 8)),
+      member,
+    });
+  };
+
+  // Esc / 点击空白关闭群管理右键菜单
+  useEffect(() => {
+    if (!groupMenu) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setGroupMenu(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [groupMenu]);
 
   const activeConv = convs.find((c) => c.id === activeId) ?? null;
   const activePeer = activeConv ? peerOf(activeConv) : null;
@@ -2173,22 +2244,27 @@ export default function ChatPage() {
               </div>
             </div>
 
-            {/* 消息区容器：群信息抽屉只覆盖顶栏下方的聊天内容，不遮挡顶栏 */}
+            {/* 消息区 + 发送框容器：群信息抽屉覆盖顶栏下方的整个区域（含发送框）直达窗口底部 */}
+            <div className="chat-main">
             <div className="chat-body">
               {emojiBurst && (
                 <EmojiBurst key={emojiBurst.id} char={emojiBurst.char} anim={emojiBurst.anim} />
               )}
-            {/* 群聊信息抽屉：群名 / 成员 / 在线状态，可点击成员发起私聊 */}
-            {showInfo && activeConv.kind === 'group' && (
+            {/* 群聊信息抽屉：群名 / 公告 / 成员 / 身份管理 */}
+            {showInfo && activeConv.kind === 'group' && (() => {
+              const isOwner = activeConv.owner === meId;
+              const admins = activeConv.admins ?? [];
+              const isAdmin = admins.includes(meId);
+              const canEditGroup = isOwner || isAdmin;
+              const roleBadge = isOwner ? '群主' : isAdmin ? '管理员' : '成员';
+              return (
               <>
                 <div className="ci-mask" onClick={() => setShowInfo(false)} />
-                <aside className="conv-info" aria-label="群聊信息">
-                <div className="ci-head">
-                  <span>群聊信息</span>
-                  <button onClick={() => setShowInfo(false)} title="关闭">
-                    <Icon name="close" size="sm" />
-                  </button>
-                </div>
+                <aside
+                  className="conv-info"
+                  aria-label="群聊信息"
+                  onContextMenu={(e) => openGroupMenu(e, null)}
+                >
                 <div className="ci-body">
                   <div className="ci-hero">
                     <div
@@ -2197,21 +2273,153 @@ export default function ChatPage() {
                     >
                       <Icon name="users" size="sm" />
                     </div>
-                    <div className="ci-name">{convName(activeConv)}</div>
+                    {editingTitle ? (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          const t = editTitleValue.trim();
+                          if (!t) return;
+                          try {
+                            await renameGroup(activeConv.id, t);
+                            // 本地乐观更新
+                            setConvs((prev) => prev.map((c) =>
+                              c.id === activeConv.id ? { ...c, title: t } : c,
+                            ));
+                            setEditingTitle(false);
+                            setNotice('群名已更新');
+                          } catch (err) {
+                            setNotice(errMessage(err));
+                          }
+                        }}
+                        style={{ display: 'flex', gap: 4, alignItems: 'center' }}
+                      >
+                        <input
+                          autoFocus
+                          value={editTitleValue}
+                          onChange={(e) => setEditTitleValue(e.target.value)}
+                          maxLength={50}
+                          style={{
+                            fontSize: 14,
+                            padding: '4px 8px',
+                            borderRadius: 6,
+                            border: '1px solid var(--line)',
+                            background: 'var(--panel2)',
+                            color: 'var(--text)',
+                          }}
+                        />
+                        <Button type="submit" size="sm" variant="primary">保存</Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          type="button"
+                          onClick={() => setEditingTitle(false)}
+                        >取消</Button>
+                      </form>
+                    ) : (
+                      <div className="ci-name" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                        {convName(activeConv)}
+                        {canEditGroup && (
+                          <button
+                            title="编辑群名"
+                            style={{ background: 'transparent', border: 'none', cursor: 'pointer', opacity: 0.6 }}
+                            onClick={() => {
+                              setEditTitleValue(convName(activeConv));
+                              setEditingTitle(true);
+                            }}
+                          >
+                            <Icon name="edit" size="xs" />
+                          </button>
+                        )}
+                      </div>
+                    )}
                     <div className="ci-sub">
-                      {activeMembers.length} 名成员 · {activeOnlineCount} 人在线
+                      {roleBadge} · {activeMembers.length} 名成员 · {activeOnlineCount} 人在线
                     </div>
                     <div className="ci-sub">
                       创建于 {new Date(activeConv.created_at).toLocaleDateString('zh-CN')}
                     </div>
                   </div>
-                  <div className="ci-search">
-                    <Icon name="search" size="xs" />
-                    <input
-                      value={infoQuery}
-                      onChange={(e) => setInfoQuery(e.target.value)}
-                      placeholder="搜索群成员"
-                    />
+
+                  {/* 群公告：卡片式展示，支持编辑 / 清空 */}
+                  <div className="ci-announce">
+                    <div className="ci-announce-head">
+                      <Icon name="bell" size="xs" />
+                      <span>群公告</span>
+                      {canEditGroup && !editingAnnouncement && (
+                        <button
+                          type="button"
+                          className="ci-announce-edit-btn"
+                          onClick={() => {
+                            setEditAnnouncementValue(activeConv.announcement ?? '');
+                            setEditingAnnouncement(true);
+                          }}
+                        >
+                          <Icon name="edit" size="xs" />
+                          {activeConv.announcement ? '编辑' : '添加'}
+                        </button>
+                      )}
+                    </div>
+                    {editingAnnouncement ? (
+                      <form
+                        className="ci-announce-form"
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          try {
+                            const val = editAnnouncementValue.trim() || null;
+                            await setAnnouncement(activeConv.id, val);
+                            setConvs((prev) => prev.map((c) =>
+                              c.id === activeConv.id ? { ...c, announcement: val } : c,
+                            ));
+                            setEditingAnnouncement(false);
+                            setNotice('公告已更新');
+                          } catch (err) {
+                            setNotice(errMessage(err));
+                          }
+                        }}
+                      >
+                        <textarea
+                          autoFocus
+                          value={editAnnouncementValue}
+                          onChange={(e) => setEditAnnouncementValue(e.target.value)}
+                          maxLength={500}
+                          rows={3}
+                          placeholder="输入群公告，最多 500 字"
+                        />
+                        <div className="ci-announce-actions">
+                          <Button size="sm" variant="ghost" type="button"
+                            onClick={() => setEditingAnnouncement(false)}>取消</Button>
+                          <Button size="sm" variant="primary" type="submit">保存</Button>
+                        </div>
+                      </form>
+                    ) : activeConv.announcement ? (
+                      <div className="ci-announce-text">{activeConv.announcement}</div>
+                    ) : (
+                      <div className="ci-announce-empty">
+                        {canEditGroup ? '暂无公告，点击右上角「添加」' : '暂无公告'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="ci-search-row">
+                    <div className="ci-search">
+                      <Icon name="search" size="xs" />
+                      <input
+                        value={infoQuery}
+                        onChange={(e) => setInfoQuery(e.target.value)}
+                        placeholder="搜索群成员"
+                      />
+                    </div>
+                    {canEditGroup && (
+                      <button
+                        type="button"
+                        className="ci-invite-btn"
+                        title="邀请成员入群"
+                        onClick={() => openInviteDialog()}
+                      >
+                        <Icon name="plus" size="xs" />
+                        邀请
+                      </button>
+                    )}
                   </div>
                   <div className="ci-section">
                     <span>群成员</span>
@@ -2225,12 +2433,15 @@ export default function ChatPage() {
                     {shownMembers.map((u) => {
                       const isMe = u.id === meId;
                       const isOnline = online.has(u.id);
+                      const targetIsOwner = activeConv.owner === u.id;
+                      const targetIsAdmin = admins.includes(u.id);
                       return (
                         <div
                           key={u.id}
                           className="ci-member"
                           onClick={() => openProfileCard(u)}
-                          title={`查看 ${u.display_name} 的资料`}
+                          onContextMenu={(e) => openGroupMenu(e, u)}
+                          title={`${u.display_name}（右键管理）`}
                         >
                           <Avatar
                             name={u.display_name}
@@ -2243,6 +2454,10 @@ export default function ChatPage() {
                             <div className="ci-m-name">
                               {u.display_name}
                               {isMe && <span className="ci-me">我</span>}
+                              {targetIsOwner && <span className="ci-role ci-role--owner">群主</span>}
+                              {!targetIsOwner && targetIsAdmin && (
+                                <span className="ci-role ci-role--admin">管理员</span>
+                              )}
                             </div>
                             <div className="ci-m-sub">
                               {u.department}
@@ -2250,19 +2465,6 @@ export default function ChatPage() {
                               {isOnline && ` · ${presenceLabel(statuses[u.id])}`}
                             </div>
                           </div>
-                          {!isMe && (
-                            <button
-                              className="ci-m-msg"
-                              title={`与 ${u.display_name} 私聊`}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setShowInfo(false);
-                                void startDm(u);
-                              }}
-                            >
-                              <Icon name="msg" size="sm" />
-                            </button>
-                          )}
                         </div>
                       );
                     })}
@@ -2275,6 +2477,271 @@ export default function ChatPage() {
                 </div>
                 </aside>
               </>
+              );
+            })()}
+            {/* 邀请成员弹层：与「创建群聊」同构，左栏组织架构 / 我的分组，右栏搜索 + 多选成员 */}
+            {inviteOpen && activeConv && activeConv.kind === 'group' && (() => {
+              const existing = new Set(activeConv.members);
+              const candidates = groupContacts.filter((c) => !existing.has(c.id));
+              const close = () => {
+                setInviteOpen(false);
+                setGroupSel(new Set());
+                setContactQuery('');
+              };
+              return (
+              <div className="modal-mask" onClick={close}>
+                <div className="modal group-modal" onClick={(e) => e.stopPropagation()}>
+                  <div className="modal-header">
+                    <span>邀请成员 · {convName(activeConv)}</span>
+                    <button onClick={close} title="关闭">
+                      <Icon name="close" size="sm" />
+                    </button>
+                  </div>
+                  <div className="gm-body">
+                    <div className="gm-side">
+                      <div className="gm-tabs">
+                        <button
+                          className={groupTab === 'dept' ? 'on' : ''}
+                          onClick={() => {
+                            setGroupTab('dept');
+                            setGroupSide('all');
+                          }}
+                        >
+                          组织架构
+                        </button>
+                        <button
+                          className={groupTab === 'group' ? 'on' : ''}
+                          onClick={() => {
+                            setGroupTab('group');
+                            setGroupSide('all');
+                          }}
+                        >
+                          我的分组
+                        </button>
+                      </div>
+                      <div className="gm-side-scroll">
+                        {groupTab === 'dept' ? (
+                          <>
+                            <div
+                              className={`gm-side-row${groupSide === 'all' ? ' on' : ''}`}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => setGroupSide('all')}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  setGroupSide('all');
+                                }
+                              }}
+                            >
+                              <span className="gm-side-toggle" />
+                              <Icon name="users" size="xs" className="gm-side-ico" />
+                              <span className="gm-side-name">全部同事</span>
+                              <span className="gm-side-count">{Math.max(0, contacts.length - 1)}</span>
+                            </div>
+                            {deptTree.map((node) => renderDeptRow(node, 0))}
+                            {deptTree.length === 0 && <div className="gm-side-empty">暂无部门数据</div>}
+                          </>
+                        ) : (
+                          <>
+                            {myGroups.map((g) => (
+                              <div
+                                key={g.id}
+                                className={`gm-side-row${groupSide === `group:${g.id}` ? ' on' : ''}`}
+                                role="button"
+                                tabIndex={0}
+                                onClick={() => setGroupSide(`group:${g.id}`)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    setGroupSide(`group:${g.id}`);
+                                  }
+                                }}
+                              >
+                                <span className="gm-side-toggle" />
+                                <Icon name="folder" size="xs" className="gm-side-ico" />
+                                <span className="gm-side-name">{g.name}</span>
+                                {g.member_count != null && (
+                                  <span className="gm-side-count">{g.member_count}</span>
+                                )}
+                              </div>
+                            ))}
+                            {myGroups.length === 0 && (
+                              <div className="gm-side-empty">还没有分组，可在通讯录里创建</div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="gm-main">
+                      <input
+                        className="modal-search gm-search"
+                        placeholder="搜索姓名 / 账号 / 部门"
+                        value={contactQuery}
+                        onChange={(e) => setContactQuery(e.target.value)}
+                        autoFocus
+                      />
+                      {groupSel.size > 0 && (
+                        <div className="gm-chips">
+                          {[...groupSel].map((id) => {
+                            const u = contacts.find((x) => x.id === id);
+                            if (!u) return null;
+                            return (
+                              <button key={id} className="gm-chip" title="移出" onClick={() => toggleGroupPick(id)}>
+                                <span
+                                  className="gm-chip-av"
+                                  style={{ background: u.avatar_color || avColor(u.username) }}
+                                >
+                                  {u.display_name.charAt(0)}
+                                </span>
+                                {u.display_name}
+                                <span className="gm-chip-x">×</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                      <div className="modal-list gm-list">
+                        {candidates.length === 0 && (
+                          <div className="modal-empty">
+                            {sideLoading
+                              ? '加载中…'
+                              : groupTab === 'group' && groupSide === 'all' && !contactQuery.trim()
+                                ? '从左侧选择一个分组，或用上方搜索找人'
+                                : '没有可邀请的同事'}
+                          </div>
+                        )}
+                        {candidates.map((c) => {
+                          const on = groupSel.has(c.id);
+                          return (
+                            <button
+                              key={c.id}
+                              className={`modal-item${on ? ' sel' : ''}`}
+                              onClick={() => toggleGroupPick(c.id)}
+                            >
+                              <Avatar
+                                name={c.display_name}
+                                avatar={c.avatar || ''}
+                                color={c.avatar_color || avColor(c.username)}
+                                className="sm"
+                                status={statuses[c.id] ?? 'offline'}
+                              />
+                              <div className="mi-main">
+                                <div className="mi-name">{c.display_name}</div>
+                                <div className="mi-sub">
+                                  {c.username} · {c.department}
+                                </div>
+                              </div>
+                              <span className={`check${on ? ' on' : ''}`}>{on ? '✓' : ''}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="modal-foot gm-foot">
+                        <span className="gm-hint">已选 {groupSel.size} 人</span>
+                        <button
+                          className="primary"
+                          disabled={groupSel.size === 0 || inviting}
+                          onClick={async () => {
+                            const ids = Array.from(groupSel);
+                            setInviting(true);
+                            try {
+                              const res = await inviteGroupMembers(activeConv.id, ids);
+                              setConvs((prev) => prev.map((c) =>
+                                c.id === activeConv.id
+                                  ? { ...c, members: [...c.members, ...res.added.filter((id) => !c.members.includes(id))] }
+                                  : c,
+                              ));
+                              close();
+                              setNotice(res.added.length > 0 ? `已邀请 ${res.added.length} 人` : '这些人已在群里');
+                            } catch (err) {
+                              setNotice(errMessage(err));
+                            } finally {
+                              setInviting(false);
+                            }
+                          }}
+                        >
+                          确认邀请（{groupSel.size} 人）
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              );
+            })()}
+            {/* 转让群主：目标选择弹窗 */}
+            {transferPickOpen && activeConv && activeConv.kind === 'group' && (
+              <div
+                style={{
+                  position: 'fixed', inset: 0,
+                  background: 'rgba(0,0,0,.4)',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  zIndex: 9999,
+                }}
+                onClick={() => setTransferPickOpen(false)}
+              >
+                <div
+                  style={{
+                    background: 'var(--panel)', padding: 20, borderRadius: 12,
+                    width: 360, maxHeight: '70vh', display: 'flex', flexDirection: 'column', gap: 12,
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div style={{ fontWeight: 600 }}>转让群主 · {convName(activeConv)}</div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    选择一位成员作为新群主，转让后你将自动降级为管理员。
+                  </div>
+                  <div style={{ overflowY: 'auto', maxHeight: '42vh', border: '1px solid var(--line)', borderRadius: 8 }}>
+                    {activeMembers.filter((u) => u.id !== meId).length === 0 ? (
+                      <div style={{ padding: 20, textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
+                        群里没有其他成员
+                      </div>
+                    ) : activeMembers.filter((u) => u.id !== meId).map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        className="ci-member"
+                        style={{ width: '100%', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left' }}
+                        onClick={async () => {
+                          if (!confirm(`确定将群主转让给 ${u.display_name}？转让后你将自动降级为管理员。`)) return;
+                          try {
+                            await transferOwner(activeConv.id, u.id);
+                            const currentAdmins = activeConv.admins ?? [];
+                            const nextAdmins = currentAdmins.includes(meId)
+                              ? currentAdmins
+                              : [...currentAdmins, meId];
+                            setConvs((prev) => prev.map((c) =>
+                              c.id === activeConv.id
+                                ? { ...c, owner: u.id, admins: nextAdmins }
+                                : c,
+                            ));
+                            setTransferPickOpen(false);
+                            setNotice('群主已转让');
+                          } catch (err) {
+                            setNotice(errMessage(err));
+                          }
+                        }}
+                      >
+                        <Avatar
+                          name={u.display_name}
+                          avatar={u.avatar || ''}
+                          color={u.avatar_color || avColor(u.username)}
+                          size={28}
+                        />
+                        <div className="ci-m-main">
+                          <div className="ci-m-name">{u.display_name}</div>
+                          <div className="ci-m-sub">{u.department}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <Button size="sm" variant="ghost" onClick={() => setTransferPickOpen(false)}>取消</Button>
+                  </div>
+                </div>
+              </div>
             )}
 
             <div className="msgs" ref={listRef}>
@@ -2514,6 +2981,7 @@ export default function ChatPage() {
                 </div>
               </div>
             </form>
+            </div>
           </>
         ) : (
           <div className="chat-hero">
@@ -2826,6 +3294,173 @@ export default function ChatPage() {
         />
       )}
 
+      {/* 群管理右键菜单：群级（邀请/改名/公告/转让/退群）/ 成员级（私信/管理员/移出/转让） */}
+      {groupMenu && activeConv && activeConv.kind === 'group' && (() => {
+        const isOwner = activeConv.owner === meId;
+        const admins = activeConv.admins ?? [];
+        const isAdmin = admins.includes(meId);
+        const canEditGroup = isOwner || isAdmin;
+        const member = groupMenu.member;
+        const close = () => setGroupMenu(null);
+        const items: { key: string; label: string; danger?: boolean; onSelect: () => void }[] = [];
+
+        if (member) {
+          items.push({
+            key: 'profile',
+            label: '查看资料',
+            onSelect: () => openProfileCard(member),
+          });
+          if (member.id !== meId) {
+            const targetIsOwner = activeConv.owner === member.id;
+            const targetIsAdmin = admins.includes(member.id);
+            items.push({
+              key: 'dm',
+              label: '发私信',
+              onSelect: () => {
+                setShowInfo(false);
+                void startDm(member);
+              },
+            });
+            if (!targetIsOwner && isOwner) {
+              items.push({
+                key: 'admin',
+                label: targetIsAdmin ? '取消管理员' : '设为管理员',
+                onSelect: () => {
+                  void (async () => {
+                    try {
+                      await setGroupAdmin(activeConv.id, member.id, !targetIsAdmin);
+                      const nextAdmins = targetIsAdmin
+                        ? admins.filter((id) => id !== member.id)
+                        : [...admins, member.id];
+                      setConvs((prev) => prev.map((c) =>
+                        c.id === activeConv.id ? { ...c, admins: nextAdmins } : c,
+                      ));
+                      setNotice(targetIsAdmin ? '已取消管理员' : '已设为管理员');
+                    } catch (err) {
+                      setNotice(errMessage(err));
+                    }
+                  })();
+                },
+              });
+            }
+            if (!targetIsOwner && (isOwner || (isAdmin && !targetIsAdmin))) {
+              items.push({
+                key: 'remove',
+                label: '移出群聊',
+                danger: true,
+                onSelect: () => {
+                  void (async () => {
+                    if (!confirm(`确定将 ${member.display_name} 移出群聊？`)) return;
+                    try {
+                      await removeGroupMember(activeConv.id, member.id);
+                      setConvs((prev) => prev.map((c) => {
+                        if (c.id !== activeConv.id) return c;
+                        return {
+                          ...c,
+                          members: c.members.filter((id) => id !== member.id),
+                          admins: (c.admins ?? []).filter((id) => id !== member.id),
+                        };
+                      }));
+                      setNotice(`已移除 ${member.display_name}`);
+                    } catch (err) {
+                      setNotice(errMessage(err));
+                    }
+                  })();
+                },
+              });
+            }
+            if (isOwner) {
+              items.push({
+                key: 'transfer',
+                label: '转让群主',
+                onSelect: () => {
+                  void (async () => {
+                    if (!confirm(`确定将群主转让给 ${member.display_name}？转让后你将自动降级为管理员。`)) return;
+                    try {
+                      await transferOwner(activeConv.id, member.id);
+                      const nextAdmins = admins.includes(meId) ? admins : [...admins, meId];
+                      setConvs((prev) => prev.map((c) =>
+                        c.id === activeConv.id
+                          ? { ...c, owner: member.id, admins: nextAdmins }
+                          : c,
+                      ));
+                      setNotice('群主已转让');
+                    } catch (err) {
+                      setNotice(errMessage(err));
+                    }
+                  })();
+                },
+              });
+            }
+          }
+        } else {
+          if (canEditGroup) {
+            items.push({
+              key: 'title',
+              label: '修改群名',
+              onSelect: () => {
+                setEditTitleValue(convName(activeConv));
+                setEditingTitle(true);
+              },
+            });
+            items.push({
+              key: 'announce',
+              label: activeConv.announcement ? '编辑群公告' : '发布群公告',
+              onSelect: () => {
+                setEditAnnouncementValue(activeConv.announcement ?? '');
+                setEditingAnnouncement(true);
+              },
+            });
+            items.push({
+              key: 'invite',
+              label: '邀请成员',
+              onSelect: () => openInviteDialog(),
+            });
+          }
+          if (isOwner) {
+            items.push({
+              key: 'transfer',
+              label: '转让群主',
+              onSelect: () => setTransferPickOpen(true),
+            });
+          }
+          items.push({
+            key: 'leave',
+            label: '退出群聊',
+            danger: true,
+            onSelect: () => {
+              setShowInfo(false);
+              void leaveGroupNow(activeConv);
+            },
+          });
+        }
+
+        return (
+          <>
+            <div className="conv-menu-backdrop" onMouseDown={close} />
+            <div
+              className="conv-menu"
+              style={{ left: groupMenu.x, top: groupMenu.y }}
+              role="menu"
+            >
+              {items.map((it) => (
+                <button
+                  key={it.key}
+                  className={`conv-menu-item${it.danger ? ' danger' : ''}`}
+                  role="menuitem"
+                  onClick={() => {
+                    close();
+                    it.onSelect();
+                  }}
+                >
+                  {it.label}
+                </button>
+              ))}
+            </div>
+          </>
+        );
+      })()}
+
       {/* 会话右键菜单（fixed 定位；点击空白 / Esc / 选择菜单项后关闭） */}
       {convMenu && (
         <>
@@ -2835,8 +3470,80 @@ export default function ChatPage() {
             style={{ left: convMenu.x, top: convMenu.y }}
             role="menu"
           >
-            {convMenu.conv.kind === 'group' ? (
+            {convMenu.conv.kind === 'group' ? (() => {
+              const c = convMenu.conv;
+              const isOwner = c.owner === meId;
+              const isAdmin = (c.admins ?? []).includes(meId);
+              const canManage = isOwner || isAdmin;
+              return (
               <>
+                <button
+                  className="conv-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setConvMenu(null);
+                    setActiveId(c.id);
+                    setShowInfo(true);
+                  }}
+                >
+                  群聊信息
+                </button>
+                {canManage && (
+                  <button
+                    className="conv-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setConvMenu(null);
+                      setActiveId(c.id);
+                      openInviteDialog();
+                    }}
+                  >
+                    邀请好友入群
+                  </button>
+                )}
+                {canManage && (
+                  <>
+                    <button
+                      className="conv-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setConvMenu(null);
+                        setActiveId(c.id);
+                        setEditTitleValue(convName(c));
+                        setEditingTitle(true);
+                        setShowInfo(true);
+                      }}
+                    >
+                      修改群名
+                    </button>
+                    <button
+                      className="conv-menu-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setConvMenu(null);
+                        setActiveId(c.id);
+                        setEditAnnouncementValue(c.announcement ?? '');
+                        setEditingAnnouncement(true);
+                        setShowInfo(true);
+                      }}
+                    >
+                      {c.announcement ? '编辑群公告' : '发布群公告'}
+                    </button>
+                  </>
+                )}
+                {isOwner && (
+                  <button
+                    className="conv-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setConvMenu(null);
+                      setActiveId(c.id);
+                      setTransferPickOpen(true);
+                    }}
+                  >
+                    转让群主
+                  </button>
+                )}
                 <button
                   className="conv-menu-item"
                   role="menuitem"
@@ -2863,7 +3570,8 @@ export default function ChatPage() {
                   退出群聊
                 </button>
               </>
-            ) : (
+              );
+            })() : (
               <>
                 <button
                   className="conv-menu-item"

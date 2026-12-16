@@ -18,12 +18,15 @@ use uuid::Uuid;
 /// 建表语句（幂等，连接时执行；生产迁移后续切换 sqlx migrate）
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS conversations (
-    id          UUID PRIMARY KEY,
-    kind        TEXT NOT NULL,
-    title       TEXT,
-    last_seq    BIGINT NOT NULL DEFAULT 0,
-    last_msg_ts BIGINT NOT NULL DEFAULT 0,
-    created_at  BIGINT NOT NULL
+    id           UUID PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    title        TEXT,
+    last_seq     BIGINT NOT NULL DEFAULT 0,
+    last_msg_ts  BIGINT NOT NULL DEFAULT 0,
+    created_at   BIGINT NOT NULL,
+    owner        UUID,
+    announcement TEXT,
+    admins       JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE TABLE IF NOT EXISTS conversation_members (
     conv_id  UUID NOT NULL,
@@ -57,6 +60,9 @@ CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages (conv_id, seq);
 CREATE INDEX IF NOT EXISTS idx_members_user ON conversation_members (user_id);
 -- 兼容已存在的库：CREATE TABLE IF NOT EXISTS 不会补列
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS last_msg_ts BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS owner UUID;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS announcement TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS admins JSONB NOT NULL DEFAULT '[]'::jsonb;
 "#;
 
 #[derive(sqlx::FromRow)]
@@ -67,6 +73,9 @@ struct ConvRow {
     created_at: i64,
     last_seq: i64,
     last_msg_ts: i64,
+    owner: Option<Uuid>,
+    announcement: Option<String>,
+    admins: serde_json::Value,
 }
 
 /// 会话列表行：一次性聚合成员、最新序号与未读数（避免逐会话再查成员）
@@ -80,6 +89,9 @@ struct ConvListRow {
     last_msg_ts: i64,
     unread: i64,
     members: Vec<Uuid>,
+    owner: Option<Uuid>,
+    announcement: Option<String>,
+    admins: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -127,7 +139,8 @@ impl PgStore {
 
     async fn load_conversation(&self, id: Uuid) -> Result<Option<Conversation>, StoreError> {
         let row = sqlx::query_as::<_, ConvRow>(
-            "SELECT id, kind, title, created_at, last_seq, last_msg_ts \
+            "SELECT id, kind, title, created_at, last_seq, last_msg_ts, \
+                    owner, announcement, admins \
              FROM conversations WHERE id = $1",
         )
         .bind(id)
@@ -140,6 +153,7 @@ impl PgStore {
         let members = self.members_raw(id).await.map_err(PgStore::err)?;
         let kind = ConversationKind::parse(&row.kind)
             .ok_or_else(|| StoreError::Backend(format!("未知会话类型: {}", row.kind).into()))?;
+        let admins: Vec<Uuid> = serde_json::from_value(row.admins).unwrap_or_default();
         Ok(Some(Conversation {
             id: row.id,
             kind,
@@ -149,6 +163,9 @@ impl PgStore {
             last_seq: u64::try_from(row.last_seq).map_err(|e| StoreError::Backend(Box::new(e)))?,
             last_msg_ts: row.last_msg_ts,
             unread: 0,
+            owner: row.owner,
+            announcement: row.announcement,
+            admins,
         }))
     }
 
@@ -189,6 +206,42 @@ impl PgStore {
             return Err(StoreError::NotMember);
         }
         Ok(())
+    }
+
+    /// 群操作前置：锁会话行 + 校验是群 + 校验请求者是成员，返回 (owner, admins)
+    /// 非群 / 不存在 → Err；非成员 → Err；供 invite/rename/announcement 等复用
+    async fn assert_group_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        conv_id: Uuid,
+        requester: Uuid,
+    ) -> Result<(Option<Uuid>, Vec<Uuid>), StoreError> {
+        let row: Option<(String, Option<Uuid>, serde_json::Value)> = sqlx::query_as(
+            "SELECT kind, owner, admins FROM conversations WHERE id = $1 FOR UPDATE",
+        )
+        .bind(conv_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(PgStore::err)?;
+        let Some((kind, owner, admins_val)) = row else {
+            return Err(StoreError::ConversationNotFound);
+        };
+        if kind != "group" {
+            return Err(StoreError::NotGroup);
+        }
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)",
+        )
+        .bind(conv_id)
+        .bind(requester)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(PgStore::err)?;
+        if !is_member {
+            return Err(StoreError::NotMember);
+        }
+        let admins: Vec<Uuid> = serde_json::from_value(admins_val).unwrap_or_default();
+        Ok((owner, admins))
     }
 
     /// 清空所有表（测试/演练用：每个用例独立数据）
@@ -242,8 +295,8 @@ impl ImStore for PgStore {
 
         // 败者方这两个插入均为 no-op（既有会话已存在）；任何写失败都必须整体回滚
         sqlx::query(
-            "INSERT INTO conversations (id, kind, title, last_seq, created_at) \
-             VALUES ($1, 'dm', NULL, 0, $2) ON CONFLICT (id) DO NOTHING",
+            "INSERT INTO conversations (id, kind, title, last_seq, created_at, owner, admins) \
+             VALUES ($1, 'dm', NULL, 0, $2, NULL, '[]'::jsonb) ON CONFLICT (id) DO NOTHING",
         )
         .bind(conv_id)
         .bind(now)
@@ -285,12 +338,13 @@ impl ImStore for PgStore {
 
         let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
         sqlx::query(
-            "INSERT INTO conversations (id, kind, title, last_seq, created_at) \
-             VALUES ($1, 'group', $2, 0, $3)",
+            "INSERT INTO conversations (id, kind, title, last_seq, created_at, owner, admins) \
+             VALUES ($1, 'group', $2, 0, $3, $4, '[]'::jsonb)",
         )
         .bind(conv_id)
         .bind(&title)
         .bind(now)
+        .bind(creator)
         .execute(&mut *tx)
         .await
         .map_err(PgStore::err)?;
@@ -324,10 +378,10 @@ impl ImStore for PgStore {
     }
 
     async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError> {
-        // 单条查询：成员聚合 + 未读数（最新序号 - 已读位点）+ 按最后消息时间排序
         let rows = sqlx::query_as::<_, ConvListRow>(
             "SELECT c.id, c.kind, c.title, c.created_at, c.last_seq, c.last_msg_ts, \
                     GREATEST(c.last_seq - COALESCE(rp.last_read_seq, 0), 0) AS unread, \
+                    c.owner, c.announcement, c.admins, \
                     COALESCE(array_agg(cm2.user_id ORDER BY cm2.user_id) \
                              FILTER (WHERE cm2.user_id IS NOT NULL), '{}'::uuid[]) AS members \
              FROM conversations c \
@@ -335,7 +389,7 @@ impl ImStore for PgStore {
              LEFT JOIN read_positions rp ON rp.conv_id = c.id AND rp.user_id = $1 \
              LEFT JOIN conversation_members cm2 ON cm2.conv_id = c.id \
              GROUP BY c.id, c.kind, c.title, c.created_at, c.last_seq, c.last_msg_ts, \
-                      rp.last_read_seq \
+                      c.owner, c.announcement, c.admins, rp.last_read_seq \
              ORDER BY c.last_msg_ts DESC, c.created_at DESC, c.id",
         )
         .bind(user)
@@ -348,6 +402,7 @@ impl ImStore for PgStore {
                 let kind = ConversationKind::parse(&r.kind).ok_or_else(|| {
                     StoreError::Backend(format!("未知会话类型: {}", r.kind).into())
                 })?;
+                let admins: Vec<Uuid> = serde_json::from_value(r.admins).unwrap_or_default();
                 Ok(Conversation {
                     id: r.id,
                     kind,
@@ -359,6 +414,9 @@ impl ImStore for PgStore {
                     last_msg_ts: r.last_msg_ts,
                     unread: u64::try_from(r.unread)
                         .map_err(|e| StoreError::Backend(Box::new(e)))?,
+                    owner: r.owner,
+                    announcement: r.announcement,
+                    admins,
                 })
             })
             .collect()
@@ -655,6 +713,229 @@ impl ImStore for PgStore {
         if res.rows_affected() == 0 {
             return Err(StoreError::NotMember);
         }
+        Ok(())
+    }
+
+    async fn invite_members(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_member_ids: Vec<Uuid>,
+    ) -> Result<Vec<Uuid>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        let is_owner = owner == Some(requester);
+        let is_admin = admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        let mut added = Vec::new();
+        for m in new_member_ids {
+            if m == requester {
+                continue;
+            }
+            let res = sqlx::query(
+                "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(conv_id)
+            .bind(m)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+            if res.rows_affected() > 0 {
+                added.push(m);
+            }
+        }
+        tx.commit().await.map_err(PgStore::err)?;
+        Ok(added)
+    }
+
+    async fn remove_group_member(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        let is_owner = owner == Some(requester);
+        let is_admin = admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        // 群主不能被移除
+        if owner == Some(target) {
+            return Err(StoreError::CannotRemoveOwner);
+        }
+        // 管理员只能移除普通成员（群主可移除任何人）
+        if !is_owner && admins.contains(&target) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        // 目标必须是成员
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)",
+        )
+        .bind(conv_id)
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PgStore::err)?;
+        if !is_member {
+            return Err(StoreError::TargetNotMember);
+        }
+        sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
+            .bind(conv_id)
+            .bind(target)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+        // 若目标是管理员，同步从 admins JSONB 中移除
+        if admins.contains(&target) {
+            let new_admins: Vec<Uuid> = admins.into_iter().filter(|&u| u != target).collect();
+            let val = serde_json::to_value(&new_admins)
+                .map_err(|e| StoreError::Backend(Box::new(e)))?;
+            sqlx::query("UPDATE conversations SET admins = $1 WHERE id = $2")
+                .bind(val)
+                .bind(conv_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(PgStore::err)?;
+        }
+        tx.commit().await.map_err(PgStore::err)?;
+        Ok(())
+    }
+
+    async fn rename_group(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_title: String,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        let is_owner = owner == Some(requester);
+        let is_admin = admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        sqlx::query("UPDATE conversations SET title = $1 WHERE id = $2")
+            .bind(&new_title)
+            .bind(conv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+        tx.commit().await.map_err(PgStore::err)?;
+        Ok(())
+    }
+
+    async fn set_announcement(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        announcement: Option<String>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        let is_owner = owner == Some(requester);
+        let is_admin = admins.contains(&requester);
+        if !is_owner && !is_admin {
+            return Err(StoreError::NotGroupOwnerOrAdmin);
+        }
+        sqlx::query("UPDATE conversations SET announcement = $1 WHERE id = $2")
+            .bind(&announcement)
+            .bind(conv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+        tx.commit().await.map_err(PgStore::err)?;
+        Ok(())
+    }
+
+    async fn transfer_owner(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        new_owner: Uuid,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        if owner != Some(requester) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        // new_owner 必须是成员
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)",
+        )
+        .bind(conv_id)
+        .bind(new_owner)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PgStore::err)?;
+        if !is_member {
+            return Err(StoreError::TargetNotMember);
+        }
+        // 原群主降级为管理员（若尚未在 admins 中）
+        let mut new_admins = admins;
+        if !new_admins.contains(&requester) {
+            new_admins.push(requester);
+        }
+        let val = serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        sqlx::query("UPDATE conversations SET owner = $1, admins = $2 WHERE id = $3")
+            .bind(new_owner)
+            .bind(val)
+            .bind(conv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+        tx.commit().await.map_err(PgStore::err)?;
+        Ok(())
+    }
+
+    async fn set_group_admin(
+        &self,
+        conv_id: Uuid,
+        requester: Uuid,
+        target: Uuid,
+        add: bool,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
+        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
+        if owner != Some(requester) {
+            return Err(StoreError::NotGroupOwner);
+        }
+        // target 不能是群主
+        if owner == Some(target) {
+            return Err(StoreError::CannotRemoveOwner);
+        }
+        // target 必须是成员
+        let is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_members WHERE conv_id = $1 AND user_id = $2)",
+        )
+        .bind(conv_id)
+        .bind(target)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(PgStore::err)?;
+        if !is_member {
+            return Err(StoreError::TargetNotMember);
+        }
+        let mut new_admins = admins;
+        if add {
+            if !new_admins.contains(&target) {
+                new_admins.push(target);
+            }
+        } else {
+            new_admins.retain(|&u| u != target);
+        }
+        let val = serde_json::to_value(&new_admins).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        sqlx::query("UPDATE conversations SET admins = $1 WHERE id = $2")
+            .bind(val)
+            .bind(conv_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
+        tx.commit().await.map_err(PgStore::err)?;
         Ok(())
     }
 }

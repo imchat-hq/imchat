@@ -70,3 +70,55 @@ export function recallMessage(convId: string, msgId: string): Promise<ChatMessag
 export function leaveGroup(convId: string): Promise<void> {
   return api<void>(`/api/v1/conversations/${convId}/leave`, { method: 'POST' });
 }
+
+// ==================== 群管理（S1） ====================
+
+/** 群主/管理员邀请成员入群 */
+export function inviteGroupMembers(
+  convId: string,
+  memberIds: string[],
+): Promise<{ added: string[] }> {
+  return api<{ added: string[] }>(`/api/v1/conversations/${convId}/invite`, {
+    method: 'POST',
+    body: JSON.stringify({ member_ids: memberIds }),
+  });
+}
+
+/** 群主/管理员移除群成员（群主可移任何人，管理员只能移普通成员） */
+export function removeGroupMember(convId: string, targetUserId: string): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}/members/${targetUserId}`, {
+    method: 'DELETE',
+  });
+}
+
+/** 群主/管理员修改群名 */
+export function renameGroup(convId: string, title: string): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title }),
+  });
+}
+
+/** 群主/管理员设置/清空群公告；传 null 表示清空 */
+export function setAnnouncement(convId: string, announcement: string | null): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}/announcement`, {
+    method: 'PATCH',
+    body: JSON.stringify({ announcement }),
+  });
+}
+
+/** 群主转让给目标成员（原群主自动降级为管理员） */
+export function transferOwner(convId: string, newOwnerId: string): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}/transfer`, {
+    method: 'POST',
+    body: JSON.stringify({ new_owner: newOwnerId }),
+  });
+}
+
+/** 群主增删管理员 */
+export function setGroupAdmin(convId: string, targetUserId: string, add: boolean): Promise<void> {
+  return api<void>(`/api/v1/conversations/${convId}/admins/${targetUserId}`, {
+    method: 'POST',
+    body: JSON.stringify({ add }),
+  });
+}

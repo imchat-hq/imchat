@@ -914,7 +914,8 @@ html.tauri-shell body { background: transparent !important; }
 .chat-area .top .ops .ops-btn.soon:hover { background: none; color: var(--muted); }
 
 /* 群聊信息抽屉（群名 / 成员 / 在线状态） */
-.ci-mask { position: absolute; inset: 0; background: rgba(0, 0, 0, .18); z-index: 7; }
+/* 透明点击层：点击左侧空白处关闭抽屉，但不把聊天区压暗 */
+.ci-mask { position: absolute; inset: 0; background: transparent; z-index: 7; }
 .conv-info {
   position: absolute; top: 0; right: 0; bottom: 0; width: 320px;
   background: var(--panel); border-left: 1px solid var(--line);
@@ -989,8 +990,80 @@ html.tauri-shell body { background: transparent !important; }
 }
 .ci-m-msg:hover { color: var(--accent); background: var(--panel2); }
 
-/* 顶栏下方的消息区：群信息抽屉与遮罩以它为定位容器（不遮挡顶栏） */
-.chat-body { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+/* 群成员身份徽标：群主 / 管理员 */
+.ci-role {
+  font-size: 9px; font-weight: 600; line-height: 15px; padding: 0 5px;
+  border-radius: 4px; flex: none;
+}
+.ci-role--owner { color: #b45309; background: rgba(245, 158, 11, .16); }
+.ci-role--admin { color: var(--accent); background: rgba(79, 140, 255, .14); }
+
+/* 群公告卡片 */
+.ci-announce {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background:
+    linear-gradient(135deg, rgba(79, 140, 255, .10), transparent 55%),
+    var(--panel2);
+}
+.ci-announce-head {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 600; color: var(--text);
+  margin-bottom: 6px;
+}
+.ci-announce-head .si { color: var(--accent); flex: none; }
+.ci-announce-edit-btn {
+  margin-left: auto;
+  display: inline-flex; align-items: center; gap: 3px;
+  border: none; background: transparent; cursor: pointer;
+  color: var(--accent); font-size: 11px; padding: 2px 4px; border-radius: 4px;
+}
+.ci-announce-edit-btn:hover { background: rgba(79, 140, 255, .12); }
+.ci-announce-text {
+  font-size: 12.5px; line-height: 1.7; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+  max-height: 132px; overflow-y: auto;
+  padding-left: 9px; border-left: 2px solid rgba(79, 140, 255, .45);
+}
+.ci-announce-empty {
+  font-size: 12px; line-height: 1.6; color: var(--muted);
+}
+.ci-announce-form { display: flex; flex-direction: column; gap: 6px; }
+.ci-announce-form textarea {
+  width: 100%; box-sizing: border-box;
+  font-size: 12.5px; line-height: 1.6; padding: 8px 10px;
+  border-radius: 8px; border: 1px solid var(--line);
+  background: var(--input-bg, var(--panel2)); color: var(--text);
+  resize: vertical; outline: none; font-family: inherit;
+}
+.ci-announce-form textarea:focus { border-color: var(--accent); }
+.ci-announce-form textarea::placeholder { color: var(--muted); }
+.ci-announce-actions { display: flex; gap: 6px; justify-content: flex-end; }
+
+/* 搜索框 + 邀请成员按钮同行 */
+.ci-search-row {
+  display: flex; align-items: center; gap: 6px; margin-top: 12px;
+}
+.ci-search-row .ci-search { margin-top: 0; flex: 1; min-width: 0; }
+.ci-invite-btn {
+  flex: none;
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 6px 10px;
+  border: 1px solid rgba(79, 140, 255, .45);
+  border-radius: 8px;
+  background: rgba(79, 140, 255, .12);
+  color: var(--accent);
+  font-size: 12px; font-weight: 500;
+  cursor: pointer; white-space: nowrap;
+}
+.ci-invite-btn:hover { background: rgba(79, 140, 255, .22); }
+
+/* 顶栏下方区域（消息区 + 发送框）：群信息抽屉与遮罩以 chat-main 为定位容器，
+   覆盖整个聊天区直达窗口底部，不遮挡顶栏 */
+.chat-main { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.chat-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
 .msgs { flex: 1; padding: 14px 16px 24px; display: flex; flex-direction: column; gap: 14px; overflow: auto; scrollbar-gutter: stable; overscroll-behavior: contain; }
 .sysmsg {
@@ -1241,10 +1314,11 @@ html.tauri-shell body { background: transparent !important; }
 
 /* 错误提示 toast（聊天区顶部悬浮） */
 .chat-notice {
-  position: absolute; top: 52px; left: 50%; transform: translateX(-50%);
+  /* 顶部居中（视口水平中心），不压住页面内容中心 */
+  position: fixed; top: 20px; left: 50%; transform: translateX(-50%);
   background: rgba(255, 107, 107, .14); border: 1px solid rgba(255, 107, 107, .45);
   color: var(--red); border-radius: 8px; padding: 6px 14px;
-  font-size: 12px; z-index: 30; max-width: 80%;
+  font-size: 12px; z-index: 120; max-width: 80%;
   box-shadow: 0 8px 24px rgba(0, 0, 0, .4);
 }
 
@@ -2657,7 +2731,7 @@ html.tauri-shell body { background: transparent !important; }
 [data-theme="light"] .modal-mask { background: rgba(15, 23, 42, .35); backdrop-filter: blur(4px); }
 [data-theme="light"] .presence-dot { border-color: #fff; }
 [data-theme="light"] .presence-ico { border-color: #fff; }
-[data-theme="light"] .ci-mask { background: rgba(15, 23, 42, .16); }
+[data-theme="light"] .ci-mask { background: transparent; }
 [data-theme="light"] .conv-info {
   background: #fff; border-left-color: #e7eaf2;
   box-shadow: -16px 0 40px -24px rgba(15, 23, 42, .35);
@@ -2675,6 +2749,12 @@ html.tauri-shell body { background: transparent !important; }
 }
 [data-theme="light"] .ci-me { color: #4338ca; background: rgba(79, 70, 229, .1); }
 [data-theme="light"] .ci-m-msg:hover { color: #4338ca; background: #f4f6fa; }
+[data-theme="light"] .ci-announce {
+  border-color: #e7eaf2;
+  background: linear-gradient(135deg, rgba(79, 70, 229, .08), transparent 55%), #f8f9fc;
+}
+[data-theme="light"] .ci-role--owner { color: #b45309; background: rgba(245, 158, 11, .16); }
+[data-theme="light"] .ci-role--admin { color: #4338ca; background: rgba(79, 70, 229, .1); }
 [data-theme="light"] .chat-hero .logo-big,
 [data-theme="light"] .splash-logo,
 
