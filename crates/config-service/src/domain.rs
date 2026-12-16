@@ -181,6 +181,21 @@ pub fn default_apps() -> Vec<AppDef> {
     .collect()
 }
 
+impl InstanceState {
+    pub fn confirmed_revision(&self) -> Option<i64> {
+        let d = self.delivery.as_ref()?;
+        if !self.applied_ok
+            || self.last_error.is_some()
+            || d.get("received")?.as_str()? != self.revision
+            || !d.get("pending_restart")?.as_array()?.is_empty()
+            || d.pointer("/runtime/apply_failed").and_then(Value::as_bool) == Some(true)
+        {
+            return None;
+        }
+        self.revision.parse().ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,20 +216,5 @@ mod tests {
         assert!(validate_key("Upper.case").is_err());
         assert!(validate_key("a..b").is_err());
         assert!(validate_key("a.").is_err());
-    }
-}
-
-impl InstanceState {
-    pub fn confirmed_revision(&self) -> Option<i64> {
-        let d = self.delivery.as_ref()?;
-        if !self.applied_ok
-            || self.last_error.is_some()
-            || d.get("received")?.as_str()? != self.revision
-            || !d.get("pending_restart")?.as_array()?.is_empty()
-            || d.pointer("/runtime/apply_failed").and_then(Value::as_bool) == Some(true)
-        {
-            return None;
-        }
-        self.revision.parse().ok()
     }
 }

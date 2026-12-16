@@ -93,7 +93,7 @@ mod tests {
         let t = tokenize("知识库");
         assert!(t.contains(&"知".to_string()));
         assert!(t.contains(&"识".to_string()));
-        assert!(t.contains(&"知能".to_string()) == false);
+        assert!(!t.contains(&"知能".to_string()));
         assert!(t.contains(&"知识".to_string()));
         assert!(t.contains(&"识库".to_string()));
     }

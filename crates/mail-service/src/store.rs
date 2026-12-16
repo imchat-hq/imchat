@@ -266,9 +266,11 @@ pub enum MailError {
 
 pub type MailResult<T> = Result<T, MailError>;
 
+#[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait MailProvider: Send + Sync {
     /// 列出文件夹邮件（新→旧）；返回（当页摘要, 总数）
+    #[allow(clippy::too_many_arguments)]
     async fn list(
         &self,
         user: Uuid,

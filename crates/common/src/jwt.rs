@@ -75,6 +75,7 @@ pub fn issue_refresh_with_device(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn issue_typed(
     cfg: &JwtConfig,
     username: &str,
@@ -135,6 +136,35 @@ pub fn decode(cfg: &JwtConfig, token: &str) -> Result<SessionClaims> {
     )
     .context("JWT 校验失败")?;
     Ok(data.claims)
+}
+
+/// 业务接口访问令牌校验失败原因
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessTokenError {
+    /// 验签失败、过期、iss/aud 不符等
+    Invalid,
+    /// refresh token 不允许作为业务接口 Bearer 使用
+    RefreshNotAllowed,
+    /// jti 已被吊销（登出 / 禁用 / 后踢前）
+    Revoked,
+}
+
+/// 业务接口统一访问令牌校验（审计 S-01 / S2）：
+/// 1. 验签、过期、iss/aud 校验（复用 decode）
+/// 2. 拒绝 refresh token
+/// 3. 查询 jti 吊销状态（Redis 共享，Redis 不可用时降级进程内状态）
+pub async fn verify_access(
+    cfg: &JwtConfig,
+    token: &str,
+) -> Result<SessionClaims, AccessTokenError> {
+    let claims = decode(cfg, token).map_err(|_| AccessTokenError::Invalid)?;
+    if claims.is_refresh() {
+        return Err(AccessTokenError::RefreshNotAllowed);
+    }
+    if crate::session::is_revoked(&claims.jti).await {
+        return Err(AccessTokenError::Revoked);
+    }
+    Ok(claims)
 }
 
 fn env_value(name: &str) -> Option<String> {
@@ -209,5 +239,37 @@ mod tests {
         let uid = Uuid::new_v4();
         let (token, _) = issue(&expired, "admin", "IT", &[], uid).unwrap();
         assert!(decode(&cfg(), &token).is_err());
+    }
+
+    #[tokio::test]
+    async fn verify_access_accepts_valid_access() {
+        let uid = Uuid::new_v4();
+        let (token, claims) = issue(&cfg(), "u", "IT", &[], uid).unwrap();
+        let got = verify_access(&cfg(), &token)
+            .await
+            .expect("有效 access 应通过");
+        assert_eq!(got.jti, claims.jti);
+    }
+
+    #[tokio::test]
+    async fn verify_access_rejects_refresh_token() {
+        let uid = Uuid::new_v4();
+        let (refresh, _) =
+            issue_refresh(&cfg(), "u", "IT", &["admin".to_string()], uid, 600).unwrap();
+        assert_eq!(
+            verify_access(&cfg(), &refresh).await.unwrap_err(),
+            AccessTokenError::RefreshNotAllowed
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_access_rejects_revoked_access() {
+        let uid = Uuid::new_v4();
+        let (token, claims) = issue(&cfg(), "u", "IT", &[], uid).unwrap();
+        crate::session::revoke_access_jti(Some(uid), &claims.jti, claims.exp).await;
+        assert_eq!(
+            verify_access(&cfg(), &token).await.unwrap_err(),
+            AccessTokenError::Revoked
+        );
     }
 }

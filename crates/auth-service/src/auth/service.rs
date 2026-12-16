@@ -16,10 +16,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
-/// 登录入口 IP 级限流（审计 S6 / S-02）：固定窗口，默认 30 次/分钟/IP。
+/// 登录/注册入口 IP 级限流（审计 S6 / S-02 / S8）：固定窗口。
+/// 登录默认 30 次/分钟/IP（`EIM_LOGIN_IP_RATE`），注册默认 10 次/分钟/IP（`EIM_REGISTER_IP_RATE`）。
 /// 账号级锁定仍由 LockoutRegistry 负责；两层互补防撞库。
 /// 配置 `EIM_REDIS_URL` 时跨副本共享；否则进程内降级。
 struct IpRateLimiter {
+    namespace: &'static str,
     inner: std::sync::Mutex<std::collections::HashMap<IpAddr, (std::time::Instant, u32)>>,
     redis: Option<std::sync::Arc<common::redis::RedisClient>>,
     limit: u32,
@@ -27,13 +29,14 @@ struct IpRateLimiter {
 }
 
 impl IpRateLimiter {
-    fn new() -> Self {
-        let limit = std::env::var("EIM_LOGIN_IP_RATE")
+    fn new(namespace: &'static str, env_var: &str, default_limit: u32) -> Self {
+        let limit = std::env::var(env_var)
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(30)
+            .unwrap_or(default_limit)
             .max(1);
         Self {
+            namespace,
             inner: std::sync::Mutex::new(std::collections::HashMap::new()),
             redis: common::redis::RedisClient::from_env(),
             limit,
@@ -44,7 +47,7 @@ impl IpRateLimiter {
     /// Ok = 放行；Err(秒) = 需等待
     async fn check(&self, ip: IpAddr) -> Result<(), u64> {
         if let Some(redis) = &self.redis {
-            let key = format!("eim:login-ip:{ip}");
+            let key = format!("eim:{}:{ip}", self.namespace);
             match redis.incr(&key).await {
                 Ok(count) => {
                     if count == 1 {
@@ -94,7 +97,7 @@ impl IpRateLimiter {
 
     async fn clear(&self, ip: IpAddr) {
         if let Some(redis) = &self.redis {
-            let _ = redis.del(&format!("eim:login-ip:{ip}")).await;
+            let _ = redis.del(&format!("eim:{}:{ip}", self.namespace)).await;
         }
         self.inner
             .lock()
@@ -113,6 +116,8 @@ pub struct AuthService {
     policy: Arc<SecurityPolicyStore>,
     /// 登录 IP 限流（审计 S6）
     ip_limiter: IpRateLimiter,
+    /// 注册 IP 限流（审计 S8）
+    register_limiter: IpRateLimiter,
     /// 设备会话槽位（同设备类别后踢前；Redis 可用时多副本共享）
     slots: common::session::DeviceSlots,
 }
@@ -136,7 +141,8 @@ impl AuthService {
             lockouts: LockoutRegistry::new(section.lockout.clone()),
             jwt: section.jwt.clone(),
             policy,
-            ip_limiter: IpRateLimiter::new(),
+            ip_limiter: IpRateLimiter::new("login-ip", "EIM_LOGIN_IP_RATE", 30),
+            register_limiter: IpRateLimiter::new("register-ip", "EIM_REGISTER_IP_RATE", 10),
             slots: common::session::DeviceSlots::new(),
         }
     }
@@ -185,8 +191,26 @@ impl AuthService {
             .map(|p| (p, true)))
     }
 
+    /// 自助注册（带 IP 限流）：注册接口默认 10 次/分钟/IP（`EIM_REGISTER_IP_RATE`）
+    pub async fn register_with_ip(
+        &self,
+        req: &RegisterRequest,
+        ip: Option<IpAddr>,
+    ) -> Result<RegisterResponse, AuthError> {
+        if let Some(ip) = ip {
+            if let Err(retry_after_secs) = self.register_limiter.check(ip).await {
+                tracing::warn!(ip = %ip, retry_after_secs, "注册被拒：IP 限流");
+                return Err(AuthError::RateLimited { retry_after_secs });
+            }
+        }
+        self.register(req).await
+    }
+
     /// 自助注册：创建本地账号（待审核，管理员批准后启用）
     pub async fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, AuthError> {
+        if !self.policy.current().registration_enabled {
+            return Err(AuthError::RegistrationDisabled);
+        }
         // 用户名：3~32 字符，仅限字母/数字/_ . -
         let username = req.username.trim();
         let valid = (3..=32).contains(&username.chars().count())
@@ -440,6 +464,7 @@ impl AuthService {
     /// 新会话占据槽位后旧会话令牌立即吊销（后踢前），另一类别不受影响。
     /// `rotated_refresh` 是本次刷新消费掉的旧 refresh jti，用于避免刷新轮换时
     /// 把「自己的旧 access」当成被顶下线的会话吊销。
+    #[allow(clippy::too_many_arguments)]
     async fn issue_tokens(
         &self,
         user_id: Uuid,
@@ -720,6 +745,7 @@ mod tests {
         Arc::new(SecurityPolicyStore::load(
             path,
             common::runtime_config::SecurityPolicy {
+                registration_enabled: true,
                 mfa_force: mfa,
                 radius_enabled: false,
                 session_ttl_hours: 8,

@@ -111,7 +111,7 @@ pub struct PgStore {
 impl PgStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, SCHEMA).await?;
+        common::pg::apply_schema(&pool, "meet-service", SCHEMA).await?;
         Ok(Self { pool })
     }
 

@@ -19,6 +19,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 /// 配置来源：静态快照（测试）/ 管理端文件热加载
+#[allow(clippy::large_enum_variant)]
 enum ConfigSource {
     Static(LdapConfig),
     Hot(Arc<LdapConfigStore>),

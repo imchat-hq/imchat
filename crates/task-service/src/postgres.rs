@@ -90,7 +90,7 @@ pub struct PgStore {
 impl PgStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, SCHEMA).await?;
+        common::pg::apply_schema(&pool, "task-service", SCHEMA).await?;
         Ok(Self { pool })
     }
 
@@ -277,16 +277,16 @@ impl TaskStore for PgStore {
         if let Some(a) = patch.assignee_id {
             t.assignee_id = a;
         }
-        if let Some(due) = patch.due_at.clone() {
+        if let Some(due) = patch.due_at {
             t.due_at = due;
         }
-        if let Some(start) = patch.start_at.clone() {
+        if let Some(start) = patch.start_at {
             t.start_at = start;
         }
-        if let Some(end) = patch.end_at.clone() {
+        if let Some(end) = patch.end_at {
             t.end_at = end;
         }
-        if let Some(rem) = patch.remind_before_min.clone() {
+        if let Some(rem) = patch.remind_before_min {
             t.remind_before_min = rem;
         }
         if let Some(project) = patch.project.clone() {

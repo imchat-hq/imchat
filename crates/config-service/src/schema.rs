@@ -32,6 +32,7 @@ impl ItemMeta {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn item(
     app: &str,
     key: &str,
@@ -62,6 +63,16 @@ fn item(
 /// 内置 schema 清单（与代码同版本维护；升级新增项自动出现取默认值）
 pub fn registry() -> Vec<ItemMeta> {
     let mut v = vec![
+        item(
+            "auth",
+            "security.registration_enabled",
+            "开放自助注册",
+            "安全",
+            "bool",
+            Value::Bool(true),
+            Reload::Hot,
+            Sensitivity::Internal,
+        ),
         item(
             "auth",
             "security.mfa_force",

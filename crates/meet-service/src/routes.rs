@@ -59,7 +59,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/meetings/{id}/join", post(join_meeting))
         // Webhook 免 JWT，但强制校验 LiveKit 签名与 body 哈希
         .route("/api/v1/meetings/livekit/webhook", post(livekit_webhook))
-        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -89,12 +89,17 @@ async fn require_auth(
     let Some(token) = token else {
         return err_response(ErrorCode::Unauthorized);
     };
-    match common::jwt::decode(&state.settings.jwt, &token) {
+    match common::jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(claims) => {
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(_) => err_response(ErrorCode::TokenExpired),
+        Err(common::jwt::AccessTokenError::RefreshNotAllowed) => {
+            err_response(ErrorCode::Unauthorized)
+        }
+        Err(common::jwt::AccessTokenError::Invalid | common::jwt::AccessTokenError::Revoked) => {
+            err_response(ErrorCode::TokenExpired)
+        }
     }
 }
 
@@ -281,12 +286,12 @@ fn normalize_person(mut p: MeetingPerson) -> Option<MeetingPerson> {
 }
 
 /// 时间段是否与已预约会议冲突（仅看 scheduled；用户已参与或组织的会议）
-fn find_conflict<'a>(
-    meetings: &'a [Meeting],
+fn find_conflict(
+    meetings: &[Meeting],
     start_at: i64,
     end_at: i64,
     exclude: Option<Uuid>,
-) -> Option<&'a Meeting> {
+) -> Option<&Meeting> {
     meetings.iter().find(|m| {
         Some(m.id) != exclude
             && m.status == MeetingStatus::Scheduled
@@ -310,9 +315,7 @@ async fn system_stats(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = std::collections::BTreeMap::new();
     details.insert(
@@ -334,7 +337,7 @@ async fn system_stats(
     );
     Ok(Json(common::metrics::snapshot(
         "meet-service",
-        &env!("CARGO_PKG_VERSION").to_string(),
+        env!("CARGO_PKG_VERSION"),
         &state.settings.server.addr,
         details,
     )))
@@ -346,9 +349,7 @@ async fn internal_member(
     headers: axum::http::HeaderMap,
     Path((id, user_id)): Path<(String, String)>,
 ) -> Result<Json<serde_json::Value>, Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
     let meeting_id = Uuid::parse_str(&id).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -867,6 +868,41 @@ async fn livekit_webhook(
     }
 }
 
+async fn clean_room(state: AppState, id: Uuid, room: String) {
+    let cfg = state.livekit.current().to_livekit();
+    delete_pending(state.store.as_ref(), &cfg, id, &room).await
+}
+
+pub(crate) async fn delete_pending(
+    store: &dyn crate::store::MeetingStore,
+    cfg: &common::config::LiveKitConfig,
+    id: Uuid,
+    room: &str,
+) {
+    if let Err(e) = token::delete_room(cfg, room).await {
+        tracing::warn!(%id,%e,"删除房间失败，稍后重试");
+    } else if let Err(e) = store.room_deleted(id).await {
+        tracing::warn!(%id,?e,"保存房间清理结果失败");
+    }
+}
+
+pub async fn retry_rooms(state: AppState) {
+    loop {
+        match state.store.pending_rooms().await {
+            Ok(rooms) => {
+                for (id, room, since) in rooms {
+                    if chrono::Utc::now().timestamp_millis() - since > 300_000 {
+                        tracing::error!(%id,"房间清理超过五分钟");
+                    }
+                    clean_room(state.clone(), id, room).await;
+                }
+            }
+            Err(e) => tracing::warn!(?e, "读取待清理房间失败"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1322,40 +1358,5 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{join}");
         assert_eq!(join["name"], "王芳");
-    }
-}
-
-async fn clean_room(state: AppState, id: Uuid, room: String) {
-    let cfg = state.livekit.current().to_livekit();
-    delete_pending(state.store.as_ref(), &cfg, id, &room).await
-}
-
-pub(crate) async fn delete_pending(
-    store: &dyn crate::store::MeetingStore,
-    cfg: &common::config::LiveKitConfig,
-    id: Uuid,
-    room: &str,
-) {
-    if let Err(e) = token::delete_room(cfg, room).await {
-        tracing::warn!(%id,%e,"删除房间失败，稍后重试");
-    } else if let Err(e) = store.room_deleted(id).await {
-        tracing::warn!(%id,?e,"保存房间清理结果失败");
-    }
-}
-
-pub async fn retry_rooms(state: AppState) {
-    loop {
-        match state.store.pending_rooms().await {
-            Ok(rooms) => {
-                for (id, room, since) in rooms {
-                    if chrono::Utc::now().timestamp_millis() - since > 300_000 {
-                        tracing::error!(%id,"房间清理超过五分钟");
-                    }
-                    clean_room(state.clone(), id, room).await;
-                }
-            }
-            Err(e) => tracing::warn!(?e, "读取待清理房间失败"),
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
     }
 }

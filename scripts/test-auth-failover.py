@@ -24,15 +24,20 @@ def port():
         return s.getsockname()[1]
 
 
-def call(addr, path, body=None):
-    data = json.dumps(body).encode() if body else None
-    req = urllib.request.Request(f"http://127.0.0.1:{addr}{path}", data,
-                                 {"content-type": "application/json"})
+def call(addr, path, body=None, cookie=None):
+    """返回 (status, json, refresh_cookie)。refresh cookie 走 HttpOnly Set-Cookie。"""
+    data = json.dumps(body if body is not None else {}).encode() if body is not None else None
+    headers = {"content-type": "application/json"}
+    if cookie:
+        headers["cookie"] = cookie
+    req = urllib.request.Request(f"http://127.0.0.1:{addr}{path}", data, headers)
     try:
         with http.open(req, timeout=10) as res:
-            return res.status, json.load(res) if body else {}
+            set_cookie = res.headers.get("set-cookie")
+            pair = set_cookie.split(";", 1)[0] if set_cookie else None
+            return res.status, json.load(res) if body else {}, pair
     except urllib.error.HTTPError as error:
-        return error.code, {}
+        return error.code, {}, None
 
 
 def run(directory):
@@ -87,22 +92,29 @@ def run(directory):
             else:
                 raise RuntimeError("auth readiness timed out")
         a, b = [addr for addr, _ in nodes]
-        status, tokens = call(a, "/api/v1/auth/login", login)
+        status, _, cookie = call(a, "/api/v1/auth/login", login)
         assert status == 200, status
-        refresh = {"refresh_token": tokens["refresh_token"]}
+        assert cookie and cookie.startswith("eim_refresh="), cookie
+
+        def refresh(node):
+            code, _, next_cookie = call(node, "/api/v1/auth/refresh", {}, cookie)
+            return code, next_cookie
+
+        # 并发刷新：同一 cookie 只能成功一次（一次性轮换）
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            responses = list(pool.map(lambda n: call(n, "/api/v1/auth/refresh", refresh), [a, b]))
+            responses = list(pool.map(refresh, [a, b]))
         assert sorted(s for s, _ in responses) == [200, 401]
-        valid = {"refresh_token": next(v["refresh_token"] for s, v in responses if s == 200)}
+        valid = next(c for s, c in responses if s == 200)
+        assert valid and valid.startswith("eim_refresh="), valid
         print("PASS concurrent refresh across processes", flush=True)
         server.terminate()
         assert server.wait(timeout=10) == 0
         assert call(a, "/api/v1/auth/login", login)[0] == 503
-        assert call(b, "/api/v1/auth/refresh", valid)[0] == 503
+        assert call(b, "/api/v1/auth/refresh", {}, valid)[0] == 503
         print("PASS Redis outage", flush=True)
         redis()
         for _ in range(45):
-            status, _ = call(b, "/api/v1/auth/refresh", valid)
+            status, _, _ = call(b, "/api/v1/auth/refresh", {}, valid)
             if status != 503:
                 break
             time.sleep(1)

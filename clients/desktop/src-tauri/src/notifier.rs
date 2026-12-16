@@ -65,12 +65,16 @@ impl Notifier {
             inner.stop_tx = Some(stop_tx);
         }
         // 固定本次登录的目标，重连时也不重新读取其他环境的设置。
-        let ws_url = resolve_ws_url(&self.settings.get());
+        let cfg = self.settings.get();
+        let ws_url = resolve_ws_url(&cfg);
+        let api_base = resolve_api_base(&cfg.server_url, &ws_url);
         let notifier = self.clone();
         // 命令层可能运行在非 Tokio 上下文（Tauri IPC 主线程），
         // 必须用 Tauri 管理的运行时 spawn，直接 tokio::spawn 会 panic。
         let task = tauri::async_runtime::spawn(async move {
-            notifier.ws_loop(app, token, user_id, ws_url, stop_rx).await;
+            notifier
+                .ws_loop(app, token, user_id, ws_url, api_base, stop_rx)
+                .await;
         });
         self.lock().task = Some(task);
         tracing::debug!("桌面客户端：后台消息监听已启动");
@@ -102,15 +106,17 @@ impl Notifier {
         self.lock().token.is_some()
     }
 
-    /// WS 主循环：连接 → 收帧 → 断线重连（token 被清除时退出）
+    /// WS 主循环：换一次性票据 → 连接 → 收帧 → 断线重连（token 被清除时退出）
     async fn ws_loop(
         &self,
         app: AppHandle,
         token: String,
         user_id: Option<Uuid>,
         ws_url: String,
+        api_base: String,
         mut stop_rx: watch::Receiver<bool>,
     ) {
+        let http = reqwest::Client::new();
         loop {
             // 会话已清除 → 退出
             if *stop_rx.borrow() || self.lock().token.as_deref() != Some(token.as_str()) {
@@ -120,7 +126,49 @@ impl Notifier {
                 tracing::warn!("桌面客户端：未配置 IM WS 地址，监听暂停");
                 return;
             }
-            let url = format!("{ws_url}?token={token}");
+            if api_base.is_empty() {
+                tracing::warn!("桌面客户端：无法推导网关 API 地址，监听暂停");
+                return;
+            }
+            // 审计 S4：JWT 不再放入 WS URL，先通过 Bearer 换取 60s 一次性票据
+            let ticket_url = format!("{api_base}/api/v1/ws-ticket");
+            let ticket = match http.post(&ticket_url).bearer_auth(&token).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    match resp.json::<serde_json::Value>().await {
+                        Ok(v) => v
+                            .get("ticket")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        Err(e) => {
+                            tracing::debug!("桌面客户端：解析 WS 票据失败 {e}");
+                            String::new()
+                        }
+                    }
+                }
+                Ok(resp) if resp.status().as_u16() == 401 => {
+                    tracing::warn!(
+                        "桌面客户端：会话令牌已过期（换票 401），等待前端刷新后重启监听"
+                    );
+                    return;
+                }
+                Ok(resp) => {
+                    tracing::debug!(status = %resp.status(), "桌面客户端：换取 WS 票据失败");
+                    String::new()
+                }
+                Err(e) => {
+                    tracing::debug!("桌面客户端：换取 WS 票据请求失败 {e}");
+                    String::new()
+                }
+            };
+            if ticket.is_empty() {
+                if *stop_rx.borrow() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(RECONNECT_SECS)).await;
+                continue;
+            }
+            let url = format!("{ws_url}?ticket={ticket}");
             tracing::debug!("桌面客户端：连接 IM WS {ws_url}");
 
             match connect_async(&url).await {
@@ -166,14 +214,9 @@ impl Notifier {
                     }
                 }
                 Err(e) => {
-                    let text = e.to_string();
-                    if text.contains("401") {
-                        // access token 过期：停止重连，等 Web 端刷新后通过 set_session 重启，
-                        // 避免用旧 token 每 3s 打一次 401（网关/im 日志被刷屏）
-                        tracing::warn!("桌面客户端：会话令牌已过期（401），等待前端刷新后重启监听");
-                        return;
-                    }
-                    tracing::debug!("桌面客户端：WS 连接失败 {text}");
+                    // 票据可能刚好过期：交给下一轮重新换票；若 token 本身失效，
+                    // 下一轮换票会返回 401 并停止监听等待前端刷新。
+                    tracing::debug!("桌面客户端：WS 连接失败 {}", e);
                 }
             }
 
@@ -285,6 +328,29 @@ fn resolve_ws_url(cfg: &DesktopSettings) -> String {
     crate::settings::derive_ws_url(&cfg.server_url)
 }
 
+/// 网关 HTTP API 基址：优先 server_url，否则从 ws_url 反推同源 http(s) 地址
+fn resolve_api_base(server_url: &str, ws_url: &str) -> String {
+    let raw = if !server_url.trim().is_empty() {
+        server_url.trim()
+    } else {
+        ws_url.trim()
+    };
+    let raw = raw.trim_end_matches('/');
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return String::new();
+    };
+    let http_scheme = match scheme.to_ascii_lowercase().as_str() {
+        "https" | "wss" => "https",
+        _ => "http",
+    };
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.is_empty() {
+        String::new()
+    } else {
+        format!("{http_scheme}://{host_port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +411,18 @@ mod tests {
             ws_url: "  ".into(),
         };
         assert_eq!(resolve_ws_url(&cfg2), "ws://127.0.0.1:8080/ws");
+    }
+
+    #[test]
+    fn api_base_derivation() {
+        assert_eq!(
+            resolve_api_base("http://127.0.0.1:8080/", "ws://ignored/ws"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            resolve_api_base("", "wss://im.example.com/ws"),
+            "https://im.example.com"
+        );
+        assert_eq!(resolve_api_base("", "not-a-url"), "");
     }
 }

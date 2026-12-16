@@ -33,6 +33,8 @@ async fn main() -> anyhow::Result<()> {
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
 
+    common::security::guard_database_url("config-service", &settings.database.url)?;
+
     // 主密钥：secret 信封加密用。生产模式必须配置；开发可选（缺失时拒绝写 secret）
     let cipher = match common::security::env_nonempty("EIM_CONFIG_MASTER_KEY") {
         Some(k) => Some(Arc::new(SecretCipher::from_base64(&k)?)),
@@ -80,7 +82,13 @@ async fn main() -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state)
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("config-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(
         addr = %settings.server.addr,

@@ -171,7 +171,7 @@ impl MailProvider for DemoProvider {
             .cloned()
             .collect();
         // 新→旧
-        items.sort_by(|a, b| b.ts.cmp(&a.ts));
+        items.sort_by_key(|m| std::cmp::Reverse(m.ts));
         let total = items.len() as u64;
         let page: Vec<MailSummary> = items
             .into_iter()

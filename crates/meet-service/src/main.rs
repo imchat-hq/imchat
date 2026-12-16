@@ -37,9 +37,11 @@ async fn main() -> anyhow::Result<()> {
         "meet-service",
         &[
             ("jwt.secret", settings.jwt.secret.as_str()),
+            ("livekit.api_key", settings.livekit.api_key.as_str()),
             ("livekit.api_secret", settings.livekit.api_secret.as_str()),
         ],
     )?;
+    common::security::guard_database_url("meet-service", &settings.database.url)?;
     // 审计 A-03：多副本 + 本地 JSON 快照会互相覆盖
     common::security::guard_file_store("meet-service", settings.database.url.is_empty())?;
 
@@ -126,7 +128,13 @@ async fn main() -> anyhow::Result<()> {
     };
 
     tokio::spawn(routes::retry_rooms(state.clone()));
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state)
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("meet-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "meet-service 就绪");
 

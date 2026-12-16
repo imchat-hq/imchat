@@ -63,7 +63,7 @@ async fn call(
     let has_body = body.is_some();
     let payload = body
         .map(|b| Body::from(serde_json::to_vec(&b).unwrap()))
-        .unwrap_or_else(|| Body::empty());
+        .unwrap_or_else(Body::empty);
     if has_body {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }

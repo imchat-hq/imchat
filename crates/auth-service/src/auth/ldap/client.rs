@@ -108,6 +108,15 @@ pub struct LdapClient {
 impl LdapClient {
     /// 按配置建立连接（ldaps 走系统 TLS，可选跳过证书校验）
     pub async fn connect(cfg: &LdapConfig) -> Result<Self, LdapError> {
+        // 审计 S9：生产模式禁止跳过 TLS 证书校验
+        if cfg.tls_skip_verify {
+            if common::security::strict_security() {
+                return Err(LdapError::Tls(
+                    "生产模式禁止跳过 LDAP 服务器 TLS 证书校验".into(),
+                ));
+            }
+            tracing::warn!(url = %cfg.url, "LDAP 跳过 TLS 证书校验（仅限内网测试，生产模式将拒绝）");
+        }
         let (tls, host, port) = parse_url(&cfg.url)?;
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 30));
         let stream = tokio::time::timeout(timeout, TcpStream::connect((host.as_str(), port)))

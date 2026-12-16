@@ -55,6 +55,12 @@ export interface MeInfo {
   expires_at: number;
 }
 
+/** 登录页公开配置（未登录可读，由服务端安全策略下发） */
+export interface AuthPublicConfig {
+  /** 是否开放自助注册；关闭后登录页隐藏注册入口且后端拒绝注册 */
+  registration_enabled: boolean;
+}
+
 export interface LoginResponse {
   token: string;
   expires_at: number;

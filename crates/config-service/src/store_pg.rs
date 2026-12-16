@@ -90,7 +90,7 @@ fn sens_from(s: &str) -> Sensitivity {
 
 impl PgStore {
     pub async fn connect(pool: PgPool) -> StoreResult<Self> {
-        common::pg::apply_schema(&pool, MIGRATIONS)
+        common::pg::apply_schema(&pool, "config-service", MIGRATIONS)
             .await
             .map_err(err)?;
         Ok(Self { pool })

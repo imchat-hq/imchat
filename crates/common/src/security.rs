@@ -18,12 +18,18 @@ const INTERNAL_HEADER: &str = "x-internal-token";
 const WEAK_SECRETS: &[&str] = &[
     "dev-only-secret-change-me",
     "devsecret",
+    "dev-internal-token",
+    "change-me-internal-token",
+    "devkey",
     "change-me",
     "changeme",
     "secret",
     "admin123",
     "pass123",
 ];
+
+/// 已知的开发默认数据库口令（生产模式必须替换）
+const WEAK_DB_PASSWORDS: &[&str] = &["eim", "postgres", "password"];
 
 pub fn env_mode() -> String {
     std::env::var("EIM_ENV")
@@ -69,6 +75,13 @@ pub fn secure_startup(service: &str, secrets: &[(&str, &str)]) -> anyhow::Result
             );
         }
     }
+    // 审计 S3：严格模式必须显式配置强内部令牌，禁止依赖“未配置就放行”的默认行为
+    guard_internal_token_policy(
+        service,
+        internal_token().as_deref(),
+        strict,
+        replicas_from_env(),
+    )?;
     if strict
         && std::env::var("EIM_CORS_ORIGINS")
             .unwrap_or_default()
@@ -76,6 +89,81 @@ pub fn secure_startup(service: &str, secrets: &[(&str, &str)]) -> anyhow::Result
             .is_empty()
     {
         tracing::warn!("生产模式未配置 EIM_CORS_ORIGINS：将拒绝跨域请求（仅同源可用）");
+    }
+    Ok(())
+}
+
+/// 内部令牌启动守卫（审计 S3）：
+/// - 严格模式（production / EIM_STRICT_SECURITY）未配置或仍为默认弱令牌 → 拒绝启动；
+/// - 任意模式：`EIM_REPLICAS>1` 且未配置内部令牌 → 拒绝启动（多副本内部端点必须鉴权）。
+pub fn guard_internal_token(service: &str, configured: Option<&str>) -> anyhow::Result<()> {
+    guard_internal_token_policy(service, configured, strict_security(), replicas_from_env())
+}
+
+fn guard_internal_token_policy(
+    service: &str,
+    configured: Option<&str>,
+    strict: bool,
+    replicas: u32,
+) -> anyhow::Result<()> {
+    let value = configured.map(str::trim).filter(|v| !v.is_empty());
+    match value {
+        Some(v) if is_weak_secret(v) => {
+            if strict {
+                anyhow::bail!(
+                    "[安全] {service} 的 EIM_INTERNAL_TOKEN 仍为默认/弱值；\
+                     生产模式（EIM_ENV=production）拒绝启动，请通过 Secret 注入强随机令牌"
+                );
+            }
+            tracing::warn!(
+                service,
+                "安全告警：EIM_INTERNAL_TOKEN 为默认/弱值（仅限开发；EIM_ENV=production 会拒绝启动）"
+            );
+        }
+        None => {
+            if strict {
+                anyhow::bail!(
+                    "[安全] {service} 生产模式必须配置 EIM_INTERNAL_TOKEN；\
+                     内部端点不允许在未配置令牌时匿名放行"
+                );
+            }
+            if replicas > 1 {
+                anyhow::bail!(
+                    "[安全] {service} 检测到 EIM_REPLICAS={replicas} 但未配置 EIM_INTERNAL_TOKEN：\
+                     多副本部署的内部端点必须启用令牌鉴权"
+                );
+            }
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+/// 数据库连接串弱口令守卫（审计 S7）：严格模式下拒绝开发默认口令。
+pub fn guard_database_url(service: &str, url: &str) -> anyhow::Result<()> {
+    let url = url.trim();
+    if url.is_empty() || !strict_security() {
+        return Ok(());
+    }
+    let Some(rest) = url.split_once("://").map(|(_, r)| r) else {
+        return Ok(());
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let Some((userinfo, _host)) = authority.rsplit_once('@') else {
+        return Ok(());
+    };
+    let Some((_, password)) = userinfo.split_once(':') else {
+        return Ok(());
+    };
+    if is_weak_secret(password)
+        || WEAK_DB_PASSWORDS
+            .iter()
+            .any(|weak| weak.eq_ignore_ascii_case(password.trim()))
+    {
+        anyhow::bail!(
+            "[安全] {service} 的数据库连接串仍使用默认弱口令；\
+             生产模式（EIM_ENV=production）拒绝启动，请通过 Secret 注入强随机口令"
+        );
     }
     Ok(())
 }
@@ -94,10 +182,7 @@ pub fn env_nonempty(name: &str) -> Option<String> {
 /// - 生产模式默认要求 PostgreSQL；确需文件存储须显式 `EIM_ALLOW_FILE_STORAGE=1`
 /// - 无论开发/生产，`EIM_REPLICAS>1` 且文件存储都拒绝启动
 pub fn guard_file_store(service: &str, using_file_store: bool) -> anyhow::Result<()> {
-    let replicas = std::env::var("EIM_REPLICAS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .unwrap_or(1);
+    let replicas = replicas_from_env();
     let allow_file = matches!(
         std::env::var("EIM_ALLOW_FILE_STORAGE")
             .unwrap_or_default()
@@ -140,7 +225,52 @@ fn guard_file_store_policy(
     Ok(())
 }
 
-/// 内部端点令牌（未配置 = 开发模式，允许匿名访问）
+fn replicas_from_env() -> u32 {
+    std::env::var("EIM_REPLICAS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1)
+}
+
+/// 内存存储守卫（审计 S1）：无数据库时使用内存存储的服务（auth/task）。
+///
+/// - 严格模式（`EIM_ENV=production` 或 `EIM_STRICT_SECURITY=1`）：无条件拒绝启动；
+/// - 任意模式：`EIM_REPLICAS>1` 且使用内存存储时拒绝启动（多副本数据不一致）；
+/// - 开发模式单副本允许启动（保留开箱即用与单元测试体验）。
+pub fn guard_memory_store(service: &str, using_memory: bool) -> anyhow::Result<()> {
+    guard_memory_store_policy(
+        service,
+        using_memory,
+        strict_security(),
+        replicas_from_env(),
+    )
+}
+
+fn guard_memory_store_policy(
+    service: &str,
+    using_memory: bool,
+    strict: bool,
+    replicas: u32,
+) -> anyhow::Result<()> {
+    if !using_memory {
+        return Ok(());
+    }
+    if strict {
+        anyhow::bail!(
+            "[安全] {service} 严格模式（production / EIM_STRICT_SECURITY）必须配置数据库，\
+             不能使用内存存储（重启会丢失数据、多副本不一致）"
+        );
+    }
+    if replicas > 1 {
+        anyhow::bail!(
+            "[安全] {service} 检测到 EIM_REPLICAS={replicas} 且使用内存存储：\
+             多副本数据不一致，请配置数据库或将副本数设为 1"
+        );
+    }
+    Ok(())
+}
+
+/// 内部端点令牌（未配置 = 开发模式允许匿名；严格模式 fail-closed）
 pub fn internal_token() -> Option<String> {
     std::env::var("EIM_INTERNAL_TOKEN")
         .ok()
@@ -148,16 +278,28 @@ pub fn internal_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// 请求是否通过内部令牌校验。
 ///
-/// 未配置令牌时返回 true（开发模式）；配置后必须携带匹配的 `x-internal-token`。
+/// 配置了令牌时必须携带匹配的 `x-internal-token`；未配置令牌仅在开发模式放行，
+/// 生产/严格模式一律拒绝（审计 S3 fail-closed）。
 pub fn internal_ok(headers: &HeaderMap) -> bool {
     match internal_token() {
-        None => true,
+        None => !strict_security(),
         Some(expected) => headers
             .get(INTERNAL_HEADER)
             .and_then(|v| v.to_str().ok())
-            .map(|v| v.trim() == expected)
+            .map(|v| constant_time_eq(v.trim().as_bytes(), expected.as_bytes()))
             .unwrap_or(false),
     }
 }
@@ -189,8 +331,41 @@ mod tests {
         assert!(is_weak_secret(""));
         assert!(is_weak_secret("   "));
         assert!(is_weak_secret("dev-only-secret-change-me"));
+        assert!(is_weak_secret("dev-internal-token"));
+        assert!(is_weak_secret("devkey"));
         assert!(is_weak_secret("ADMIN123"));
         assert!(!is_weak_secret("q7Zp2mK4vN8xR1tY6wB3cF9hJ0sL5dG2"));
+    }
+
+    #[test]
+    fn internal_token_guard_requires_strong_token_in_strict_mode() {
+        // 严格模式：未配置 / 默认弱令牌都拒绝启动
+        assert!(guard_internal_token_policy("auth-service", None, true, 1).is_err());
+        assert!(
+            guard_internal_token_policy("auth-service", Some("dev-internal-token"), true, 1)
+                .is_err()
+        );
+        assert!(guard_internal_token_policy(
+            "auth-service",
+            Some("q7Zp2mK4vN8xR1tY6wB3cF9hJ0sL5dG2"),
+            true,
+            3
+        )
+        .is_ok());
+        // 开发单副本：允许未配置（保留本地开箱即用）
+        assert!(guard_internal_token_policy("gateway", None, false, 1).is_ok());
+        // 多副本：即使非严格模式也要求内部令牌
+        assert!(guard_internal_token_policy("gateway", None, false, 2).is_err());
+        assert!(
+            guard_internal_token_policy("gateway", Some("dev-internal-token"), false, 2).is_ok()
+        );
+    }
+
+    #[test]
+    fn constant_time_eq_checks_length_and_content() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
     }
 
     #[test]
@@ -207,5 +382,14 @@ mod tests {
         assert!(err.to_string().contains("EIM_ALLOW_FILE_STORAGE=1"));
         assert!(guard_file_store_policy("meet-service", true, true, 1, true).is_ok());
         assert!(guard_file_store_policy("meet-service", false, true, 2, false).is_ok());
+    }
+
+    #[test]
+    fn memory_store_guard_blocks_production_and_multi_replica() {
+        assert!(guard_memory_store_policy("auth-service", true, true, 1).is_err());
+        assert!(guard_memory_store_policy("auth-service", true, false, 2).is_err());
+        assert!(guard_memory_store_policy("task-service", true, true, 3).is_err());
+        assert!(guard_memory_store_policy("auth-service", true, false, 1).is_ok());
+        assert!(guard_memory_store_policy("auth-service", false, true, 3).is_ok());
     }
 }

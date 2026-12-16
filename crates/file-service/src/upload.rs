@@ -148,6 +148,7 @@ pub async fn load_session(store: &DiskStore, id: Uuid) -> Result<UploadSession, 
 
 /// 创建上传会话：校验大小/扩展名，生成目录与只读元信息。
 /// `chunk_size` 取自策略快照并冻结进 session.json（M7）。
+#[allow(clippy::too_many_arguments)]
 pub async fn create_session(
     store: &DiskStore,
     policy: &FilePolicy,
@@ -171,7 +172,7 @@ pub async fn create_session(
 
     let chunk_size = policy.chunk_size;
     let chunk_count =
-        u32::try_from((size + chunk_size - 1) / chunk_size).map_err(|_| ErrorCode::FileTooLarge)?;
+        u32::try_from(size.div_ceil(chunk_size)).map_err(|_| ErrorCode::FileTooLarge)?;
     let upload_id = Uuid::new_v4();
 
     tokio::fs::create_dir_all(chunks_dir(store, upload_id))

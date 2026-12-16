@@ -147,7 +147,7 @@ impl ConfigStore for MemStore {
             .filter(|r| r.app_id == app && r.env == env)
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.revision.cmp(&a.revision));
+        v.sort_by_key(|r| std::cmp::Reverse(r.revision));
         Ok(v)
     }
 
@@ -219,7 +219,7 @@ impl ConfigStore for MemStore {
             .filter(|a| app.is_none_or(|x| a.app_id == x) && env.is_none_or(|x| a.env == x))
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.id.cmp(&a.id));
+        v.sort_by_key(|a| std::cmp::Reverse(a.id));
         v.truncate(limit);
         Ok(v)
     }

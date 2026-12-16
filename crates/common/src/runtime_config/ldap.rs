@@ -1,6 +1,101 @@
 use super::*;
+use aes_gcm::{
+    aead::{Aead, AeadCore, OsRng},
+    Aes256Gcm, KeyInit, Nonce,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use std::collections::BTreeMap;
 // ==================== LDAP / 企业目录配置 ====================
+
+/// 绑定密码落盘密文前缀：`enc:v1:<base64(nonce[12] || ciphertext)>`（AES-256-GCM）
+const ENC_PREFIX: &str = "enc:v1:";
+
+fn bind_key_path(config_path: &std::path::Path) -> PathBuf {
+    config_path.with_file_name("ldap-bind.key")
+}
+
+fn parse_bind_key(raw: &[u8]) -> anyhow::Result<[u8; 32]> {
+    raw.try_into()
+        .map_err(|_| anyhow::anyhow!("LDAP 绑定密码密钥必须为 32 字节"))
+}
+
+/// 读取/首次生成绑定密码加密密钥：
+/// 优先 `EIM_LDAP_BIND_KEY`（Base64 编码的 32 字节），否则与配置同目录的 `ldap-bind.key`（0600）。
+fn bind_key(config_path: &std::path::Path, create: bool) -> anyhow::Result<[u8; 32]> {
+    if let Ok(v) = std::env::var("EIM_LDAP_BIND_KEY") {
+        let v = v.trim();
+        if !v.is_empty() {
+            let raw = B64
+                .decode(v)
+                .map_err(|_| anyhow::anyhow!("EIM_LDAP_BIND_KEY 不是合法的 Base64"))?;
+            return parse_bind_key(&raw);
+        }
+    }
+    let path = bind_key_path(config_path);
+    if create && !path.try_exists()? {
+        let key = Aes256Gcm::generate_key(&mut OsRng);
+        crate::fsutil::write_private(&path, &key)?;
+        return parse_bind_key(&key);
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|e| anyhow::anyhow!("读取 LDAP 绑定密码密钥失败（{}）：{e}", path.display()))?;
+    parse_bind_key(&raw)
+}
+
+fn encrypt_bind_pass(config_path: &std::path::Path, plain: &str) -> anyhow::Result<String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    let key = bind_key(config_path, true)?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("LDAP 密钥无效"))?;
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+    let ct = cipher
+        .encrypt(&nonce, plain.as_bytes())
+        .map_err(|_| anyhow::anyhow!("LDAP 绑定密码加密失败"))?;
+    let mut buf = Vec::with_capacity(12 + ct.len());
+    buf.extend_from_slice(&nonce);
+    buf.extend_from_slice(&ct);
+    Ok(format!("{ENC_PREFIX}{}", B64.encode(buf)))
+}
+
+fn decrypt_bind_pass(config_path: &std::path::Path, stored: &str) -> String {
+    // 历史明文配置（无前缀）原样返回，下次持久化时自动加密
+    let Some(b64) = stored.strip_prefix(ENC_PREFIX) else {
+        return stored.to_string();
+    };
+    let parsed = (|| -> anyhow::Result<String> {
+        let raw = B64
+            .decode(b64)
+            .map_err(|_| anyhow::anyhow!("密文 Base64 无效"))?;
+        if raw.len() < 12 + 16 {
+            anyhow::bail!("密文长度不足");
+        }
+        let (nonce, body) = raw.split_at(12);
+        let key = bind_key(config_path, false)?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("密钥无效"))?;
+        let plain = cipher
+            .decrypt(Nonce::from_slice(nonce), body)
+            .map_err(|_| anyhow::anyhow!("解密失败（密钥不匹配或密文损坏）"))?;
+        String::from_utf8(plain).map_err(|_| anyhow::anyhow!("解密结果不是合法 UTF-8"))
+    })();
+    match parsed {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(
+                path = %config_path.display(),
+                error = %e,
+                "LDAP 绑定密码解密失败，已置空（请在管理端重新填写绑定密码）"
+            );
+            String::new()
+        }
+    }
+}
+
+fn parse_ldap_config(path: &std::path::Path, text: &str) -> Option<LdapConfig> {
+    let mut cfg = serde_json::from_str::<LdapConfig>(text).ok()?;
+    cfg.bind_pass = decrypt_bind_pass(path, &cfg.bind_pass);
+    Some(cfg)
+}
 
 /// 认证 Provider 类型（目录来源）
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -226,7 +321,7 @@ impl LdapConfigStore {
         let path = path.into();
         let (data, mtime) = match std::fs::read_to_string(&path) {
             Ok(text) => (
-                serde_json::from_str::<LdapConfig>(&text).unwrap_or_default(),
+                parse_ldap_config(&path, &text).unwrap_or_default(),
                 file_mtime(&path),
             ),
             Err(_) => (LdapConfig::default(), None),
@@ -259,7 +354,7 @@ impl LdapConfigStore {
             lock(&self.inner).mtime = mtime;
             return false;
         };
-        let Ok(cfg) = serde_json::from_str::<LdapConfig>(&text) else {
+        let Some(cfg) = parse_ldap_config(&self.path, &text) else {
             tracing::warn!(path = %self.path.display(), "LDAP 配置解析失败，保持当前内存配置");
             lock(&self.inner).mtime = mtime;
             return false;
@@ -366,6 +461,10 @@ impl LdapConfigStore {
             if c.group_attr.is_empty() && !c.group_role_map.is_empty() {
                 anyhow::bail!("配置了组角色映射时必须填写组成员属性（通常为 memberOf）");
             }
+            // 审计 S9：生产模式禁止跳过 LDAP TLS 证书校验
+            if c.tls_skip_verify && crate::security::strict_security() {
+                anyhow::bail!("生产模式禁止跳过 LDAP TLS 证书校验（tls_skip_verify 必须为 false）");
+            }
         }
         self.persist()?;
         Ok(self.view())
@@ -375,7 +474,10 @@ impl LdapConfigStore {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(&lock(&self.inner).data)?;
+        // 审计 S9：bind_pass 落盘加密，内存仍保留明文供 LDAP 客户端使用
+        let mut on_disk = lock(&self.inner).data.clone();
+        on_disk.bind_pass = encrypt_bind_pass(&self.path, &on_disk.bind_pass)?;
+        let text = serde_json::to_string_pretty(&on_disk)?;
         crate::fsutil::write_private(&self.path, text.as_bytes())?;
         lock(&self.inner).mtime = file_mtime(&self.path);
         tracing::debug!(path = %self.path.display(), "LDAP 配置已持久化");

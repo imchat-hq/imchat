@@ -32,13 +32,18 @@ fn tmp_policy(tag: &str) -> std::path::PathBuf {
 }
 
 async fn app(mfa: bool) -> axum::Router {
+    build_app(mfa, true).await
+}
+
+async fn build_app(mfa: bool, registration_enabled: bool) -> axum::Router {
     let mut settings = AuthSettings::default();
     settings.auth.mfa.enabled = mfa;
     settings.auth.mfa.totp.issuer = "TestIM".into();
     let users: Arc<dyn UserStore> = Arc::new(MemoryUserStore::new(SeedCipher::random()));
     let security = Arc::new(SecurityPolicyStore::load(
-        tmp_policy(&format!("security-{mfa}")),
+        tmp_policy(&format!("security-{mfa}-{registration_enabled}")),
         SecurityPolicy {
+            registration_enabled,
             mfa_force: mfa,
             radius_enabled: false,
             session_ttl_hours: 8,
@@ -90,6 +95,71 @@ async fn login_token(app: &axum::Router, username: &str, password: &str) -> Stri
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     v["token"].as_str().unwrap().to_string()
+}
+
+/// 登录并通过响应 Set-Cookie 提取 refresh cookie（HttpOnly，审计 S5）
+async fn login_cookie(
+    app: &axum::Router,
+    body: serde_json::Value,
+) -> (u16, String, serde_json::Value) {
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let set_cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    if status == 200 {
+        assert!(
+            set_cookie.contains("HttpOnly"),
+            "refresh cookie 必须 HttpOnly"
+        );
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(
+            v.get("refresh_token").is_none(),
+            "响应体不应暴露 refresh_token"
+        );
+    }
+    let cookie = set_cookie.split(';').next().unwrap_or_default().to_string();
+    (status, cookie, v)
+}
+
+/// 携带 Cookie 调用刷新接口（请求体为空对象）
+async fn refresh_req(app: &axum::Router, cookie: &str) -> (u16, Option<String>) {
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/refresh")
+                .header("content-type", "application/json")
+                .header("cookie", cookie)
+                .body(axum::body::Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status().as_u16();
+    let next = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or_default().to_string());
+    (status, next)
 }
 
 /// 通用请求：返回 (状态码, JSON)
@@ -273,6 +343,46 @@ async fn users_endpoint_lists_directory_after_login() {
 }
 
 // ==================== 自助注册 + 管理用户管理 ====================
+
+#[tokio::test]
+async fn public_config_and_registration_switch() {
+    let enabled = app(false).await;
+    let (status, v) = api_req(
+        &enabled,
+        axum::http::Method::GET,
+        "/api/v1/auth/public-config",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["registration_enabled"], true);
+
+    let disabled = build_app(false, false).await;
+    let (status, v) = api_req(
+        &disabled,
+        axum::http::Method::GET,
+        "/api/v1/auth/public-config",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["registration_enabled"], false);
+
+    // 关闭后后端同样拒绝注册，不能绕过前端直接调用接口
+    let (status, v) = api_req(
+        &disabled,
+        axum::http::Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(serde_json::json!({"username": "newbie2", "password": "passw0rd!"})),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert_eq!(v["code"], 1007);
+    assert_eq!(v["message"], "自助注册功能未开启");
+}
 
 #[tokio::test]
 async fn register_and_admin_review_flow() {
@@ -1652,7 +1762,6 @@ async fn preferences_validation_rules() {
 #[tokio::test]
 #[ignore = "run separately with isolated Redis and EIM_SESSION_STRICT=1"]
 async fn strict_two_issuers_rotate_once() {
-    use axum::http::Method;
     use serde_json::json;
     assert!(common::session::strict_issuance());
     assert_eq!(
@@ -1662,39 +1771,20 @@ async fn strict_two_issuers_rotate_once() {
     let a = app(false).await;
     let b = app(false).await;
     let login = json!({"username":"zhangming","password":"pass123","device":"pc"});
-    let (status, v) = api_req(
-        &a,
-        Method::POST,
-        "/api/v1/auth/login",
-        None,
-        Some(login.clone()),
-    )
-    .await;
+    let (status, cookie, _) = login_cookie(&a, login.clone()).await;
     assert_eq!(status, 200, "login failed");
-    let refresh = json!({"refresh_token":v["refresh_token"]});
-    let path = "/api/v1/auth/refresh";
-    let (left, right) = tokio::join!(
-        api_req(&a, Method::POST, path, None, Some(refresh.clone())),
-        api_req(&b, Method::POST, path, None, Some(refresh))
-    );
+    let (left, right) = tokio::join!(refresh_req(&a, &cookie), refresh_req(&b, &cookie));
     let (winner, loser) = if left.0 == 200 {
         (left, right)
     } else {
         (right, left)
     };
     assert_eq!((winner.0, loser.0), (200, 401));
-    let (status, new) = api_req(&b, Method::POST, "/api/v1/auth/login", None, Some(login)).await;
+    let stale_cookie = winner.1.expect("winner set-cookie");
+    let (status, new_cookie, _) = login_cookie(&b, login).await;
     assert_eq!(status, 200);
-    let stale = json!({"refresh_token":winner.1["refresh_token"]});
-    assert_eq!(
-        api_req(&a, Method::POST, path, None, Some(stale)).await.0,
-        401
-    );
-    let current = json!({"refresh_token":new["refresh_token"]});
-    assert_eq!(
-        api_req(&a, Method::POST, path, None, Some(current)).await.0,
-        200
-    );
+    assert_eq!(refresh_req(&a, &stale_cookie).await.0, 401);
+    assert_eq!(refresh_req(&a, &new_cookie).await.0, 200);
 }
 
 #[tokio::test]

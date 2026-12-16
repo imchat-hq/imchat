@@ -3,7 +3,9 @@
  *
  * - HTTP 一律走相对路径（单源）：开发时 Vite 代理到网关 :8080，
  *   生产时由网关托管 SPA 并反向代理，浏览器无跨域。
- * - token 存 localStorage；401 时广播事件，AuthContext 负责登出。
+ * - 短效 access token 存 localStorage（默认 30 分钟，401 自动刷新）；
+ *   refresh token 由服务端以 HttpOnly + SameSite=Strict Cookie 下发，
+ *   不进入 JS 可读存储（审计 S5）。
  */
 import { scopedKey } from './sessionScope';
 import { ErrCode } from '../types';
@@ -19,7 +21,8 @@ export function beginLogin(token: string) {
   setToken(token);
 }
 const TOKEN_KEY = 'eim_token';
-const REFRESH_KEY = 'eim_refresh_token';
+/** 旧版本曾把 refresh token 存在 localStorage；清理遗留值 */
+const LEGACY_REFRESH_KEY = 'eim_refresh_token';
 
 export function getToken(): string | null {
   return localStorage.getItem(scopedKey(TOKEN_KEY));
@@ -31,21 +34,12 @@ export function setToken(token: string): void {
   localStorage.setItem(scopedKey(TOKEN_KEY), token);
 }
 
-export function getRefreshToken(): string | null {
-  return localStorage.getItem(scopedKey(REFRESH_KEY));
-}
-
-export function setRefreshToken(token: string | null | undefined): void {
-  if (token) localStorage.setItem(scopedKey(REFRESH_KEY), token);
-  else localStorage.removeItem(scopedKey(REFRESH_KEY));
-}
-
 export function clearToken(): void {
   generation++;
   refreshing = null;
   localStorage.removeItem(loginMarker());
   localStorage.removeItem(scopedKey(TOKEN_KEY));
-  localStorage.removeItem(scopedKey(REFRESH_KEY));
+  localStorage.removeItem(scopedKey(LEGACY_REFRESH_KEY));
 }
 
 export class ApiError extends Error {
@@ -76,13 +70,11 @@ async function waitForNewToken(
   return null;
 }
 
-/** 用 refresh token 换取新的 access token（并发请求共享同一次刷新） */
+/** 用 HttpOnly Cookie 中的 refresh token 换取新的 access token（并发请求/标签页共享同一次刷新） */
 async function refreshAccessToken(expectedAccess: string | null): Promise<string | null> {
   const epoch = sessionGeneration();
   if (refreshing) return refreshing;
-  const refreshToken = getRefreshToken();
-  if (!refreshToken) return null;
-  // 其它标签页已完成轮换：直接复用新的 access token，避免用已失效的 refresh token
+  // 其它标签页已完成轮换：直接复用新的 access token，避免重复消费一次性 refresh token
   const current = getToken();
   if (current && current !== expectedAccess) return current;
   refreshing = (async () => {
@@ -90,17 +82,17 @@ async function refreshAccessToken(expectedAccess: string | null): Promise<string
       const resp = await fetch('/api/v1/auth/refresh', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        credentials: 'same-origin',
+        body: '{}',
       });
       if (resp.status >= 500) throw new ApiError('会话服务暂不可用，请稍后重试', 5003, 503);
       if (!resp.ok) return null;
-      const body = (await resp.json()) as {
-        token?: string;
-        refresh_token?: string;
-      };
-      if (!body.token || epoch !== sessionGeneration() || getRefreshToken() !== refreshToken) return null;
+      const body = (await resp.json()) as { token?: string };
+      if (!body.token || epoch !== sessionGeneration()) return null;
       localStorage.setItem(scopedKey(TOKEN_KEY), body.token);
-      if (body.refresh_token) setRefreshToken(body.refresh_token);
+      window.dispatchEvent(
+        new CustomEvent(TOKEN_REFRESHED_EVENT, { detail: { token: body.token } }),
+      );
       return body.token;
     } catch (error) {
       if (error instanceof ApiError) throw error;

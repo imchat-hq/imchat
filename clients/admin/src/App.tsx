@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
-import { getToken, me, MeInfo } from './api';
+import { me, MeInfo } from './api';
 import Layout from './components/Layout';
 import { IconSprite } from './components/Icons';
 import LoginPage from './pages/LoginPage';
@@ -29,11 +29,8 @@ function AdminGuard({ children }: { children: (user: MeInfo) => ReactNode }) {
   const [state, setState] = useState<GuardState>({ status: 'loading' });
 
   useEffect(() => {
-    if (!getToken()) {
-      setState({ status: 'denied' });
-      return;
-    }
     let cancelled = false;
+    // 登录态保存在 HttpOnly Cookie 中，直接请求 /api/v1/me 校验
     me()
       .then((user) => {
         if (cancelled) return;

@@ -547,11 +547,12 @@ html.tauri-shell body { background: transparent !important; }
   background: #fff; color: var(--lk-text); font-weight: 600;
   box-shadow: 0 2px 8px rgba(23, 32, 58, .12);
 }
-
 .login-pane h3 {
   font-size: 24px; font-weight: 600; letter-spacing: .01em;
   color: #141b2c; margin-bottom: 6px; text-align: center;
 }
+/* 关闭自助注册且无标签栏时，由标题承担垂直居中 */
+.login-pane.login-pane-solo h3 { margin-top: auto; }
 .login-pane .d { color: var(--lk-muted); font-size: 12.5px; margin-bottom: 22px; text-align: center; }
 .login-pane h3,
 .login-pane .d,
@@ -574,6 +575,13 @@ html.tauri-shell body { background: transparent !important; }
 }
 .login .login-pane .field input { font-size: 13px; color: var(--lk-text); }
 .login .login-pane .field input::placeholder { color: #9aa4b8; }
+.login .login-pane .field .field-eye {
+  flex: none; border: none; background: none; cursor: pointer;
+  padding: 4px 2px 4px 6px;
+  font-size: 11px; color: var(--lk-muted);
+  transition: color .18s ease;
+}
+.login .login-pane .field .field-eye:hover { color: var(--lk-accent); }
 .login .login-pane .bigbtn {
   height: 46px; border-radius: 11px; margin-top: 10px;
   background: linear-gradient(135deg, var(--lk-accent), var(--lk-accent2));
@@ -652,6 +660,8 @@ html.tauri-shell body { background: transparent !important; }
   box-shadow: 0 0 0 4px rgba(79, 140, 255, .16);
 }
 [data-theme="dark"] .login .login-pane .field input::placeholder { color: #6f7d9a; }
+[data-theme="dark"] .login .login-pane .field .field-eye { color: #8b98b8; }
+[data-theme="dark"] .login .login-pane .field .field-eye:hover { color: #a5b4ff; }
 [data-theme="dark"] .login .login-pane .otp div { background: #232c42; }
 [data-theme="dark"] .login .login-pane .otp div.act {
   background: #1b2438;

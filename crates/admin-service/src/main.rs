@@ -49,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
     // 文件存在时文件值优先；本服务为写入方，auth-service 登录时热加载。
     let auth_defaults = AuthSettings::load_or_default("config/auth.toml")
         .map(|a| SecurityPolicy {
+            registration_enabled: true,
             mfa_force: a.auth.mfa.enabled,
             radius_enabled: false,
             session_ttl_hours: (a.auth.jwt.ttl_secs.max(3600) / 3600) as u32,
@@ -202,7 +203,13 @@ async fn main() -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
 
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state)
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("admin-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "admin-service 就绪（管理后台）");
     tracing::warn!("管理后台仅限内网管理网段访问；jwt.secret 须与 auth-service/gateway 一致");

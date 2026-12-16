@@ -98,8 +98,24 @@ async fn rest(
 type WsClient =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// 用 Bearer JWT 换取一次性 WS 票据
+async fn fetch_ticket(addr: SocketAddr, token: &str) -> Result<String, ()> {
+    let resp = reqwest::Client::new()
+        .post(format!("http://{addr}/api/v1/ws-ticket"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !resp.status().is_success() {
+        return Err(());
+    }
+    let v: Value = resp.json().await.map_err(|_| ())?;
+    v["ticket"].as_str().map(str::to_string).ok_or(())
+}
+
 async fn ws_connect(addr: SocketAddr, token: &str) -> WsClient {
-    let url = format!("ws://{addr}/ws?token={token}");
+    let ticket = fetch_ticket(addr, token).await.expect("换取 WS 票据失败");
+    let url = format!("ws://{addr}/ws?ticket={ticket}");
     let (ws, resp) = tokio_tungstenite::connect_async(url).await.unwrap();
     assert_eq!(resp.status(), 101);
     ws
@@ -249,9 +265,11 @@ async fn run_full_flow(state: AppState) {
         tokio::time::timeout(std::time::Duration::from_millis(400), ws_recv(&mut ws_b3)).await;
     assert!(timeout_result.is_err(), "已读后重连不应再收到补发");
 
-    // ---- 7. 安全：非法 token 拒绝握手；无 token REST 401 ----
+    // ---- 7. 安全：非法/旧式 URL token 拒绝握手；无 token REST 401 ----
     let bad = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=invalid-token")).await;
     assert!(bad.is_err(), "非法 token 应拒绝 WS 握手");
+    let legacy = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token_b}")).await;
+    assert!(legacy.is_err(), "已移除 URL token 兼容，合法 JWT 也应拒绝");
 
     let (status, body) = rest(
         &rest_router,
@@ -467,6 +485,37 @@ async fn ws_ping_pong() {
 }
 
 #[tokio::test]
+async fn rejects_refresh_and_revoked_tokens() {
+    let state = build_state(mem_store());
+    let router = routes::router(state);
+    let uid = Uuid::new_v4();
+
+    let (refresh, _) =
+        common::jwt::issue_refresh(&jwt_cfg(), "alice", "测试部", &[], uid, 600).unwrap();
+    let (status, _) = rest(
+        &router,
+        axum::http::Method::GET,
+        "/api/v1/conversations",
+        Some(&refresh),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "refresh token 不能作为 Bearer 访问 IM 接口");
+
+    let (access, claims) = common::jwt::issue(&jwt_cfg(), "alice", "测试部", &[], uid).unwrap();
+    common::session::revoke_access_jti(Some(uid), &claims.jti, claims.exp).await;
+    let (status, _) = rest(
+        &router,
+        axum::http::Method::GET,
+        "/api/v1/conversations",
+        Some(&access),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401, "已吊销的 access token 应立即失效");
+}
+
+#[tokio::test]
 async fn rest_endpoints_and_errors() {
     let state = build_state(mem_store());
     let router = routes::router(state.clone());
@@ -589,14 +638,17 @@ async fn claims_user_id_validation() {
         &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
     )
     .unwrap();
-    let result = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}")).await;
-    // 握手成功但连接会立即被服务端关闭（handle_socket 校验 user_id 后 return）
-    if let Ok((mut ws, _)) = result {
-        let msg = tokio::time::timeout(std::time::Duration::from_millis(500), ws.next()).await;
-        match msg {
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => {} // 连接关闭/超时均符合预期
-            Ok(Some(Ok(Message::Text(_)))) => panic!("非法 user_id 不应收到任何帧"),
-            Ok(Some(Ok(_))) => {}
+    // 换票可能直接 401；若换到票据，握手成功后连接也应立即被关闭
+    if let Ok(ticket) = fetch_ticket(addr, &token).await {
+        let result =
+            tokio_tungstenite::connect_async(format!("ws://{addr}/ws?ticket={ticket}")).await;
+        if let Ok((mut ws, _)) = result {
+            let msg = tokio::time::timeout(std::time::Duration::from_millis(500), ws.next()).await;
+            match msg {
+                Ok(Some(Err(_))) | Ok(None) | Err(_) => {} // 连接关闭/超时均符合预期
+                Ok(Some(Ok(Message::Text(_)))) => panic!("非法 user_id 不应收到任何帧"),
+                Ok(Some(Ok(_))) => {}
+            }
         }
     }
 }

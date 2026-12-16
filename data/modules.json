@@ -46,7 +46,7 @@
     "route": "/mail",
     "enabled": true,
     "ready": true,
-    "description": "邮件集成（当前为演示邮箱；企业 IMAP/SMTP 桥接待接入）",
+    "description": "邮件集成：按用户绑定 IMAP/SMTP 企业邮箱（未绑定时为演示邮箱）",
     "roles": []
   },
   {

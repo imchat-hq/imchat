@@ -17,10 +17,13 @@ pub async fn require_admin(
     let Some(token) = bearer_token(&req) else {
         return unauthorized(ErrorCode::Unauthorized);
     };
-    let claims = match jwt::decode(&state.settings.jwt, &token) {
+    let claims = match jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(c) => c,
-        Err(e) => {
-            tracing::debug!("JWT 校验失败: {e}");
+        Err(jwt::AccessTokenError::RefreshNotAllowed) => {
+            return unauthorized(ErrorCode::Unauthorized);
+        }
+        Err(jwt::AccessTokenError::Invalid | jwt::AccessTokenError::Revoked) => {
+            tracing::debug!("JWT 校验失败或已吊销");
             return unauthorized(ErrorCode::TokenExpired);
         }
     };

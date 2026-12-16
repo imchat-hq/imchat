@@ -141,6 +141,7 @@ impl DiskStore {
     ///
     /// `head` 为文件前 16 字节（流式上传时截取），`sha`/`size` 由调用方
     /// 在流式写入过程中增量计算。tmp 文件无论成败都会被清理/转正。
+    #[allow(clippy::too_many_arguments)]
     pub async fn finalize_upload(
         &self,
         tmp: &Path,
@@ -171,6 +172,7 @@ impl DiskStore {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_inner(
         &self,
         tmp: &Path,

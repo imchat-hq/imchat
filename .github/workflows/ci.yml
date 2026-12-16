@@ -13,7 +13,7 @@ concurrency:
 jobs:
   backend:
     name: Rust（fmt / clippy / test）
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.97.0
@@ -23,9 +23,21 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --exclude eim-desktop --all-targets
+        run: cargo clippy --workspace --exclude eim-desktop --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace --exclude eim-desktop
+
+  audit:
+    name: 依赖漏洞扫描（cargo audit）
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit
+        run: cargo audit
 
   frontend:
     name: Web / Admin 构建
@@ -60,7 +72,7 @@ jobs:
           python ../../scripts/test-browser.py
 
   web-unit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -69,7 +81,7 @@ jobs:
       - run: node --experimental-strip-types --test clients/web/tests/*.test.mjs
 
   integration:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       postgres:
@@ -123,7 +135,7 @@ jobs:
 
   images:
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         image: [admin, gateway, backend]

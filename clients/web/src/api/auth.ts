@@ -1,6 +1,7 @@
 /** 认证中心 API */
 import { api } from './client';
 import type {
+  AuthPublicConfig,
   LoginResponse,
   MeInfo,
   RegisterRequest,
@@ -19,6 +20,11 @@ export function deviceClass(): 'pc' | 'mobile' {
   }
   const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
   return /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua) ? 'mobile' : 'pc';
+}
+
+/** 登录页公开配置（未登录可读）：是否开放自助注册 */
+export function fetchAuthPublicConfig(): Promise<AuthPublicConfig> {
+  return api<AuthPublicConfig>('/api/v1/auth/public-config');
 }
 
 export function login(
@@ -41,11 +47,11 @@ export function fetchMe(): Promise<MeInfo> {
   return api<MeInfo>('/api/v1/me');
 }
 
-/** 登出：吊销 access + refresh（失败也由本地清理兜底） */
-export function logout(refreshToken?: string | null): Promise<void> {
+/** 登出：吊销 access + refresh（refresh 走 HttpOnly Cookie，由服务端清除） */
+export function logout(): Promise<void> {
   return api<void>('/api/v1/auth/logout', {
     method: 'POST',
-    body: JSON.stringify(refreshToken ? { refresh_token: refreshToken } : {}),
+    body: JSON.stringify({}),
   });
 }
 

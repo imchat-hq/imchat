@@ -89,7 +89,7 @@ pub struct PgDepartmentStore {
 impl PgDepartmentStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, SCHEMA).await?;
+        common::pg::apply_schema(&pool, "auth-service/departments", SCHEMA).await?;
         tracing::info!("PostgreSQL departments 表已就绪");
         Ok(Self { pool })
     }

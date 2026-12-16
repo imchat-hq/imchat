@@ -41,6 +41,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/auth/login", post(login_proxy))
+        .route("/api/v1/auth/logout", post(logout_proxy))
         .route("/api/v1/system/stats", get(system_stats))
         .route("/api/v1/internal/registry", get(internal_registry))
         // 能力配置分发（部署模式/消息总线；内部令牌校验，服务轮询读取）
@@ -193,9 +194,7 @@ async fn system_stats(
     State(state): State<AdminState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = BTreeMap::new();
     details.insert("listen".into(), state.settings.server.addr.clone());
@@ -224,7 +223,8 @@ async fn system_stats(
 /// - 成功但非 admin → 403（管理后台专属）
 /// - 401 / 428（动码令）等失败响应 → 原样透传状态码与错误体
 async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response {
-    let (_, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
+    let request_headers = parts.headers;
     let url = format!(
         "{}/api/v1/auth/login",
         state.settings.upstream.auth_url.trim_end_matches('/')
@@ -277,11 +277,21 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
     };
 
     // 成功响应：校验 JWT 角色（失败状态码原样透传，前端按既有逻辑处理 MFA 等）
+    let mut cookie_to_set: Option<(String, i64)> = None;
     if status.is_success() {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes) {
             if let Some(token) = v.get("token").and_then(|t| t.as_str()) {
                 match common::jwt::decode(&state.settings.jwt, token) {
-                    Ok(claims) if claims.roles.iter().any(|r| r == "admin") => {}
+                    Ok(claims)
+                        if !claims.is_refresh() && claims.roles.iter().any(|r| r == "admin") =>
+                    {
+                        let expires_at = v
+                            .get("expires_at")
+                            .and_then(|e| e.as_i64())
+                            .unwrap_or_else(|| chrono::Utc::now().timestamp() + 1800);
+                        cookie_to_set = Some((token.to_string(), expires_at));
+                    }
+
                     Ok(claims) => {
                         tracing::warn!(user = %claims.username, "非 admin 尝试登录管理后台");
                         return (
@@ -306,10 +316,72 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
         }
     }
 
-    let mut out = Response::new(axum::body::Body::from(body_bytes));
+    // 审计 S5：token 只通过 HttpOnly Cookie 下发，响应体不返回任何令牌/刷新凭据
+    let mut out_bytes = body_bytes;
+    if status.is_success() {
+        if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&out_bytes) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("token");
+                obj.remove("refresh_token");
+                obj.remove("refresh_expires_at");
+                if let Ok(bytes) = serde_json::to_vec(&v) {
+                    out_bytes = bytes.into();
+                }
+            }
+        }
+    }
+
+    let mut out = Response::new(axum::body::Body::from(out_bytes));
     *out.status_mut() = status;
     out.headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    if let Some((token, expires_at)) = cookie_to_set {
+        let max_age = (expires_at - chrono::Utc::now().timestamp()).max(0);
+        let cookie = common::http::session_cookie_header(
+            middleware::ADMIN_TOKEN_COOKIE,
+            &token,
+            "/",
+            max_age,
+            common::http::cookie_secure(&request_headers),
+        );
+        common::http::append_set_cookie(&mut out, &cookie);
+    }
+    out
+}
+
+/// 管理端登出：转发吊销 access token，并清除 HttpOnly Cookie
+async fn logout_proxy(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| common::http::cookie_value(&headers, middleware::ADMIN_TOKEN_COOKIE));
+    if let Some(token) = token {
+        let url = format!(
+            "{}/api/v1/auth/logout",
+            state.settings.upstream.auth_url.trim_end_matches('/')
+        );
+        if let Err(e) = state
+            .http
+            .post(&url)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{}")
+            .send()
+            .await
+        {
+            tracing::warn!("管理端登出转发失败: {e}");
+        }
+    }
+    let mut out = StatusCode::NO_CONTENT.into_response();
+    let clear = common::http::clear_cookie_header(
+        middleware::ADMIN_TOKEN_COOKIE,
+        "/",
+        common::http::cookie_secure(&headers),
+    );
+    common::http::append_set_cookie(&mut out, &clear);
     out
 }
 
@@ -493,7 +565,7 @@ async fn admin_delete_module(
 ) -> Result<Json<ModulesResponse>, ApiErr> {
     state.modules.remove(&id).map_err(module_err_to_api)?;
     for role in state.roles.list() {
-        if role.menu_ids.iter().any(|m| *m == id) {
+        if role.menu_ids.contains(&id) {
             let mut r = role;
             r.menu_ids.retain(|m| *m != id);
             if let Err(e) = state.roles.upsert(r) {
@@ -704,6 +776,7 @@ async fn admin_set_security(
     }
     if state.settings.upstream.config_write_through {
         let values = serde_json::json!({
+            "security.registration_enabled": policy.registration_enabled,
             "security.mfa_force": policy.mfa_force,
             "security.radius_enabled": policy.radius_enabled,
             "security.session_ttl_hours": policy.session_ttl_hours,
@@ -893,10 +966,9 @@ fn parse_host_port(url: &str) -> Option<(String, u16)> {
     let u = url.trim();
     let (rest, tls) = if let Some(r) = u.strip_prefix("ldaps://") {
         (r, true)
-    } else if let Some(r) = u.strip_prefix("ldap://") {
-        (r, false)
     } else {
-        return None;
+        let r = u.strip_prefix("ldap://")?;
+        (r, false)
     };
     let rest = rest.trim_end_matches('/');
     if rest.is_empty() {
@@ -1228,10 +1300,9 @@ fn parse_redis_addr(url: &str) -> Option<(String, u16, bool)> {
     let u = url.trim();
     let (rest, tls) = if let Some(r) = u.strip_prefix("rediss://") {
         (r, true)
-    } else if let Some(r) = u.strip_prefix("redis://") {
-        (r, false)
     } else {
-        return None;
+        let r = u.strip_prefix("redis://")?;
+        (r, false)
     };
     let rest = rest.split('/').next().unwrap_or(rest);
     let hostport = rest.rsplit('@').next().unwrap_or(rest);

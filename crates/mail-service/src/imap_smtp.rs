@@ -163,7 +163,7 @@ impl Cache {
             self.evict_global(BODY_CACHE_MAX_BYTES / 10 * 9);
         }
         // 顺便清理已过期的条目，不必单独起定时任务
-        if self.tick % 64 == 0 {
+        if self.tick.is_multiple_of(64) {
             let cutoff = Instant::now() - BODY_TTL;
             let expired: Vec<(Uuid, Uuid)> = self
                 .bodies
@@ -1485,7 +1485,7 @@ impl MailProvider for ImapSmtpProvider {
             .filter_map(|m| decode_uid(m.id).map(|(_, _, uid)| (uid, m.clone())))
             .filter(|(uid, _)| *uid >= after)
             .collect();
-        fresh.sort_by(|a, b| b.0.cmp(&a.0));
+        fresh.sort_by_key(|(uid, _)| std::cmp::Reverse(*uid));
         fresh.into_iter().take(10).map(|(_, m)| m).collect()
     }
 

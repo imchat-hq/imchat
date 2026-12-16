@@ -16,21 +16,26 @@ use axum::Json;
 use common::jwt;
 use protocol::error::{ApiErrorBody, ErrorCode};
 
+/// 管理端 access token Cookie 名称（HttpOnly，审计 S5）
+pub const ADMIN_TOKEN_COOKIE: &str = "eim_admin_token";
+
 pub async fn require_auth(
     axum::extract::State(state): axum::extract::State<AdminState>,
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = bearer_token(&req) else {
+    let Some(token) = request_token(&req) else {
         return unauthorized(ErrorCode::Unauthorized);
     };
-    match jwt::decode(&state.settings.jwt, &token) {
+    match jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(claims) => {
+            inject_bearer(&mut req, &token);
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(e) => {
-            tracing::debug!("JWT 校验失败: {e}");
+        Err(jwt::AccessTokenError::RefreshNotAllowed) => unauthorized(ErrorCode::Unauthorized),
+        Err(jwt::AccessTokenError::Invalid | jwt::AccessTokenError::Revoked) => {
+            tracing::debug!("JWT 校验失败或已吊销");
             unauthorized(ErrorCode::TokenExpired)
         }
     }
@@ -42,13 +47,16 @@ pub async fn require_admin(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let Some(token) = bearer_token(&req) else {
+    let Some(token) = request_token(&req) else {
         return unauthorized(ErrorCode::Unauthorized);
     };
-    let claims = match jwt::decode(&state.settings.jwt, &token) {
+    let claims = match jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(c) => c,
-        Err(e) => {
-            tracing::debug!("JWT 校验失败: {e}");
+        Err(jwt::AccessTokenError::RefreshNotAllowed) => {
+            return unauthorized(ErrorCode::Unauthorized);
+        }
+        Err(jwt::AccessTokenError::Invalid | jwt::AccessTokenError::Revoked) => {
+            tracing::debug!("JWT 校验失败或已吊销");
             return unauthorized(ErrorCode::TokenExpired);
         }
     };
@@ -60,6 +68,7 @@ pub async fn require_admin(
         )
             .into_response();
     }
+    inject_bearer(&mut req, &token);
     req.extensions_mut().insert(claims);
     next.run(req).await
 }
@@ -93,12 +102,22 @@ pub async fn reject_read_only_writes(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
-fn bearer_token(req: &Request) -> Option<String> {
+/// 优先 Authorization: Bearer，其次 HttpOnly Cookie（浏览器管理后台）
+pub fn request_token(req: &Request) -> Option<String> {
     req.headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| common::http::cookie_value(req.headers(), ADMIN_TOKEN_COOKIE))
+}
+
+/// Cookie 认证通过后补写 Authorization 头：下游代理（auth/mail/config）继续按 Bearer 校验
+fn inject_bearer(req: &mut Request, token: &str) {
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format!("Bearer {token}")) {
+        req.headers_mut().insert(header::AUTHORIZATION, value);
+    }
 }
 
 fn unauthorized(code: ErrorCode) -> Response {

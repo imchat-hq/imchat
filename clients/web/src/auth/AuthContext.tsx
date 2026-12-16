@@ -13,9 +13,7 @@ import {
 import {
   ApiError,
   clearToken,
-  getRefreshToken,
   getToken,
-  setRefreshToken,
   beginLogin,
   loginMarker,
   sessionGeneration,
@@ -160,6 +158,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // 任意 API 401 → 全局登出
   useEffect(() => {
     const onUnauthorized = () => {
+      void apiLogout().catch(() => {});
       clearToken();
       setMe(null);
       clearDesktopSession();
@@ -173,8 +172,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(async (username: string, password: string, totpCode?: string) => {
     const resp = await apiLogin(username, password, totpCode);
+    // refresh token 已由服务端写入 HttpOnly Cookie，JS 不再保存任何 refresh 凭据
     beginLogin(resp.token);
-    setRefreshToken(resp.refresh_token);
     // 以网关 /api/v1/me 为准（roles/department 权威来源）
     const info = await fetchMe();
     setMe(info);
@@ -192,9 +191,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
-    // 先吊销服务端令牌（失败不阻断本地登出）
-    const refresh = getRefreshToken();
-    if (getToken()) void apiLogout(refresh).catch(() => {});
+    // 先吊销服务端令牌并清除 HttpOnly refresh Cookie（失败不阻断本地登出）
+    if (getToken()) void apiLogout().catch(() => {});
     clearToken();
     setMe(null);
     clearDesktopSession();

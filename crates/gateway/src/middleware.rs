@@ -60,16 +60,8 @@ pub async fn require_auth(
         return unauthorized(ErrorCode::Unauthorized);
     };
 
-    match jwt::decode(&state.settings.jwt, &token) {
+    match jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(claims) => {
-            // refresh token 不能访问业务接口（审计 S-01）
-            if claims.is_refresh() {
-                return unauthorized(ErrorCode::Unauthorized);
-            }
-            // 登出/禁用后旧 token 立即失效（审计 S-01；Redis 不可用时降级为短 TTL）
-            if common::session::is_revoked(&claims.jti).await {
-                return unauthorized(ErrorCode::TokenExpired);
-            }
             // 任意鉴权请求都视为一次活跃心跳（在线状态来源）
             if let Ok(uid) = claims.user_id() {
                 state.presence.touch(&uid.to_string()).await;
@@ -77,8 +69,9 @@ pub async fn require_auth(
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(e) => {
-            tracing::debug!("JWT 校验失败: {e}");
+        Err(jwt::AccessTokenError::RefreshNotAllowed) => unauthorized(ErrorCode::Unauthorized),
+        Err(jwt::AccessTokenError::Invalid | jwt::AccessTokenError::Revoked) => {
+            tracing::debug!("JWT 校验失败或已吊销");
             unauthorized(ErrorCode::TokenExpired)
         }
     }

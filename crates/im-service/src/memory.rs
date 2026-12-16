@@ -348,7 +348,7 @@ impl ImStore for MemoryStore {
         }
         let filtered: Vec<&StoredMessage> = all
             .iter()
-            .filter(|m| before_seq.map_or(true, |b| m.seq < b))
+            .filter(|m| before_seq.is_none_or(|b| m.seq < b))
             .collect();
         let start = filtered.len().saturating_sub(limit);
         Ok(filtered[start..].iter().map(|m| (*m).clone()).collect())
@@ -404,7 +404,7 @@ impl ImStore for MemoryStore {
                 out.push(m.clone());
             }
         }
-        out.sort_by(|a, b| (a.ts, a.conv_id, a.seq).cmp(&(b.ts, b.conv_id, b.seq)));
+        out.sort_by_key(|a| (a.ts, a.conv_id, a.seq));
         out.truncate(limit);
         Ok(out)
     }

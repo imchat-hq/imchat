@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 aes-gcm = "0.10"
+base64 = "0.22"
 protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true

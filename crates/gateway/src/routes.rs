@@ -163,15 +163,13 @@ async fn system_stats(
     State(state): State<GatewayState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = std::collections::BTreeMap::new();
     details.insert("web_dist".into(), state.settings.web_dist.clone());
     Ok(Json(common::metrics::snapshot(
         "gateway",
-        &env!("CARGO_PKG_VERSION").to_string(),
+        env!("CARGO_PKG_VERSION"),
         &state.settings.server.addr,
         details,
     )))
@@ -275,12 +273,52 @@ async fn not_implemented() -> Response {
 
 // ==================== Web 端 SPA 托管 ====================
 
-/// 员工端 SPA 的 CSP（审计 S-04）：无 unsafe-eval；样式允许 inline（React 内联样式）。
-/// connect-src 需放行 LiveKit 信令：生产走 wss://，本地开发 LiveKit 为 ws://127.0.0.1:7880，
-/// 因此同时允许 ws:；生产部署可再收紧为具体的 wss 域名。
-const SPA_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss: ws:; \
-object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+/// 解析 `EIM_CSP_CONNECT_SRC` 白名单（逗号/空白分隔的具体来源），拒绝通配协议与非法字符。
+fn csp_connect_origins(raw: &str, strict: bool) -> Vec<String> {
+    let mut origins: Vec<String> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            (s.starts_with("https://")
+                || s.starts_with("http://")
+                || s.starts_with("wss://")
+                || s.starts_with("ws://"))
+                && s.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, ':' | '/' | '.' | '-' | '_' | '[' | ']' | '*')
+                })
+        })
+        .map(String::from)
+        .collect();
+    // 本地开发默认放行本机 LiveKit 信令；生产（严格模式）必须显式配置白名单
+    if origins.is_empty() && !strict {
+        origins.push("ws://127.0.0.1:7880".into());
+        origins.push("ws://localhost:7880".into());
+    }
+    origins
+}
+
+fn spa_csp_from(raw: &str, strict: bool) -> String {
+    let mut connect = vec!["'self'".to_string()];
+    connect.extend(csp_connect_origins(raw, strict));
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+img-src 'self' data: blob: https:; font-src 'self' data:; connect-src {}; \
+object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+        connect.join(" ")
+    )
+}
+
+/// 员工端 SPA 的 CSP（审计 S-04/S6）：无 unsafe-eval；样式允许 inline（React 内联样式）。
+/// connect-src 仅放行同源 + 显式配置的具体 LiveKit/S3 来源（`EIM_CSP_CONNECT_SRC`），
+/// 不再放行任意 https:/ws:/wss:。
+fn spa_csp() -> String {
+    spa_csp_from(
+        &std::env::var("EIM_CSP_CONNECT_SRC").unwrap_or_default(),
+        common::security::strict_security(),
+    )
+}
 
 /// Web 端未构建时的引导页
 const LANDING_PAGE: &str = r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8"><title>企业内部通讯助手 · 网关</title>
@@ -312,11 +350,12 @@ async fn spa_or_placeholder(
 async fn serve_spa(dist: &str, path: &str) -> Response {
     let dist_dir = std::path::Path::new(dist);
     let index = dist_dir.join("index.html");
+    let csp = spa_csp();
     if !index.is_file() {
         return (
             [
                 (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CONTENT_SECURITY_POLICY, SPA_CSP),
+                (header::CONTENT_SECURITY_POLICY, csp.as_str()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             LANDING_PAGE,
@@ -348,7 +387,7 @@ async fn serve_spa(dist: &str, path: &str) -> Response {
             [
                 (header::CONTENT_TYPE, mime_of(&target)),
                 (header::CACHE_CONTROL, cache_control),
-                (header::CONTENT_SECURITY_POLICY, SPA_CSP),
+                (header::CONTENT_SECURITY_POLICY, csp.as_str()),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             body,
@@ -386,5 +425,49 @@ pub fn build_state(settings: GatewaySettings) -> GatewayState {
         settings: Arc::new(settings),
         registry: Arc::new(crate::registry::RegistryCache::new()),
         presence: crate::PresenceTracker::from_env(),
+    }
+}
+
+#[cfg(test)]
+mod csp_tests {
+    use super::{csp_connect_origins, spa_csp_from};
+
+    fn connect_src(csp: &str) -> &str {
+        csp.split("connect-src ")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .unwrap()
+            .trim()
+    }
+
+    #[test]
+    fn csp_only_allows_configured_origins() {
+        // 生产空配置：只允许同源，不再放开任意 https/wss/ws
+        let strict = spa_csp_from("", true);
+        assert_eq!(connect_src(&strict), "'self'");
+        assert!(!strict.contains("7880"));
+
+        // 开发空配置：默认仅本机 LiveKit
+        let dev = spa_csp_from("", false);
+        let dev_connect = connect_src(&dev);
+        assert!(dev_connect.contains("ws://127.0.0.1:7880"));
+        assert!(dev_connect.contains("ws://localhost:7880"));
+        assert!(!dev_connect.contains(" wss:"));
+
+        // 显式白名单：逗号/空白分隔，过滤危险值
+        let custom = spa_csp_from(
+            "wss://livekit.corp.example, http://s3.corp.example:9000; evil.com wss://*.corp.example",
+            true,
+        );
+        let connect = connect_src(&custom);
+        assert!(connect.contains("wss://livekit.corp.example"));
+        assert!(connect.contains("http://s3.corp.example:9000"));
+        assert!(connect.contains("wss://*.corp.example"));
+        assert!(!custom.contains("evil.com"));
+        assert!(!custom.contains("7880"));
+        assert_eq!(
+            csp_connect_origins("'unsafe-inline' ws: https:", true).len(),
+            0
+        );
     }
 }

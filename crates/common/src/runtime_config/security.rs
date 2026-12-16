@@ -56,6 +56,9 @@ impl Default for TotpPolicy {
 /// 安全策略（管理端可配；登录流程实时读取）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SecurityPolicy {
+    /// 开放自助注册：false = 登录页隐藏注册入口，且服务端拒绝注册请求
+    #[serde(default = "default_registration_enabled")]
+    pub registration_enabled: bool,
     /// 强制动码令：true = 所有用户登录必须携带 TOTP 验证码
     pub mfa_force: bool,
     /// RADIUS 硬件令牌开关（预留：Provider 后续迭代实现）
@@ -67,9 +70,14 @@ pub struct SecurityPolicy {
     pub totp: TotpPolicy,
 }
 
+fn default_registration_enabled() -> bool {
+    true
+}
+
 impl Default for SecurityPolicy {
     fn default() -> Self {
         Self {
+            registration_enabled: default_registration_enabled(),
             mfa_force: false,
             radius_enabled: false,
             session_ttl_hours: 8,

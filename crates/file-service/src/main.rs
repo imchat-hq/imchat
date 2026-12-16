@@ -98,7 +98,13 @@ async fn main() -> anyhow::Result<()> {
         policy,
     };
 
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state)
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("file-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "file-service 就绪");
 

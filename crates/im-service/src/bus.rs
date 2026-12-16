@@ -112,6 +112,12 @@ pub struct MemoryBus {
     tx: broadcast::Sender<BusEvent>,
 }
 
+impl Default for MemoryBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MemoryBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(1024);

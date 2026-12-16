@@ -34,6 +34,8 @@ pub enum AuthError {
     AccountPending,
     #[error("username already taken")]
     UsernameTaken,
+    #[error("self registration disabled")]
+    RegistrationDisabled,
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("session store unavailable")]
@@ -56,6 +58,7 @@ impl AuthError {
             AuthError::AccountDisabled => E::AccountDisabled,
             AuthError::AccountPending => E::AccountPending,
             AuthError::UsernameTaken => E::UsernameTaken,
+            AuthError::RegistrationDisabled => E::Forbidden,
             AuthError::BadRequest(_) => E::BadRequest,
             AuthError::SessionUnavailable => E::ServiceUnavailable,
             AuthError::Internal(_) => E::Internal,
@@ -122,6 +125,7 @@ mod tests {
         assert_eq!(AuthError::AccountDisabled.error_code(), E::AccountDisabled);
         assert_eq!(AuthError::AccountPending.error_code(), E::AccountPending);
         assert_eq!(AuthError::UsernameTaken.error_code(), E::UsernameTaken);
+        assert_eq!(AuthError::RegistrationDisabled.error_code(), E::Forbidden);
         assert_eq!(
             AuthError::BadRequest("x".into()).error_code(),
             E::BadRequest

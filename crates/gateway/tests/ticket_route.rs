@@ -27,8 +27,10 @@ async fn spawn_upstream() -> String {
 }
 
 fn state(file_url: String) -> gateway::GatewayState {
-    let mut upstream = UpstreamConfig::default();
-    upstream.file_url = file_url;
+    let upstream = UpstreamConfig {
+        file_url,
+        ..UpstreamConfig::default()
+    };
     routes::build_state(GatewaySettings {
         server: Default::default(),
         jwt: JwtConfig {

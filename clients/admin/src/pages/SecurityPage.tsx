@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Card, Col, Form, Input, InputNumber, Row, Switch } from 'antd';
 import { api, type SecurityPolicy } from '../api';
 
@@ -8,12 +8,51 @@ export default function SecurityPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const busyRef = useRef(false);
 
   useEffect(() => {
-    api<SecurityPolicy>('/api/v1/admin/security')
-      .then(setPolicy)
-      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
+    dirtyRef.current = dirty;
+  }, [dirty]);
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
+
+  const loadPolicy = useCallback(async () => {
+    try {
+      const next = await api<SecurityPolicy>('/api/v1/admin/security');
+      setPolicy(next);
+      setDirty(false);
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '加载失败');
+    }
   }, []);
+
+  // 页面加载与重新回到前台时以服务端当前生效值为准，避免展示过期状态
+  useEffect(() => {
+    void loadPolicy();
+    const onFocus = () => {
+      if (!dirtyRef.current && !busyRef.current) void loadPolicy();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && !dirtyRef.current && !busyRef.current) {
+        void loadPolicy();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loadPolicy]);
+
+  const updatePolicy = (next: SecurityPolicy) => {
+    setPolicy(next);
+    setDirty(true);
+  };
 
   async function save() {
     if (!policy) return;
@@ -26,9 +65,39 @@ export default function SecurityPage() {
         body: JSON.stringify(policy),
       });
       setPolicy(next);
+      setDirty(false);
       setNotice('配置已保存并即时生效（auth-service 热加载）');
     } catch (e) {
       setError(e instanceof Error ? e.message : '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 注册开关单独即时保存，避免切换后忘记点击底部「保存配置」 */
+  async function toggleRegistration(checked: boolean) {
+    if (!policy || busy) return;
+    const prev = policy;
+    const nextPolicy = { ...policy, registration_enabled: checked };
+    setPolicy(nextPolicy);
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const saved = await api<SecurityPolicy>('/api/v1/admin/security', {
+        method: 'PATCH',
+        body: JSON.stringify(nextPolicy),
+      });
+      setPolicy(saved);
+      setDirty(false);
+      setNotice(
+        saved.registration_enabled
+          ? '自助注册已开启，登录页将显示注册入口'
+          : '自助注册已关闭，登录页将隐藏注册入口',
+      );
+    } catch (e) {
+      setPolicy(prev);
+      setError(e instanceof Error ? e.message : '注册开关保存失败');
     } finally {
       setBusy(false);
     }
@@ -38,14 +107,14 @@ export default function SecurityPage() {
   if (!policy) return <div className="page-center">加载中…</div>;
 
   const setTotp = (patch: Partial<SecurityPolicy['totp']>) =>
-    setPolicy({ ...policy, totp: { ...policy.totp, ...patch } });
+    updatePolicy({ ...policy, totp: { ...policy.totp, ...patch } });
 
   return (
     <div>
-      <h2 className="page-title">动码令服务配置</h2>
+      <h2 className="page-title">登录安全与注册配置</h2>
       <p className="page-desc">
-        动码令（TOTP）服务与登录安全的全局运行时配置。保存后 auth-service 热加载即时生效
-        （已登录会话按签发时的有效期继续）。
+        账号注册开关、动码令（TOTP）服务与登录安全的全局运行时配置。保存后 auth-service
+        热加载即时生效（已登录会话按签发时的有效期继续）。
       </p>
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
@@ -67,7 +136,7 @@ export default function SecurityPage() {
           >
             <Switch
               checked={policy.mfa_force}
-              onChange={(checked) => setPolicy({ ...policy, mfa_force: checked })}
+              onChange={(checked) => updatePolicy({ ...policy, mfa_force: checked })}
             />
           </Form.Item>
 
@@ -132,6 +201,25 @@ export default function SecurityPage() {
         </Form>
       </Card>
 
+      <Card title="账号注册" style={{ marginBottom: 16 }}>
+        <div className="section-desc">
+          控制登录页是否展示自助注册入口。关闭后登录页隐藏注册标签，用户无法进入注册流程，
+          服务端也会同步拒绝注册请求；账号由管理员在「用户管理」中创建或导入。
+        </div>
+        <Form layout="vertical">
+          <Form.Item
+            label="开放自助注册"
+            extra="开启后允许新员工自助注册，提交后需管理员审核；切换后立即保存并生效（其余配置需点击底部「保存配置」）。"
+          >
+            <Switch
+              checked={policy.registration_enabled}
+              disabled={busy}
+              onChange={toggleRegistration}
+            />
+          </Form.Item>
+        </Form>
+      </Card>
+
       <Row gutter={16}>
         <Col span={12}>
           <Card title="RADIUS 硬件令牌">
@@ -144,7 +232,7 @@ export default function SecurityPage() {
                 <Switch
                   disabled={!policy.radius_enabled}
                   checked={policy.radius_enabled}
-                  onChange={(checked) => setPolicy({ ...policy, radius_enabled: checked })}
+                  onChange={(checked) => updatePolicy({ ...policy, radius_enabled: checked })}
                 />
               </Form.Item>
             </Form>
@@ -159,7 +247,7 @@ export default function SecurityPage() {
                   min={1}
                   max={720}
                   value={policy.session_ttl_hours}
-                  onChange={(v) => setPolicy({ ...policy, session_ttl_hours: v ?? 1 })}
+                  onChange={(v) => updatePolicy({ ...policy, session_ttl_hours: v ?? 1 })}
                   style={{ width: 140 }}
                 />
               </Form.Item>
@@ -169,7 +257,7 @@ export default function SecurityPage() {
       </Row>
 
       <Button type="primary" loading={busy} onClick={save} style={{ marginTop: 16 }}>
-        {busy ? '保存中…' : '保存配置'}
+        {busy ? '保存中…' : dirty ? '保存配置（有未保存修改）' : '保存配置'}
       </Button>
     </div>
   );

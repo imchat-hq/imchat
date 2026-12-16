@@ -68,18 +68,18 @@ def messaging(browser):
           window.channel = await import('/src/api/imSocket.ts');
           window.box = await import('/src/api/outbox.ts');
           client.beginLogin('test-a');
-          client.setRefreshToken('refresh-a');
           let down = true;
           window.fetch = async (path, options) => {
             if (path === '/api/v1/auth/refresh') {
+              if (!options.credentials || options.credentials !== 'same-origin') throw Error('refresh must send cookie');
               if (down) return Response.json({}, { status: 503 });
-              return Response.json({ token: 'rotated-a', refresh_token: 'refresh-a2' });
+              return Response.json({ token: 'rotated-a' });
             }
             return options.headers.authorization === 'Bearer rotated-a'
               ? Response.json({ok:true}) : Response.json({code:1005}, {status:401});
           };
           const failure = await client.api('/api/v1/me').catch(e => e.status);
-          if (failure !== 503 || client.getRefreshToken() !== 'refresh-a') throw Error('lost refresh on outage');
+          if (failure !== 503 || client.getToken() !== 'test-a') throw Error('lost session on outage');
           down = false;
           if (!(await client.api('/api/v1/me')).ok) throw Error('session not recovered');
           const tickets = [];

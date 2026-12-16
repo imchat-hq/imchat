@@ -74,7 +74,7 @@
 - 登录锁定（5 次 / 15 分钟）、登录 IP 限流
 - **多端在线策略**：PC 与手机可同时在线，同类设备「后踢前」，管理后台独立类别不互踢（详见[认证与会话策略](#认证与会话策略)）
 - MFA 策略、会话 TTL、绑定提醒次数（管理端可配，auth 热加载）
-- 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录
+- 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录、auth/task 无数据库拒绝启动（禁止内存存储）
 - 隐私字段（手机/座机/邮箱/生日/签名）仅 admin 或本人可见
 
 ### 管理后台
@@ -198,7 +198,7 @@ config-service :8088 ──→ PostgreSQL / data/config-center.json
 | Rust | 1.97.0 | `rust-toolchain.toml` 已锁定，rustup 自动安装 |
 | Node.js | 18+（CI 用 20） | 前端构建 |
 | pnpm | 8+（CI 用 9） | 前端包管理 |
-| PostgreSQL | 16（可选） | 不配则各服务用内存存储，重启丢数据 |
+| PostgreSQL | 16（生产严格模式必填） | 开发模式单副本可不配（用内存/文件存储，重启丢数据）；严格模式下 auth/im/meet/task/mail/config 未配置数据库将拒绝启动 |
 | Redis | 7（可选） | 仅 im-service 多副本消息总线需要 |
 | WebView2 | Windows 10/11 自带 | 桌面端运行依赖 |
 
@@ -217,7 +217,7 @@ cp config/admin.example.toml          config/admin.toml
 cp config/config-service.example.toml config/config-service.toml   # 配置中心（可选，不建则用默认值+警告）
 ```
 
-所有 `[database].url` 留空即使用内存存储（开发默认）。
+所有 `[database].url` 留空即使用内存/文件存储（仅开发模式单副本默认；严格模式或 `EIM_REPLICAS>1` 会拒绝启动）。
 `config/apps.toml` 是配置中心的应用清单种子（缺失时用内置清单）。
 
 ### 2. 启动后端
@@ -383,15 +383,19 @@ imchat/
 | --- | --- | --- |
 | `EIM_ENV` | `dev` | `production` 启用严格校验：弱密钥/空密钥拒绝启动、禁用 mock 演示目录、禁用文件存储 |
 | `EIM_STRICT_SECURITY` | 空 | `1`/`true` 等价严格校验（本地验证用） |
-| `EIM_DATABASE_URL` | 空 | 覆盖各服务数据库地址；空 = 内存存储 |
+| `EIM_DATABASE_URL` | 空 | 覆盖各服务数据库地址；空 = 内存/文件存储（仅开发单副本；严格模式 auth/im/meet/task/mail/config 拒绝启动） |
 | `EIM_REDIS_URL` | 空 | 覆盖 Redis 地址；空 = 单机模式 |
 | `EIM_INTERNAL_TOKEN` | 空 | 内部端点令牌；未配置时内部端点拒绝所有请求 |
 | `EIM_JWT_SECRET` | 空 | JWT 签名密钥，auth / gateway / admin / config-service 必须一致 |
 | `EIM_CONFIG_SERVICE_CONFIG` | `config/config-service.toml` | 配置中心配置文件路径 |
 | `EIM_CONFIG_MASTER_KEY` | 空 | 配置中心 secret 信封加密主密钥（Base64 的 32 字节）；生产必填，须随备份保存 |
-| `EIM_CORS_ORIGINS` | 空 | 逗号分隔来源白名单；空 = 开发期全开 |
+| `EIM_CORS_ORIGINS` | 空 | 逗号分隔可信来源白名单；空 = 仅默认放行 Tauri 壳来源 |
+| `EIM_CSP_CONNECT_SRC` | 空 | 网关 SPA `connect-src` 额外放行的具体来源（空格/逗号分隔，如 `wss://livekit.example.com`）；严格模式默认仅 `'self'`，非严格模式默认放行本机 LiveKit |
 | `EIM_JWT_ISSUER` / `EIM_JWT_AUDIENCE` | 空 | 配置后签发写入并强制校验 |
 | `EIM_LOGIN_IP_RATE` | 30 | 登录入口每 IP 每分钟上限 |
+| `EIM_REGISTER_IP_RATE` | 10 | 自助注册入口每 IP 每分钟上限 |
+| `EIM_API_RATE_LIMIT` | 600 | 各服务通用接口每 IP 每分钟上限（Redis 共享计数） |
+| `EIM_LDAP_BIND_KEY` | 空 | LDAP 绑定密码落盘加密密钥（Base64 的 32 字节）；未配置时自动生成 `data/ldap-bind.key` |
 | `EIM_MAIL_KEY` | 空 | 邮件账号口令加密密钥 |
 | `EIM_TEST_DATABASE_URL` | 空 | 仅在跑 PG 集成测试时使用 |
 
@@ -679,14 +683,14 @@ clients/desktop/
 窗口以隐藏状态创建，页面确定尺寸后调用 `window_set_auth_mode` 再显示；若页面加载失败，10 秒兜底线程会强制显示窗口。排查时看 `desktop.err.log` 与进程 `MainWindowTitle`。
 
 **数据库表少了字段？**
-建表只用 `CREATE TABLE IF NOT EXISTS`，不会自动加列；升级需手动执行 `ALTER TABLE`。
+已引入版本化迁移（`schema_migrations` 表 + `common::pg::apply_migrations`）：服务启动时按 `(service, version)` 记录已执行迁移，升级需为变更追加新版本迁移并重启服务。
 
 ---
 
 ## 已知限制
 
-- 群聊（读扩散）未实现，当前仅单聊
-- 真实 LDAP / OIDC / RADIUS 硬件令牌对接进行中，开发用 mock 目录
+- 群聊已支持创建 / 成员管理 / 广播（读扩散）；超大规模群分片扩展尚未实现
+- 真实 LDAP / AD 目录已对接（支持 `ldap://`/`ldaps://`）；OIDC/SAML 与 RADIUS 硬件令牌仍在规划中
 - 已读回执 UI 链路、多网关路由表（Redis）未完成
 - AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
 - 管理端运行时配置仍以 `data/*.json` 为主，跨机多副本需共享存储；配置中心（config-service）已落地，正在逐步迁移消费方

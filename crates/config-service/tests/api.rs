@@ -416,6 +416,40 @@ async fn admin_requires_jwt_and_role() {
 }
 
 #[tokio::test]
+async fn admin_rejects_refresh_and_revoked_tokens() {
+    let st = state();
+    st.store
+        .seed_apps(config_service::domain::default_apps())
+        .await
+        .unwrap();
+    let app = routes::router(st.clone());
+    let uid = uuid::Uuid::new_v4();
+    let (refresh, _) = common::jwt::issue_refresh(
+        &st.settings.jwt,
+        "tester",
+        "it",
+        &["admin".to_string()],
+        uid,
+        600,
+    )
+    .unwrap();
+    let (s, _) = call(&app, "GET", "/api/v1/apps", Some(&refresh), false, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (access, claims) = common::jwt::issue(
+        &st.settings.jwt,
+        "tester",
+        "it",
+        &["admin".to_string()],
+        uid,
+    )
+    .unwrap();
+    common::session::revoke_access_jti(Some(uid), &claims.jti, claims.exp).await;
+    let (s, _) = call(&app, "GET", "/api/v1/apps", Some(&access), false, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn instance_applied_reporting() {
     let st = state();
     let token = admin_token(&st);

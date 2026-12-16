@@ -67,7 +67,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/files/uploads/{id}/chunks/{index}",
             put(upload_chunk).layer(axum::extract::DefaultBodyLimit::max(MAX_CHUNK_BODY)),
         )
-        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -95,12 +95,17 @@ async fn require_auth(
         .map(|s| s.trim().to_string());
 
     if let Some(token) = token {
-        return match common::jwt::decode(&state.settings.jwt, &token) {
+        return match common::jwt::verify_access(&state.settings.jwt, &token).await {
             Ok(claims) => {
                 req.extensions_mut().insert(claims);
                 next.run(req).await
             }
-            Err(_) => error_response(ErrorCode::TokenExpired),
+            Err(common::jwt::AccessTokenError::RefreshNotAllowed) => {
+                error_response(ErrorCode::Unauthorized)
+            }
+            Err(
+                common::jwt::AccessTokenError::Invalid | common::jwt::AccessTokenError::Revoked,
+            ) => error_response(ErrorCode::TokenExpired),
         };
     }
 
@@ -207,9 +212,7 @@ async fn system_stats(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = std::collections::BTreeMap::new();
     details.insert("storage_dir".into(), state.settings.storage.dir.clone());
@@ -219,7 +222,7 @@ async fn system_stats(
     );
     Ok(Json(common::metrics::snapshot(
         "file-service",
-        &env!("CARGO_PKG_VERSION").to_string(),
+        env!("CARGO_PKG_VERSION"),
         &state.settings.server.addr,
         details,
     )))

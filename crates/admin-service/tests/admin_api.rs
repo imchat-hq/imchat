@@ -57,23 +57,25 @@ fn token_for(username: &str, roles: &[&str]) -> String {
 
 /// 构造测试用 AdminState：独立临时文件（overrides/security），上游指向 mock
 fn test_state(auth_url: &str) -> AdminState {
-    let mut settings = AdminSettings::default();
-    settings.jwt = test_jwt();
     let data_dir = tmp_path("datadir");
     std::fs::create_dir_all(&data_dir).unwrap();
-    settings.data_dir = data_dir.to_string_lossy().into_owned();
-    settings.admin_dist = "target/test-nonexistent-admin-dist".into();
-    settings.upstream = AdminUpstreamConfig {
-        auth_url: auth_url.into(),
-        gateway_url: auth_url.into(),
-        im_url: auth_url.into(),
-        file_url: auth_url.into(),
-        ai_url: auth_url.into(),
-        meet_url: auth_url.into(),
-        mail_url: auth_url.into(),
-        task_url: auth_url.into(),
-        config_url: auth_url.into(),
-        config_write_through: false,
+    let settings = AdminSettings {
+        jwt: test_jwt(),
+        data_dir: data_dir.to_string_lossy().into_owned(),
+        admin_dist: "target/test-nonexistent-admin-dist".into(),
+        upstream: AdminUpstreamConfig {
+            auth_url: auth_url.into(),
+            gateway_url: auth_url.into(),
+            im_url: auth_url.into(),
+            file_url: auth_url.into(),
+            ai_url: auth_url.into(),
+            meet_url: auth_url.into(),
+            mail_url: auth_url.into(),
+            task_url: auth_url.into(),
+            config_url: auth_url.into(),
+            config_write_through: false,
+        },
+        ..AdminSettings::default()
     };
     let overrides = tmp_path("modules-overrides");
     let modules = Arc::new(ModuleRegistry::load(
@@ -186,6 +188,8 @@ async fn spawn_mock_auth() -> String {
                         axum::Json(serde_json::json!({
                             "token": token,
                             "expires_at": chrono::Utc::now().timestamp() + 3600,
+                            "refresh_token": "mock-refresh-token",
+                            "refresh_expires_at": chrono::Utc::now().timestamp() + 7200,
                             "user": {"id": Uuid::nil(), "username": "admin",
                                      "display_name": "管理员", "department": "IT",
                                      "roles": ["admin"]},
@@ -368,19 +372,113 @@ async fn login_proxy_admin_ok() {
     let mock = spawn_mock_auth().await;
     let app = build(test_state(&mock));
 
-    let (status, v) = api_req(
+    let body = serde_json::json!({"username": "admin", "password": "admin123"});
+    let resp = app
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let cookie = resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        cookie.starts_with("eim_admin_token="),
+        "应下发 HttpOnly cookie: {cookie}"
+    );
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // 审计 S5：令牌只走 HttpOnly Cookie，响应体不返回 access/refresh 凭据
+    assert!(v.get("token").is_none());
+    assert!(v.get("refresh_token").is_none());
+    assert!(v.get("refresh_expires_at").is_none());
+    // Cookie 中的 token 可被本服务校验（同 secret）
+    let token = cookie
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("eim_admin_token=")
+        .unwrap();
+    let claims = common::jwt::decode(&test_jwt(), token).unwrap();
+    assert!(claims.roles.iter().any(|r| r == "admin"));
+}
+
+#[tokio::test]
+async fn access_and_admin_middleware_reject_refresh_and_revoked_tokens() {
+    let app = build(test_state(&dead_addr()));
+    let uid = Uuid::new_v4();
+    let (refresh, _) =
+        common::jwt::issue_refresh(&test_jwt(), "admin", "IT", &["admin".to_string()], uid, 600)
+            .unwrap();
+
+    // refresh token 不能作为 Bearer 访问管理接口与员工接口
+    let (status, _) = api_req(
         &app,
-        axum::http::Method::POST,
-        "/api/v1/auth/login",
+        axum::http::Method::GET,
+        "/api/v1/admin/modules",
+        Some(&refresh),
         None,
-        Some(serde_json::json!({"username": "admin", "password": "admin123"})),
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me",
+        Some(&refresh),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 已吊销的 access token 立即失效
+    let (access, claims) =
+        common::jwt::issue(&test_jwt(), "admin", "IT", &["admin".to_string()], uid).unwrap();
+    common::session::revoke_access_jti(Some(uid), &claims.jti, claims.exp).await;
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/modules",
+        Some(&access),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me",
+        Some(&access),
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 正常 access token 仍可访问
+    let valid = token_for("admin", &["admin"]);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/admin/modules",
+        Some(&valid),
+        None,
     )
     .await;
     assert_eq!(status, 200);
-    assert!(v["token"].as_str().unwrap().len() > 20);
-    // 签发的 token 可被本服务校验（同 secret）
-    let claims = common::jwt::decode(&test_jwt(), v["token"].as_str().unwrap()).unwrap();
-    assert!(claims.roles.iter().any(|r| r == "admin"));
 }
 
 #[tokio::test]
@@ -590,17 +688,19 @@ async fn security_policy_flow() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(v["mfa_force"], false);
+    assert_eq!(v["registration_enabled"], true);
 
-    // 更新：强制动码令 + 会话时长
+    // 更新：关闭自助注册 + 强制动码令 + 会话时长
     let (status, v) = api_req(
         &app,
         axum::http::Method::PATCH,
         "/api/v1/admin/security",
         Some(&admin),
-        Some(serde_json::json!({"mfa_force": true, "radius_enabled": false, "session_ttl_hours": 12})),
+        Some(serde_json::json!({"registration_enabled": false, "mfa_force": true, "radius_enabled": false, "session_ttl_hours": 12})),
     )
     .await;
     assert_eq!(status, 200);
+    assert_eq!(v["registration_enabled"], false);
     assert_eq!(v["mfa_force"], true);
     assert_eq!(v["session_ttl_hours"], 12);
 
@@ -739,7 +839,7 @@ async fn security_write_through_reads_published_version_without_local_write() {
             .as_object()
             .unwrap()
             .len(),
-        8
+        9
     );
 
     let sent = batches.lock().unwrap();
@@ -747,6 +847,7 @@ async fn security_write_through_reads_published_version_without_local_write() {
     let body = &sent[0];
     assert_eq!(body["app_id"], "auth");
     assert_eq!(body["base_revision"], 1);
+    assert_eq!(body["values"]["security.registration_enabled"], true);
     assert_eq!(body["values"]["security.mfa_force"], true);
     assert_eq!(body["values"]["security.session_ttl_hours"], 12);
     assert!(body["values"]["security.totp.issuer"].is_string());
@@ -1213,7 +1314,7 @@ async fn role_rbac_crud_and_menu_filtering() {
     assert_eq!(status, 200);
     assert_eq!(mod_ids(&v), vec!["chat".to_string()]);
 
-    // user 角色（播种全模块）→ 所有启用模块（默认 files 停用）
+    // user 角色（播种全模块）→ 所有启用模块（默认 toolbox 停用）
     let user_tok = token_for("u_user", &["user"]);
     let (_, v) = api_req(
         &app,
@@ -1226,7 +1327,8 @@ async fn role_rbac_crud_and_menu_filtering() {
     let ids = mod_ids(&v);
     assert!(ids.contains(&"chat".to_string()));
     assert!(ids.contains(&"ai".to_string()));
-    assert!(!ids.contains(&"files".to_string()));
+    assert!(ids.contains(&"files".to_string()));
+    assert!(!ids.contains(&"toolbox".to_string()));
 
     // 无已知角色 → 回退旧语义（无角色限制的启用模块）
     let (_, v2) = api_req(

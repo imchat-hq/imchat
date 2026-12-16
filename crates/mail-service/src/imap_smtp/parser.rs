@@ -120,7 +120,7 @@ pub(super) fn parse_message(
                         to = list;
                     }
                 }
-                if html_raw.as_deref().map_or(true, has_replacement) {
+                if html_raw.as_deref().is_none_or(has_replacement) {
                     html_raw = reparsed
                         .body_html(0)
                         .map(|h| h.into_owned())

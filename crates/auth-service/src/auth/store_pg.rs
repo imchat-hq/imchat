@@ -143,7 +143,7 @@ impl PgUserStore {
         cipher: SeedCipher,
     ) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, SCHEMA).await?;
+        common::pg::apply_schema(&pool, "auth-service/auth", SCHEMA).await?;
         tracing::info!("PostgreSQL users 表已就绪");
         Ok(Self { pool, cipher })
     }
@@ -153,7 +153,7 @@ impl PgUserStore {
         sqlx::query("DELETE FROM users")
             .execute(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?;
+            .map_err(backend_err)?;
         Ok(())
     }
 
@@ -162,7 +162,7 @@ impl PgUserStore {
             .bind(id)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?;
+            .map_err(backend_err)?;
         row.map(StoredUser::try_from).transpose()
     }
 }
@@ -180,7 +180,7 @@ impl UserStore for PgUserStore {
             .bind(username)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?;
+            .map_err(backend_err)?;
         row.map(StoredUser::try_from).transpose()
     }
 
@@ -189,7 +189,7 @@ impl UserStore for PgUserStore {
         let rows = sqlx::query_as::<_, UserRow>(&sql)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?;
+            .map_err(backend_err)?;
         rows.into_iter().map(StoredUser::try_from).collect()
     }
 
@@ -283,7 +283,7 @@ impl UserStore for PgUserStore {
         .bind(now)
         .execute(&self.pool)
         .await
-        .map_err(|e| backend_err(e))?;
+        .map_err(backend_err)?;
         Ok(())
     }
 
@@ -311,7 +311,7 @@ impl UserStore for PgUserStore {
         .bind(now)
         .execute(&self.pool)
         .await
-        .map_err(|e| backend_err(e))?
+        .map_err(backend_err)?
         .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::UsernameTaken(user.username.clone()));
@@ -357,7 +357,7 @@ impl UserStore for PgUserStore {
             .bind(mfa)
             .execute(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?
+            .map_err(backend_err)?
             .rows_affected()
         } else {
             sqlx::query(
@@ -375,7 +375,7 @@ impl UserStore for PgUserStore {
             .bind(now)
             .execute(&self.pool)
             .await
-            .map_err(|e| backend_err(e))?
+            .map_err(backend_err)?
             .rows_affected()
         };
         if affected == 0 {
@@ -422,7 +422,7 @@ impl UserStore for PgUserStore {
         .bind(chrono::Utc::now().timestamp_millis())
         .execute(&self.pool)
         .await
-        .map_err(|e| backend_err(e))?
+        .map_err(backend_err)?
         .rows_affected();
         if affected == 0 {
             return Ok(None);
@@ -440,7 +440,7 @@ impl UserStore for PgUserStore {
                 .bind(now)
                 .execute(&self.pool)
                 .await
-                .map_err(|e| backend_err(e))?
+                .map_err(backend_err)?
                 .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
@@ -454,7 +454,7 @@ impl UserStore for PgUserStore {
                 .bind(id)
                 .fetch_optional(&self.pool)
                 .await
-                .map_err(|e| backend_err(e))?
+                .map_err(backend_err)?
                 .flatten();
         match enc {
             Some(e) => self
@@ -479,7 +479,7 @@ impl UserStore for PgUserStore {
                 .bind(now)
                 .execute(&self.pool)
                 .await
-                .map_err(|e| backend_err(e))?
+                .map_err(backend_err)?
                 .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
@@ -497,7 +497,7 @@ impl UserStore for PgUserStore {
         .bind(now)
         .execute(&self.pool)
         .await
-        .map_err(|e| backend_err(e))?
+        .map_err(backend_err)?
         .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));

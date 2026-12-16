@@ -13,7 +13,7 @@ import { useEffect, useState, type ChangeEvent, type FormEvent, type MouseEvent 
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
-import { register } from '../api/auth';
+import { fetchAuthPublicConfig, register } from '../api/auth';
 import Icon from '../components/Icons';
 import { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import {
@@ -77,6 +77,8 @@ export default function LoginPage() {
     return () => document.documentElement.classList.remove('tauri-shell');
   }, [desktop]);
   const [mode, setMode] = useState<Mode>('password');
+  const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
@@ -94,6 +96,43 @@ export default function LoginPage() {
   const [wsUrl, setWsUrl] = useState('');
   const [serverError, setServerError] = useState<string | null>(null);
   const [serverBusy, setServerBusy] = useState(false);
+
+  // 登录页公开配置：默认隐藏注册入口，仅在服务端明确开启时展示；
+  // 管理后台修改后，已打开的登录页通过窗口聚焦、可见性变化与定时刷新同步。
+  useEffect(() => {
+    let alive = true;
+    const load = () => {
+      void fetchAuthPublicConfig()
+        .then((cfg) => {
+          if (alive) setRegistrationEnabled(cfg.registration_enabled === true);
+        })
+        .catch(() => {
+          if (alive) setRegistrationEnabled(false);
+        });
+    };
+    const onFocus = () => load();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') load();
+    };
+    load();
+    const timer = window.setInterval(load, 10000);
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, []);
+
+  // 注册功能关闭时强制回到登录模式，防止停留在注册界面
+  useEffect(() => {
+    if (!registrationEnabled && mode === 'register') {
+      setMode('password');
+      setError(null);
+    }
+  }, [registrationEnabled, mode]);
 
   useEffect(() => {
     if (pane !== 'server' || !desktop) return;
@@ -176,6 +215,11 @@ export default function LoginPage() {
 
   /** 自助注册：提交 → 待审核（管理员通过后才能登录） */
   const doRegister = async () => {
+    if (!registrationEnabled) {
+      setMode('password');
+      setError('自助注册功能未开启');
+      return;
+    }
     setError(null);
     if (regPassword !== regConfirm) {
       setError('两次输入的密码不一致');
@@ -193,6 +237,10 @@ export default function LoginPage() {
     } catch (err) {
       if (err instanceof ApiError && err.code === ErrCode.UsernameTaken) {
         setError('该用户名已被占用，请换一个');
+      } else if (err instanceof ApiError && err.code === ErrCode.Forbidden) {
+        setRegistrationEnabled(false);
+        setMode('password');
+        setError('自助注册功能未开启，请联系企业管理员');
       } else {
         setError(err instanceof Error ? err.message : '注册失败');
       }
@@ -293,7 +341,7 @@ export default function LoginPage() {
             <div className="lb-foot">安全 · 稳定 · 自主可控</div>
           </aside>
 
-          <section className="login-pane">
+          <section className={`login-pane${registrationEnabled ? '' : ' login-pane-solo'}`}>
             {pane === 'server' ? (
               <>
                 <div className="login-form">
@@ -347,34 +395,36 @@ export default function LoginPage() {
               </>
             ) : (
               <>
-            <div className="login-pane-head">
-              <div className="lp-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode !== 'register'}
-                  className={mode !== 'register' ? 'act' : ''}
-                  onClick={() => {
-                    setMode('password');
-                    setError(null);
-                  }}
-                >
-                  登录
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === 'register'}
-                  className={mode === 'register' ? 'act' : ''}
-                  onClick={() => {
-                    setMode('register');
-                    setError(null);
-                  }}
-                >
-                  注册
-                </button>
+            {registrationEnabled && (
+              <div className="login-pane-head">
+                <div className="lp-tabs" role="tablist" aria-label="登录或注册">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode !== 'register'}
+                    className={mode !== 'register' ? 'act' : ''}
+                    onClick={() => {
+                      setMode('password');
+                      setError(null);
+                    }}
+                  >
+                    登录
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'register'}
+                    className={mode === 'register' ? 'act' : ''}
+                    onClick={() => {
+                      setMode('register');
+                      setError(null);
+                    }}
+                  >
+                    注册
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
             <h3>
               {mode === 'register' ? '注册新账号' : mode === 'verify' ? '两步验证' : '欢迎回来'}
             </h3>
@@ -404,22 +454,36 @@ export default function LoginPage() {
             <label className="field">
               <Icon name="lock" size="sm" />
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="密码"
                 autoComplete="current-password"
                 required
               />
+              <button
+                type="button"
+                className="field-eye"
+                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                aria-pressed={showPassword}
+                title={showPassword ? '隐藏密码' : '显示密码'}
+                onClick={() => setShowPassword((v) => !v)}
+              >
+                {showPassword ? '隐藏' : '显示'}
+              </button>
             </label>
             <button type="submit" className="bigbtn" disabled={busy}>
               {busy ? '登录中…' : '登 录'}
             </button>
-            <div className="switchline">企业内网安全接入 · 支持动码令双因素认证</div>
+            <div className="switchline">
+              {registrationEnabled
+                ? '企业内网安全接入 · 支持动码令双因素认证'
+                : '企业内网安全接入 · 账号由管理员统一分配'}
+            </div>
           </form>
         )}
 
-        {mode === 'register' && (
+        {registrationEnabled && mode === 'register' && (
           regDone ? (
             <form onSubmit={(e) => e.preventDefault()}>
               <div className="bind-steps" style={{ borderColor: 'rgba(56, 211, 159, 0.4)' }}>

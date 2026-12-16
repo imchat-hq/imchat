@@ -91,6 +91,85 @@ pub async fn request_id(
 #[derive(Clone, Debug)]
 pub struct RequestId(pub String);
 
+/// 统一 API 请求体上限（审计 S8）：2 MiB；上传/导入路由可在路由级覆盖为更大值
+pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+
+/// 统一 JSON/API 默认请求体限制层，需与路由级更大的 DefaultBodyLimit 配合使用
+pub fn body_limit() -> axum::extract::DefaultBodyLimit {
+    axum::extract::DefaultBodyLimit::max(DEFAULT_BODY_LIMIT)
+}
+
+// ==================== Cookie 辅助（审计 S5：HttpOnly 凭据） ====================
+
+/// 从 `Cookie` 请求头读取指定名称的值（同名取第一个非空值）
+pub fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            if k.trim() == name && !v.trim().is_empty() {
+                Some(v.trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
+/// 是否应给 Cookie 加 `Secure`：严格模式（生产）或经可信代理标记为 HTTPS。
+/// 本地开发 HTTP 不加 Secure，保证开箱可用。
+pub fn cookie_secure(headers: &axum::http::HeaderMap) -> bool {
+    if crate::security::strict_security() {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn cookie_attrs(path: &str, secure: bool) -> String {
+    format!(
+        "Path={path}; HttpOnly; SameSite=Strict{}",
+        if secure { "; Secure" } else { "" }
+    )
+}
+
+/// 构造写入 Cookie 的 Set-Cookie 值（HttpOnly + SameSite=Strict）
+pub fn session_cookie_header(
+    name: &str,
+    value: &str,
+    path: &str,
+    max_age_secs: i64,
+    secure: bool,
+) -> String {
+    format!(
+        "{name}={value}; Max-Age={}; {}",
+        max_age_secs.max(0),
+        cookie_attrs(path, secure)
+    )
+}
+
+/// 构造清除 Cookie 的 Set-Cookie 值
+pub fn clear_cookie_header(name: &str, path: &str, secure: bool) -> String {
+    format!(
+        "{name}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; {}",
+        cookie_attrs(path, secure)
+    )
+}
+
+/// 将 Set-Cookie 写入响应头（非法字符忽略，不 panic）
+pub fn append_set_cookie(response: &mut axum::response::Response, value: &str) {
+    if let Ok(v) = axum::http::HeaderValue::from_str(value) {
+        response
+            .headers_mut()
+            .append(axum::http::header::SET_COOKIE, v);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +243,27 @@ mod tests {
             call("tauri://localhost", "https://app.example.com").await,
             None
         );
+    }
+
+    #[test]
+    fn cookie_helpers_parse_and_format() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            "a=1; eim_refresh=tok.en; b=2".parse().unwrap(),
+        );
+        assert_eq!(
+            cookie_value(&headers, "eim_refresh").as_deref(),
+            Some("tok.en")
+        );
+        assert_eq!(cookie_value(&headers, "missing"), None);
+
+        let set = session_cookie_header("eim_refresh", "x", "/api/v1/auth", 60, true);
+        assert!(set.starts_with(
+            "eim_refresh=x; Max-Age=60; Path=/api/v1/auth; HttpOnly; SameSite=Strict; Secure"
+        ));
+        let clear = clear_cookie_header("eim_refresh", "/api/v1/auth", false);
+        assert!(clear.contains("Max-Age=0"));
+        assert!(!clear.contains("Secure"));
     }
 }

@@ -68,6 +68,10 @@ async fn main() -> anyhow::Result<()> {
             ),
         ],
     )?;
+    common::security::guard_database_url("auth-service", &settings.auth.database.url)?;
+    // 审计 S1：严格模式 / 多副本禁止无数据库的内存存储（用户、部门、联系人、偏好均依赖同一 DB）
+    let using_memory = settings.auth.database.url.trim().is_empty();
+    common::security::guard_memory_store("auth-service", using_memory)?;
     // LDAP 配置：与 admin-service 共享同一份 data/ldap-config.json，
     // 管理端保存后本进程热加载（无需重启）
     let ldap_store = Arc::new(LdapConfigStore::load(settings.ldap_config_path()));
@@ -86,6 +90,13 @@ async fn main() -> anyhow::Result<()> {
     let provider = build_provider(&spec)?;
     if spec.names().iter().any(|n| n == "ldap" || n == "ad") {
         let cfg = ldap_store.get();
+        // 审计 S9：生产模式禁止跳过 LDAP TLS 证书校验
+        if cfg.tls_skip_verify && common::security::strict_security() {
+            anyhow::bail!(
+                "[安全] 生产模式禁止 LDAP 跳过 TLS 证书校验（tls_skip_verify=true），\
+                 请在管理端关闭后重启"
+            );
+        }
         if cfg.provider != LdapProviderKind::Ldap || cfg.base_dn.trim().is_empty() {
             tracing::warn!(
                 "已启用 LDAP provider，但 LDAP 连接参数尚未配置完整（管理端「LDAP 服务配置」-> data/ldap-config.json）"
@@ -99,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
         mfa = settings.auth.mfa.enabled,
         "认证中心启动（登录顺序：本地账号优先，本地不存在再走企业目录）"
     );
-    tracing::warn!("CORS 当前为全开（开发联调 Web 端用），生产部署应配置来源白名单");
+    tracing::info!("CORS 已启用来源白名单（默认仅放行 Tauri 壳；EIM_CORS_ORIGINS 可追加可信来源）");
 
     // 种子加密密钥：生产强制固定 seed_key（多副本解密一致/重启后已绑定用户可用）；
     // 留空仅在开发模式允许随机密钥（种子不跨重启）
@@ -123,8 +134,8 @@ async fn main() -> anyhow::Result<()> {
         c
     };
 
-    let user_store: Arc<dyn UserStore> = if settings.auth.database.url.is_empty() {
-        tracing::warn!("未配置 [auth.database].url，使用内存存储（重启丢数据，仅限开发）");
+    let user_store: Arc<dyn UserStore> = if using_memory {
+        tracing::warn!("未配置 [auth.database].url，使用内存存储（重启丢数据，仅限开发/单副本）");
         Arc::new(MemoryUserStore::new(cipher))
     } else {
         tracing::info!(
@@ -146,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
     let security = Arc::new(SecurityPolicyStore::load(
         "data/security-policy.json",
         SecurityPolicy {
+            registration_enabled: true,
             mfa_force: settings.auth.mfa.enabled,
             radius_enabled: false,
             session_ttl_hours: (settings.auth.jwt.ttl_secs.max(3600) / 3600) as u32,
@@ -190,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(count = seeded, "用户目录预填充完成");
 
     // 企业部门树：PG 用独立连接池 + 幂等 DDL；无 PG 时从已 seed 的用户目录种子化。
-    let departments: Arc<dyn DepartmentStore> = if settings.auth.database.url.is_empty() {
+    let departments: Arc<dyn DepartmentStore> = if using_memory {
         let users = user_store.list_all().await?;
         let store = MemoryDepartmentStore::with_user_store(user_store.clone());
         if store.backfill(&users).await? {
@@ -210,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // 个人通讯录分组：PG 用独立连接池 + 幂等 DDL；无 PG 时内存实现（成员校验用同一用户目录）。
-    let contact_groups: Arc<dyn ContactGroupStore> = if settings.auth.database.url.is_empty() {
+    let contact_groups: Arc<dyn ContactGroupStore> = if using_memory {
         Arc::new(MemoryContactGroupStore::new(user_store.clone()))
     } else {
         Arc::new(
@@ -223,7 +235,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // 用户偏好：PG 用独立连接池 + 幂等 DDL；无 PG 时内存实现（重启丢数据）。
-    let preferences: Arc<dyn UserPreferenceStore> = if settings.auth.database.url.is_empty() {
+    let preferences: Arc<dyn UserPreferenceStore> = if using_memory {
         Arc::new(MemoryUserPreferenceStore::new())
     } else {
         Arc::new(
@@ -249,7 +261,7 @@ async fn main() -> anyhow::Result<()> {
     );
     details.insert(
         "storage".into(),
-        if settings.auth.database.url.is_empty() {
+        if using_memory {
             "memory".into()
         } else {
             "postgres".into()
@@ -266,7 +278,13 @@ async fn main() -> anyhow::Result<()> {
         details,
     };
 
-    let app = routes::router(state).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state)
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("auth-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "auth-service 就绪");
 
@@ -283,7 +301,7 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// 查找顺序：`EIM_TOTP_SEED_KEY`（在 main 中优先处理）> `EIM_TOTP_SEED_KEY_FILE`
 /// > `data/totp-seed.key` > 首次生成并写入。生产模式必须显式配置密钥，
-/// 空值会在 `secure_startup` 阶段拒绝启动，不会走到这里。
+/// > 空值会在 `secure_startup` 阶段拒绝启动，不会走到这里。
 fn dev_seed_cipher() -> anyhow::Result<SeedCipher> {
     let path = std::env::var("EIM_TOTP_SEED_KEY_FILE")
         .ok()

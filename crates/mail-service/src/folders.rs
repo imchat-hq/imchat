@@ -174,7 +174,7 @@ pub struct FolderRoleStore {
 impl FolderRoleStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, SCHEMA).await?;
+        common::pg::apply_schema(&pool, "mail-service/folders", SCHEMA).await?;
         tracing::info!("邮件文件夹角色 / 标签表结构已就绪");
         Ok(Self { pool })
     }
@@ -368,16 +368,16 @@ impl FolderRoleStore {
 
     /// 最近几条映射变更（管理端抽屉展示；默认 5 条）
     pub async fn audit_log(&self, user: Uuid, limit: i64) -> MailResult<Vec<AuditEntryView>> {
-        let rows: Vec<(String, Option<String>, Option<String>, Option<Uuid>, i64)> =
-            sqlx::query_as(
-                "SELECT role, old_value, new_value, actor, at FROM mail_folder_role_audit \
+        type AuditRow = (String, Option<String>, Option<String>, Option<Uuid>, i64);
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            "SELECT role, old_value, new_value, actor, at FROM mail_folder_role_audit \
                  WHERE user_id = $1 ORDER BY at DESC LIMIT $2",
-            )
-            .bind(user)
-            .bind(limit.clamp(1, 50))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_err)?;
+        )
+        .bind(user)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
         Ok(rows
             .into_iter()
             .map(|(role, old_value, new_value, actor, at)| AuditEntryView {

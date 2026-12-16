@@ -20,9 +20,12 @@ pub struct LoginRequest {
 }
 
 /// POST /api/v1/auth/refresh
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 浏览器端默认通过 HttpOnly Cookie 携带 refresh token（请求体可为 `{}`）；
+/// `refresh_token` 字段仅保留给非浏览器 API 客户端。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RefreshRequest {
-    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
 }
 
 /// POST /api/v1/auth/logout（access 走 Authorization；refresh 可选）

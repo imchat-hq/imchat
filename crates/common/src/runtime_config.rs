@@ -423,7 +423,13 @@ mod tests {
         assert!(v2.bind_pass_set);
         assert_eq!(store.get().bind_pass, "s3cret");
 
-        // 持久化后重载一致
+        // 审计 S9：落盘密文（enc:v1:），不出现明文密码；同目录生成密钥文件
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("s3cret"), "绑定密码不应明文落盘");
+        assert!(raw.contains("enc:v1:"), "应写入加密后的绑定密码");
+        assert!(dir.path.join("ldap-bind.key").exists(), "应生成密钥文件");
+
+        // 持久化后重载一致（自动解密回明文）
         let re = LdapConfigStore::load(&path);
         assert_eq!(re.get().bind_pass, "s3cret");
         assert_eq!(re.get().timeout_secs, 8);

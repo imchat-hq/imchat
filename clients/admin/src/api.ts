@@ -1,15 +1,13 @@
 // 管理后台 API 客户端：独立 token 存储（与员工端隔离），统一错误处理。
 
-const TOKEN_KEY = 'eim_admin_token';
+/**
+ * 审计 S5：管理端登录态由服务端 HttpOnly + SameSite=Strict Cookie 承载，
+ * 令牌不再进入 localStorage / JS 可读存储；此处仅清理旧版本遗留键。
+ */
+const LEGACY_TOKEN_KEY = 'eim_admin_token';
 
-export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-export function setToken(t: string): void {
-  localStorage.setItem(TOKEN_KEY, t);
-}
 export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(LEGACY_TOKEN_KEY);
 }
 
 export interface MeInfo {
@@ -108,6 +106,8 @@ export interface TotpPolicy {
 }
 
 export interface SecurityPolicy {
+  /** 开放自助注册：关闭后登录页隐藏注册入口，且服务端拒绝注册请求 */
+  registration_enabled: boolean;
   mfa_force: boolean;
   radius_enabled: boolean;
   session_ttl_hours: number;
@@ -438,10 +438,8 @@ const LOGIN_PATH = '/api/v1/auth/login';
 /** 登录失败保留认证错误码，只有已认证请求的 401 才提示会话失效。 */
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  const t = path === LOGIN_PATH ? null : getToken();
-  if (t) headers.authorization = `Bearer ${t}`;
-  const resp = await fetch(path, { ...init, headers });
-  if (resp.status === 401 && path !== LOGIN_PATH && t === getToken()) {
+  const resp = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  if (resp.status === 401 && path !== LOGIN_PATH) {
     clearToken();
     if (!location.pathname.endsWith('/login')) {
       location.replace(`${import.meta.env.BASE_URL}login`);
@@ -470,19 +468,16 @@ function deviceClass(): 'admin' {
 }
 
 export async function login(username: string, password: string, totpCode?: string): Promise<MeInfo> {
-  const resp = await api<{ token: string; user: { username: string } }>(
-    LOGIN_PATH,
-    {
-      method: 'POST',
-      body: JSON.stringify({
-        username,
-        password,
-        device: deviceClass(),
-        totp_code: totpCode || undefined,
-      }),
-    },
-  );
-  setToken(resp.token);
+  await api<{ user: { username: string } }>(LOGIN_PATH, {
+    method: 'POST',
+    body: JSON.stringify({
+      username,
+      password,
+      device: deviceClass(),
+      totp_code: totpCode || undefined,
+    }),
+  });
+  // 登录态由 HttpOnly Cookie 维持，直接以 /api/v1/me 校验当前身份
   return me();
 }
 
@@ -730,8 +725,17 @@ export function reorderModules(ids: string[]): Promise<{ modules: ModuleView[] }
 }
 
 export function logout(): void {
-  clearToken();
-  location.replace(`${import.meta.env.BASE_URL}login`);
+  void fetch('/api/v1/auth/logout', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    credentials: 'same-origin',
+    body: '{}',
+  })
+    .catch(() => {})
+    .finally(() => {
+      clearToken();
+      location.replace(`${import.meta.env.BASE_URL}login`);
+    });
 }
 // ==================== 服务配置：客户端品牌 ====================
 

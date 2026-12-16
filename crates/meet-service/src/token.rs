@@ -22,6 +22,7 @@ const NO_SCREEN_SOURCES: &[&str] = &["camera", "microphone"];
 /// LiveKit 视频授权
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[derive(Default)]
 pub struct VideoGrants {
     pub room_join: bool,
     pub room: Option<String>,
@@ -31,21 +32,6 @@ pub struct VideoGrants {
     pub can_publish_sources: Vec<String>,
     pub can_update_own_metadata: bool,
     pub room_admin: bool,
-}
-
-impl Default for VideoGrants {
-    fn default() -> Self {
-        Self {
-            room_join: false,
-            room: None,
-            can_publish: false,
-            can_subscribe: false,
-            can_publish_data: false,
-            can_publish_sources: Vec::new(),
-            can_update_own_metadata: false,
-            room_admin: false,
-        }
-    }
 }
 
 /// 入会令牌 claims（LiveKit AccessToken）

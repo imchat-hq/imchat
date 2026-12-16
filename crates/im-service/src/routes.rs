@@ -51,7 +51,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/conversations/{id}/read", post(mark_read))
         .route("/api/v1/conversations/{id}/leave", post(leave_group))
-        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -90,12 +90,17 @@ async fn require_auth(
     let Some(token) = token else {
         return unauthorized(ErrorCode::Unauthorized);
     };
-    match common::jwt::decode(&state.settings.jwt, &token) {
+    match common::jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(claims) => {
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(_) => unauthorized(ErrorCode::TokenExpired),
+        Err(common::jwt::AccessTokenError::RefreshNotAllowed) => {
+            unauthorized(ErrorCode::Unauthorized)
+        }
+        Err(common::jwt::AccessTokenError::Invalid | common::jwt::AccessTokenError::Revoked) => {
+            unauthorized(ErrorCode::TokenExpired)
+        }
     }
 }
 
@@ -167,9 +172,7 @@ async fn system_stats(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = std::collections::BTreeMap::new();
     details.insert(
@@ -210,7 +213,7 @@ async fn system_stats(
     details.insert("ws_dropped_slow".into(), ws.dropped_slow.to_string());
     Ok(Json(common::metrics::snapshot(
         "im-service",
-        &env!("CARGO_PKG_VERSION").to_string(),
+        env!("CARGO_PKG_VERSION"),
         &state.settings.server.addr,
         details,
     )))
@@ -222,9 +225,7 @@ async fn internal_members(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
     let conv = Uuid::parse_str(&id).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -414,34 +415,6 @@ where
     None
 }
 
-#[cfg(test)]
-mod delivery_tests {
-    use super::*;
-    #[tokio::test]
-    async fn member_lookup_retries_and_stops() {
-        let user = Uuid::new_v4();
-        let mut attempts = 0;
-        let found = delivery_members(Uuid::new_v4(), || {
-            attempts += 1;
-            std::future::ready(match attempts {
-                1 => Err(crate::store::StoreError::Backend("temporary".into())),
-                2 => Ok(Vec::new()),
-                _ => Ok(vec![user]),
-            })
-        })
-        .await;
-        assert_eq!(found, Some(vec![user]));
-        let mut failures = 0;
-        assert!(delivery_members(Uuid::new_v4(), || {
-            failures += 1;
-            std::future::ready(Err(crate::store::StoreError::Backend("offline".into())))
-        })
-        .await
-        .is_none());
-        assert_eq!(failures, 3);
-    }
-}
-
 /// 撤回消息：校验发送者本人 + 2 分钟时限，追加撤回标记消息并广播
 /// 标记 payload: { "recall": { "msg_id": ..., "sender_id": ... } }
 async fn recall_message(
@@ -541,5 +514,33 @@ impl IntoResponse for ApiError {
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(ApiErrorBody::with_code(self.0))).into_response()
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[tokio::test]
+    async fn member_lookup_retries_and_stops() {
+        let user = Uuid::new_v4();
+        let mut attempts = 0;
+        let found = delivery_members(Uuid::new_v4(), || {
+            attempts += 1;
+            std::future::ready(match attempts {
+                1 => Err(crate::store::StoreError::Backend("temporary".into())),
+                2 => Ok(Vec::new()),
+                _ => Ok(vec![user]),
+            })
+        })
+        .await;
+        assert_eq!(found, Some(vec![user]));
+        let mut failures = 0;
+        assert!(delivery_members(Uuid::new_v4(), || {
+            failures += 1;
+            std::future::ready(Err(crate::store::StoreError::Backend("offline".into())))
+        })
+        .await
+        .is_none());
+        assert_eq!(failures, 3);
     }
 }

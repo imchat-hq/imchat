@@ -199,6 +199,7 @@ fn prepare_value(
     Ok((stored, reload, sens, group))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn write_audit(
     state: &ConfigState,
     app: &str,

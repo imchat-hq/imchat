@@ -4,7 +4,7 @@
 //! - 其余 /api/* 要求 Bearer JWT（用户目录、个人信息、管理用户管理）
 //! - 管理用户 API（/api/v1/admin/users*）额外要求 admin 角色，
 //!   由 admin-service 代理调用（员工网关不再暴露 /api/v1/admin/*）
-//! - CORS 全开（开发联调 Web 端用；生产应收敛为白名单）
+//! - CORS 由 `common::http::cors_layer` 统一构建：默认仅放行 Tauri 壳，`EIM_CORS_ORIGINS` 配置白名单
 //!
 //! 模块注册表 / 安全策略 / 邮箱配置已迁至 admin-service（管理面独立部署）；
 //! 本服务登录流程通过 `SecurityPolicyStore::current()` 热加载安全策略文件。
@@ -33,9 +33,8 @@ use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
     AdminUserPatch, AdminUserView, CreateAdminUserRequest, HealthResponse, LoginRequest,
-    LoginResponse, LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse,
-    ResetPasswordRequest, TotpConfirmRequest, TotpSetupResponse, TotpStatusResponse, UserSource,
-    UserStatus,
+    LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse, ResetPasswordRequest,
+    TotpConfirmRequest, TotpSetupResponse, TotpStatusResponse, UserSource, UserStatus,
 };
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
@@ -71,6 +70,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
+        .route("/api/v1/auth/public-config", get(public_config))
         .route("/api/v1/auth/login", post(login))
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
@@ -174,20 +174,16 @@ async fn require_auth(State(state): State<AppState>, mut req: Request, next: Nex
     let Some(token) = token else {
         return unauthorized(ErrorCode::Unauthorized);
     };
-    match common::jwt::decode(state.service.jwt_config(), token) {
+    match common::jwt::verify_access(state.service.jwt_config(), token).await {
         Ok(claims) => {
-            // refresh token 不能访问业务接口（审计 S-01）
-            if claims.is_refresh() {
-                return unauthorized(ErrorCode::Unauthorized);
-            }
-            if common::session::is_revoked(&claims.jti).await {
-                return unauthorized(ErrorCode::TokenExpired);
-            }
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(e) => {
-            tracing::debug!("JWT 校验失败: {e}");
+        Err(common::jwt::AccessTokenError::RefreshNotAllowed) => {
+            unauthorized(ErrorCode::Unauthorized)
+        }
+        Err(common::jwt::AccessTokenError::Invalid | common::jwt::AccessTokenError::Revoked) => {
+            tracing::debug!("JWT 校验失败或已吊销");
             unauthorized(ErrorCode::TokenExpired)
         }
     }
@@ -216,9 +212,7 @@ async fn system_stats(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = state.details.clone();
     details.insert(
@@ -256,54 +250,131 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
     }
 }
 
+/// 刷新令牌 Cookie 名称与作用域（仅随 /api/v1/auth/* 发送，降低泄漏面）
+const REFRESH_COOKIE: &str = "eim_refresh";
+const REFRESH_COOKIE_PATH: &str = "/api/v1/auth";
+
+/// 将轮换后的 refresh token 写入 HttpOnly Cookie，并从响应体移除（审计 S5）
+fn attach_refresh_cookie(
+    mut response: Response,
+    refresh: Option<String>,
+    expires_at: i64,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(token) = refresh else {
+        return response;
+    };
+    let max_age = (expires_at - chrono::Utc::now().timestamp()).max(0);
+    let cookie = common::http::session_cookie_header(
+        REFRESH_COOKIE,
+        &token,
+        REFRESH_COOKIE_PATH,
+        max_age,
+        common::http::cookie_secure(headers),
+    );
+    common::http::append_set_cookie(&mut response, &cookie);
+    response
+}
+
 async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
-) -> Result<Json<LoginResponse>, ApiError> {
-    state
+) -> Result<Response, ApiError> {
+    let mut resp = state
         .service
         .login_with_ip(&req, ip)
         .await
-        .map(Json)
-        .map_err(ApiError)
+        .map_err(ApiError)?;
+    let refresh = resp.refresh_token.take();
+    let expires_at = resp.refresh_expires_at;
+    let response = Json(resp).into_response();
+    Ok(attach_refresh_cookie(
+        response, refresh, expires_at, &headers,
+    ))
 }
 
 /// 刷新令牌（一次性消费，轮换签发新 access + refresh）
+/// 优先读取 JSON 体（非浏览器客户端），否则读取 HttpOnly Cookie（浏览器）。
 async fn refresh(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RefreshRequest>,
-) -> Result<Json<LoginResponse>, ApiError> {
-    state
-        .service
-        .refresh(req.refresh_token.trim())
-        .await
-        .map(Json)
-        .map_err(ApiError)
+) -> Result<Response, ApiError> {
+    let body_token = req
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let token = body_token.or_else(|| common::http::cookie_value(&headers, REFRESH_COOKIE));
+    let Some(token) = token else {
+        return Err(ApiError(AuthError::InvalidCredentials));
+    };
+    let mut resp = state.service.refresh(&token).await.map_err(ApiError)?;
+    let refresh = resp.refresh_token.take();
+    let expires_at = resp.refresh_expires_at;
+    let response = Json(resp).into_response();
+    Ok(attach_refresh_cookie(
+        response, refresh, expires_at, &headers,
+    ))
 }
 
-/// 登出：吊销 access（Authorization）与 refresh，旧 token 下一次请求即 401
+/// 登出：吊销 access（Authorization）与 refresh（请求体或 Cookie），并清除 Cookie
 async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(body): Json<LogoutRequest>,
-) -> StatusCode {
+) -> Response {
     let access = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim);
-    let refresh = body.refresh_token.as_deref().map(str::trim);
-    state.service.logout(access, refresh).await;
-    StatusCode::NO_CONTENT
+    let body_refresh = body
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cookie_refresh = common::http::cookie_value(&headers, REFRESH_COOKIE);
+    let refresh = body_refresh.or(cookie_refresh);
+    state.service.logout(access, refresh.as_deref()).await;
+    let mut out = StatusCode::NO_CONTENT.into_response();
+    let clear = common::http::clear_cookie_header(
+        REFRESH_COOKIE,
+        REFRESH_COOKIE_PATH,
+        common::http::cookie_secure(&headers),
+    );
+    common::http::append_set_cookie(&mut out, &clear);
+    out
 }
 
-/// 自助注册（本地账号；默认待管理员审核）
+/// 登录页公开配置（未登录可读）：是否开放自助注册
+#[derive(Debug, Serialize)]
+struct PublicConfigResponse {
+    registration_enabled: bool,
+}
+
+async fn public_config(State(state): State<AppState>) -> Json<PublicConfigResponse> {
+    let policy = state.service.policy_store().current();
+    Json(PublicConfigResponse {
+        registration_enabled: policy.registration_enabled,
+    })
+}
+
+/// 自助注册（本地账号；默认待管理员审核；注册开关关闭时拒绝）
 async fn register(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<RegisterResponse>), ApiError> {
-    let resp = state.service.register(&req).await.map_err(ApiError)?;
+    let resp = state
+        .service
+        .register_with_ip(&req, ip)
+        .await
+        .map_err(ApiError)?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -318,12 +389,9 @@ async fn claims_from_headers(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .ok_or(ApiError(AuthError::InvalidCredentials))?;
-    let claims = common::jwt::decode(state.service.jwt_config(), token)
-        .map_err(|_| ApiError(AuthError::InvalidCredentials))?;
-    if claims.is_refresh() || common::session::is_revoked(&claims.jti).await {
-        return Err(ApiError(AuthError::InvalidCredentials));
-    }
-    Ok(claims)
+    common::jwt::verify_access(state.service.jwt_config(), token)
+        .await
+        .map_err(|_| ApiError(AuthError::InvalidCredentials))
 }
 
 /// 已登录用户生成绑定种子（扫码/录入手机 App），不校验密码
@@ -549,7 +617,13 @@ impl IntoResponse for ApiError {
         let status =
             StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         tracing::warn!(code = code.code(), err = %self.0, "认证请求失败");
-        (status, Json(ApiErrorBody::with_code(code))).into_response()
+        let body = match &self.0 {
+            AuthError::RegistrationDisabled => {
+                ApiErrorBody::new(code, "自助注册功能未开启".to_string())
+            }
+            _ => ApiErrorBody::with_code(code),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -673,14 +747,13 @@ fn build_profile_patch(
     // 手机号：空 或 ≤20 位、仅数字/+/-/()/空格
     if let Some(v) = req.phone {
         let ph = v.trim();
-        if !ph.is_empty() {
-            if ph.chars().count() > 20
+        if !ph.is_empty()
+            && (ph.chars().count() > 20
                 || !ph
                     .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' '))
-            {
-                return Err(CodeError::bad_request("手机号格式非法"));
-            }
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ')))
+        {
+            return Err(CodeError::bad_request("手机号格式非法"));
         }
         p.phone = Some(ph.to_string());
     }
@@ -688,14 +761,13 @@ fn build_profile_patch(
     // 座机号：空 或 ≤20 位、仅数字/+/-/()/空格（与手机号同规则）
     if let Some(v) = req.landline {
         let ll = v.trim();
-        if !ll.is_empty() {
-            if ll.chars().count() > 20
+        if !ll.is_empty()
+            && (ll.chars().count() > 20
                 || !ll
                     .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' '))
-            {
-                return Err(CodeError::bad_request("座机号格式非法"));
-            }
+                    .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '(' | ')' | ' ')))
+        {
+            return Err(CodeError::bad_request("座机号格式非法"));
         }
         p.landline = Some(ll.to_string());
     }

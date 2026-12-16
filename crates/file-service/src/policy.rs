@@ -210,11 +210,13 @@ mod tests {
     use common::config::{JwtConfig, ServerConfig};
 
     fn settings_with(f: impl FnOnce(&mut common::config::FileStorageConfig)) -> FileSettings {
-        let mut s = FileSettings::default();
-        s.server = ServerConfig {
-            addr: "127.0.0.1:0".into(),
+        let mut s = FileSettings {
+            server: ServerConfig {
+                addr: "127.0.0.1:0".into(),
+            },
+            jwt: JwtConfig::default(),
+            ..FileSettings::default()
         };
-        s.jwt = JwtConfig::default();
         f(&mut s.storage);
         s
     }

@@ -37,7 +37,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/tasks/{id}/comments", post(add_comment))
         .route("/api/v1/tasks/{id}/comments/{cid}", delete(delete_comment))
-        // CORS 全开：开发联调 Web 端用；生产应收敛为白名单
+        // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -68,12 +68,17 @@ async fn require_auth(
     let Some(token) = token else {
         return err_response(ErrorCode::Unauthorized);
     };
-    match common::jwt::decode(&state.settings.jwt, &token) {
+    match common::jwt::verify_access(&state.settings.jwt, &token).await {
         Ok(claims) => {
             req.extensions_mut().insert(claims);
             next.run(req).await
         }
-        Err(_) => err_response(ErrorCode::TokenExpired),
+        Err(common::jwt::AccessTokenError::RefreshNotAllowed) => {
+            err_response(ErrorCode::Unauthorized)
+        }
+        Err(common::jwt::AccessTokenError::Invalid | common::jwt::AccessTokenError::Revoked) => {
+            err_response(ErrorCode::TokenExpired)
+        }
     }
 }
 
@@ -425,9 +430,7 @@ async fn system_stats(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<common::metrics::SystemStatsResponse>, axum::response::Response> {
-    if let Err(resp) = common::security::require_internal(&headers) {
-        return Err(resp);
-    }
+    common::security::require_internal(&headers)?;
 
     let mut details = std::collections::BTreeMap::new();
     details.insert(
@@ -440,7 +443,7 @@ async fn system_stats(
     );
     Ok(Json(common::metrics::snapshot(
         "task-service",
-        &env!("CARGO_PKG_VERSION").to_string(),
+        env!("CARGO_PKG_VERSION"),
         &state.settings.server.addr,
         details,
     )))
@@ -598,8 +601,8 @@ async fn patch_task(
 
     // 合并当前值后校验时间区间（PATCH 可能只改其中一端）
     validate_time_range(
-        start_at.clone().unwrap_or(existing.start_at),
-        end_at.clone().unwrap_or(existing.end_at),
+        start_at.unwrap_or(existing.start_at),
+        end_at.unwrap_or(existing.end_at),
     )?;
 
     let patch = TaskPatch {

@@ -25,15 +25,95 @@ pub async fn schema_read_guard(
     Ok(())
 }
 
-/// PostgreSQL 的 CREATE IF NOT EXISTS 不能消除同时建表的目录冲突。
-/// 只在启动迁移期间串行化同一数据库内的本项目 DDL，提交或回滚即释放。
-pub async fn apply_schema(pool: &PgPool, ddl: &str) -> Result<(), sqlx::Error> {
+/// 一条版本化数据库迁移（审计 P1/G13）
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// 顺序应用未执行的迁移，并在 `schema_migrations` 表记录 (service, version)。
+///
+/// - 使用事务级 advisory lock 串行化同一数据库内的本项目 DDL；
+/// - 已记录的版本直接跳过，后续新增迁移只需追加 `version = 2, 3...`；
+/// - 既有数据库首次接入时，基线迁移仍按幂等 DDL 重新执行一次并登记版本。
+pub async fn apply_migrations(
+    pool: &PgPool,
+    service: &str,
+    migrations: &[Migration],
+) -> Result<Vec<i64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(192713, 1)")
         .execute(&mut *tx)
         .await?;
-    sqlx::raw_sql(ddl).execute(&mut *tx).await?;
-    tx.commit().await
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            service TEXT NOT NULL,
+            version BIGINT NOT NULL,
+            name TEXT NOT NULL,
+            applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            PRIMARY KEY (service, version)
+        )",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let mut applied = Vec::new();
+    for m in migrations {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE service = $1 AND version = $2)",
+        )
+        .bind(service)
+        .bind(m.version)
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists {
+            continue;
+        }
+        sqlx::raw_sql(m.sql).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO schema_migrations (service, version, name) VALUES ($1, $2, $3)")
+            .bind(service)
+            .bind(m.version)
+            .bind(m.name)
+            .execute(&mut *tx)
+            .await?;
+        applied.push(m.version);
+    }
+    tx.commit().await?;
+    Ok(applied)
+}
+
+/// 单版本迁移的便捷封装（记录日志）
+pub async fn apply_migration(
+    pool: &PgPool,
+    service: &str,
+    version: i64,
+    name: &'static str,
+    ddl: &'static str,
+) -> Result<(), sqlx::Error> {
+    let applied = apply_migrations(
+        pool,
+        service,
+        &[Migration {
+            version,
+            name,
+            sql: ddl,
+        }],
+    )
+    .await?;
+    for v in applied {
+        tracing::info!(service, version = v, name, "数据库迁移已应用");
+    }
+    Ok(())
+}
+
+/// 兼容旧调用：按服务名登记为 version=1 的基线迁移
+pub async fn apply_schema(
+    pool: &PgPool,
+    service: &str,
+    ddl: &'static str,
+) -> Result<(), sqlx::Error> {
+    apply_migration(pool, service, 1, "baseline", ddl).await
 }
 
 /// 连接最长存活时间：早于公网 NAT 的空闲回收阈值，主动轮换而不是被动承接到死连接上

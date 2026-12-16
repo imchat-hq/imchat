@@ -38,6 +38,8 @@ async fn main() -> anyhow::Result<()> {
         &[("jwt.secret", settings.jwt.secret.as_str())],
     )?;
 
+    common::security::guard_database_url("mail-service", &settings.database.url)?;
+
     let demo_requested = matches!(
         std::env::var("EIM_MAIL_DEMO")
             .unwrap_or_default()
@@ -53,11 +55,12 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let (provider, accounts, folders): (
+    type MailRuntime = (
         Arc<dyn MailProvider>,
         Option<Arc<MailAccountService>>,
         Option<Arc<FolderRoleStore>>,
-    ) = if settings.database.url.is_empty() {
+    );
+    let (provider, accounts, folders): MailRuntime = if settings.database.url.is_empty() {
         tracing::warn!(
             explicit = demo_requested,
             "未配置 EIM_DATABASE_URL，使用演示邮箱（内存种子数据，仅限本地联调）"
@@ -105,8 +108,13 @@ async fn main() -> anyhow::Result<()> {
         jwt: Arc::new(settings.jwt.clone()),
     };
 
-    let app =
-        routes::router(state.clone()).layer(axum::middleware::from_fn(common::http::request_id));
+    let app = routes::router(state.clone())
+        .layer(common::http::body_limit())
+        .layer(axum::middleware::from_fn_with_state(
+            common::rate_limit::ApiRateLimit::from_env("mail-service"),
+            common::rate_limit::api_rate_limit,
+        ))
+        .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "mail-service 就绪");
 

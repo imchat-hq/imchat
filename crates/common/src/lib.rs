@@ -11,6 +11,7 @@ pub mod metrics;
 pub mod modules;
 pub mod observe;
 pub mod pg;
+pub mod rate_limit;
 pub mod redis;
 pub mod roles;
 pub mod runtime_config;

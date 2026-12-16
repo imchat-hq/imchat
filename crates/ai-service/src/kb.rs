@@ -23,15 +23,11 @@ use uuid::Uuid;
 /// 文档可见范围（FR-AI-04）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case", tag = "mode", content = "dept_ids")]
+#[derive(Default)]
 pub enum Visibility {
+    #[default]
     All,
     Depts(Vec<String>),
-}
-
-impl Default for Visibility {
-    fn default() -> Self {
-        Self::All
-    }
 }
 
 impl Visibility {
@@ -315,7 +311,7 @@ impl KbStore {
             return Vec::new();
         }
         let mut v: Vec<DocMeta> = self.docs.read().await.values().cloned().collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        v.sort_by_key(|d| std::cmp::Reverse(d.created_at));
         v
     }
 

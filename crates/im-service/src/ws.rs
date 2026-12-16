@@ -1,7 +1,8 @@
 //! WebSocket 消息通道
 //!
 //! 连接流程：
-//! 1. `GET /ws?token=<jwt>` 升级前校验 JWT（失败 → 401 拒绝握手）
+//! 1. 先 `POST /api/v1/ws-ticket`（Bearer JWT）换取一次性票据，再 `GET /ws?ticket=<uuid>`
+//!    升级前校验并消费票据（无效/过期/缺失 → 401 拒绝握手）；不再接受 URL 中的 JWT
 //! 2. 注册连接 → 按 last_read_seq 补发离线消息（追平）
 //! 3. 读循环：Chat 帧 → 存储（幂等）→ 广播给会话全体成员；Ping → Pong
 //! 4. 断开 → 注销连接（离线消息留存，重连补发）
@@ -21,41 +22,26 @@ use uuid::Uuid;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct WsQuery {
-    /// 一次性票据（推荐）：60s 有效、消费即失效
+    /// 一次性票据：60s 有效、消费即失效（唯一支持的握手凭证）
     pub ticket: Option<String>,
-    /// 旧版：JWT 直接放查询参数（兼容既有客户端，建议尽快升级）
-    pub token: Option<String>,
 }
 
-/// 升级入口：先换取身份再升级
+/// 升级入口：先校验并消费一次性票据再升级
 pub async fn ws_handler(
     State(state): State<AppState>,
     ws: WebSocketUpgrade,
     Query(q): Query<WsQuery>,
 ) -> Response {
-    // 优先票据：票面即完整 claims（含 exp/jti，连接期复核照常生效）
-    if let Some(id) = q.ticket.as_deref().and_then(|t| Uuid::parse_str(t).ok()) {
-        return match state.tickets.consume(id).await {
-            Some(claims) => ws.on_upgrade(move |socket| handle_socket(socket, state, claims)),
-            None => {
-                tracing::warn!("WS 票据无效或已被使用");
-                StatusCode::UNAUTHORIZED.into_response()
-            }
-        };
-    }
-
-    match q.token.as_deref() {
-        Some(token) => match common::jwt::decode(&state.settings.jwt, token) {
-            Ok(claims) => {
-                tracing::warn!("WS 使用查询参数 token（已弃用，请改用一次性票据）");
-                ws.on_upgrade(move |socket| handle_socket(socket, state, claims))
-            }
-            Err(e) => {
-                tracing::warn!("WS 握手认证失败: {e}");
-                StatusCode::UNAUTHORIZED.into_response()
-            }
-        },
-        None => StatusCode::UNAUTHORIZED.into_response(),
+    let Some(id) = q.ticket.as_deref().and_then(|t| Uuid::parse_str(t).ok()) else {
+        tracing::warn!("WS 握手缺少有效一次性票据");
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    match state.tickets.consume(id).await {
+        Some(claims) => ws.on_upgrade(move |socket| handle_socket(socket, state, claims)),
+        None => {
+            tracing::warn!("WS 票据无效或已被使用");
+            StatusCode::UNAUTHORIZED.into_response()
+        }
     }
 }
 
@@ -175,7 +161,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: SessionClaims
                             }
                             // 每连接限流：超出配额丢弃并提示，不直接断开
                             if !rate.allow() {
-                                if limit_notice.map_or(true, |t| t.elapsed() >= std::time::Duration::from_secs(10)) {
+                                if limit_notice.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10)) {
                                     let _ = tx.try_send(Outbound::Frame(WsFrame::error("发送过于频繁，请稍后再试")));
                                     limit_notice = Some(tokio::time::Instant::now());
                                 }

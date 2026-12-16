@@ -81,6 +81,8 @@ export default function App() {
         <Suspense fallback={<PageFallback />}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          {/* 注册在登录页内以模式切换呈现，禁止通过独立路径进入注册流程 */}
+          <Route path="/register" element={<Navigate to="/login" replace />} />
           {/* 会中页面：独立全屏，不套用导航外壳 */}
           <Route
             path="/meetings/room/:id"
