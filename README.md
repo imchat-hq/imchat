@@ -43,11 +43,20 @@
 - 单聊会话创建（幂等）、消息实时收发（WebSocket）
 - 会话内单调序号 `conv_seq`、`client_msg_id` 幂等去重
 - 离线补发：基于已读位点 `last_read_seq`，重连自动追平
-- 历史翻页、已读上报、未读角标、会话置顶
+- 历史翻页、已读上报与已读回执（本人消息显示「已读 / N 人已读」，刷新后从服务端恢复已读位点）、未读角标、会话置顶
+- 聊天历史消息检索：按内容关键字 / 成员 / 日期范围查询当前会话，结果可点击跳转定位并高亮，支持「回到最新消息」
+- 群聊管理：邀请 / 移除成员、修改群名与公告、转让群主、设置 / 取消管理员（群设置菜单与右键菜单）
 - 消息撤回、引用、转发、复制；右键菜单
 - 乐观发送与回显对账、全局 `msg_id` 去重、断线指数退避重连
 - 表情（静态分组 + 16 个 CSS 动态表情）、@提及（键盘导航 + 高亮）
 - 消息页内存数据层 + 本机加密缓存
+
+### 系统通知与公告
+
+- 通知中心：通知同步 / 历史 / 已读 / 删除、未读数、通知偏好、免打扰、会话事件时间线
+- 管理员公告：定向受众发布、定时发布 / 撤回、投放统计（管理后台）
+- 统一提醒：Web Notification API / 桌面端原生通知 + 提示音；WebPush / APNs / FCM / 国内厂商为预留适配器（真实公网推送暂未启用）
+- 通知 Outbox：重试 / 退避 / 死信，公告分页扇出幂等与撤回软删
 
 ### 文件传输
 
@@ -68,10 +77,12 @@
 
 ### 认证与安全
 
-- 可插拔 `AuthProvider`：mock_ldap（开发）/ LDAP / OIDC
+- 可插拔 `AuthProvider`：`local` / `mock_ldap`（开发）/ LDAP / AD；OIDC、SAML 与扫码登录为预留入口（当前启用会明确报错）
 - 本地账号自助注册 + 管理员审核
+- 首启管理员引导：无启用中管理员时登录页自动显示「初始化管理员」，通过 `POST /api/v1/auth/bootstrap-admin` 创建首个管理员（重复初始化返回 409）
+- 普通用户自助修改本地账号密码（`POST /api/v1/auth/change-password`），改密后旧会话立即失效；LDAP/AD 账号需在企业目录修改
 - TOTP 动码令：绑定/验证/时间窗容差，种子 AES-256-GCM 信封加密落库
-- 登录锁定（5 次 / 15 分钟）、登录 IP 限流
+- 登录锁定（5 次 / 15 分钟）、登录 IP 限流（支持 Redis 共享计数）
 - **多端在线策略**：PC 与手机可同时在线，同类设备「后踢前」，管理后台独立类别不互踢（详见[认证与会话策略](#认证与会话策略)）
 - MFA 策略、会话 TTL、绑定提醒次数（管理端可配，auth 热加载）
 - 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录、auth/task 无数据库拒绝启动（禁止内存存储）
@@ -190,6 +201,9 @@ config-service :8088 ──→ PostgreSQL / data/config-center.json
 ---
 
 ## 快速开始
+
+> **快速体验（Docker Compose）**：已安装 Docker 的环境可直接执行
+> `docker compose -f deploy/compose/docker-compose.a.yml up -d --build`，一次启动 PostgreSQL、Redis、LiveKit 与全部 10 个服务。首次启动自动执行版本化数据库迁移；系统尚无启用中管理员时，登录页会显示「初始化管理员」入口用于创建首个管理员账号。生产部署请参考[构建与部署](#构建与部署)并设置 `EIM_ENV=production`。
 
 ### 前置要求
 
@@ -333,7 +347,8 @@ imchat/
 ├── docs/                      # 设计、评审、实施、验收文档
 ├── prototype/                 # 架构图与高保真原型
 ├── scripts/                   # dev-env.sh、dev-livekit.sh、open-multi.sh
-├── .github/workflows/ci.yml   # CI：fmt / clippy / test + Web/Admin 构建
+├── .github/workflows/ci.yml   # CI：fmt / clippy / test / cargo audit + Web/Admin 构建 + 集成/桌面/镜像
+├── .gitlab-ci.yml             # GitLab CI：同等门禁阶段
 ├── crates/
 │   ├── protocol/              # 共享协议：DTO / 错误码 / WS 帧 / JWT Claims
 │   ├── common/                # 公共库：配置 / JWT / 会话槽位 / 运行时配置 / 指标 / PG 连接池
@@ -563,8 +578,15 @@ CI（`.github/workflows/ci.yml`，push 到 main 或提 PR 时触发）：
 
 | Job | 内容 |
 | --- | --- |
-| backend | `cargo fmt --check` → `cargo clippy --workspace --exclude eim-desktop --all-targets` → `cargo test --workspace --exclude eim-desktop`（Rust 1.97.0） |
-| frontend | `clients/web` 与 `clients/admin` 分别 `pnpm install --frozen-lockfile` + `pnpm build`（Node 20 / pnpm 9） |
+| backend | `cargo fmt --all -- --check` → `cargo clippy --workspace --exclude eim-desktop --all-targets -- -D warnings` → `cargo test --workspace --exclude eim-desktop`（Rust 1.97.0） |
+| audit | `cargo audit` 依赖漏洞扫描 |
+| frontend | `clients/web` 与 `clients/admin` 分别 `pnpm install --frozen-lockfile` + `pnpm build`（Node 20 / pnpm 9），并运行 `scripts/test-browser.py` 登录/消息回归（Playwright） |
+| web-unit | `node --experimental-strip-types --test clients/web/tests/*.test.mjs` |
+| integration | PostgreSQL + Redis 集成测试（PG/Redis 测试脚本、设备/会话并发、跨进程 failover）；`snapshot_acceptance` / `list_scale` 在 `workflow_dispatch` 手动触发 |
+| desktop | macOS / Windows `cargo check --locked -p eim-desktop --all-targets` |
+| images | `deploy/docker/Dockerfile.{admin,gateway,backend}` 镜像构建（仅 push 事件） |
+
+GitLab CI（`.gitlab-ci.yml`）已对齐上述关键门禁阶段（Rust、漏洞扫描、前端构建、Web 单测、集成测试、桌面端检查、镜像构建）。
 
 注意：集成测试是并行执行的，涉及「同账号多会话」的用例必须使用独立的 `AuthService` 实例，避免共享全局状态互相踢下线。
 
@@ -702,12 +724,15 @@ clients/desktop/
 
 - 群聊已支持创建 / 成员管理 / 广播（读扩散）；超大规模群分片扩展尚未实现
 - 真实 LDAP / AD 目录已对接（支持 `ldap://`/`ldaps://`）；OIDC/SAML 与 RADIUS 硬件令牌仍在规划中
+- 聊天历史消息检索仅支持当前会话，暂不支持跨会话全局搜索；服务端消息目前永久保留，无自动归档 / 清理策略
+- 系统通知公网推送渠道（WebPush / APNs / FCM / 国内厂商）为预留适配器，真实推送尚未启用；会议邀请 / 待办 / 邮件提醒尚未接入通知中心
+- 本地账号忘记密码需由管理员重置（暂无自助找回密码 / 邮箱验证码流程）；LDAP/AD 账号需在企业目录中修改密码
 - 多网关路由表（Redis）未完成
-- 本地账号忘记密码需由管理员重置（暂无自助找回密码 / 邮箱验证码流程）
 - AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
 - 管理端运行时配置仍以 `data/*.json` 为主，跨机多副本需共享存储；配置中心（config-service）已落地，正在逐步迁移消费方
 - 配置中心暂未接入网关代理，需直连 :8088
-- 移动端未开始
+- 文件病毒/内容扫描为空实现，无图片缩略图；会议 ASR 实时转写未实现
+- 移动端未开始；`toolbox` 模块为占位
 
 ---
 

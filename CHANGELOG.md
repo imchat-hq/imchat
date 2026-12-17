@@ -9,14 +9,59 @@
 
 ## [未发布]
 
+### 新增
+
+- 群聊管理：邀请 / 移除成员、修改群名与公告、转让群主、设置 / 取消管理员，变更通过 WebSocket 系统通知广播
+- 已读回执：`mark_read` 后向会话成员广播已读位点；前端展示「已读 / N 人已读」，切换会话或刷新后从服务端恢复已读位点
+- 聊天历史消息查询与跳转：按内容关键字、成员、日期范围检索当前会话历史，结果分页展示；点击结果定位到对应消息并高亮，支持「回到最新消息」
+- 会议 Webhook 事件持久化：事件落库（PostgreSQL `eim_meeting_webhook_events` / 内存 / 文件存储）、幂等键持久化，组织者可查询审计事件（`GET /api/v1/meetings/{id}/webhook-events`）
+- 首启管理员引导：无启用中管理员时登录页展示「初始化管理员」，通过 `POST /api/v1/auth/bootstrap-admin` 创建首个管理员；`GET /api/v1/auth/public-config` 返回 `needs_admin`
+- 普通用户自助修改本地账号密码（`POST /api/v1/auth/change-password`）；LDAP/AD 账号引导至企业目录修改
+- 系统通知中心与公告（设计 17.1–17.7）：通知同步 / 历史 / 已读 / 删除、未读数、通知偏好与免打扰、设备登记、会话事件时间线、管理员公告发布 / 定时 / 撤回 / 投放统计、通知 Outbox（重试 / 退避 / 死信）与推送适配器骨架
+- 统一配置中心 `config-service`：多维配置项、发布 / 回滚 / 审计、secret 信封加密、SDK 快照与本地缓存兜底
+- Redis Stream 消息总线模式（与 `memory` / `pubsub` 并列，多副本消息投递）
+
+### 变更
+
+- 数据库升级改为版本化迁移：`schema_migrations` 版本表 + `common::pg::apply_migrations`，服务启动时自动执行待应用迁移
+- 网关新增通知中心 / 公告 / 设备显式代理路由，并隔离 `/api/v1/internal/*` 内部端点
+- GitLab CI 对齐 GitHub CI 关键门禁：fmt / clippy / test / `cargo audit` / 前端构建 / Web 单测 / PG+Redis 集成测试 / Playwright / 桌面端检查 / 镜像构建
+- README、CONTRIBUTING、CHANGELOG、`docs/开源准备清单.md` 同步当前实现与已知限制
+
+### 安全
+
+- 服务层统一拒绝 refresh token 并检查吊销（审计 S2）
+- 生产启动守卫统一：auth/task 无数据库或严格模式禁止内存存储，内部端点令牌 fail-closed（S1/S3）
+- 移除 WebSocket `?token=` URL 查询参数兼容，仅保留一次性票据（S4）
+- 员工端 refresh token 改为 HttpOnly Cookie、管理端 access token 改为 HttpOnly Cookie（S5）；CSP `connect-src` 支持按环境注入白名单（S6）
+- 开发默认弱密钥 / 弱库口令启动守卫与部署提示（S7）；各服务统一请求体上限与 Redis 共享的通用 IP 限流（S8）
+- LDAP `bind_pass` 改为加密存储，严格模式禁止 `tls_skip_verify`（S9）
+- 会议 Webhook 幂等键落库，重启后可继续去重与审计（S14）
+
+### 数据库变更
+
+- 引入 `schema_migrations` 版本表，服务启动自动执行未应用迁移；既有库基线迁移保持幂等
+- auth：`users` 新增 `password_changed_at`（改密后吊销既有会话）
+- meet：新增 `eim_meeting_webhook_events`（Webhook 事件落库、幂等键与审计）
+- im：新增系统通知相关表（通知 / 事件 / 公告投放 / 通知 Outbox / 设备）与群成员 `joined_at`（R-15 新成员历史可见性过滤）
+
 ### 计划中
 
-- 群聊（读扩散）
-- 真实 LDAP / OIDC 对接，替换开发用 mock 目录
-- 已读回执 UI 链路
+- OIDC / SAML 单点登录、扫码登录
+- RADIUS 硬件令牌
 - 多网关路由表（Redis）
-- 统一配置中心（见 `docs/17-统一配置中心实施方案.md`）
-- 数据库迁移脚本化，替代手工 `ALTER TABLE`
+- 公网推送渠道（WebPush / APNs / FCM / 国内厂商）真实发送与会议邀请 / 待办 / 邮件提醒接入通知中心
+- 全局聊天记录搜索与服务端消息保留/归档策略
+- 移动端、`toolbox` 模块、文件病毒扫描与缩略图、会议 ASR 转写
+
+### 已知问题
+
+- 聊天历史消息检索仅支持当前会话，暂不支持跨会话全局搜索；服务端消息目前永久保留，无自动归档 / 清理策略
+- 系统通知 WebPush / APNs / FCM / 国内厂商为预留适配器，真实公网推送未启用；会议邀请 / 待办 / 邮件提醒尚未接入通知中心
+- LDAP / AD 账号需在企业目录中修改密码（应用内自助改密仅支持本地账号）
+- 文件病毒/内容扫描为空实现，无图片缩略图；管理端运行时配置仍以 `data/*.json` 为主，跨机多副本需共享存储
+- 配置中心暂未接入网关代理；移动端未开始；AI 向量检索默认内置哈希向量，生产需配置真实 embedding
+- 仓库尚无 `cargo-deny` 许可证扫描，公开前需按 `docs/开源准备清单.md` 完成许可合规与历史扫描
 
 ---
 

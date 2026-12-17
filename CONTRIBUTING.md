@@ -109,7 +109,7 @@ cd clients/admin && pnpm dev
 cd clients/desktop && pnpm tauri dev
 ```
 
-默认账号 `admin / admin123`。**该账号仅用于本地开发**，任何非本地环境必须修改。
+本地 `mock_ldap` 演示账号为 `admin / admin123`。**该账号仅用于本地开发，任何非本地环境必须修改或禁用 `mock_ldap`**。若数据库中没有启用中的管理员，登录页会自动显示「初始化管理员」入口（也可调用 `POST /api/v1/auth/bootstrap-admin`）创建首个管理员账号；生产环境请设置 `EIM_ENV=production` 并改用 `local` / `ldap` 认证。已登录用户可通过「安全设置 → 修改密码」或 `POST /api/v1/auth/change-password` 自助修改本地账号密码（LDAP/AD 账号需在企业目录修改）。
 
 ---
 
@@ -271,13 +271,13 @@ EIM_TEST_DATABASE_URL=postgres://localhost/eim_test cargo test -p auth-service
 
 ## 数据库变更
 
-当前建表只使用 `CREATE TABLE IF NOT EXISTS`，**新增字段不会被自动应用**。涉及表结构变更时，PR 必须同时包含：
+数据库结构由服务启动时的版本化迁移自动执行：`common::pg::apply_migrations` 按 `(service, version)` 记录在 `schema_migrations` 表，并自动应用尚未执行的版本。涉及表结构变更时，PR 必须同时包含：
 
-1. 更新后的建表语句
-2. 对应的 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ...` 迁移语句
+1. 在对应服务的迁移列表中追加 `version` 递增的新迁移（不要修改已发布的旧版本；基线迁移保持幂等 DDL）
+2. 确认新库与存量库都能按版本顺序升级（可用 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` / `CREATE TABLE IF NOT EXISTS`）
 3. 在 `CHANGELOG.md` 的「数据库变更」小节记录
 
-缺少迁移语句的 PR 不予合并——否则升级的用户会遇到「表里没这个字段」。
+缺少迁移的 PR 不予合并——否则升级的用户会遇到「表里没这个字段」。
 
 ---
 
