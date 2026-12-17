@@ -60,6 +60,7 @@ fn sorted_without(members: &[Uuid], excluded: &[Uuid]) -> Vec<Uuid> {
     v
 }
 
+#[allow(clippy::too_many_arguments)]
 fn notif(
     recipient: Uuid,
     notif_type: &'static str,

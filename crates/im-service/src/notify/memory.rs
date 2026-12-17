@@ -379,7 +379,7 @@ impl NotifyStore for MemoryStore {
                     .collect()
             })
             .unwrap_or_default();
-        rows.sort_by(|a, b| b.seq.cmp(&a.seq));
+        rows.sort_by_key(|n| std::cmp::Reverse(n.seq));
         rows.truncate(limit);
         Ok(rows)
     }

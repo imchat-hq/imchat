@@ -374,6 +374,7 @@ impl AnnouncementStore {
     }
 
     /// 创建草稿
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         created_by: Uuid,
