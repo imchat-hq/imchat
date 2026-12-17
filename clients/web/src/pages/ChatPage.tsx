@@ -61,6 +61,11 @@ import { loadChatCache, saveChatCache } from '../api/chatCache';
 import { cancelUpload, dismissUpload, retryUpload, startUpload, useUploads } from '../uploadStore';
 import { getDepartmentMembers, getDepartmentTree, listUsers, type DepartmentNode } from '../api/users';
 import { getContactGroupMembers, listContactGroups, type ContactGroup } from '../api/contactGroups';
+import {
+  formatConversationEvent,
+  getConversationEvents,
+  setConversationNotifyPref,
+} from '../api/notifications';
 import { isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
 import ChatHistoryModal from '../components/ChatHistoryModal';
@@ -112,7 +117,15 @@ import EmojiPicker from '../components/EmojiPicker';
 import { ANIMATED_EMOJIS } from '../components/emojiData';
 import MentionPicker from '../components/MentionPicker';
 import MessageText, { mentionsMe } from '../components/MessageText';
-import type { ChatMessage, Conversation, MsgPayload, UserSummary, WsFrame } from '../types';
+import type {
+  ChatMessage,
+  Conversation,
+  ConversationEventItem,
+  MsgPayload,
+  NotifyLevelValue,
+  UserSummary,
+  WsFrame,
+} from '../types';
 
 type WsStatus = 'connecting' | 'open' | 'reconnecting';
 
@@ -282,6 +295,31 @@ export default function ChatPage() {
   /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
   const uploads = useUploads(activeId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  /** 会话系统事件时间线（R-15：直接按服务端返回渲染，不做 seq 缺口补拉） */
+  const [convEvents, setConvEvents] = useState<ConversationEventItem[]>([]);
+  /** 当前会话通知级别（免打扰） */
+  const [convNotifyLevel, setConvNotifyLevel] = useState<NotifyLevelValue>('all');
+  useEffect(() => {
+    if (!activeId) {
+      setConvEvents([]);
+      return;
+    }
+    let alive = true;
+    setConvNotifyLevel('all');
+    getConversationEvents(activeId, { limit: 50 })
+      .then((res) => {
+        if (!alive) return;
+        setConvEvents(
+          [...(res.items ?? [])].sort((a, b) => a.event_seq - b.event_seq),
+        );
+      })
+      .catch(() => {
+        if (alive) setConvEvents([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeId]);
   /** 已读回执位点：convId -> (readerId -> 已读到的最大 seq) */
   const [readSeqs, setReadSeqs] = useState<Record<string, Record<string, number>>>({});
   const [hasMore, setHasMore] = useState(false);
@@ -485,7 +523,25 @@ export default function ChatPage() {
   /** 服务端聊天帧 → 状态更新（全局 msg_id 去重；活跃会话对账乐观消息） */
   const applyFrame = useCallback(
     (frame: WsFrame) => {
-      // 系统通知：新会话创建（私聊/群聊）→ 实时刷新会话列表
+      // 会话事件（新帧）：刷新会话列表；活跃会话追加到时间线（按 event_id 去重）
+      if (frame.msg_type === 'conversation_event') {
+        void refreshConvsRef.current();
+        const cid = frame.conv_id;
+        const ev = (frame.payload?.event ?? null) as ConversationEventItem | null;
+        if (cid && ev && ev.event_id && cid === activeRef.current) {
+          setConvEvents((prev) =>
+            prev.some((e) => e.event_id === ev.event_id)
+              ? prev
+              : [...prev, ev].sort((a, b) => a.event_seq - b.event_seq),
+          );
+        }
+        return;
+      }
+      // 通知中心新帧 / 已读水位：由通知中心单例统一消费；此处忽略避免落入 chat 判断
+      if (frame.msg_type === 'notification' || frame.msg_type === 'notification_read') {
+        return;
+      }
+      // 系统通知：新会话创建（私聊/群聊）→ 实时刷新会话列表（旧兼容帧）
       if (frame.msg_type === 'system_notice') {
         const ev = (frame.payload ?? {}) as { event?: string };
         if (ev.event === 'conversation_created') void refreshConvsRef.current();
@@ -2059,7 +2115,20 @@ export default function ChatPage() {
     for (const m of messages) {
       if (m.payload.recall) recalled.add(m.payload.recall.msg_id);
     }
+    const orderedEvents = [...convEvents].sort((a, b) => a.event_seq - b.event_seq);
+    let evIdx = 0;
+    const pushEventsUntil = (anchor: number) => {
+      while (evIdx < orderedEvents.length && orderedEvents[evIdx].anchor_seq <= anchor) {
+        const ev = orderedEvents[evIdx++];
+        nodes.push(
+          <div key={`ev-${ev.event_id}`} className="sysmsg conv-event-msg">
+            {formatConversationEvent(ev, senderLabel)}
+          </div>,
+        );
+      }
+    };
     for (const m of messages) {
+      pushEventsUntil(m.seq);
       if (recalled.has(m.msg_id)) continue;
       if (m.payload.recall) {
         prevTs = m.ts;
@@ -2207,6 +2276,7 @@ export default function ChatPage() {
         </div>,
       );
     }
+    pushEventsUntil(Number.POSITIVE_INFINITY);
     return nodes;
   };
 
@@ -2425,6 +2495,28 @@ export default function ChatPage() {
                   onClick={() => setShowHistory(true)}
                 >
                   <Icon name="clock" size="sm" />
+                </span>
+                <span
+                  className="ops-btn"
+                  style={convNotifyLevel === 'muted' ? { color: 'var(--accent2)' } : undefined}
+                  title={
+                    convNotifyLevel === 'muted'
+                      ? '当前会话已免打扰（点击恢复通知）'
+                      : '当前会话开启免打扰'
+                  }
+                  onClick={async () => {
+                    const next: NotifyLevelValue =
+                      convNotifyLevel === 'muted' ? 'all' : 'muted';
+                    try {
+                      await setConversationNotifyPref(activeConv.id, next);
+                      setConvNotifyLevel(next);
+                      setNotice(next === 'muted' ? '已开启会话免打扰' : '已恢复会话通知');
+                    } catch (err) {
+                      setNotice(errMessage(err));
+                    }
+                  }}
+                >
+                  <Icon name="bell-off" size="sm" />
                 </span>
                 <span
                   className="ops-btn"

@@ -49,6 +49,8 @@ const PUBLIC_PATHS: &[&str] = &[
     "/metrics",
     "/api/v1/auth/",
     "/api/v1/system/stats",
+    // 服务间内部端点：自带 X-Internal-Token 校验（require_internal），不经过用户 JWT
+    "/api/v1/internal/",
 ];
 
 #[derive(Clone)]
@@ -112,6 +114,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/me/preferences",
             get(get_preferences).put(put_preference),
+        )
+        // 服务间内部端点（8.3）：公告受众解析、推送 worker 批量读取偏好；X-Internal-Token 校验
+        .route(
+            "/api/v1/internal/audiences/resolve",
+            post(internal_resolve_audience),
+        )
+        .route(
+            "/api/v1/internal/preferences/batch",
+            post(internal_preferences_batch),
         )
         // 部门管理（写：admin 角色）
         .route(
@@ -1876,4 +1887,394 @@ async fn put_preference(
     validate_value(&req.key, &req.value)?;
     state.preferences.set(user_id, &req.key, &req.value).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ==================== 服务间内部端点（8.3） ====================
+
+fn internal_error(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Response {
+    (status, Json(ApiErrorBody::new(code, message.into()))).into_response()
+}
+
+/// 受众解析请求（all/user_ids/org_ids/role_ids 取并集去重）
+#[derive(Debug, Deserialize)]
+struct InternalAudienceResolveRequest {
+    #[serde(default)]
+    all: bool,
+    #[serde(default)]
+    user_ids: Vec<Uuid>,
+    #[serde(default)]
+    org_ids: Vec<Uuid>,
+    #[serde(default)]
+    role_ids: Vec<String>,
+    /// 兼容受众规则里的 `roles` 字段（与 role_ids 合并）
+    #[serde(default)]
+    roles: Vec<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct InternalAudienceResolveResponse {
+    user_ids: Vec<Uuid>,
+    next_cursor: String,
+    total: usize,
+    done: bool,
+}
+
+/// 解析公告受众（admin-service 发布/预估编排调用）：
+/// 仅返回启用且未注销（effective_status == active）的用户；按 user_id 排序后游标分页。
+async fn internal_resolve_audience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalAudienceResolveRequest>,
+) -> Result<Json<InternalAudienceResolveResponse>, Response> {
+    common::security::require_internal(&headers)?;
+
+    let limit = req.limit.unwrap_or(1000);
+    if limit == 0 || limit > 5000 {
+        return Err(internal_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "limit 需在 1..=5000 之间",
+        ));
+    }
+    let cursor = req
+        .cursor
+        .as_deref()
+        .unwrap_or("0")
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| {
+            internal_error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::BadRequest,
+                "cursor 非法：需为非负整数偏移量",
+            )
+        })?;
+
+    let role_ids: Vec<String> = req
+        .role_ids
+        .iter()
+        .chain(req.roles.iter())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let store = state.service.user_store();
+    let mut ids: std::collections::BTreeSet<Uuid> = std::collections::BTreeSet::new();
+
+    // all / roles：需要遍历用户目录（角色成员关系权威数据在 auth 域）
+    if req.all || !role_ids.is_empty() {
+        let users = store.list_all().await.map_err(|e| {
+            internal_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("读取用户目录失败: {e}"),
+            )
+        })?;
+        for u in users {
+            if u.effective_status() != UserStatus::Active {
+                continue;
+            }
+            if req.all || u.roles.iter().any(|r| role_ids.iter().any(|x| x == r)) {
+                ids.insert(u.id);
+            }
+        }
+    }
+
+    // 指定用户 / 组织成员：逐个按当前状态过滤
+    let mut candidates: std::collections::BTreeSet<Uuid> = req.user_ids.iter().copied().collect();
+    for org_id in &req.org_ids {
+        let mut offset = 0usize;
+        loop {
+            let (page, total) = state
+                .departments
+                .members(*org_id, true, 1000, offset)
+                .await
+                .map_err(|e| {
+                    internal_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorCode::Internal,
+                        format!("读取部门成员失败: {e}"),
+                    )
+                })?;
+            let got = page.len();
+            candidates.extend(page);
+            offset += got;
+            if got == 0 || offset >= total {
+                break;
+            }
+        }
+    }
+    for id in candidates {
+        if let Some(u) = store.get_by_id(id).await.map_err(|e| {
+            internal_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                format!("读取用户失败: {e}"),
+            )
+        })? {
+            if u.effective_status() == UserStatus::Active {
+                ids.insert(id);
+            }
+        }
+    }
+
+    let all_ids: Vec<Uuid> = ids.into_iter().collect();
+    let total = all_ids.len();
+    let page: Vec<Uuid> = if cursor >= total {
+        Vec::new()
+    } else {
+        all_ids[cursor..(cursor + limit).min(total)].to_vec()
+    };
+    let next = cursor.saturating_add(page.len());
+    let done = next >= total;
+    Ok(Json(InternalAudienceResolveResponse {
+        user_ids: page,
+        next_cursor: next.to_string(),
+        total,
+        done,
+    }))
+}
+
+/// 推送 worker 批量读取偏好请求
+#[derive(Debug, Deserialize)]
+struct InternalPreferencesBatchRequest {
+    user_ids: Vec<Uuid>,
+    key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct InternalPreferencesBatchResponse {
+    values: BTreeMap<String, serde_json::Value>,
+}
+
+/// 批量读取用户偏好（im-service 推送 worker 读取 notify.prefs；带短 TTL 缓存）
+async fn internal_preferences_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalPreferencesBatchRequest>,
+) -> Result<Json<InternalPreferencesBatchResponse>, Response> {
+    common::security::require_internal(&headers)?;
+
+    if req.user_ids.len() > 1000 {
+        return Err(internal_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            "user_ids 单次最多 1000 个",
+        ));
+    }
+    validate_key(&req.key).map_err(|e| {
+        internal_error(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::BadRequest,
+            format!("偏好键非法: {e}"),
+        )
+    })?;
+
+    let mut seen = HashSet::new();
+    let mut values = BTreeMap::new();
+    for id in req.user_ids {
+        if !seen.insert(id) {
+            continue;
+        }
+        match state.preferences.get(id, &req.key).await {
+            Ok(Some(v)) => {
+                values.insert(id.to_string(), v);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(internal_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    format!("读取用户偏好失败: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(Json(InternalPreferencesBatchResponse { values }))
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+    use crate::auth::crypto::SeedCipher;
+    use crate::auth::service::{build_provider, seed_directory};
+    use crate::auth::store::{MemoryUserStore, UserStore};
+    use crate::contact_groups::MemoryContactGroupStore;
+    use crate::departments::MemoryDepartmentStore;
+    use crate::user_preferences::MemoryUserPreferenceStore;
+    use common::config::AuthSettings;
+    use common::runtime_config::{SecurityPolicy, SecurityPolicyStore, TotpPolicy};
+
+    async fn test_state() -> AppState {
+        let settings = AuthSettings::default();
+        let users: Arc<dyn UserStore> = Arc::new(MemoryUserStore::new(SeedCipher::random()));
+        let security = Arc::new(SecurityPolicyStore::load(
+            std::env::temp_dir().join(format!(
+                "eim-auth-internal-test-{}-{}.json",
+                std::process::id(),
+                Uuid::new_v4()
+            )),
+            SecurityPolicy {
+                registration_enabled: true,
+                mfa_force: false,
+                radius_enabled: false,
+                session_ttl_hours: 8,
+                totp: TotpPolicy::default(),
+            },
+        ));
+        let provider = build_provider("mock_ldap").unwrap();
+        seed_directory(&users, provider.as_ref()).await;
+        let user_list = users.list_all().await.unwrap();
+        let department_store = MemoryDepartmentStore::with_user_store(users.clone());
+        department_store.backfill(&user_list).await.unwrap();
+        let departments: Arc<dyn DepartmentStore> = Arc::new(department_store);
+        let contact_groups: Arc<dyn ContactGroupStore> =
+            Arc::new(MemoryContactGroupStore::new(users.clone()));
+        let preferences: Arc<dyn UserPreferenceStore> = Arc::new(MemoryUserPreferenceStore::new());
+        let service = Arc::new(AuthService::new(&settings.auth, provider, users, security));
+        AppState {
+            service,
+            departments,
+            contact_groups,
+            preferences,
+            version: "test".into(),
+            listen: "127.0.0.1:0".into(),
+            details: BTreeMap::new(),
+        }
+    }
+
+    fn internal_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Ok(token) = std::env::var("EIM_INTERNAL_TOKEN") {
+            if !token.trim().is_empty() {
+                h.insert("x-internal-token", token.trim().parse().unwrap());
+            }
+        }
+        h
+    }
+
+    #[tokio::test]
+    async fn audience_resolve_union_filter_and_pagination() {
+        let state = test_state().await;
+        let users = state.service.user_store().list_all().await.unwrap();
+        let admin_id = users.iter().find(|u| u.username == "admin").unwrap().id;
+        let zhang_id = users.iter().find(|u| u.username == "zhangming").unwrap().id;
+
+        let Json(by_role) = internal_resolve_audience(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalAudienceResolveRequest {
+                all: false,
+                user_ids: vec![],
+                org_ids: vec![],
+                role_ids: vec!["admin".into()],
+                roles: vec![],
+                cursor: None,
+                limit: Some(100),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_role.total, 1);
+        assert_eq!(by_role.user_ids, vec![admin_id]);
+        assert!(by_role.done);
+
+        let Json(page1) = internal_resolve_audience(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalAudienceResolveRequest {
+                all: false,
+                user_ids: vec![zhang_id, admin_id, zhang_id],
+                org_ids: vec![],
+                role_ids: vec!["admin".into()],
+                roles: vec!["admin".into()],
+                cursor: Some("0".into()),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page1.total, 2);
+        assert_eq!(page1.user_ids.len(), 1);
+        assert!(!page1.done);
+        assert_eq!(page1.next_cursor, "1");
+
+        let Json(page2) = internal_resolve_audience(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalAudienceResolveRequest {
+                all: false,
+                user_ids: vec![zhang_id, admin_id],
+                org_ids: vec![],
+                role_ids: vec!["admin".into()],
+                roles: vec![],
+                cursor: Some("1".into()),
+                limit: Some(1),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page2.user_ids.len(), 1);
+        assert!(page2.done);
+
+        let err = internal_resolve_audience(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalAudienceResolveRequest {
+                all: true,
+                user_ids: vec![],
+                org_ids: vec![],
+                role_ids: vec![],
+                roles: vec![],
+                cursor: Some("bad".into()),
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn preferences_batch_reads_only_existing_prefs() {
+        let state = test_state().await;
+        let users = state.service.user_store().list_all().await.unwrap();
+        let admin_id = users.iter().find(|u| u.username == "admin").unwrap().id;
+        let zhang_id = users.iter().find(|u| u.username == "zhangming").unwrap().id;
+        let prefs = serde_json::json!({"categories": {"im": true}});
+        state
+            .preferences
+            .set(admin_id, "notify.prefs", &prefs)
+            .await
+            .unwrap();
+
+        let Json(resp) = internal_preferences_batch(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalPreferencesBatchRequest {
+                user_ids: vec![admin_id, zhang_id, admin_id],
+                key: "notify.prefs".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.values.get(&admin_id.to_string()), Some(&prefs));
+        assert!(!resp.values.contains_key(&zhang_id.to_string()));
+
+        let err = internal_preferences_batch(
+            State(state.clone()),
+            internal_headers(),
+            Json(InternalPreferencesBatchRequest {
+                user_ids: vec![admin_id],
+                key: " ".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
 }

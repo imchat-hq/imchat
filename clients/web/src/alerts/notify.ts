@@ -12,6 +12,7 @@
  */
 
 import { getBrand, subscribeBrand } from '../config/brand';
+import { isDesktopShell, showNativeNotification } from '../api/tauriBridge';
 
 const baseTitle = () => getBrand().app_name || document.title || '企业通讯助手';
 
@@ -233,4 +234,21 @@ export function showDesktopNotification(
   } catch {
     /* 某些环境（如非安全上下文）构造失败，忽略 */
   }
+}
+
+/**
+ * 统一本地提醒入口（Web + Tauri 桌面壳）：
+ * 桌面壳走原生通知（WebView2 不支持 Notification API），失败/浏览器回退网页通知。
+ */
+export async function showUnifiedNotification(
+  title: string,
+  body: string,
+  tag: string,
+  onClick?: () => void,
+) {
+  if (isDesktopShell()) {
+    const sent = await showNativeNotification(title, body);
+    if (sent) return;
+  }
+  showDesktopNotification(title, body, tag, onClick);
 }

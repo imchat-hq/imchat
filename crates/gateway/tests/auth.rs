@@ -158,6 +158,59 @@ async fn conversations_bare_path_requires_auth() {
     assert_eq!(v["code"], 1006);
 }
 
+/// 17.5：通知中心 / 设备 / 公告显式路由已注册（无 JWT → 401，不落到 501 fallback）
+#[tokio::test]
+async fn notification_device_announcement_routes_require_auth() {
+    let paths = [
+        "/api/v1/notifications",
+        "/api/v1/notifications/sync",
+        "/api/v1/notifications/unread-count",
+        "/api/v1/devices",
+        "/api/v1/devices/register",
+        "/api/v1/announcements",
+        "/api/v1/announcements/00000000-0000-0000-0000-000000000001",
+    ];
+    for path in paths {
+        let resp = routes::router(state())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401, "{path} 应由网关 JWT 中间件拦截");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["code"], 1006, "{path}");
+    }
+}
+
+/// 17.5：内部端点不经 gateway 暴露（即使带有效用户 JWT 也走 501 占位，不代理到上游）
+#[tokio::test]
+async fn internal_endpoints_are_not_exposed_by_gateway() {
+    let token = issue_token();
+    for path in [
+        "/api/v1/internal/notifications",
+        "/api/v1/internal/announcements/dispatch",
+        "/api/v1/internal/audiences/resolve",
+    ] {
+        let resp = routes::router(state())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 501, "{path} 不应被网关代理");
+    }
+}
+
 #[tokio::test]
 async fn root_serves_landing_page_without_dist() {
     // web_dist 不存在 → 返回引导页（200 + html），无需认证

@@ -49,6 +49,11 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/internal/capabilities/{name}",
             get(internal_capability),
         )
+        // 公告受众冻结快照分页（im-service fanout worker 读取；内部令牌校验）
+        .route(
+            "/api/v1/internal/announcements/{id}/audience",
+            get(crate::announcements::internal_announcement_audience),
+        )
         // 品牌配置（员工端登录页/侧边栏/标题；登录前即可读取）
         .route("/api/v1/brand", get(public_brand))
         .with_state(state.clone());
@@ -85,6 +90,33 @@ pub fn router(state: AdminState) -> Router {
         .route(
             "/api/v1/admin/roles/{id}",
             put(admin_update_role).delete(admin_delete_role),
+        )
+        // 系统公告管理（6.4 / 8.3）：草稿/发布/撤回/受众预估/阅读统计
+        .route(
+            "/api/v1/admin/announcements",
+            get(crate::announcements::admin_list_announcements)
+                .post(crate::announcements::admin_create_announcement),
+        )
+        .route(
+            "/api/v1/admin/announcements/preview-audience",
+            post(crate::announcements::admin_preview_audience),
+        )
+        .route(
+            "/api/v1/admin/announcements/{id}",
+            get(crate::announcements::admin_get_announcement)
+                .patch(crate::announcements::admin_update_announcement),
+        )
+        .route(
+            "/api/v1/admin/announcements/{id}/publish",
+            post(crate::announcements::admin_publish_announcement),
+        )
+        .route(
+            "/api/v1/admin/announcements/{id}/withdraw",
+            post(crate::announcements::admin_withdraw_announcement),
+        )
+        .route(
+            "/api/v1/admin/announcements/{id}/stats",
+            get(crate::announcements::admin_announcement_stats),
         )
         // 安全策略 / 邮箱服务配置
         .route(

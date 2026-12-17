@@ -187,6 +187,10 @@ async fn main() -> anyhow::Result<()> {
         &module_ids,
     ));
 
+    let announcements = Arc::new(admin_service::announcements::AnnouncementStore::load(
+        settings.announcements_path(),
+        settings.announcements_audience_dir(),
+    ));
     let state = admin_service::AdminState {
         settings: Arc::new(settings.clone()),
         modules,
@@ -198,10 +202,14 @@ async fn main() -> anyhow::Result<()> {
         registry,
         deployment,
         bus,
+        announcements,
         internal_token,
         http: admin_service::AdminState::build_http_client(),
         version: env!("CARGO_PKG_VERSION").to_string(),
     };
+
+    // 公告定时发布调度（到点冻结受众快照并下发 im-service）
+    admin_service::announcements::spawn_scheduler(state.clone());
 
     let app = routes::router(state)
         .layer(common::http::body_limit())

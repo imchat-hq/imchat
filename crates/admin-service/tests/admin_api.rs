@@ -133,7 +133,7 @@ fn test_state(auth_url: &str) -> AdminState {
         &module_ids,
     ));
     AdminState {
-        settings: Arc::new(settings),
+        settings: Arc::new(settings.clone()),
         modules,
         roles,
         security,
@@ -150,6 +150,10 @@ fn test_state(auth_url: &str) -> AdminState {
         registry,
         deployment,
         bus,
+        announcements: Arc::new(admin_service::announcements::AnnouncementStore::load(
+            settings.announcements_path(),
+            settings.announcements_audience_dir(),
+        )),
         internal_token: Some("test-internal-token".into()),
         http: AdminState::build_http_client(),
         version: "test".into(),

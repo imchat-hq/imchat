@@ -438,6 +438,16 @@ impl AdminSettings {
         PathBuf::from(&self.data_dir).join("roles.json")
     }
 
+    /// 公告主数据文件（data/announcements.json）
+    pub fn announcements_path(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("announcements.json")
+    }
+
+    /// 公告受众快照目录（data/announcements-audience/，按版本不可变）
+    pub fn announcements_audience_dir(&self) -> PathBuf {
+        PathBuf::from(&self.data_dir).join("announcements-audience")
+    }
+
     /// 能力配置持久化文件（data/capabilities/<name>.json；admin 单写）
     pub fn capability_path(&self, name: &str) -> PathBuf {
         PathBuf::from(&self.data_dir)
@@ -477,6 +487,58 @@ impl Default for DatabaseConfig {
     }
 }
 
+/// 系统通知子系统配置（默认值见文档 23 附录 B；`[notifications]` 段可覆盖）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationConfig {
+    /// 已读通知保留天数
+    pub retention_read_days: u64,
+    /// 未读通知保留天数
+    pub retention_unread_days: u64,
+    /// 通知同步单页条数
+    pub sync_page_size: usize,
+    /// 通知同步单页最大条数
+    pub sync_max_page_size: usize,
+    /// 公告/大受众扇出批大小
+    pub fanout_batch_size: usize,
+    /// Outbox 单次抢占条数
+    pub outbox_batch_size: usize,
+    /// Outbox relay 轮询间隔（毫秒）
+    pub outbox_poll_interval_ms: u64,
+    /// sending 任务租约时长（秒）
+    pub outbox_lease_seconds: u64,
+    /// Outbox 最大重试次数
+    pub outbox_max_attempts: u32,
+    /// Outbox 最大重试退避（秒）
+    pub outbox_retry_max_seconds: u64,
+    /// 是否向总线/WS 发送新 kind/帧（默认关闭，全部节点升级后再打开）
+    pub bus_new_kinds_enabled: bool,
+    /// 会话事件默认分页大小
+    pub event_page_size: usize,
+    /// 会话事件最大分页大小
+    pub event_max_page_size: usize,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            retention_read_days: 180,
+            retention_unread_days: 365,
+            sync_page_size: 100,
+            sync_max_page_size: 500,
+            fanout_batch_size: 500,
+            outbox_batch_size: 100,
+            outbox_poll_interval_ms: 100,
+            outbox_lease_seconds: 60,
+            outbox_max_attempts: 8,
+            outbox_retry_max_seconds: 600,
+            bus_new_kinds_enabled: false,
+            event_page_size: 50,
+            event_max_page_size: 200,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImSettings {
@@ -489,6 +551,9 @@ pub struct ImSettings {
     /// 内部端点令牌（与 admin-service 的 EIM_INTERNAL_TOKEN 一致）
     #[serde(default)]
     pub internal_token: Option<String>,
+    /// 系统通知子系统配置
+    #[serde(default)]
+    pub notifications: NotificationConfig,
 }
 
 impl Default for ImSettings {
@@ -501,6 +566,7 @@ impl Default for ImSettings {
             database: DatabaseConfig::default(),
             admin_url: String::new(),
             internal_token: None,
+            notifications: NotificationConfig::default(),
         }
     }
 }
@@ -1199,6 +1265,25 @@ enabled = true
         assert_eq!(gw.jwt.ttl_secs, 8 * 3600);
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn notification_config_defaults_and_override() {
+        let n = NotificationConfig::default();
+        assert_eq!(n.retention_read_days, 180);
+        assert_eq!(n.retention_unread_days, 365);
+        assert_eq!(n.outbox_poll_interval_ms, 100);
+        assert_eq!(n.outbox_lease_seconds, 60);
+        assert_eq!(n.outbox_max_attempts, 8);
+        assert!(!n.bus_new_kinds_enabled);
+        assert_eq!(n.event_page_size, 50);
+        assert_eq!(n.event_max_page_size, 200);
+
+        let cfg: ImSettings =
+            toml::from_str("[notifications]\nbus_new_kinds_enabled = true\n").unwrap();
+        assert!(cfg.notifications.bus_new_kinds_enabled);
+        assert_eq!(cfg.notifications.retention_read_days, 180);
+        assert_eq!(cfg.notifications.outbox_lease_seconds, 60);
     }
 
     #[test]

@@ -18,6 +18,7 @@ import FileServicePage from './pages/FileServicePage';
 import BrandPage from './pages/BrandPage';
 import DeploymentPage from './pages/DeploymentPage';
 import ConfigCenterPage from './pages/ConfigCenterPage';
+import AnnouncementsPage from './pages/AnnouncementsPage';
 
 type GuardState =
   | { status: 'loading' }
@@ -77,6 +78,7 @@ export default function App() {
           <Route path="roles" element={<RolesPage />} />
           <Route path="modules" element={<ModulesPage />} />
           <Route path="services" element={<ServicesPage />} />
+          <Route path="announcements" element={<AnnouncementsPage />} />
           {/* 服务配置分组 */}
           <Route path="config/mail" element={<MailPage />} />
           <Route path="config/security" element={<SecurityPage />} />
