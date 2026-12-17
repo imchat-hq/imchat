@@ -66,6 +66,26 @@ ALTER TABLE conversations ADD COLUMN IF NOT EXISTS announcement TEXT;
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS admins JSONB NOT NULL DEFAULT '[]'::jsonb;
 "#;
 
+/// 迁移 v2：群聊管理字段（存量库基线 v1 已登记，需单独补列）
+const MIGRATION_V2_GROUP_MANAGEMENT: &str = r#"
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS owner UUID;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS announcement TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS admins JSONB NOT NULL DEFAULT '[]'::jsonb;
+"#;
+
+/// 迁移 v3：存量群会话补群主（升级前创建的群 owner 为空，导致无人可管理）
+/// 建群时先写入创建者成员行，按物理行序取第一条即原创建者
+const MIGRATION_V3_LEGACY_GROUP_OWNER: &str = r#"
+UPDATE conversations c
+   SET owner = (
+       SELECT cm.user_id FROM conversation_members cm
+        WHERE cm.conv_id = c.id
+        ORDER BY cm.ctid
+        LIMIT 1
+   )
+ WHERE c.kind = 'group' AND c.owner IS NULL;
+"#;
+
 #[derive(sqlx::FromRow)]
 struct ConvRow {
     id: Uuid,
@@ -129,7 +149,28 @@ impl PgStore {
     /// 连接数据库并初始化表结构
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, "im-service", SCHEMA).await?;
+        common::pg::apply_migrations(
+            &pool,
+            "im-service",
+            &[
+                common::pg::Migration {
+                    version: 1,
+                    name: "baseline",
+                    sql: SCHEMA,
+                },
+                common::pg::Migration {
+                    version: 2,
+                    name: "group_management",
+                    sql: MIGRATION_V2_GROUP_MANAGEMENT,
+                },
+                common::pg::Migration {
+                    version: 3,
+                    name: "legacy_group_owner",
+                    sql: MIGRATION_V3_LEGACY_GROUP_OWNER,
+                },
+            ],
+        )
+        .await?;
         tracing::info!("PostgreSQL 表结构已就绪");
         Ok(Self { pool })
     }

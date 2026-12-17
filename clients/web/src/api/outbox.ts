@@ -122,9 +122,15 @@ function createQueue(user: string) {
       flush();
     },
     read(conv: string, seq: number) {
-      if (seq > Math.max(confirmedReads.get(conv) ?? 0, reads.get(conv) ?? 0)) reads.set(conv, seq);
+      if (seq > Math.max(confirmedReads.get(conv) ?? 0, reads.get(conv) ?? 0)) {
+        reads.set(conv, seq);
+        // 立即尝试上报，不再等 2s 定时器（切换账号/关页前尽量把位点送达）
+        flush();
+      }
     },
     stop() {
+      // 停止前尽量把尚未上报的已读位点发出去（markRead 使用 keepalive）
+      flush();
       offFrames();
       offOpen();
       window.clearInterval(timer);

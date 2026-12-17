@@ -68,6 +68,23 @@ CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
 const MIGRATION_V2_PASSWORD_CHANGED_AT: &str =
     "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at BIGINT NOT NULL DEFAULT 0;";
 
+/// 迁移 v3：LDAP 人员目录同步与身份绑定字段（存量库基线 v1 已登记，需单独补列）
+const MIGRATION_V3_LDAP_DIRECTORY: &str = r#"
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_directory TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_object_id UUID;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_disabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_missing_runs INT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_revoked_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS ldap_revoke_pending BOOLEAN NOT NULL DEFAULT FALSE;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_ldap_identity ON users (ldap_directory, ldap_object_id);
+CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (lower(username));
+CREATE INDEX IF NOT EXISTS idx_users_ldap_revocations ON users (id) WHERE ldap_revoke_pending;
+CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
+    id INT PRIMARY KEY,
+    report JSONB NOT NULL
+);
+"#;
+
 /// SELECT 列清单（UserRow 字段顺序与之对应）
 const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at, ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending, password_changed_at";
 
@@ -196,6 +213,11 @@ impl PgUserStore {
                     version: 2,
                     name: "password_changed_at",
                     sql: MIGRATION_V2_PASSWORD_CHANGED_AT,
+                },
+                common::pg::Migration {
+                    version: 3,
+                    name: "ldap_directory",
+                    sql: MIGRATION_V3_LDAP_DIRECTORY,
                 },
             ],
         )

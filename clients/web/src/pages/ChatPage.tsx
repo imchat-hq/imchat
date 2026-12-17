@@ -406,6 +406,8 @@ export default function ChatPage() {
     const conv = activeRef.current;
     if (!conv) return;
     const out = pendingFor(meId, conv);
+    // 自己发送消息后视角回到最新消息处
+    stickBottomRef.current = true;
     setMessages(prev => [...prev.filter(m => !m.pending), ...out]);
   }), [meId]);
   /** 会话元信息解析器（applyFrame 定义在前，用 ref 桥接）：提醒/气泡显示名 + 是否群聊 */
@@ -415,6 +417,12 @@ export default function ChatPage() {
   /** refreshConvs 桥接（applyFrame 定义在前，system_notice 触发刷新用，避免 TDZ） */
   const refreshConvsRef = useRef<() => Promise<void>>(async () => undefined);
   const listRef = useRef<HTMLDivElement | null>(null);
+  /** 消息区是否处于“贴底”状态：用户翻看历史时不自动跟随新消息 */
+  const stickBottomRef = useRef(true);
+  /** 上一次渲染所属会话：切换会话时才强制滚到底部 */
+  const lastMsgConvRef = useRef<string | null>(null);
+  /** 加载更早消息前的位置快照：新消息插入头部后用于恢复视口 */
+  const keepScrollRef = useRef<{ height: number; top: number } | null>(null);
   /** 工具栏文件/图片选择器 */
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
@@ -830,6 +838,10 @@ export default function ChatPage() {
         });
         lastSeqRef.current[activeId] = base;
         sync.start(base, msgs);
+        // 进入会话即把最新可见序号上报已读：避免客户端本地位点已领先（重连/换账号）
+        // 导致 sync 不产生 confirm、服务器已读位点永远滞后而反复出现未读数
+        const latest = msgs.reduce((max, m) => Math.max(max, m.seq || 0), 0);
+        if (latest > 0) reportRead(activeId, latest);
       } catch (e) {
         if (cancelled) return;
         setNotice(errMessage(e));
@@ -945,15 +957,25 @@ export default function ChatPage() {
     [meId, store],
   );
 
-  // 新消息滚动到底部；历史跳转时定位到目标消息并高亮；浏览历史窗口时保持当前位置
+  const handleMsgsScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  }, []);
+
+  // 新消息仅在用户位于底部附近时跟随到底部；历史跳转时定位到目标消息并高亮；
+  // 加载更早消息时恢复视口位置；浏览历史窗口时保持当前位置
   useEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    const switched = lastMsgConvRef.current !== activeId;
+    lastMsgConvRef.current = activeId;
     const target = jumpTargetRef.current;
     if (target) {
       jumpTargetRef.current = null;
       const node = el.querySelector<HTMLElement>(`[data-seq="${target.seq}"]`);
       if (node) {
+        stickBottomRef.current = false;
         node.scrollIntoView({ block: 'center', behavior: 'smooth' });
         setHighlightSeq(target.seq);
         if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
@@ -961,8 +983,19 @@ export default function ChatPage() {
         return;
       }
     }
+    if (keepScrollRef.current) {
+      const keep = keepScrollRef.current;
+      keepScrollRef.current = null;
+      el.scrollTop = keep.top + (el.scrollHeight - keep.height);
+      return;
+    }
     if (historyWindow) return;
-    el.scrollTop = el.scrollHeight;
+    if (switched) {
+      stickBottomRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
+    if (stickBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [messages, activeId, uploads.length, jumpTick, historyWindow]);
 
   // 组件卸载时清理高亮定时器
@@ -985,6 +1018,10 @@ export default function ChatPage() {
       if (syncRef.current !== owner) return;
       const older = page.messages;
       for (const m of older) seenRef.current.add(m.msg_id);
+      const el = listRef.current;
+      if (el && older.length > 0) {
+        keepScrollRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      }
       setMessages((prev) => {
         const known = new Set(prev.map((m) => m.msg_id));
         const fresh = older.filter((m) => !known.has(m.msg_id));
@@ -1057,6 +1094,7 @@ export default function ChatPage() {
       if (activeRef.current !== convId || syncRef.current !== owner) return;
       const msgs = page.messages.filter((m) => m.conv_id === convId);
       const pendingMsgs = messages.filter((m) => m.pending);
+      stickBottomRef.current = true;
       setMessages(
         [...msgs, ...pendingMsgs].sort(
           (a, b) =>
@@ -2916,7 +2954,7 @@ export default function ChatPage() {
               </div>
             )}
 
-            <div className="msgs" ref={listRef}>
+            <div className="msgs" ref={listRef} onScroll={handleMsgsScroll}>
               {hasMore && (
                 <div className="load-more">
                   <button onClick={loadMore} disabled={loadingMore}>
