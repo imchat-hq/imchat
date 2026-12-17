@@ -8,5 +8,14 @@
   <string>用于在会议和语音通话中使用麦克风。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>用于连接企业内网的会议与消息服务。</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsArbitraryLoads</key>
+    <true/>
+    <key>NSAllowsArbitraryLoadsInWebContent</key>
+    <true/>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
 </dict>
 </plist>
