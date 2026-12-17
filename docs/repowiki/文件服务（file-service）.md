@@ -1,545 +1,813 @@
 # 文件服务（file-service）
 
 <cite>
-**本文档引用的文件**
+**本文引用的文件**   
+- [Cargo.toml](file://crates/file-service/Cargo.toml)
 - [lib.rs](file://crates/file-service/src/lib.rs)
 - [main.rs](file://crates/file-service/src/main.rs)
 - [routes.rs](file://crates/file-service/src/routes.rs)
-- [upload.rs](file://crates/file-service/src/upload.rs)
 - [store.rs](file://crates/file-service/src/store.rs)
+- [s3.rs](file://crates/file-service/src/s3.rs)
+- [upload.rs](file://crates/file-service/src/upload.rs)
+- [ticket.rs](file://crates/file-service/src/ticket.rs)
 - [policy.rs](file://crates/file-service/src/policy.rs)
 - [scan.rs](file://crates/file-service/src/scan.rs)
-- [ticket.rs](file://crates/file-service/src/ticket.rs)
-- [registry.rs](file://crates/gateway/src/registry.rs)
-- [gateway main.rs](file://crates/gateway/src/main.rs)
-- [Cargo.toml](file://crates/file-service/Cargo.toml)
+- [upload_flow.rs](file://crates/file-service/tests/upload_flow.rs)
+- [s3_live.rs](file://crates/file-service/tests/s3_live.rs)
 - [file.example.toml](file://config/file.example.toml)
-- [files.ts](file://clients/web/src/api/files.ts)
-- [uploadStore.ts](file://clients/web/src/uploadStore.ts)
-- [FilesPage.tsx](file://clients/web/src/pages/FilesPage.tsx)
 </cite>
 
 ## 目录
-1. [简介](#简介)
+
+1. [概述](#概述)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
-5. [详细组件分析](#详细组件分析)
+5. [关键流程详解](#关键流程详解)
 6. [依赖关系分析](#依赖关系分析)
-7. [性能考量](#性能考量)
-8. [故障排查指南](#故障排查指南)
+7. [性能与容量](#性能与容量)
+8. [常见问题排查](#常见问题排查)
 9. [结论](#结论)
-10. [附录](#附录)
 
-## 简介
-本仓库的 `file-service` 是 IM 系统的**文件传输服务**，负责文件的上传、下载、元数据管理与类型扫描。设计目标包括：
+---
 
-- **多种上传路径**：普通 multipart 流式上传、截图/粘贴/拖拽最终都落进统一接口；大于阈值时走分片 + 断点续传。
-- **内容寻址去重**：以 sha256 作为 blob 键，相同内容只写一次，天然秒传。
-- **策略可配置**：分片大小、阈值、并发、会话 TTL、票据 TTL 通过 `FilePolicyProvider` 收敛，M7 从配置文件读取并冻结到会话中。
-- **下载访问控制**：票据（ticket）短时绑定「文件 + 用户」，下载时重新校验归属。
-- **安全扫描钩子**：上传完成后插入病毒扫描，当前为无操作实现，生产替换为 ClamAV。
-- **前端对齐**：Web 端通过 `uploadStore` 与 `api/files.ts` 协作，完成进度展示、断点续传与我的上传汇总页。
+## 概述
 
-新增能力：`list_metas` 不再同步遍历全部 meta 文件，而是按上传者构建不可变索引（by-uploader），同时支持按时间、ID 排序分页查询，并在启动时重建索引，修复 A12 性能问题。
+文件服务负责 IM、会议、邮件等模块的文件全链路：上传、下载、元数据查询、秒传去重、类型与安全校验、票据化短链下载，以及对象存储后端下的预签名直传。
+
+它的设计目标是把「大文件流」和「敏感权限判定」解耦：
+
+- 服务端只处理小体积的表单字段、会话归属校验、sha256 指纹、策略和临时分片索引。
+- 大对象可以通过预签名 URL 直连 MinIO/S3；业务服务器只做大小校验与元数据登记。
+- 下载通过 ticket 绑定「一个用户 + 一个文件」，避免浏览器直链无法携带认证头的限制。
+- 存储后端通过 store 抽象在本地磁盘和 S3 兼容对象存储之间切换，但文件 ID、sidecar 元数据与 sidecar 布局保持不变。
+
+```mermaid
+flowchart TD
+    Client["客户端或上游服务"] --> Router["HTTP 路由层"]
+    Router --> Upload["普通上传与会话创建"]
+    Router --> Precheck["内容预检"]
+    Router --> Ticket["票据签发"]
+    Router --> Download["下载与元数据"]
+
+    Upload --> Session["上传会话与分片目录"]
+    Precheck --> S3Check["S3 是否存在"]
+    Precheck --> Presign["签发直传 URL"]
+    Presign --> ObjectStore["MinIO 或 S3"]
+    S3Check --> Meta["写入 sidecar 元数据"]
+    Session --> Store["DiskStore 分片写入"]
+    Download --> TicketCheck["票据解析与归属校验"]
+    TicketCheck --> Blob["本地磁盘 blob 或对象存储下载"]
+```
+
+**图表来源** 
+- [main.rs:20-114](file://crates/file-service/src/main.rs#L20-L114)
+- [routes.rs:70-120](file://crates/file-service/src/routes.rs#L70-L120)
+- [store.rs:20-40](file://crates/file-service/src/store.rs#L20-L40)
+- [s3.rs:20-35](file://crates/file-service/src/s3.rs#L20-L35)
+
+**小节来源**
+- [lib.rs:1-26](file://crates/file-service/src/lib.rs#L1-L26)
+- [main.rs:1-115](file://crates/file-service/src/main.rs#L1-L115)
+- [Cargo.toml:1-30](file://crates/file-service/Cargo.toml#L1-L30)
+
+---
 
 ## 项目结构
-`file-service` 位于 `crates/file-service`，采用按模块组织（模块化 crate），核心文件职责如下：
+
+`file-service` 是 Cargo workspace 中的 Rust crate，对外暴露 HTTP 路由，对内暴露上传、票据、策略、扫描和存储抽象。
+
+| 位置 | 职责 |
+|---|---|
+| `lib.rs` | 导出模块与全局 `AppState` |
+| `main.rs` | 配置加载、中间件、生命周期、运行时热更策略 |
+| `routes.rs` | HTTP 路由、身份中间件、处理器 |
+| `store.rs` | `DiskStore`、sidecar 元数据、blob 后端、finalize 收尾 |
+| `s3.rs` | SigV4 查询串签名、单对象直传、multipart、head、CORS |
+| `upload.rs` | 上传会话、分片路径、视图组装、后台合并 |
+| `ticket.rs` | 票据签发、Redis/内存双重落地、过期清理 |
+| `policy.rs` | 分片大小、阈值、并发、会话 TTL、票据 TTL |
+| `scan.rs` | 扩展名黑名单、魔数嗅探、MIME、扫描钩子 |
 
 ```mermaid
 graph TB
-    subgraph "入口层"
-        MAIN["main.rs<br/>启动 / 装配 AppState"]
-        ROUTES["routes.rs<br/>HTTP 路由 + 中间件"]
-    end
-    subgraph "业务域"
-        UPLOAD["upload.rs<br/>分片上传会话 / 合并"]
-        STORE["store.rs<br/>DiskStore 内容寻址存储 + by-uploader 索引"]
-        POLICY["policy.rs<br/>FilePolicyProvider 策略快照"]
-        SCAN["scan.rs<br/>扩展名/魔数/MIME 扫描"]
-        TICKET["ticket.rs<br/>DownloadTickets 票据缓存"]
-    end
-    subgraph "共享库"
-        COMMON["common::*<br/>配置/JWT/Redis/Security"]
-        PROTO["protocol::*<br/>ErrorCode/Claims"]
-    end
-    subgraph "前端"
-        FILEAPI["files.ts<br/>上传 / 下载 / 策略"]
-        USTORE["uploadStore.ts<br/>全局任务仓库"]
-        FPAGE["FilesPage.tsx<br/>我的上传汇总页"]
-    end
-
-    MAIN --> ROUTES
-    ROUTES --> UPLOAD
-    ROUTES --> STORE
-    ROUTES --> POLICY
-    ROUTES --> TICKET
-    UPLOAD --> STORE
-    UPLOAD --> POLICY
-    STORE --> SCAN
-    MAIN --> SCAN
-    MAIN --> TICKET
-    ROUTES -.-> COMMON
-    ROUTES -.-> PROTO
-    USTORE --> FILEAPI
-    FPAGE --> FILEAPI
+    Main["main.rs<br/>启动器"] --> AppState["AppState"]
+    Main --> Routes["routes.rs"]
+    Main --> Policy["policy.rs"]
+    Routes --> Store["store.rs"]
+    Routes --> Upload["upload.rs"]
+    Routes --> Ticket["ticket.rs"]
+    Routes --> Policy
+    Store --> S3["s3.rs"]
+    Routes --> Scan["scan.rs"]
+    AppTest["tests<br/>upload_flow.rs、s3_live.rs"] --> Routes
+    AppTest --> Store
+    AppTest --> S3
 ```
 
-**图示来源**
-- [main.rs:1-59](file://crates/file-service/src/main.rs#L1-L59)
-- [routes.rs:1-50](file://crates/file-service/src/routes.rs#L1-L50)
-- [store.rs:1-30](file://crates/file-service/src/store.rs#L1-L30)
+**图表来源** 
+- [lib.rs:13-26](file://crates/file-service/src/lib.rs#L13-L26)
+- [routes.rs:70-120](file://crates/file-service/src/routes.rs#L70-L120)
+- [store.rs:1-40](file://crates/file-service/src/store.rs#L1-L40)
 
-**章节来源**
-- [main.rs:1-87](file://crates/file-service/src/main.rs#L1-L87)
-- [Cargo.toml:1-29](file://crates/file-service/Cargo.toml#L1-L29)
+**小节来源**
+- [lib.rs:1-26](file://crates/file-service/src/lib.rs#L1-L26)
+- [routes.rs:1-70](file://crates/file-service/src/routes.rs#L1-L70)
+- [Cargo.toml:1-30](file://crates/file-service/Cargo.toml#L1-L30)
+
+---
 
 ## 核心组件
-- `AppState`：应用上下文，持有存储、扫描器、配置、票据容器与策略快照，是所有 handler 的注入点。
-- `DiskStore`：本地磁盘存储，`blobs/<sha256前2位>/<sha256>` 内容寻址 + `meta/<file_id>.json` 侧车元数据。**新增 `by-uploader/{uploader}/{created_at}_{file_id}.json` 不可变索引**（硬链接优先，降级原子副本），由 `rebuild_index` 在启动时从 meta 目录重建，并通过 `.ready` 标记跳过重复重建。`list_metas` 只列举该用户上传下的索引条目，按需回源读取 meta 并维护上限为 4096 的内存缓存，避免全量 IO。
-- `FilePolicyProvider`：不可变策略快照提供者，默认从 TOML 读取，字段带边界校验与告警回退。
-- `UploadSession`：分片上传会话（M1），「目录即状态」——session.json 描述状态，chunks 目录推导已收分片，天然支持进程重启、多副本续传。
-- `DownloadTickets`：下载票据缓存，优先 Redis（跨副本），退化内存，票据 300 秒可重复使用。
-- `NoopScanner`：病毒扫描 trait 的空实现，生产接入 ClamAV ICAP。
 
-**章节来源**
-- [lib.rs:1-25](file://crates/file-service/src/lib.rs#L1-L25)
-- [store.rs:1-30](file://crates/file-service/src/store.rs#L1-L30)
-- [store.rs:31-200](file://crates/file-service/src/store.rs#L31-L200)
-- [store.rs:200-370](file://crates/file-service/src/store.rs#L200-L370)
-- [policy.rs:1-90](file://crates/file-service/src/policy.rs#L1-L90)
-- [upload.rs:1-120](file://crates/file-service/src/upload.rs#L1-L120)
-- [ticket.rs:1-60](file://crates/file-service/src/ticket.rs#L1-L60)
+### AppState 与运行期快照
+
+`AppState` 集中持有：
+
+- `store`：`DiskStore`，负责元数据侧车、暂存、秒传判定与 blob 后端选择。
+- `scanner`：病毒扫描钩子，当前为 `NoopScanner`，生产可替换为 ClamAV ICAP。
+- `settings`：TOML 或配置中心合并后的静态配置。
+- `tickets`：票据实例，优先 Redis、回退进程内内存。
+- `policy`：策略提供者，读取后不可变，保证一次请求内使用同一份策略快照。
+
+**小节来源**
+- [lib.rs:13-26](file://crates/file-service/src/lib.rs#L13-L26)
+
+### 存储抽象与 DiskStore
+
+`DiskStore` 的核心约定：
+
+- 元数据放在 `<dir>/meta/<file_id>.json` 侧车。
+- 文件本体默认放在 `<dir>/blobs/<sha256前两位>/<sha256>`。
+- 通过 `object_key` 生成对象键，使磁盘相对路径可以直接迁移到对象存储 key。
+- `with_s3` 在启动时注入 S3 客户端，此时文件本体落 S3，元数据仍在本地。
+- `exists_blob` 用于秒传：对象存储直接 head 判断存在性并返回长度；磁盘端检查相对路径。
+
+`FileMeta` 包含文件 ID、清洗后的文件名、大小、mime、sha256、上传者、可选会话 ID、可选会议 ID 与创建时间。
+
+**小节来源**
+- [store.rs:1-40](file://crates/file-service/src/store.rs#L1-L40)
+- [store.rs:41-65](file://crates/file-service/src/store.rs#L41-L65)
+- [store.rs:66-155](file://crates/file-service/src/store.rs#L66-L155)
+
+### S3 预签名客户端
+
+`s3.rs` 自行实现 S3 兼容接口，不引入 AWS SDK：
+
+- 单对象 PUT 预签名 URL。
+- GET 下载直链。
+- HEAD 判定对象存在与大小。
+- 服务端中转上传。
+- Multipart 分片：创建上传、分页取分片、预签名分片、完成合并、中止。
+- 桶 CORS 下发，失败只告警，不阻止服务启动。
+
+签名使用 SigV4 查询串签名、`X-Amz-Signature`，载荷固定为 `UNSIGNED-PAYLOAD`，仅签 `Host` 头，并强制路径风格访问。
+
+**小节来源**
+- [s3.rs:1-60](file://crates/file-service/src/s3.rs#L1-L60)
+- [s3.rs:61-160](file://crates/file-service/src/s3.rs#L61-L160)
+- [s3.rs:161-240](file://crates/file-service/src/s3.rs#L161-L240)
+
+### 分片上传会话
+
+`upload.rs` 采用「目录即状态」设计：
+
+- 会话根目录：`<root>/uploads/<upload_id>`
+- 会话文件：`session.json`
+- 分片目录：`chunks/{index:06}.part`
+- 已收分片由目录推导，不维护可变内存主状态。
+- `session.json` 写入先写 `.tmp` 再 rename，提高原子性。
+- 最后一片长度用余数计算，其余分片统一为策略声明的分片大小。
+
+策略冻结进 session，因此分片大小变化不会影响正在进行的旧会话。
+
+**小节来源**
+- [upload.rs:1-60](file://crates/file-service/src/upload.rs#L1-L60)
+- [upload.rs:61-160](file://crates/file-service/src/upload.rs#L61-L160)
+
+### 下载票据
+
+`ticket.rs` 解决浏览器直链不能携带认证头的问题：
+
+- 票据长度限定 64 位十六进制字符，防止畸形值进入持久层。
+- 票据绑定 `(file_id, user_id)`。
+- 默认超时 300 秒，可由策略覆盖。
+- 生产优先 Redis，失败降级到进程内存，并对多副本失效发出警告。
+- 票据本身不包含角色，下载路径仍需重新按 file_id 和 user_id 校验。
+
+**小节来源**
+- [ticket.rs:1-45](file://crates/file-service/src/ticket.rs#L1-L45)
+- [ticket.rs:46-133](file://crates/file-service/src/ticket.rs#L46-L133)
+
+### 权限策略
+
+`policy.rs` 把分片大小、阈值、并发、会话有效期、票据有效期收敛成不可变 `FilePolicy`：
+
+- `ConfigFilePolicyProvider`：从 TOML 构造，非法值告警并用默认值。
+- `CenterFilePolicyProvider`：基于基线 storage 配置，接受配置中心的 overlay 并重建快照。
+- 合法范围包括：分片大小 1–16 MiB、阈值 1–2048 MiB 且不小于分片大小、并发 1–8、会话 1–168 小时、票据 30–3600 秒。
+
+**小节来源**
+- [policy.rs:1-45](file://crates/file-service/src/policy.rs#L1-L45)
+- [policy.rs:46-145](file://crates/file-service/src/policy.rs#L46-L145)
+- [policy.rs:146-200](file://crates/file-service/src/policy.rs#L146-L200)
+
+### 扫描与类型校验
+
+`scan.rs` 提供安全相关能力：
+
+- `VirusScanner` 异步钩子，当前为空实现。
+- `sanitize_name` 剥离路径前缀、控制字符与空字符。
+- `extension_of` 提取小写扩展名。
+- `check_extension` 应用扩展名黑名单。
+- `check_magic` 拒绝可执行魔数，并要求图片扩展名与魔数一致。
+- `mime_of` 按扩展名映射 MIME，不信任客户端 content-type。
+
+**小节来源**
 - [scan.rs:1-40](file://crates/file-service/src/scan.rs#L1-L40)
+- [scan.rs:41-140](file://crates/file-service/src/scan.rs#L41-L140)
+- [scan.rs:141-187](file://crates/file-service/src/scan.rs#L141-L187)
+
+---
 
 ## 架构总览
 
-```mermaid
-sequenceDiagram
-    participant FE as "前端 uploadStore / files.ts"
-    participant GW as "网关 gateway"
-    participant FS as "file-service routes"
-    participant ST as "DiskStore"
-    participant SC as "VirusScanner"
-    participant TK as "DownloadTickets"
+### 启动装配
 
-    Note over FE,FS: 普通上传或分片上传由统一路由分发
+启动过程依次完成：
 
-    FE->>GW: POST /api/v1/files/upload (multipart 或 分片)
-    GW->>FS: 转发，携带 Bearer JWT
-    FS->>FS: require_auth 解析 claims
-    FS->>ST: tmp_path() 写入暂存并增量算 sha256
-    FS->>ST: finalize_upload(tmp, name, uploader, head, sha, size, conv, meet)
-    alt 秒传命中
-        ST-->>FS: FileMeta（不写新 blob）
-    else 新内容
-        ST->>ST: rename(tmp -> blobs/{sha})
-        ST->>ST: 写入 meta/<file_id>.json 并 index_entry(by-uploader)
-        ST-->>FS: FileMeta
-    end
-    FS->>SC: scan(blob)
-    SC-->>FS: ok 或 quarantine
-    FS-->>FE: 201 FileMeta
+1. 初始化 tracing。
+2. 读取 `EIM_FILE_CONFIG` 环境变量指向的 TOML，缺省 `config/file.toml`。
+3. 可选地从配置中心拉入合并后的 `FileSettings`，并轮询 overlay。
+4. 构造 `DiskStore`，如果后端是 `StorageBackend::S3`，则挂载 `S3Store`，并按配置下发桶 CORS。
+5. 根据是否接入配置中心选择策略提供者。
+6. 启动上传会话清理任务。
+7. 注册路由、限流、请求 ID、跨域和 JWT 中间件。
 
-    FE->>FS: GET /api/v1/files/config
-    FS-->>FE: {chunk_size,chunk_threshold,max_concurrency}
+**小节来源**
+- [main.rs:13-115](file://crates/file-service/src/main.rs#L13-L115)
 
-    FE->>FS: GET /api/v1/files/q=xxx&limit&offset
-    FS->>ST: list_metas(uploader, query, limit, offset)<br/>仅扫描 by-uploader 索引 + 按需回源 meta
-    ST-->>FS: (page, total)
+### HTTP 调用面
 
-    FE->>FS: GET /api/v1/files/{id}/download-ticket
-    FS->>ST: get_meta(file_id)
-    FS->>FS: ensure_access(claims, meta)
-    FS->>TK: issue(file_id, user_id, ttl)
-    TK-->>FS: token
-    FS-->>FE: {url, expires_in}
-```
+| 方法 | 路径 | 主要行为 |
+|---|---|---|
+| `POST` | `/api/v1/files/upload` | multipart 流式上传，边读边算 sha256，完成 finalize |
+| `POST` | `/api/v1/files/precheck` | 秒传命中或直接上传预检 |
+| `POST` | `/api/v1/files/uploads` | 创建分片上传会话 |
+| `PUT` | `/api/v1/files/uploads/{id}/chunks/{index}` | 上传单个分片 |
+| `GET` | `/api/v1/files/uploads/{id}` | 查询已收分片 |
+| `DELETE` | `/api/v1/files/uploads/{id}` | 取消未完成的上传 |
+| `POST` | `/api/v1/files/uploads/{id}/complete` | 触发后续组装 |
+| `POST` | `/api/v1/files/config` | 下发分片策略 |
+| `GET` | `/api/v1/files/{id}` | 文件下载 |
+| `GET` | `/api/v1/files/{id}/meta` | 文件元数据 |
+| `GET` | `/api/v1/files/{id}/download-ticket` | 签发下载票据 |
 
-**图示来源**
-- [routes.rs:100-260](file://crates/file-service/src/routes.rs#L100-L260)
-- [routes.rs:740-780](file://crates/file-service/src/routes.rs#L740-L780)
-- [store.rs:260-370](file://crates/file-service/src/store.rs#L260-L370)
-- [ticket.rs:60-133](file://crates/file-service/src/ticket.rs#L60-L133)
+公共健康检查、Prometheus 指标和系统统计不要求鉴权；票据直链走免 Bearer 的特殊分支。
 
-## 详细组件分析
+**小节来源**
+- [routes.rs:70-120](file://crates/file-service/src/routes.rs#L70-L120)
+- [routes.rs:120-230](file://crates/file-service/src/routes.rs#L120-L230)
 
-### 路由与中间件（routes.rs）
-- 路由集合：`POST /api/v1/files/upload`（multipart 流式）、`GET/DELETE /api/v1/files/uploads/{id}`、`PUT .../chunks/{index}`、`POST .../complete`、`GET /api/v1/files/config`、`GET /api/v1/files/{id}`、`GET /api/v1/files/{id}/meta`、`GET /api/v1/files/{id}/download-ticket`、`GET /api/v1/files`。
-- `require_auth` 中间件：从 `Authorization: Bearer` 解析 JWT；对 `/healthz`、`/metrics`、`/api/v1/system/stats` 放行；对不带 ticket 的下载直链仅允许 GET/HEAD 且先查票据绑定。
-- ACL 工具：`ensure_access` 允许上传者本人、会话成员、会议成员访问，否则返回 404（防止泄露存在性）。
-- `conversation_member` / `meeting_member` 通过 `EIM_IM_URL`、`EIM_MEET_URL` 调用内部端点校验成员身份。
+### 鉴权与票据分支
+
+路由中间件的行为分为三条路径：
+
+1. 白名单路径直接放行。
+2. 带 `Bearer` 的请求验证访问令牌并插入 `SessionClaims`。
+3. 不带 `Bearer` 的请求只允许 GET/HEAD 下载，并强制解析文件 ID 与 ticket。
+
+票据解析失败、票据文件不匹配、票据过期都会返回未授权。下载成功后，请求会被重新包装为轻量 `SessionClaims`，仍会经过归属校验。
 
 ```mermaid
 flowchart TD
-    Start(["请求进入 require_auth"]) --> CheckPath{"路径在 PUBLIC_PATHS?"}
-    CheckPath -->|是| Pass["直接放行 next"]
-    CheckPath -->|否| HasToken{"有 Bearer token?"}
-    HasToken -->|是| DecodeJWT["解码 claims 注入请求"]
-    DecodeJWT --> Next["next.run()"]
-    HasToken -->|否| TicketCheck["识别下载直链 /api/v1/files/{id}?ticket=..."]
-    TicketCheck --> TicketValid{"票据绑定正确?"}
-    TicketValid -->|否| Deny["返回 Unauthorized"]
-    TicketValid -->|是| BuildTicketClaims["构造轻量 SessionClaims 注入"]
-    BuildTicketClaims --> Next
+    Request["HTTP 请求"] --> Public{"是否白名单？"}
+    Public -->|是| Next["继续处理"]
+    Public -->|否| Bearer{"是否有 Bearer？"}
+    Bearer -->|有| Jwt{"JWT 是否有效？"}
+    Jwt -->|否| Deny["返回未授权"]
+    Jwt -->|是| Authed["插入 claims 并继续"]
+    Bearer -->|无| Url{"是否 /files/{id} 且含 ticket？"}
+    Url -->|否| Deny
+    Url -->|是| Resolve["解析票据"]
+    Resolve --> Match{"票据文件与 URL 一致？"}
+    Match -->|否| Deny
+    Match -->|是| TktClaims["构造票据身份并继续"]
+    Authed --> Next
+    TktClaims --> Next
 ```
 
-**图示来源**
-- [routes.rs:90-190](file://crates/file-service/src/routes.rs#L90-L190)
+**图表来源** 
+- [routes.rs:120-230](file://crates/file-service/src/routes.rs#L120-L230)
 
-**章节来源**
-- [routes.rs:1-973](file://crates/file-service/src/routes.rs#L1-L973)
+**小节来源**
+- [routes.rs:120-230](file://crates/file-service/src/routes.rs#L120-L230)
 
-### 普通上传（multipart 流式）与 sha256 内容寻址去重
-- `upload_file`：遍历 multipart field，将 `file` 字段边读边写入 `tmp_path()`，同时累积 `sha256` 并截取前 16 字节 `head`；遇到 `conversation_id` / `meeting_id` 则记录归属上下文。
-- 大小超限在流内提前拦截，失败路径统一删除暂存文件。
-- 归属校验：非会话/会议成员返回 404。
-- 交由 `store.finalize_upload`：再次校验大小/扩展名/魔数；若 `blobs/{sha256前2位}/{sha256}` 已存在则跳过写入（秒传），否则 `rename(tmp, blob)` 并持久化 meta JSON。
-- 扫描钩子：扫描失败则删除 blob 并返回对应错误码。
+---
 
-```mermaid
-flowchart TD
-    A(["multipart 流"]) --> B["写入 tmp + 累计 sha256 + 截取 head"]
-    B --> C{"size 超过 max_size?"}
-    C -->|是| E1["报错 FileTooLarge 并清理 tmp"]
-    C -->|否| D["继续读取下一个 field"]
-    D --> F{"name 存在 且 size > 0?"}
-    F -->|否| E2["报错 BadRequest 并清理 tmp"]
-    F -->|是| G["归属校验 conversation/meeting"]
-    G --> H["finalize_upload(tmp, head, sha, size)"]
-    H --> I{"blob 已存在?"}
-    I -->|是| J["秒传：删除 tmp"]
-    I -->|否| K["rename(tmp, blobs/sha) + 写 meta + index_entry(by-uploader)"]
-    J --> L["扫描 blob"]
-    K --> L
-    L --> M(["返回 201 FileMeta"])
-```
+## 关键流程详解
 
-**图示来源**
-- [routes.rs:201-360](file://crates/file-service/src/routes.rs#L201-L360)
-- [store.rs:80-200](file://crates/file-service/src/store.rs#L80-L200)
-- [scan.rs:80-187](file://crates/file-service/src/scan.rs#L80-L187)
+### 普通上传与 sha256 秒传
 
-**章节来源**
-- [routes.rs:201-360](file://crates/file-service/src/routes.rs#L201-L360)
-- [store.rs:80-200](file://crates/file-service/src/store.rs#L80-L200)
+普通上传走 multipart：
 
-### 截图、粘贴、拖拽上传链路
-这些交互方式在前端均以标准 `File` 对象产生（截图保存为 PNG、粘贴板转为 Blob、拖拽获取 `FileList`），最终统一调用 `uploadFile`，由文件大小驱动分流到单文件或分片上传。因此后端无需为每种触发方式新增分支。
+1. 创建暂存文件。
+2. 循环读取 multipart 字段，识别 `conversation_id` 与 `meeting_id`。
+3. 对 `file` 分块追加写入，同步累积字节数、前 16 字节和 sha256。
+4. 超过最大体积立即中断并清理。
+5. 缺失 `file` 字段或内容为空直接失败。
+6. 按会话成员与会议成员做归属校验，非成员返回 404。
+7. 调用 `finalize_upload`，最终落盘 sidecar。
+8. 扫描钩子失败时隔离文件。
 
-**章节来源**
-- [uploadStore.ts:36-136](file://clients/web/src/uploadStore.ts#L36-L136)
-- [files.ts:70-120](file://clients/web/src/api/files.ts#L70-L120)
+`finalize_upload` 的顺序是：
 
-### 分片上传与会话生命周期（M1 / M4）
-- `create_upload`：基于 `FilePolicy.chunk_size` 计算 `chunk_count`，创建 `<root>/uploads/{upload_id}/session.json` + `chunks/{index:06}.part`，将 chunk_size 冻结到 session 中。
-- `upload_chunk`：校验 uploader / index 范围 / 预期长度 / `X-Chunk-Sha256` 头后原子写入 `part.tmp` → `part`。
-- `get_upload`：读目录列举已收分片索引供客户端补缺。
-- `cancel_upload`：删除整个会话目录（仅创建者）。
-- `complete_upload`：抢占 `completing.lock`，标记 assembling 后立即返回 202；后台 `run_complete` 顺序组装并调用 `finalize_upload`，成功删除分片目录并将 session 状态置 Done。
+1. 校验非零大小与体积上限。
+2. 清洗文件名。
+3. 黑名单扩展名校验。
+4. 魔数嗅探。
+5. 秒传判定：S3 侧通过 `head` 判断长度；磁盘侧检查对象键是否存在。
+6. 对象不存在时写入 blob，存在时复用。
+7. 写入 sidecar。
 
 ```mermaid
 sequenceDiagram
-    participant FE as "前端 files.ts"
-    participant FS as "file-service"
-    participant ST as "DiskStore"
+    participant Client as "客户端"
+    participant Route as "upload_file"
+    participant Store as "DiskStore"
+    participant Backend as "本地磁盘或 S3"
 
-    FE->>FS: POST /api/v1/files/uploads (name,size,conv,meet)
-    FS->>ST: create_session() 写入 session.json
-    FS-->>FE: 201 UploadSession(chunk_size,chunk_count)
-
-    loop 缺省分片补齐
-        FE->>FS: PUT /api/v1/files/uploads/{id}/chunks/{i} (X-Chunk-Sha256)
-        FS->>ST: write_chunk(index, body) 原子写入 part.tmp→part
-        FS-->>FE: 204
+    Client->>Route: "multipart/form-data"
+    Route->>Route: "累加大小、魔数和 sha256"
+    Route->>Store: "finalize_upload(tmp, name, uploader, head, sha, size)"
+    Store->>Store: "校验大小、扩展名、魔数"
+    Store->>Backend: "exists_blob(sha)"
+    alt "对象已存在"
+        Backend-->>Store: "返回已有长度"
+        Store->>Store: "跳过 blob 写入"
+    else "对象不存在"
+        Backend-->>Store: "未命中"
+        Store->>Backend: "写入 blob"
     end
-
-    FE->>FS: GET /api/v1/files/uploads/{id}
-    FS->>ST: view() 列举 received[]
-    FS-->>FE: UploadView(received,status)
-
-    FE->>FS: POST /api/v1/files/uploads/{id}/complete
-    FS->>ST: acquire_complete_lock() mark_assembling()
-    FS-->>FE: 202 {status:"assembling"}
-    Note over FE: 轮询 GET /uploads/{id} 直至 done/failed
+    Store-->>Route: "FileMeta"
+    Route-->>Client: "201 Created + FileMeta"
 ```
 
-**图示来源**
+**图表来源** 
+- [routes.rs:231-360](file://crates/file-service/src/routes.rs#L231-L360)
+- [store.rs:155-250](file://crates/file-service/src/store.rs#L155-L250)
+
+**小节来源**
+- [routes.rs:231-360](file://crates/file-service/src/routes.rs#L231-L360)
+- [store.rs:155-250](file://crates/file-service/src/store.rs#L155-L250)
+
+### 预签名直传
+
+预检流程区分三种结果：
+
+1. **秒传命中**：对象已在存储中，直接返回 `file_id`。
+2. **小文件直传**：对象不存在，返回预签名 PUT URL。
+3. **大文件分片直传**：对象不存在，返回 chunk_size、chunk_count、upload_id 等直传信息。
+
+预检会严格校验 sha256 格式、文件大小是否为 0、是否超出 max_size。直传完成后，客户端应继续 complete，由服务端 head 确认对象大小并登记 metadata。
+
+**小节来源**
+- [routes.rs:520-642](file://crates/file-service/src/routes.rs#L520-L642)
+- [s3.rs:80-160](file://crates/file-service/src/s3.rs#L80-L160)
+
+### 分片上传与会话
+
+分片上传分为三步：
+
+1. `POST /api/v1/files/uploads` 创建会话。
+2. 前端按 `chunk_size` 切分，并发上传 `PUT /api/v1/files/uploads/{id}/chunks/{index}`。
+3. `POST /api/v1/files/uploads/{id}/complete` 触发后续组装。
+
+会话响应中包含 `received` 分片列表，断点后只需补缺。会话文件用 tmp+rename 保证部分写入不被读取到脏状态。`get_upload` 由所有者查询，`cancel_upload` 由创建者删除会话目录，`complete_upload` 拿到合并锁后才把状态置为 assembling。
+
+```mermaid
+flowchart TD
+    Start["客户端请求上传"] --> Create["创建上传会话"]
+    Create --> Query["查询已接收分片"]
+    Query --> UploadChunk["并发上传分片"]
+    UploadChunk --> Query
+    Query --> Complete["提交 complete"]
+    Complete --> Lock{"获得合并锁？"}
+    Lock -->|否| Polling["返回 assembling，客户端轮询"]
+    Lock -->|是| Assemble["后台合并分片"]
+    Assemble => Done["完成或失败"]
+    Polling --> Query
+```
+
+**图表来源** 
 - [routes.rs:360-520](file://crates/file-service/src/routes.rs#L360-L520)
-- [upload.rs:120-320](file://crates/file-service/src/upload.rs#L120-L320)
+- [upload.rs:60-160](file://crates/file-service/src/upload.rs#L60-L160)
 
-**章节来源**
-- [upload.rs:1-450](file://crates/file-service/src/upload.rs#L1-L450)
+**小节来源**
 - [routes.rs:360-520](file://crates/file-service/src/routes.rs#L360-L520)
+- [upload.rs:60-160](file://crates/file-service/src/upload.rs#L60-L160)
 
-### 预签名直传 MinIO（ADR-02 说明）
-文档与代码注释明确指出：**M2 开发版使用本地磁盘存储；生产按 ADR-02 切换为 MinIO 预签名直传**，此时文件流不过业务服务器，`finalize` 改为「秒传判定 → 登记 PG 元数据 → 异步扫描/缩略图」。该逻辑在 `store.rs` 注释中被明确标注为待迁移方案，当前实现仍为本地 DiskStore。
+### 票据下载
 
-**章节来源**
-- [store.rs:1-30](file://crates/file-service/src/store.rs#L1-L30)
+票据下载由两步组成：
 
-### 下载与访问策略 policy
-- `download_file`：加载 meta → `ensure_access` → 打开 blob；支持 `Range` 头（`parse_range` 处理单段、尾部 N 字节、越界 416、非法忽略回退整文件），响应含 `ETag` 为 sha256、`Accept-Ranges`、`Content-Security-Policy`、`X-Content-Type-Options:nosniff`；位图可 inline 预览，SVG 强制 attachment。
-- `file_config`：下发分片大小、阈值、并发，前端据此决定是否走分片，避免硬编码。
-- `download_ticket`：签发绑定「文件 + 用户」的短时时票，URL 形如 `/api/v1/files/{id}?ticket={token}`。
+1. 客户端持 JWT 调用 `/api/v1/files/{id}/download-ticket`，服务端核验元数据和归属后签发票据，返回相对路径 URL 与过期时间。
+2. 浏览器直接访问该 URL，中间件不再需要 Bearer，但必须携带正确 ticket。
 
-```mermaid
-flowchart TD
-    A(["GET /api/v1/files/{id}"]) --> B["get_meta(file_id)"]
-    B --> C{"file_id 存在?"}
-    C -->|否| E["404 NotFound"]
-    C -->|是| D["ensure_access(claims, meta)"]
-    D -->|拒绝| E
-    D -->|允许| R["解析 Range 头"]
-    R --> RS{"满足?"}
-    RS -->|是| PR["206 Partial Content + Content-Range"]
-    RS -->|否| IF["是否非法?"]
-    IF -->|是| ERS["416 Range Not Satisfiable"]
-    IF -->|否| DF["整文件 200"]
-    PR --> RESP["设置 MIME/Disposition/CSP/ETag/Content-Length"]
-    DF --> RESP
-    RESP --> STREAM["ReaderStream 流式响应"]
+票据解析阶段会：
+
+- 校验字符长度为 64。
+- 校验全部为十六进制字符。
+- 优先查 Redis。
+- Redis 未命中不回退内存，避免跨副本语义不一致。
+- 成功返回 `(file_id, user_id)`。
+
+**小节来源**
+- [routes.rs:580-642](file://crates/file-service/src/routes.rs#L580-L642)
+- [ticket.rs:46-110](file://crates/file-service/src/ticket.rs#L46-L110)
+
+### API 示例
+
+以下示例用于说明接口契约，实际字段以路由返回为准。
+
+#### 预签名直传预检
+
+请求体包含文件名、整文件大小、完整 sha256。
+
+**请求示例：**
+
+```http
+POST /api/v1/files/precheck
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "name": "报告.txt",
+  "size": 1048576,
+  "sha256": "<64位十六进制>"
+}
 ```
 
-**图示来源**
-- [routes.rs:520-800](file://crates/file-service/src/routes.rs#L520-L800)
-- [routes.rs:800-920](file://crates/file-service/src/routes.rs#L800-L920)
+**响应示例：**
 
-**章节来源**
-- [routes.rs:520-800](file://crates/file-service/src/routes.rs#L520-L800)
-- [routes.rs:800-920](file://crates/file-service/src/routes.rs#L800-L920)
-
-### 元数据列表与按上传者不可变索引（A12 性能修复）
-`list_metas` 原先需要扫描 `meta/` 目录下全部元数据文件再按 uploader 过滤，在大文件规模下会导致显著的 CPU/IO 开销（A12 性能问题）。现改为**按上传者不可变索引**方案：
-
-- 每个文件落盘时通过 `index_entry` 在 `by-uploader/{uploader}/{created_at}_{file_id}.json` 创建一条索引。优先使用硬链接（零拷贝、原子）；不支持硬链接的卷自动回退为 `.tmp` + `rename` 的原子副本。
-- `list_metas` 直接 `read_dir` 目标 uploader 的 by-uploader 目录，只对命名格式匹配的条目逐个处理；每条元数据按需从 `meta/<file_id>.json` 回源读取，并缓存在进程内 HashMap（最多 4096 条，溢出时淘汰最早 key）；随后按 uploader 过滤、可选模糊匹配名称、按 `created_at` 降序再以 `file_id` 升序排重。
-- 列表结果做 `skip(offset).take(limit)` 截断，`total` 为过滤后总条数，支持 `q`、`limit`（上限 200）、`offset` 查询参数。
-- 启动时 `new` 检测 `by-uploader/.ready` 标志位，不存在则执行 `rebuild_index` 遍历 `meta/` 重建一次并写回标志，之后冷启动不再全量扫描。`rebuild_index` 会跳过损坏或 file_id 不匹配的元数据并打 warn 日志。
-
-```mermaid
-flowchart TD
-    Start(["list_metas(uploader, q, limit, offset)"]) --> ReadDir["read_dir by-uploader/uploader"]
-    ReadDir --> Found{"目录存在?"}
-    Found -->|NotFound| Empty["返回 (空, 0)"]
-    Found -->|OK| Loop["遍历索引条目"]
-    Loop --> ParseId["解析文件名 {created_at}_{file_id}"]
-    ParseId --> CacheHit{"meta_cache 命中?"}
-    CacheHit -->|是| UseCached["使用缓存 meta"]
-    CacheHit -->|否| ReadMeta["read meta/<file_id>.json"]
-    ReadMeta --> ParseOk{"序列化成功且 file_id 一致?"}
-    ParseOk -->|否| Skip["跳过该条目"]
-    ParseOk -->|是| PutCache["写入 cache（上限 4096）"] --> UseMeta
-    UseCached --> UseMeta["保留 uploader 且 q 匹配"]
-    UseMeta --> Push["加入 metas"]
-    Push --> More{"还有条目?"}
-    More -->|是| Loop
-    More -->|否| Sort["按 created_at 降序、file_id 升序排序"]
-    Sort --> Page["skip(offset).take(limit)"]
-    Page --> Return(["(page, total)"])
+```json
+{
+  "exists": false,
+  "put_url": "https://minio.example.com/bucket/blobs/ab/<sha256>?X-Amz-...",
+  "expires_in": 300
+}
 ```
 
-**图示来源**
-- [store.rs:200-370](file://crates/file-service/src/store.rs#L200-L370)
-- [routes.rs:740-780](file://crates/file-service/src/routes.rs#L740-L780)
+当对象已存在时，响应改为返回 `file_id` 而不是直传 URL。
 
-**章节来源**
-- [store.rs:200-370](file://crates/file-service/src/store.rs#L200-L370)
-- [routes.rs:740-780](file://crates/file-service/src/routes.rs#L740-L780)
+#### 分片上传
 
-### 扫描与清理 scan
-- `scan.rs` 提供扩展名校验、文件名清洗、魔数嗅探（PE/ELF/Mach-O 拒绝、图片扩展名必须匹配魔数）、扩展名→MIME 映射。
-- `VirusScanner` trait：`NoopScanner` 为空实现，生产替换为 ClamAV；检出返回 `FileQuarantined`。
-- 清理任务：`spawn_cleanup_task` 每小时扫一次，把过期会话原子改名到 `trash/` 再递归删除；活跃 Assembling 且锁存活则跳过，避免误删；`session_expired` 用 session.mtime 兜底回收残骸。
+**创建会话：**
 
-```mermaid
-stateDiagram-v2
-    [*] --> Uploading : "create_session"
-    Uploading --> Uploading : "write_chunk"
-    Uploading --> Assembling : "complete_upload 抢占锁"
-    Assembling --> Done : "assemble + finalize + 扫描通过"
-    Assembling --> Failed : "分片缺失 / 哈希不一致 / 扫描失败"
-    Done --> [*]
-    Failed --> [*]
+```http
+POST /api/v1/files/uploads
+Authorization: Bearer <access_token>
+Content-Type: application/json
+
+{
+  "name": "报告.txt",
+  "size": 1048576,
+  "sha256": "<可选>",
+  "conversation_id": "<可选>"
+}
 ```
 
-**图示来源**
-- [upload.rs:450-825](file://crates/file-service/src/upload.rs#L450-L825)
-- [scan.rs:1-187](file://crates/file-service/src/scan.rs#L1-L187)
+**上传分片：**
 
-**章节来源**
-- [scan.rs:1-187](file://crates/file-service/src/scan.rs#L1-L187)
-- [upload.rs:450-825](file://crates/file-service/src/upload.rs#L450-L825)
-
-### 票据 ticket 与快照失败容错
-- `DownloadTickets::issue`：生成 UUID 串 token，优先写 Redis（`eim:dl-ticket:{token}`），失败退化为进程内存 Map；TTL 由策略下发。
-- `resolve`：严格校验 token 为 64 位十六进制；Redis 命中才视为有效，未命中不回退内存以避免跨副本语义不一致；返回 `(file_id, user_id)` 供下载 handler 二次校验。
-- 票据不携带权限声明，下载时仍按文件与用户重新执行归属校验，保证"票据 ≠ 永久的读权限"。
-
-**快照落盘失败容错**：`finalize_inner` 在完成 blob 重命名与 meta 写入后，在 `spawn_blocking` 内尝试执行 `Self::index_entry`；**若索引写入失败，则主动删除刚写的 meta 文件并返回错误**，从而避免产生「blob 存在但 list_metas 无法列出」的不一致状态。`finalize_upload` 外层对任意错误也会清理暂存文件。这一行为使 ticket 与快照相关写入失败时能够回滚，保留历史归档的可见性。
-
-**章节来源**
-- [ticket.rs:1-133](file://crates/file-service/src/ticket.rs#L1-L133)
-- [routes.rs:100-190](file://crates/file-service/src/routes.rs#L100-L190)
-- [store.rs:200-250](file://crates/file-service/src/store.rs#L200-L250)
-
-### 端到端链路：uploadStore 与我的上传汇总页
-- `uploadStore.ts` 维护模块级 `tasks` 数组与 listeners，`startUpload` 创建任务并立即 `run`：若已有 `meta`（重试场景）直接进入发送阶段，否则调用 `api/files.ts` 的 `uploadFile`。
-- `files.ts` 的 `uploadFile`：先拉取 `getFileConfig()`（进程内缓存策略），超过阈值走 `uploadChunked`，否则走 `uploadSingle`（XHR multipart）；分片上传在本地 `localStorage` 以 `resumeKey`（conversationId + name + size + lastModified）为指纹复用 `upload_id` 实现断点续传；提交完成后轮询 complete 直至 done/failed。
-- `fetchFileUrl` 支持最大预览字节限制，避免把大文件读进内存；`downloadFile` 桌面端走原生流式下载，浏览器端交给 `triggerAnchor(ticket URL)`。
-- `FilesPage.tsx` 数据源为 `listFiles`（GET /api/v1/files），实现搜索、缩略图预览、下载控件（桌面端暂停/继续/取消/重试、浏览器端直链触发）。
-
-```mermaid
-sequenceDiagram
-    participant PAGE as "FilesPage.tsx"
-    participant STORE as "uploadStore.ts"
-    participant API as "files.ts"
-    participant FS as "file-service"
-
-    PAGE->>API: listFiles(q/limit/offset)
-    API->>FS: GET /api/v1/files
-    FS->>ST: list_metas(me, q, limit, offset)<br/>仅扫描 by-uploader 索引
-    ST-->>FS: (page, total)
-    FS-->>API: {files,total}
-    API-->>PAGE: 列表渲染
-
-    PAGE->>STORE: startUpload(file, convId)
-    STORE->>STORE: run(task)
-    STORE->>API: uploadFile(file,onProgress,convId)
-    API->>FS: GET /api/v1/files/config
-    FS-->>API: {chunk_size,chunk_threshold,max_concurrency}
-    alt size > threshold
-        API->>FS: 分片完整流程（create/upload/complete 轮询）
-    else
-        API->>FS: POST /api/v1/files/upload (multipart)
-    end
-    FS-->>API: FileMeta
-    API-->>STORE: meta
-    STORE->>PAGE: emit 更新进度
+```http
+PUT /api/v1/files/uploads/<upload_id>/chunks/000001
+Authorization: Bearer <access_token>
+Content-Length: <分片字节数>
+X-Chunk-Sha256: <可选>
 ```
 
-**图示来源**
-- [uploadStore.ts:36-136](file://clients/web/src/uploadStore.ts#L36-L136)
-- [files.ts:70-300](file://clients/web/src/api/files.ts#L70-L300)
-- [FilesPage.tsx:1-120](file://clients/web/src/pages/FilesPage.tsx#L1-L120)
+**查询断点续传：**
 
-**章节来源**
-- [uploadStore.ts:1-136](file://clients/web/src/uploadStore.ts#L1-L136)
-- [files.ts:1-461](file://clients/web/src/api/files.ts#L1-L461)
-- [FilesPage.tsx:1-200](file://clients/web/src/pages/FilesPage.tsx#L1-L200)
-
-### 网关侧 disabled 实例与空注册表处理（e5fcfcbc）
-网关从 admin-service 轮询注册表，并对禁用实例与空表作明确处理：
-
-- 轮询回调中仅收集 `enabled = true` 的实例（`payload.instances.into_iter().filter(|i| i.enabled)`），已停用实例**不参与静态兜底**，未纳入注册表种子且无 fallback 的 service 返回空候选。
-- 当拉取到的启用实例数为 0 时，`count == 0` 分支仅输出警告日志「服务注册表为空（无启用实例）：代理将返回 503」，并不向调用方抛异常；下游根据 `RegistryCache::resolve` 返回空 Vec 进而返回 HTTP 503。
-- `RegistryCache::resolve` 在无可用实例时返回空 `Vec<String>`，`pick_candidates`/`pick` 依次向下传播，确保 `disabled` 实例与空注册表均不会返回意外结果，而是稳定返回 503。
-- `RegistryCache::replace` 在服务被删除后通过补入空 Vec 来移除旧地址，避免下次刷新重新启用。
-
-```mermaid
-flowchart TD
-    A(["轮询 /api/v1/internal/registry"]) --> B{"HTTP 成功?"}
-    B -->|否| KeepOld["保留最近成功快照"]
-    B -->|是| Filter["仅 filter enabled=true 的实例"]
-    Filter --> Count{"启用实例数 count == 0?"}
-    Count -->|是| Warn["log warn：代理将返回 503"] --> Replace["replace(entries=空, managed)"]
-    Count -->|否| Replace
-    Replace --> Pick{"request.pick(service)"}
-    Pick --> None{"返回 None?"}
-    None -->|是| R503["返回 503"]
-    None -->|否| Forward["转发到可用实例"]
+```http
+GET /api/v1/files/uploads/<upload_id>
+Authorization: Bearer <access_token>
 ```
 
-**图示来源**
-- [gateway main.rs:30-110](file://crates/gateway/src/main.rs#L30-L110)
-- [registry.rs:1-200](file://crates/gateway/src/registry.rs#L1-L200)
+响应中的 `received` 表示已收到分片下标，客户端据此只补传缺失分片。
 
-**章节来源**
-- [gateway main.rs:30-110](file://crates/gateway/src/main.rs#L30-L110)
-- [registry.rs:1-262](file://crates/gateway/src/registry.rs#L1-L262)
+#### 票据下载
+
+**签发票据：**
+
+```http
+GET /api/v1/files/<file_id>/download-ticket
+Authorization: Bearer <access_token>
+```
+
+**响应示例：**
+
+```json
+{
+  "url": "/api/v1/files/<file_id>?ticket=<64位令牌>",
+  "expires_in": 300
+}
+```
+
+**浏览器下载：**
+
+```http
+GET /api/v1/files/<file_id>?ticket=<64位令牌>
+```
+
+该路径无需 `Authorization`，但必须携带匹配的 ticket。
+
+**小节来源**
+- [routes.rs:580-642](file://crates/file-service/src/routes.rs#L580-L642)
+- [routes.rs:360-520](file://crates/file-service/src/routes.rs#L360-L520)
+- [upload.rs:160-240](file://crates/file-service/src/upload.rs#L160-L240)
+
+### 测试断言要点
+
+#### upload_flow：基础链路断言
+
+端到端测试使用临时目录与内存票据，重点断言：
+
+1. 没有 Bearer 时上传返回未授权。
+2. 中文文件名被清洗为最后一段。
+3. 文件名中的路径注入被剥离。
+4. 响应中的 `name`、`mime`、`size`、`file_id` 均成立。
+5. 下载正文与上传正文逐字节相等。
+6. 下载 `Content-Type` 为 `image/png`。
+7. `Content-Disposition` 使用 inline 预览并以 RFC 5987 编码中文名。
+8. 元数据端点返回相同文件名。
+9. 黑名单扩展名与伪造图片内容被拒绝。
+
+这些断言覆盖了清洗、MIME、魔数、扩展名、下载编码与错误码路径。
+
+**小节来源**
+- [upload_flow.rs:1-120](file://crates/file-service/tests/upload_flow.rs#L1-L120)
+- [upload_flow.rs:120-200](file://crates/file-service/tests/upload_flow.rs#L120-L200)
+
+#### s3_live：真实对象存储断言
+
+`EIM_TEST_S3_*` 未配置时直接跳过，不影响常规 CI。配置完成后断言：
+
+1. 桶 CORS 预检可成功或返回无内容，不得让直传链路提前崩溃。
+2. HEAD 对随机新内容必须未命中。
+3. 预签名 PUT 成功。
+4. 预签名 GET 返回内容与上传完全一致。
+5. 服务端中转上传后 length 匹配。
+6. 缺失本地文件的上报应当报错而非静默成功。
+7. HTTP 端到端：precheck 获取直传 URL → 客户端直传 → complete 登记 → 下载可用。
+
+这组断言覆盖预签名、HEAD 大小、直链、失败路径和多端协作边界。
+
+**小节来源**
+- [s3_live.rs:1-40](file://crates/file-service/tests/s3_live.rs#L1-L40)
+- [s3_live.rs:40-120](file://crates/file-service/tests/s3_live.rs#L40-L120)
+- [s3_live.rs:120-200](file://crates/file-service/tests/s3_live.rs#L120-L200)
+
+### 文件引用与 IM 服务关联方式
+
+IM 服务不是本仓库的重点实现细节源，但从文件服务的可见设计可以确定 IM 侧的文件关联规则：
+
+- `FileMeta.conversation_id` 表示聊天文件，其所属会话必须在上传入口通过 `conversation_member` 校验。
+- `FileMeta.meeting_id` 表示会议文件，其所属会议必须在上传入口通过 `meeting_member` 校验。
+- 非成员一律返回 404，防止通过 403 泄露会话或会议是否存在。
+- 下载票据额外绑定 `user_id`，即使票据泄露也只允许指定用户下载指定文件。
+- 服务端不会因直传而获得文件主体，因此 download_ticket 与下载路径仍需按 `file_id` 和用户重新判权。
+
+这种设计把「谁拥有这条记录」作为核心访问条件，票据只是下载通道上的短期通行证。
+
+**小节来源**
+- [store.rs:41-65](file://crates/file-service/src/store.rs#L41-L65)
+- [routes.rs:300-360](file://crates/file-service/src/routes.rs#L300-L360)
+- [routes.rs:580-642](file://crates/file-service/src/routes.rs#L580-L642)
+- [ticket.rs:1-15](file://crates/file-service/src/ticket.rs#L1-L15)
+
+---
 
 ## 依赖关系分析
 
 ```mermaid
 graph LR
-    FS["file-service lib"] --> COMMON["common/config,security,jwt,redis,shutdown"]
-    FS --> PROTO["protocol/error,claims,ws"]
-    FS --> AXUM["axum, axum-middleware"]
-    FS --> TOKIO["tokio, tokio-util"]
-    FS --> TOWER["tower-http cors_layer"]
-    FS --> SHA2["sha2, hex"]
-    FS --> UUID["uuid"]
-    FS --> REQ["reqwest(json)"]
-    FS --> CHRONO["chrono"]
-    FS --> SERDE["serde, serde_json"]
-    FS --> ANY["anyhow"]
+    Proto["protocol<br/>ErrorCode、Claims、Jwt"] --> Routes["routes.rs"]
+    Proto --> Store["store.rs"]
+    Proto --> Ticket["ticket.rs"]
+
+    Common["common<br/>Jwt、Redis、Config、Http"] --> Main["main.rs"]
+    Common --> Routes
+    Common --> Ticket
+    Common --> Policy["policy.rs"]
+
+    Scan["scan.rs"] --> Routes
+    Scan --> Store
+    Scan --> Upload["upload.rs"]
+
+    S3["s3.rs"] --> Store
+    S3 --> Routes
+    S3 --> Upload
+
+    Policies["policy.rs"] --> Routes
+    Policies --> Upload
+
+    Store --> S3
+    Routes --> Upload
+    Routes --> Ticket
+    Routes --> Store
 ```
 
-**图示来源**
-- [Cargo.toml:1-29](file://crates/file-service/Cargo.toml#L1-L29)
-- [lib.rs:1-25](file://crates/file-service/src/lib.rs#L1-L25)
+**图表来源** 
+- [Cargo.toml:12-28](file://crates/file-service/Cargo.toml#L12-L28)
+- [lib.rs:13-26](file://crates/file-service/src/lib.rs#L13-L26)
+- [routes.rs:20-35](file://crates/file-service/src/routes.rs#L20-L35)
 
-**章节来源**
-- [Cargo.toml:1-29](file://crates/file-service/Cargo.toml#L1-L29)
+主要依赖特征如下：
 
-## 性能考量
-- **流式上传**：`upload_file` 与分片上传均边读边算 sha256，不会把完整文件载入内存。
-- **秒传**：`blobs` 内容寻址天然去重，重复内容零 I/O（除 meta 查找）。
-- **Range 下载**：支持 `206 Partial Content`，利于视频拖动与多连接下载；`ETag` 基于 sha256，便于缓存。
-- **预分配写分片**：`assemble` 使用 `set_len` 预分配并按偏移写入，减少碎片。
-- **策略下发**：前端不硬编码分片参数，服务端统一 `FilePolicyProvider` 管控，避免部署不一致导致的吞吐问题。
-- **列表 IO 优化（A12）**：`list_metas` 仅遍历 by-uploader 下的索引条目（已按 uploader 隔离），按 `created_at` 与 `file_id` 在内存中排序后再分页，元数据缓存上限 4096；启动时用 `rebuild_index` 一次性从 meta 目录恢复索引并写入 `.ready` 标记，避免后续启动全量扫描。
-- **启动基线回退（e5fcfcbc）**：中心失败时保持 TOML 基线生效（见 [main.rs](file://crates/file-service/src/main.rs#L28-L66)）；中心 overlay 仅覆盖 5 个热更字段，其他字段回退至 `base`（本地 storage 配置）。
+- 业务错误统一经 `protocol::error::ErrorCode`，避免在各模块散乱定义状态码。
+- JWT 校验、Redis、速率限制、CORS、请求 ID、监控指标均来自 common。
+- S3 客户端仅依赖 reqwest、hmac、sha2，避免传递依赖膨胀。
+- scan 模块同时被 store 与 upload 复用，形成单一安全入口。
+- policy 向 upload 和 routes 输出不可变策略，减少条件分支扩散。
+- store 通过 `BlobBackend` 在磁盘与 S3 间切换，调用方无需关心具体落盘位置。
 
-[本节为通用性能指导，不直接引用具体源码行]
+**小节来源**
+- [Cargo.toml:1-30](file://crates/file-service/Cargo.toml#L1-L30)
+- [s3.rs:1-35](file://crates/file-service/src/s3.rs#L1-L35)
+- [policy.rs:1-45](file://crates/file-service/src/policy.rs#L1-L45)
 
-## 故障排查指南
+---
 
-| 现象 | 可能原因 | 解决方案 |
-|---|---|---|
-| 大文件超时 | 服务端 body 限制或上游代理超时导致 | 确认 `DefaultBodyLimit.max(max_size + 16MiB)` 已生效；检查网关/反向代理的超时；必要时增大 `storage.max_size_mb` 并调高策略 `chunk_threshold_mb` |
-| 去重未命中（重复文件仍产生新 blob） | 客户端未传 `expected_sha256` 或哈希不一致；`finalize_inner` 中的比对仅在分片模式做额外校验 | 确保客户端上传完整哈希；检查网络层是否修改了分片内容；分片模式下以服务端自算值为准 |
-| 权限拒绝（下载 401/403） | ticket 过期、票据未绑定该用户、文件不存在或非成员 | 重新申请 ticket（默认 300s，需多次 Range 可用）；确认 `ensure_access` 的上传者/会话/会议成员三通道；若使用多副本请配置 `EIM_REDIS_URL` |
-| 分片合并失败 | 分片缺失、大小不符、哈希不一致、锁定冲突 | 查看会话 `error` 字段；用 `GET /uploads/{id}` 核对 `received` 列表；确认 `completing.lock` 未被卡死（自动 600s 接管） |
-| 扫描被隔离 | 魔数/扩展名校验失败或被判定恶意 | 检查 `blocked_exts` 与魔数规则；图片扩展名必须匹配魔数；生产启用 ClamAV 后关注 quarantine 日志 |
-| 清理不生效 | 会话处于 Assembling 且有活跃锁 | 等待合并完成或锁超时（600s）；检查 `uploads/trash` 残留并手动清理 |
-| 我的上传列表慢 / 卡顿 | 元数据文件规模增长，全量扫描导致 IO 放大 | 已修复：`list_metas` 改用 by-uploader 不可变索引，启动时 `rebuild_index` 重建并打 `.ready` 标记；检查 `by-uploader/{user_id}/` 是否存在索引条目 |
-| 列表返回 0 但文件存在 | by-uploader 索引损坏或缺失，`.ready` 标记未重置 | 停止服务，删除 `by-uploader` 目录后重启，由 `new()` 自动重建；观察是否出现「文件 ID 不匹配」「跳过损坏的文件元数据」warn |
-| 网关返回 503 | 该服务的已启用实例数为 0（全部 disabled 或种子缺失） | 检查 admin-service 注册表与 `enabled` 字段；确认服务正常注册；关注日志「服务注册表为空（无启用实例）：代理将返回 503」 |
-| 上传成功但无法列出 | `index_entry` 写入失败会删除刚写的 meta | 检查底层卷是否支持硬链接及写入权限；不支持的场景会自动回退原子副本，若仍失败则本次写入整体回滚 |
+## 性能与容量
 
-**章节来源**
-- [routes.rs:100-190](file://crates/file-service/src/routes.rs#L100-L190)
-- [routes.rs:520-800](file://crates/file-service/src/routes.rs#L520-L800)
-- [routes.rs:740-780](file://crates/file-service/src/routes.rs#L740-L780)
-- [upload.rs:450-825](file://crates/file-service/src/upload.rs#L450-L825)
-- [store.rs:200-370](file://crates/file-service/src/store.rs#L200-L370)
-- [scan.rs:80-187](file://crates/file-service/src/scan.rs#L80-L187)
-- [ticket.rs:60-133](file://crates/file-service/src/ticket.rs#L60-L133)
-- [gateway main.rs:30-110](file://crates/gateway/src/main.rs#L30-L110)
-- [registry.rs:1-200](file://crates/gateway/src/registry.rs#L1-L200)
+| 维度 | 实现要点 |
+|---|---|
+| 上传吞吐 | multipart 流式写入，不先把文件完整调入内存 |
+| sha256 | 增量哈希，边读边算 |
+| 秒传 | S3 用 HEAD 判定存在与长度；磁盘侧按 object_key 查重 |
+| 分片 | 默认 5 MiB，可通过策略热更 |
+| 并发 | `max_concurrency` 默认 3，受策略约束 |
+| 会话清理 | 启动立即清理一次，之后每小时清理一次 |
+| 票据 | 默认 300 秒，支持多次 Range 请求复用 |
+| 元数据缓存 | sidecar 只读缓存，列表始终扫描共享目录，多副本立即可见 |
+| 直传 | 对象流量不经过业务进程，节省 CPU 与带宽 |
+
+需要注意：
+
+- 分片大小、阈值和并发属于策略级参数，修改只会影响新会话。
+- 会话目录模式虽然便于重启恢复，但大量小会话会产生较多 inode，需配合清理任务。
+- Redis 未配置时票据仅在单副本有效，横向扩容时必须启用 Redis。
+- S3 直传的 precheck 只能验证大小，真实完整性依赖客户端计算的 sha256 与服务端 head 的组合；如业务需要强一致，应在后续复核中再次验证完整哈希。
+
+**小节来源**
+- [upload.rs:1-30](file://crates/file-service/src/upload.rs#L1-L30)
+- [policy.rs:1-45](file://crates/file-service/src/policy.rs#L1-L45)
+- [ticket.rs:1-15](file://crates/file-service/src/ticket.rs#L1-L15)
+- [s3.rs:80-110](file://crates/file-service/src/s3.rs#L80-L110)
+- [main.rs:85-100](file://crates/file-service/src/main.rs#L85-L100)
+
+---
+
+## 常见问题排查
+
+### 大文件上传中断
+
+**症状：** 客户端中断后重新上传，只有部分分片成功。
+
+**定位思路：**
+
+1. 调用 `GET /api/v1/files/uploads/{id}`，检查 `received` 列表。
+2. 对比 `chunk_count` 与实际上传到的 index。
+3. 确认 `UPLOAD_TTL_MS` 尚未过期；否则会话文件可能已被清理。
+4. 若网络抖动导致分片 index 错位，先获取最新 `received`，再按新偏移续传。
+5. 若会话无效，重新创建会话，不要复用已结束会话的 id。
+
+`complete_upload` 在会话已完成或有其他合并任务时会返回 `assembling`，客户端应保持幂等轮询。
+
+**小节来源**
+- [upload.rs:60-120](file://crates/file-service/src/upload.rs#L60-L120)
+- [routes.rs:420-500](file://crates/file-service/src/routes.rs#L420-L500)
+
+### S3 签名过期
+
+**症状：** 预签名 PUT 报签名错误，或 HEAD 报未找到。
+
+**原因：** 预签名 URL 带有时效，过期后对象存储会拒绝请求。
+
+**解决方案：**
+
+1. 每次直传前先发起 precheck。
+2. 对即将使用的直链 URL 建立短重试窗口。
+3. 过期后刷新新的 `put_url` 或新的 multipart 会话。
+4. 不要缓存长生命周期的直传 URL。
+5. 观察 `presign_ttl`，它是从 S3 配置中取出的 `presign_ttl_secs` 值，并受到上下限约束。
+
+**小节来源**
+- [s3.rs:61-95](file://crates/file-service/src/s3.rs#L61-L95)
+- [routes.rs:520-642](file://crates/file-service/src/routes.rs#L520-L642)
+
+### 类型不匹配或魔数拒绝
+
+**症状：** 上传被拒绝，错误类型为类型被拒绝。
+
+**可能原因：**
+
+1. 扩展名在 `blocked_exts` 黑名单中。
+2. 文件开头匹配 PE/ELF/Mach-O/Fat Mach-O 可执行魔数。
+3. 扩展名为 png、jpg、jpeg、gif、webp、bmp，但前若干字节不符合对应魔数。
+
+**解决方案：**
+
+1. 检查 TOML 的 `blocked_exts`。
+2. 如果是正常图片，确保二进制内容确实以标准魔数开头。
+3. 禁止让前端自由拼接扩展名。
+4. 如果业务确需开放任意类型，可配置 `allow_any_file_type = true`，但这会降低安全防护强度。
+5. 开发版 `NoopScanner` 不阻断文件；生产接入病毒扫描时应将 `FileQuarantined` 视为阻断结果。
+
+**小节来源**
+- [scan.rs:70-140](file://crates/file-service/src/scan.rs#L70-L140)
+- [store.rs:155-230](file://crates/file-service/src/store.rs#L155-L230)
+- [file.example.toml:1-21](file://config/file.example.toml#L1-L21)
+
+### 票据无效
+
+**症状：** 下载返回未授权，但链接看起来可用。
+
+**常见原因：**
+
+1. ticket 已被清理过期。
+2. ticket 不属于当前 `file_id`。
+3. Redis 不可用时回退进程内存，但票据键跨副本丢失。
+4. 使用了非 64 位十六进制 token。
+5. 下游服务重新启动了单副本票据表。
+
+**解决方案：**
+
+1. 每次使用前重新申请票据。
+2. 多副本部署配置 `EIM_REDIS_URL`。
+3. 不要把票据长期保存或暴露在日志中。
+4. 如果票据刚签发就失败，检查 Redis 写入告警。
+5. 下载失败后返回给界面提示“连接已过期”，引导重新申请直链。
+
+**小节来源**
+- [ticket.rs:46-110](file://crates/file-service/src/ticket.rs#L46-L110)
+- [routes.rs:160-230](file://crates/file-service/src/routes.rs#L160-L230)
+
+### 元数据存在但 blob 不存在
+
+**症状：** 元数据能读到，但下载 404 或对象不存在。
+
+**背景：** 切换 S3 后元数据与 blob 分别位于本地 meta 目录和对象存储桶。
+
+**解决方案：**
+
+1. 核对对象键是否为 `blobs/<sha前两位>/<sha256>`。
+2. 用桶管理器搜索对象键，不依赖文件名。
+3. 检查直传是否实际到达对象存储，而不是停留在本地 `.tmp`。
+4. 若文件曾分片合并失败，确认最终 complete 后是否有 `file_id`。
+5. 若使用镜像迁移工具，确认元数据与 blobs 目录整体平移。
+
+**小节来源**
+- [store.rs:1-40](file://crates/file-service/src/store.rs#L1-L40)
+- [s3.rs:120-160](file://crates/file-service/src/s3.rs#L120-L160)
+
+### 策略变更未生效
+
+**症状：** 调整了 `file.example.toml`，但已有会话未按新分片大小切分。
+
+**原因：** 创建会话时会把策略快照写入 `session.json`。
+
+**解决方案：**
+
+1. 策略变更只对新会话生效。
+2. 进行中上传不会自动切换分片大小。
+3. 若使用配置中心，检查 overlay 是否覆盖正确的字段。
+4. 检查日志中的非法字段告警，非法取值会回退默认值。
+
+**小节来源**
+- [policy.rs:1-20](file://crates/file-service/src/policy.rs#L1-L20)
+- [policy.rs:146-200](file://crates/file-service/src/policy.rs#L146-L200)
+- [upload.rs:140-200](file://crates/file-service/src/upload.rs#L140-L200)
+
+---
 
 ## 结论
-`file-service` 以「内容寻址 + 策略可配 + 票据绑定」为核心设计，既保证了本地开发版的开箱即用（磁盘存储、`NoopScanner`），也预留了清晰的演进路径（MinIO 预签名直传、PG 元数据索引、异步扫描/缩略图）。本次迭代将列表查询从全量元数据 IO 收敛为按上传者不可变索引（修复 A12），并在快照/索引写入失败时回滚 meta 以保证一致性；网关侧明确了 disabled 实例与空注册表的 503 语义（e5fcfcbc）。上传链路通过统一接口收敛普通上传与分片上传，配合前端 `uploadStore` 与 `api/files.ts` 实现了完整的进度、断点续传与汇总页展示。下载侧以 ticket 解决直链鉴权，结合 Range 与 CSP 等头部实现安全的浏览/下载体验。
 
-[本节为总结，不直接引用具体源码行]
+文件服务用清晰的边界组合了多个复杂能力：
 
-## 附录
+- 用 sidecar 元数据与内容寻址对象键，实现了可迁移、可跨端共享的存储布局。
+- 用 `exists_blob` 与 S3 HEAD 实现秒传，减少重复对象存储成本。
+- 用「目录即状态」的上传会话模型，天然支持断点续传、进程重启和多副本。
+- 用预签名直传让大对象绕过业务服务，只保留必要的大小校验与元数据登记。
+- 用 ticket 解决了浏览器直链的认证问题，同时保留基于文件与用户的二次访问校验。
+- 用 `FilePolicy` 把上传与票据行为收敛到不可变策略，使配置变更只影响未来行为。
+- 用 scan trait 与扩展名、魔数、MIME 三重校验降低恶意文件伪装风险。
 
-### MinIO 预签名直传要点（ADR-02）
-- 文件流直接经由预签名 URL 上传至 MinIO，**不过业务服务器**，降低带宽与内存压力。
-- `finalize` 语义变更：改为「秒传判定 → 登记 PG 元数据 → 异步扫描/缩略图」。
-- blob 按 sha256 内容寻址不可变，秒传逻辑保持不变。
+生产部署建议：
 
-**章节来源**
-- [store.rs:1-30](file://crates/file-service/src/store.rs#L1-L30)
-
-### MinIO / file-service 配置项参考
-- `[server.addr]`：监听地址，默认 `0.0.0.0:8083`
-- `[jwt.secret]` / `ttl_secs` / `idle_ttl_secs`：JWT 密钥与票据 TTL
-- `[storage.dir]` / `[storage.max_size_mb]`：存储根目录与单文件上限
-- `[storage.allow_any_file_type]` / `[storage.blocked_exts]`：是否允许任意类型与扩展名黑名单
-- `[storage.chunk_size_mb]` / `[storage.chunk_threshold_mb]` / `[storage.max_concurrency]` / `[storage.upload_ttl_hours]` / `[storage.download_ticket_ttl_secs]`：分片策略与票据有效期
-
-**章节来源**
-- [file.example.toml:1-21](file://config/file.example.toml#L1-L21)
+- 开启对象存储后端并使用直传。
+- 明确设置分片大小、阈值、并发与会话有效期。
+- 关闭任意文件类型选项，至少配置扩展名黑名单。
+- 在多副本环境下启用 Redis 票据存储。
+- 将 `NoopScanner` 替换为病毒扫描实现，并把检出结果视作阻断。
+- 对所有直传 URL 保持短期有效，避免缓存长签名。
+- 对 precheck 与 complete 之间的状态差异进行告警与审计。

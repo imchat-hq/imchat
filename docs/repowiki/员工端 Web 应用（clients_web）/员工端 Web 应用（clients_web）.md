@@ -1,693 +1,656 @@
-# 员工端 Web 应用（clients/web）
+# 员工端 Web 应用（clients_web）
 
 <cite>
-**本文引用的文件 **
-- [main.tsx](file://clients/web/src/main.tsx)
+**本文档引用的文件**   
 - [App.tsx](file://clients/web/src/App.tsx)
-- [Shell.tsx](file://clients/web/src/components/Shell.tsx)
-- [LoginPage.tsx](file://clients/web/src/pages/LoginPage.tsx)
-- [ChatPage.tsx](file://clients/web/src/pages/ChatPage.tsx)
-- [FilesPage.tsx](file://clients/web/src/pages/FilesPage.tsx)
-- [TodoPage.tsx](file://clients/web/src/pages/TodoPage.tsx)
-- [TaskDetail.tsx](file://clients/web/src/pages/TaskDetail.tsx)
-- [MailPage.tsx](file://clients/web/src/pages/MailPage.tsx)
-- [MailComposer.tsx](file://clients/web/src/pages/MailComposer.tsx)
-- [AiPage.tsx](file://clients/web/src/pages/AiPage.tsx)
-- [MeetingsPage.tsx](file://clients/web/src/pages/MeetingsPage.tsx)
-- [MeetingRoomPage.tsx](file://clients/web/src/pages/MeetingRoomPage.tsx)
-- [MeetingRecords.tsx](file://clients/web/src/pages/MeetingRecords.tsx)
-- [SettingsPage.tsx](file://clients/web/src/pages/SettingsPage.tsx)
-- [SecuritySettingsPage.tsx](file://clients/web/src/pages/SecuritySettingsPage.tsx)
 - [package.json](file://clients/web/package.json)
-- [client.ts](file://clients/web/src/api/client.ts)
-- [chatStore.ts](file://clients/web/src/api/chatStore.ts)
-- [auth.ts](file://clients/web/src/api/auth.ts)
-- [tauriBridge.ts](file://clients/web/src/api/tauriBridge.ts)
+- [vite.config.ts](file://clients/web/vite.config.ts)
 - [AuthContext.tsx](file://clients/web/src/auth/AuthContext.tsx)
+- [Shell.tsx](file://clients/web/src/components/Shell.tsx)
 - [PresenceProvider.tsx](file://clients/web/src/components/PresenceProvider.tsx)
-- [uploadStore.ts](file://clients/web/src/uploadStore.ts)
+- [client.ts](file://clients/web/src/api/client.ts)
+- [imSocket.ts](file://clients/web/src/api/imSocket.ts)
 - [downloadStore.ts](file://clients/web/src/downloadStore.ts)
 - [sentFilesStore.ts](file://clients/web/src/sentFilesStore.ts)
+- [uploadStore.ts](file://clients/web/src/uploadStore.ts)
+- [brand.ts](file://clients/web/src/config/brand.ts)
 - [navPrefs.ts](file://clients/web/src/config/navPrefs.ts)
-- [useMeetingRoom.ts](file://clients/web/src/meeting/useMeetingRoom.ts)
+- [todoPrefs.ts](file://clients/web/src/config/todoPrefs.ts)
+- [myProfile.ts](file://clients/web/src/config/myProfile.ts)
+- [notifications.ts](file://clients/web/src/api/notifications.ts)
+- [theme.ts](file://clients/web/src/theme.ts)
+- [notify.ts](file://clients/web/src/alerts/notify.ts)
+- [auth.ts](file://clients/web/src/api/auth.ts)
+- [messageSync.ts](file://clients/web/src/api/messageSync.ts)
+- [sessionScope.ts](file://clients/web/src/api/sessionScope.ts)
+- [presence.ts](file://clients/web/src/api/presence.ts)
+- [mail.ts](file://clients/web/src/api/mail.ts)
 - [livekitClient.ts](file://clients/web/src/meeting/livekitClient.ts)
+- [messageSync.test.mjs](file://clients/web/tests/messageSync.test.mjs)
+- [sessionScope.test.mjs](file://clients/web/tests/sessionScope.test.mjs)
 </cite>
 
 ## 目录
-
 1. [简介](#简介)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
-5. [关键路径实现分析](#关键路径实现分析)
-6. [依赖与数据流分析](#依赖与数据流分析)
-7. [性能考虑](#性能考虑)
-8. [常见问题与调试技巧](#常见问题与调试技巧)
+5. [详细组件分析](#详细组件分析)
+6. [依赖关系分析](#依赖关系分析)
+7. [性能考量](#性能考量)
+8. [故障排查指南](#故障排查指南)
 9. [结论](#结论)
 
 ## 简介
 
-`clients/web` 是企业内部通讯助手“员工端”的前端实现。它以 React、TypeScript 和 Vite 构建，通过 React Router 管理页面路由，把认证、聊天、文件、待办、邮件、AI 知识库问答、会议与录制、设置等能力组织成一个单页应用。
+本仓库的 `clients/web` 是员工端的单页 Web 应用（SPA），基于 React + TypeScript + Vite 构建，用于企业内部通讯场景。它以「登录 → 会话恢复 → 路由 Shell 导航 → 功能页面」为主线，通过统一的 API 客户端层与 WebSocket 消息通道访问后端服务，并围绕通知中心、在线态、会议、邮件、聊天、待办等模块组织代码。
 
-整体体验遵循三层结构：
+整体设计遵循以下原则：
 
-- `App` 负责路由配置、权限守卫、懒加载页面与品牌主题装配。
-- `Shell` 是导航外壳，聚合服务端驱动导航清单、未读角标、邮件新信提醒、个人中心弹窗、在线状态与桌面壳适配。
-- `Pages` 是按业务划分的独立页面，每个页面围绕自身数据源与 UI 职责进行组合，而非共享大量业务状态。
+- **统一入口**：`App.tsx` 负责路由与全局布局；`components/Shell.tsx` 提供导航外壳与提醒聚合。
+- **按需加载**：页面与重型依赖（如 `livekit-client`）通过 `React.lazy` + `Suspense` 懒加载，避免首屏体积膨胀。
+- **分层清晰**：`api/` 放置所有网络与状态同步逻辑，`pages/` 放置页面级视图，`components/` 放置可复用 UI 组件，`config/` 放置配置偏好，`alerts/` 放置通知与提醒能力，`meeting/` 放会议集成。
+- **认证与会话隔离**：Token 存于 `localStorage`，refresh token 走 HttpOnly Cookie，支持标签页并发刷新与会话环境隔离。
+- **实时能力**：IM 消息通道使用 WebSocket，配合心跳、断线重连、消息序号补拉与会话隔离。
 
-状态管理以“领域 store + 浏览器存储 + 全局上下文”的形式分散在多个文件中：会话数据集中在 `api/chatStore.ts`，上传任务在 `uploadStore.ts`，桌面下载在 `downloadStore.ts`，发送人本地文件登记在 `sentFilesStore.ts`；用户信息、登录态与会话恢复由 `auth/AuthContext.tsx` 提供；多用户在线状态由 `components/PresenceProvider.tsx` 提供。API 客户端统一集中在 `api/*`，按认证、聊天、文件、邮件、会议、待办等模块划分。
-
-本文档从应用入口、导航外壳、核心页面、状态层、API 层、会议室集成与配置体系展开说明，并对常见故障给出定位思路。
+**Section sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
+- [vite.config.ts:1-47](file://clients/web/vite.config.ts#L1-L47)
+- [package.json:1-31](file://clients/web/package.json#L1-L31)
 
 ## 项目结构
 
-Web 前端以 `src` 为主要源码目录，按用途分为以下层级：
+`clients/web` 采用**按能力分层**的组织方式：顶层 `src/` 下并列 `api`、`auth`、`components`、`config`、`meeting`、`pages`、`ui`、`alerts`，以及若干全局 Store 文件。`tests/` 存放无 DOM 依赖的浏览器无关测试。
 
-| 目录 | 主要职责 | 代表性文件 |
-|---|---|---|
-| `src/pages` | 业务页面与布局片段 | `LoginPage`、`ChatPage`、`FilesPage`、`MailPage`、`AiPage`、`MeetingsPage`、`MeetingRoomPage`、`MeetingRecords`、`SettingsPage` |
-| `src/components` | 通用 UI 组件与容器型组件 | `Shell`、`Avatar`、`RichTextEditor`、`EmojiPicker`、`FileCard`、`Toasts`、`ScreenshotEditor`、`PresenceProvider` |
-| `src/api` | API 请求封装与领域数据层 | `client.ts`、`auth.ts`、`im.ts`、`files.ts`、`mail.ts`、`meetings.ts`、`tasks.ts`、`chatStore.ts` |
-| `src/auth` | 认证上下文与二次认证辅助 | `AuthContext.tsx`、`totp.ts` |
-| `src/meeting` | LiveKit 会议室与会中录制 | `useMeetingRoom.ts`、`livekitClient.ts`、`useMeetingRecording.ts` |
-| `src/config` | 品牌、个人资料、导航偏好、待办偏好 | `brand.ts`、`myProfile.ts`、`navPrefs.ts`、`todoPrefs.ts` |
-| `src/alerts` | 公告、邮件新信检查与通知 | `notify.ts`、`mailWatch.ts`、`mailPrefs.ts` |
-| `src/ui` | 无框架主题的按钮、对话框、右键菜单等基础控件 | `button.tsx`、`dialog.tsx`、`contextMenu.tsx` |
-| `src` 根级 store | 上传、下载、已发送文件范围 | `uploadStore.ts`、`downloadStore.ts`、`sentFilesStore.ts` |
+关键结构说明：
+
+| 目录/文件 | 职责 |
+| --- | --- |
+| `src/App.tsx` | 应用根组件：图标精灵、`PresenceProvider`、`Suspense`、`Routes`、路由守卫 |
+| `src/main.tsx` | 应用挂载入口 |
+| `src/api/` | 全部网络请求封装与领域客户端 |
+| `src/auth/AuthContext.tsx` | 认证上下文：token 持久化、会话恢复、全局 401 登出 |
+| `src/components/Shell.tsx` | 左侧图标导航 + 内容区（Outlet）+ 标题栏 + 通知中心 |
+| `src/components/PresenceProvider.tsx` | 全局在线状态轮询与管理 |
+| `src/config/brand.ts` | 品牌配置（名称、公司、LOGO） |
+| `src/config/navPrefs.ts` | 导航显隐偏好 |
+| `src/config/todoPrefs.ts` | 待办提醒偏好 |
+| `src/config/myProfile.ts` | 我的资料缓存 |
+| `src/alerts/notify.ts` | 窗口提醒：标题闪烁、favicon 角标、提示音 |
+| `src/meeting/livekitClient.ts` | LiveKit 会议室客户端封装 |
+| `src/pages/*.tsx` | 各业务页面 |
 
 ```mermaid
 graph TB
-    Main["main.tsx<br/>React 入口"]
-    App["App.tsx<br/>路由与权限守卫"]
-    Shell["components/Shell.tsx<br/>导航外壳"]
-    Pages["pages/*<br/>业务页面"]
-    Auth["auth/AuthContext.tsx<br/>认证与会话"]
-    Presence["components/PresenceProvider.tsx<br/>在线状态"]
-    ApiClient["api/client.ts<br/>HTTP 与票据"]
-    Stores["uploadStore / downloadStore / chatStore / sentFilesStore"]
-    Meeting["meeting/*<br/>LiveKit 会议室"]
-
-    Main --> App
+    subgraph "入口与路由"
+        App["App.tsx<br/>路由 + Suspense + RequireAuth"]
+        Shell["Shell.tsx<br/>导航 + 通知 + 标题栏"]
+        Presence["PresenceProvider.tsx<br/>在线态轮询"]
+    end
+    subgraph "认证"
+        AuthCtx["AuthContext.tsx<br/>token/会话恢复/401登出"]
+        ApiAuth["api/auth.ts<br/>登录/登出/totp/me"]
+    end
+    subgraph "实时通信"
+        ApiClient["api/client.ts<br/>fetch 封装/刷新/WS 票据"]
+        ImSocket["api/imSocket.ts<br/>WebSocket 单例/心跳/重连"]
+        MsgSync["api/messageSync.ts<br/>序号补拉去重"]
+    end
+    subgraph "通知"
+        NotifApi["api/notifications.ts<br/>通知历史/偏好/公告"]
+        NotifyAlerts["alerts/notify.ts<br/>标题闪烁/favicon/提示音"]
+    end
+    subgraph "会议"
+        LK["meeting/livekitClient.ts<br/>Room 创建/事件绑定"]
+    end
     App --> Shell
-    App --> Pages
-    App --> Auth
     App --> Presence
-    Shell --> Pages
-    Pages --> ApiClient
-    Pages --> Stores
-    Pages --> Meeting
-    ApiClient --> Auth
-    Auth --> Presence
+    Shell --> AuthCtx
+    Shell --> ApiClient
+    AuthCtx --> ApiAuth
+    ImSocket --> ApiClient
+    MsgSync --> ApiClient
+    NotifApi --> ApiClient
+    NotifyAlerts --> NotifApi
+    LK --> ApiClient
 ```
 
-**图表来源 **
-- [main.tsx:1-45](file://clients/web/src/main.tsx#L1-L45)
-- [App.tsx:1-134](file://clients/web/src/App.tsx#L1-L134)
+**Diagram sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
 - [Shell.tsx:1-200](file://clients/web/src/components/Shell.tsx#L1-L200)
-- [AuthContext.tsx:1-178](file://clients/web/src/auth/AuthContext.tsx#L1-L178)
+- [PresenceProvider.tsx:1-121](file://clients/web/src/components/PresenceProvider.tsx#L1-L121)
+- [AuthContext.tsx:1-200](file://clients/web/src/auth/AuthContext.tsx#L1-L200)
+- [client.ts:1-177](file://clients/web/src/api/client.ts#L1-L177)
+- [imSocket.ts:1-200](file://clients/web/src/api/imSocket.ts#L1-L200)
 
-项目构建描述位于 `package.json`，开发脚本包括 `dev`、`build`、`preview`；运行时依赖为 `react`、`react-dom`、`react-router-dom`、`livekit-client` 与拼音库，开发依赖为 TypeScript、Vite 与 React 类型定义。
-
-**本节来源**
-- [package.json:1-30](file://clients/web/package.json#L1-L30)
+**Section sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
+- [package.json:1-31](file://clients/web/package.json#L1-L31)
 
 ## 核心组件
 
-### 应用入口与初始化流程
+### 应用根组件与路由守卫
 
-`main.tsx` 先应用主题，再加载品牌配置，然后判断是否处于截图覆盖窗口。普通模式使用 `BrowserRouter` 包裹 `AuthProvider` 与 `App`；截图覆盖窗口则直接渲染 `ShotOverlayPage`。桌面壳且非截图窗口时还会屏蔽默认的 WebView 右键菜单。
+`App.tsx` 是 SPA 的唯一根组件，其职责包括：
 
-初始化关键点：
+1. 渲染 `<IconSprite />` 与 `<PresenceProvider>`，确保全局在线态在路由层级之上可用。
+2. 用 `Suspense` 包裹 `Routes`，并提供 `PageFallback` 作为页面 chunk 加载中占位。
+3. 定义 `RequireAuth` 路由守卫：未登录时跳转到 `/login`，处于会话恢复加载态时显示“正在恢复会话…”。
+4. 路由表声明了 `/login`、`/register`（重定向到 `/login`）、`/meetings/room/:id`（独立全屏会中页面，不走 Shell）、以及嵌套在 `<RequireAuth><Shell /></RequireAuth>` 下的多个子路由：聊天、联系人、文件、邮件、待办、会议、AI、设置，以及兜底的自定义菜单占位页。
 
-| 阶段 | 动作 | 原因 |
-|---|---|---|
-| 首屏前 | 读取并应用主题 | 避免首次刷新出现闪烁 |
-| 启动期 | 拉取品牌配置 | 填充软件名、公司名称、Logo；失败回退默认 |
-| 环境检测 | 判断截图窗口与桌面壳 | 决定是否进入全屏截图覆盖或无边框原生窗口行为 |
-| 路由挂载 | `BrowserRouter` 包裹 `App` | 由 `App` 负责子路由和懒加载页面 |
-| 认证包裹 | `AuthProvider` | 让全局钩子能读取登录态 |
+此外，`App.tsx` 在挂载后读取主题并监听 `storage` 事件以跨标签页同步主题，同时把浏览器标题更新为品牌名。
 
-**本节来源**
-- [main.tsx:1-45](file://clients/web/src/main.tsx#L1-L45)
+```mermaid
+flowchart TD
+    Start(["应用启动"]) --> Brand["useBrand() 获取品牌"]
+    Brand --> Theme["applyTheme(getTheme()) 并监听 storage"]
+    Theme --> PresenceInit["进入 PresenceProvider"]
+    PresenceInit --> Suspend["Suspense 渲染 Routes"]
+    Suspend --> RouteLogin{"/login ?"}
+    RouteLogin -->|是| LoginPage["LoginPage"]
+    RouteLogin -->|否| CheckMe{"me 已存在 ?"}
+    CheckMe -->|否| NavigateLogin["Navigate 到 /login"]
+    CheckMe -->|是| ShellWrap["Shell + Outlet"]
+    ShellWrap --> SubRoutes{"子路由匹配"}
+    SubRoutes -->|/chat| ChatPage["ChatPage"]
+    SubRoutes -->|/files| FilesPage["FilesPage"]
+    SubRoutes -->|/mail| MailPage["MailPage"]
+    SubRoutes -->|/todos| TodoPage["TodoPage"]
+    SubRoutes -->|/meetings| MeetingsPage["MeetingsPage"]
+    SubRoutes -->|/ai| AiPage["AiPage"]
+    SubRoutes -->|/settings| SettingsPage["SettingsPage"]
+    SubRoutes -->|/meetings/room/:id| RoomPage["MeetingRoomPage（全屏）"]
+```
 
-### 应用外壳与全局 Provider
+**Diagram sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
 
-`App.tsx` 承担以下职责：
+**Section sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
 
-1. 使用 `lazy` 懒加载页面，注释指出这是为了避免首屏打包 LiveKit、富文本编辑器、邮件等重型依赖。
-2. 提供 `RequireAuth` 守卫：初始会话恢复期间显示加载提示；未登录时重定向到 `/login`。
-3. 在 `Suspense` 中渲染所有路由，并使用轻量 `splash` 占位。
-4. 将 `/meetings/room/:id` 放在外层，不参与 `Shell` 的布局。
-5. 同步品牌名作为网页标题，并在挂载后多次校准主题。
-6. 通过 `PresenceProvider` 提供在线状态上下文。
+### 认证上下文（AuthContext）
 
-| 路由段 | 说明 |
-|---|---|
-| `/login` | 登录与二次认证入口 |
-| `/chat` | 私聊主界面 |
-| `/contacts` / `/groups` | 联系人列表 |
-| `/files` | “我的上传”汇总页 |
-| `/mail` | 邮箱收发与标签 |
-| `/todos` | 待办任务 |
-| `/meetings` | 会议列表与预约 |
-| `/toolbox` | 模块占位，展示企业工具集合说明 |
-| `/ai` | AI 知识库问答 |
-| `/settings` | 打开个人设置弹窗并返回聊天 |
-| `/security` | 跳转到 `/settings?tab=security` |
-| `/meetings/room/:id` | 会中页面 |
+`AuthContext.tsx` 是整个应用的会话中枢，提供 `AuthProvider` 暴露的值：
 
-**本节来源**
-- [App.tsx:1-134](file://clients/web/src/App.tsx#L1-L134)
+- `me`：当前用户信息（来自 `/api/v1/me`）
+- `loading`：初始会话恢复是否完成
+- `mfaBindRemaining`：管理员要求绑定 MFA 时的剩余提醒次数
+- `login()`、`logout()`、`clearMfaBindPrompt()`
 
-### 导航外壳 Shell
+其内部行为包括：
 
-`Shell` 是左右分栏的应用外壳，同时充当全局事件调度器之一。它的主要职责包括：
+- **会话恢复**：启动时若存在 token，静默调用 `fetchMe()` 恢复身份；503/网络异常则 15 秒重试；401 清除 token。
+- **多标签页同步**：监听 `storage` 事件（`loginMarker`），切换账号时清理上传队列、停止 IM 连接并重载页面。
+- **IM 通道生命周期**：`me` 变化时设置 `selfId`、启动出队队列、建立 WebSocket 连接。
+- **Token 刷新传播**：订阅 `TOKEN_REFRESHED_EVENT`，把新 token 推送给桌面原生层。
+- **全局 401 处理**：触发 `UNAUTHORIZED_EVENT`，执行登出、清本地数据、停 IM 连接。
+- **MFA 绑定提醒**：恢复会话或登录后查询 `totpStatus()`，未绑定时写入 `sessionStorage` 并展示横幅。
 
-- 加载服务端模块清单，失败时回退本地注册表。
-- 通过 `useNavPrefs` 计算可显示的导航项，用户只能隐藏，不能重排顺序。
-- 监听 `MAIL_NEW_EVENT`，不在邮件页时更新“邮件”未读数，并弹出系统通知、标题闪烁或桌面便利贴。
-- 监听模块变化事件，使管理后台修改菜单开关后即时生效。
-- 维护全局消息未读数并提供 `useMsgBadge`。
-- 管理头像菜单、全局设置弹窗、个人中心资料与在线状态。
-- 在桌面壳切换 `tauri-shell` 类，控制原生无边框窗口行为。
-- 处理待办与邮件便利贴被点击后的页面跳转。
-- 根据账号加载本地资料，登出时清空。
+**Section sources**
+- [AuthContext.tsx:1-200](file://clients/web/src/auth/AuthContext.tsx#L1-L200)
+- [auth.ts:1-99](file://clients/web/src/api/auth.ts#L1-L99)
 
-导航数据来源优先级为：服务端模块清单 → 本地 `NAV_REGISTRY`。最终渲染列表等于基础列表过滤隐藏项，旧版遗留的本地排序字段被忽略。
+### 应用外壳（Shell）
 
-**本节来源**
+`Shell.tsx` 是带导航的内容容器，负责：
+
+- 左侧 64px 图标导航栏（含未读角标）。
+- 底部用户头像菜单（导航设置 / 个人中心 / 退出登录）。
+- 从服务端模块清单渲染导航项，叠加用户隐藏的偏好。
+- 订阅通知中心事件，按偏好决定是否弹通知、提示音或系统通知。
+- 启动邮件后台定时检查（`startMailWatch`），有新邮件时更新角标或弹提示。
+- 加载我的资料（`loadMyProfile`），登出时清空。
+
+它引入的通知常量与工具包括 `CATEGORY_LABELS`、`NOTIFICATION_EVENT`、`getNotifyPrefs`、`shouldAlertNotification`、`startNotificationCenter` 等。
+
+**Section sources**
 - [Shell.tsx:1-200](file://clients/web/src/components/Shell.tsx#L1-L200)
-- [navPrefs.ts:1-86](file://clients/web/src/config/navPrefs.ts#L1-L86)
 
-### 认证上下文
+### 在线态提供者（PresenceProvider）
 
-`AuthContext` 集中管理 `me` 信息、`loading`、动码令绑定提醒次数、登录、登出与清理逻辑。
+`PresenceProvider.tsx` 提供全局在线状态：
 
-会话恢复流程为：
+- 登录期间每 15 秒轮询 `/api/v1/presence`，维护 `user_id → status` 映射。
+- 手动状态（`online`/`busy`/`away`）持久化到 `localStorage`。
+- 登录后只上报一次手动状态，避免被“会议中”覆盖回在线。
+- `setMeetingMode(on)` 可在进入会议时标记“会议中”，离开后恢复手动状态。
+- 即使会中页面不套 Shell，也能继续心跳。
 
-1. 若没有 token 则跳过恢复。
-2. 调用 `fetchMe` 校验当前 token。
-3. 推送会话给桌面原生层。
-4. 单独查询动码令状态，要求但未绑定时记录剩余提醒次数。
-5. 失败则清除 token，并结束加载状态。
-
-登录后会持久化 `token` 和 `refresh_token`，取得权威用户信息后决定是否需要动码令绑定提醒，并推送桌面会话。登出时会吊销 refresh token、清本地缓存、清空会话、停止邮件与聊天缓存。
-
-**本节来源**
-- [AuthContext.tsx:1-178](file://clients/web/src/auth/AuthContext.tsx#L1-L178)
-
-### 在线状态提供者
-
-`PresenceProvider` 通过每 15 秒轮询一次 `/api/v1/presence` 维护全量用户状态。它在登录期间持续运行，因此进入不套 `Shell` 的会中页面也不会中断心跳。
-
-手动状态持久化为本地字符串，默认在线。登录后只上报一次，避免覆盖会议的临时状态。进入会议时将自身标记为会议，离开会议时恢复为用户手动选择的状态。网络异常仅保留上次结果并继续重试。
-
-**本节来源**
+**Section sources**
 - [PresenceProvider.tsx:1-121](file://clients/web/src/components/PresenceProvider.tsx#L1-L121)
+- [presence.ts:1-47](file://clients/web/src/api/presence.ts#L1-L47)
 
 ## 架构总览
 
-整体分层可以概括为“路由 → 外壳 → 页面”，而横向贯穿的是认证、在线状态、API 客户端与各领域 Store。
-
-```mermaid
-graph LR
-    Browser["浏览器"]
-    Route["React Router<br/>App.tsx"]
-    Shell["Shell<br/>导航与全局事件"]
-    Page["pages/*<br/>业务页面"]
-    Auth["AuthContext"]
-    Store["chatStore / uploadStore / downloadStore / sentFilesStore"]
-    Client["api/client.ts<br/>HTTP、401 轮换、票据"]
-    ApiDomain["api/* 领域 API"]
-    Service["后端服务"]
-
-    Browser --> Route
-    Route --> Shell
-    Shell --> Page
-    Page --> Client
-    Page --> Store
-    Client --> ApiDomain
-    Auth --> Client
-    Auth --> Store
-    Client --> Service
-```
-
-**图表来源 **
-- [App.tsx:1-134](file://clients/web/src/App.tsx#L1-L134)
-- [Shell.tsx:1-200](file://clients/web/src/components/Shell.tsx#L1-L200)
-- [client.ts:1-157](file://clients/web/src/api/client.ts#L1-L157)
-- [AuthContext.tsx:1-178](file://clients/web/src/auth/AuthContext.tsx#L1-L178)
-
-### API 客户端与鉴权链
-
-`api/client.ts` 定义了 HTTP 统一封装、token 读写、`ApiError`、`UNAUTHORIZED_EVENT`、`TOKEN_REFRESHED_EVENT`、access token 自动轮换以及 WebSocket 票据地址生成。
-
-重点行为如下：
-
-| 功能 | 实现要点 |
-|---|---|
-| Token 位置 | `localStorage` 中的 `eim_token` 和 `eim_refresh_token` |
-| 自动轮换 | 非认证接口收到 401 且不是 MFA 必需错误时，先等待其它标签页完成轮换，否则用 refresh token 换取新 access token |
-| 并发保护 | 使用共享 Promise，防止多标签同时发起 refresh |
-| 重试上限 | 同一请求最多触发一次自动刷新重试 |
-| 全局退出 | 仍 401 则清理 token，广播 `UNAUTHORIZED_EVENT`，由 `AuthContext` 置空用户并清桌面会话 |
-| WebSocket 票据 | 先用 Bearer 换一次性 ticket，再以带 ticket 的 URL 建连，避免 JWT 进入代理日志 |
-
-此外，`wsTicketUrl` 支持开发环境变量覆盖 WebSocket 地址，生产通过相对路径配合网关代理。
-
-**本节来源**
-- [client.ts:1-157](file://clients/web/src/api/client.ts#L1-L157)
-- [AuthContext.tsx:1-178](file://clients/web/src/auth/AuthContext.tsx#L1-L178)
-
-## 关键路径实现分析
-
-### 登录页面
-
-`LoginPage` 实现了三级状态机：密码登录、动态口令验证与自助注册。
-
-| 模式 | 前置条件 | 后续行为 |
-|---|---|---|
-| 密码 | 管理员未要求动码令，或尚未进入强制验证 | 提交用户名与密码后进入 `/chat` |
-| 验证 | 需要输入 6 位动码令 | 携带 code 重新登录 |
-| 注册 | 走服务端注册接口 | 成功后进入“待审核”提示表单 |
-
-界面方面，登录表单包含用户名、密码、动态口令框和注册选项；桌面壳场景下，窗口顶部区域支持拖拽，同时切换到微信式小窗。登录失败按 `ErrCode.MfaRequired`、`InvalidMfaCode` 和其他错误分别输出不同提示。
-
-值得注意的是，本项目不再在登录页完成动码令绑定；若管理员要求但用户尚未绑定，则在登录流程中放行并提示绑定，直到提醒次数耗尽才阻止登录。
-
-**本节来源**
-- [LoginPage.tsx:1-200](file://clients/web/src/pages/LoginPage.tsx#L1-L200)
-- [AuthContext.tsx:1-178](file://clients/web/src/auth/AuthContext.tsx#L1-L178)
-
-### 聊天页面
-
-`ChatPage` 是整个 Web 应用中体积最大的页面，承担私聊会话、消息收发、联系人/群组选择、文件图片发送、截图、表情、@提及、已读推进与全局未读数上报等职责。
-
-其数据流特点如下：
-
-1. 会话列表与联系人来自 REST。
-2. 消息经 WebSocket 直连聊天服务，票据地址通过 `wsTicketUrl` 获取。
-3. 内存层通过 `api/chatStore.ts` 管理每个会话的消息数组、分页信息与全局去重集合。
-4. 磁盘层通过 `chatCache` 做加密落盘，重启后优先恢复，成功从服务器刷新后再替换内存数据。
-5. 乐观发送消息，消息气泡中包含上传进度；上传完成后改用 REST 发送消息体。
-6. 打开会话或活跃收到新消息时推进已读位点。
-7. 全局未读数由聊天页维护并通过 `useMsgBadge` 通知导航栏。
-
-聊天页对历史消息做了时间和日期格式化，超过 5 分钟的消息插入时间分隔。未读数使用会话级内存计数，因为服务端未提供按会话聚合的未读数。
-
-文件发送通过 `uploadStore.ts` 统一管理，上传失败保留任务，允许重试或移除。下载由 `downloadStore.ts` 在桌面端提供暂停、继续与取消，浏览器端交给浏览器下载管理器。
-
-**本节来源**
-- [ChatPage.tsx:1-200](file://clients/web/src/pages/ChatPage.tsx#L1-L200)
-- [chatStore.ts:1-152](file://clients/web/src/api/chatStore.ts#L1-L152)
-- [uploadStore.ts:1-136](file://clients/web/src/uploadStore.ts#L1-L136)
-- [downloadStore.ts:1-200](file://clients/web/src/downloadStore.ts#L1-L200)
-
-#### 聊天消息上传与发送流程
-
-```mermaid
-sequenceDiagram
-    participant User as "聊天用户"
-    participant Chat as "ChatPage"
-    participant Upload as "uploadStore"
-    participant Files as "文件服务"
-    participant IM as "聊天服务"
-
-    User->>Chat: "选择文件并提交"
-    Chat->>Upload: "startUpload(file, convId)"
-    Upload->>Files: "uploadFile(进度回调)"
-    Files-->>Upload: "FileMeta"
-    Upload->>IM: "sendMessage(file 载荷)"
-    IM-->>Upload: "消息回执"
-    Upload->>Upload: "移除任务"
-    Upload-->>Chat: "进度与完成事件"
-```
-
-**图表来源 **
-- [uploadStore.ts:1-136](file://clients/web/src/uploadStore.ts#L1-L136)
-- [ChatPage.tsx:1-200](file://clients/web/src/pages/ChatPage.tsx#L1-L200)
-
-### 文件页面
-
-`FilesPage` 是“我的上传”汇总页，并非聊天内的文件卡片所在处。它按扩展名为图标着色，图片行显示缩略图，非图片行显示扩展名色块。
-
-该页面提供：
-
-| 功能 | 行为 |
-|---|---|
-| 列表加载 | `listFiles` |
-| 文件名搜索 | 本地过滤 |
-| 图片预览 | `fetchFileUrl` 内建缓存 |
-| 下载 | 桌面端用 `downloadStore` 原生流式下载，浏览器端走下载 API |
-| 错误反馈 | 预览失败时显示文案 |
-
-桌面端下载控件展示进度环、暂停、继续、取消、重试，并提示保存路径或打开所在位置；浏览器端直接调用 `downloadFile` 交由浏览器处理。
-
-**本节来源**
-- [FilesPage.tsx:1-200](file://clients/web/src/pages/FilesPage.tsx#L1-L200)
-- [downloadStore.ts:1-200](file://clients/web/src/downloadStore.ts#L1-L200)
-
-### 待办页面
-
-`TodoPage` 提供了今天、本周、全部与已完成四类视图，以及逾期、高优先级、子任务三个筛选维度。它会批量拉取待办任务，并按截止时间分组：已逾期、今天、本周、以后、已完成。
-
-核心交互包括：
-
-- 键盘快捷键快速聚焦搜索或新建输入框。
-- 左侧视图与右侧详情面板双栏切换。
-- 按截止日期和优先级排序，已完成任务排在各自组的底部。
-- 根据待办偏好保存默认提醒时间。
-- 项目维度的导航分组。
-
-`TaskDetail` 承载具体任务的评论、状态更新、负责人选择、截止时间与提醒设置。
-
-**本节来源**
-- [TodoPage.tsx:1-200](file://clients/web/src/pages/TodoPage.tsx#L1-L200)
-- [TaskDetail.tsx](file://clients/web/src/pages/TaskDetail.tsx)
-
-### 邮件页面
-
-`MailPage` 是一个较完整的收件箱实现，包含文件夹、标签、搜索、草稿、签名、附件、发送与邮箱账户配置。
-
-主要特性：
-
-- 使用 `MailDesk` 包裹实际界面，并以用户 ID 作为 key，使换号后保持独立状态。
-- 支持演示模式与桥接模式两种邮箱数据获取方式。
-- 按 200 条分批拉取收件箱、已发送、草稿、归档、回收站，星标走 flag 视图而非真实文件夹。
-- 标签由服务端返回，换设备同账号一致。
-- 操作提示使用右下角倒计时自消提示。
-- 支持本地加密缓存，用于离线或弱网下的消息列表加速。
-- 新邮件检查通过 `alerts/mailWatch.ts` 与 `alerts/mailPrefs.ts` 配置。
-
-邮件配置预设为 QQ、163、126、Gmail、Outlook、Hotmail，QQ 明确提醒需使用授权码。
-
-**本节来源**
-- [MailPage.tsx:1-200](file://clients/web/src/pages/MailPage.tsx#L1-L200)
-- [MailComposer.tsx](file://clients/web/src/pages/MailComposer.tsx)
-
-### AI 助手页面
-
-`AiPage` 实现企业知识库 RAG 问答，分为对话区与知识库管理区。
-
-| 角色 | 可见行为 |
-|---|---|
-| 普通用户 | 查看文档列表、提问并获得带引用来源的回答 |
-| 管理员 | 额外可以上传、删除文档 |
-
-回答模式包含 `llm`、`extractive` 与 `no_basis`，失败或无依据时给出降级提示。知识库上传支持限制部门可见性，上传进度实时更新。
-
-**本节来源**
-- [AiPage.tsx:1-200](file://clients/web/src/pages/AiPage.tsx#L1-L200)
-
-### 会议页面
-
-`MeetingsPage` 展示会议列表，并按即将开始、我发起的、我参与的、已结束四类视图筛选。
-
-| 能力 | 说明 |
-|---|---|
-| 列表加载 | `listMeetings` |
-| 详情展示 | 时间、时长、会议号、组织者、参与人与议程 |
-| 入会 | 打开 `MeetingRoomPage` |
-| 邀请 | `sendMeetingInvites` |
-| 创建会议 | `createMeeting` |
-| 取消会议 | `cancelMeeting` |
-| 入会确认 | `rsvpMeeting` |
-
-会议数据后端不可用时可回退本地演示。右侧详情提供复制邀请链接、入会与取消等操作。
-
-**本节来源**
-- [MeetingsPage.tsx:1-200](file://clients/web/src/pages/MeetingsPage.tsx#L1-L200)
-
-#### 会议流程时序
-
-```mermaid
-sequenceDiagram
-    participant List as "MeetingsPage"
-    participant Room as "MeetingRoomPage"
-    participant Meet as "meet-service"
-    participant LiveKit as "LiveKit 客户端"
-
-    List->>Meet: "listMeetings"
-    Meet-->>List: "会议列表"
-    List->>Room: "跳转 /meetings/room/:id"
-    Room->>Meet: "joinMeeting(meetingId)"
-    Meet-->>Room: "ticket"
-    Room->>LiveKit: "connect(ticket.url, ticket.token)"
-    LiveKit-->>Room: "连接结果与参与者快照"
-    Room->>Room: "发布麦克风并渲染宫格"
-```
-
-**图表来源 **
-- [MeetingsPage.tsx:1-200](file://clients/web/src/pages/MeetingsPage.tsx#L1-L200)
-- [MeetingRoomPage.tsx:1-200](file://clients/web/src/pages/MeetingRoomPage.tsx#L1-L200)
-- [useMeetingRoom.ts:1-200](file://clients/web/src/meeting/useMeetingRoom.ts#L1-L200)
-
-### 会中页面
-
-`MeetingRoomPage` 负责会中界面与 LiveKit 集成，包括会议信息、视频宫格、成员列表、会中聊天、录制与离开。
-
-如果后端或 LiveKit 不可用，会降级为本地演示模式，并继续渲染演示宫格。桌面壳下会中页面可启用透明无边框窗口，顶部 60px 作为拖拽区域。进入会中后将自身在线状态标为会议，离开后恢复为手动选择的状态。
-
-视频轨道和远端音频通过 `VideoTile`、`AudioPlayback` 组件挂载到 DOM，轨道切换时自动解绑。会议记录列表通过 `MeetingRecords` 子组件展示摘要、行动项与转写片段。
-
-**本节来源**
-- [MeetingRoomPage.tsx:1-200](file://clients/web/src/pages/MeetingRoomPage.tsx#L1-L200)
-- [MeetingRecords.tsx:1-200](file://clients/web/src/pages/MeetingRecords.tsx#L1-L200)
-
-### 会议记录
-
-`MeetingRecords` 按天分组展示会议记录，支持搜索会议标题、摘要与参与人，并可将摘要和行动项复制为结构化文本。
-
-设计目标是不依赖录音或 ASR 的实现细节：组件只做数据展示，后端接入真实录制、转写与行动项提取时无需大幅改动页面代码。
-
-**本节来源**
-- [MeetingRecords.tsx:1-200](file://clients/web/src/pages/MeetingRecords.tsx#L1-L200)
-
-### 设置页面与安全设置
-
-`SettingsPage` 本身返回空节点，只负责解析 `?tab=` 参数并打开全局设置弹窗。关闭弹窗后由 `Shell` 自动回到 `/chat`。安全相关的设置通过 `/security` 深链重定向到 `/settings?tab=security`。
-
-真正的全局弹窗逻辑由 `components/SettingsModal.tsx` 承载，采用微信式左菜单、右配置的布局，由 `Shell` 统一挂载。
-
-**本节来源**
-- [SettingsPage.tsx:1-20](file://clients/web/src/pages/SettingsPage.tsx#L1-L20)
-- [SecuritySettingsPage.tsx](file://clients/web/src/pages/SecuritySettingsPage.tsx)
-
-## 依赖与数据流分析
-
-### 状态层关系
-
-前端没有使用集中式全局状态库，而是按领域拆分 store：
-
-| Store | 作用域 | 持久化 | 生命周期 |
-|---|---|---|---|
-| `chatStore` | 单账号会话消息、联系人、未读数、分页 | 内存为主，`chatCache` 负责加密落盘 | 本次运行内按账号保留 |
-| `uploadStore` | 跨页面的文件上传与发送任务 | 不持久化 | 模块级任务列表 |
-| `downloadStore` | 桌面端文件的下载任务 | `localStorage` 已下载记录 | 进程级 Map |
-| `sentFilesStore` | 发送人本地文件路径映射 | `localStorage` | 进程级对象 |
-| `AuthContext` | 登录态、用户信息、MFA 绑定提醒 | `localStorage`、`sessionStorage` | 应用级 |
-| `PresenceProvider` | 全用户在线状态、自身手动状态 | `localStorage` | 应用级轮询 |
-
-`chatStore` 的内存上限设计值得注意：单会话最多保留 200 条消息，全局最多保留 30 个会话的消息，去重集合最多保留 5000 条。最近访问顺序由 `Set` 维持，超出时丢弃最久未使用的会话。这避免了长时间聊天导致浏览器内存持续增长。
-
-**本节来源**
-- [chatStore.ts:1-152](file://clients/web/src/api/chatStore.ts#L1-L152)
-- [uploadStore.ts:1-136](file://clients/web/src/uploadStore.ts#L1-L136)
-- [downloadStore.ts:1-200](file://clients/web/src/downloadStore.ts#L1-L200)
-- [sentFilesStore.ts:1-48](file://clients/web/src/sentFilesStore.ts#L1-L48)
-
-### API 与 Store 依赖图
+整体架构分为四层：**表现层（pages/ui）**、**应用编排层（AuthContext / Shell）**、**能力层（API 客户端 / Store / 通知 / 在线态）**、**传输层（HTTP / WS / Tauri）**。
 
 ```mermaid
 graph TB
-    Client["api/client.ts"]
-    Auth["api/auth.ts"]
-    IM["api/im.ts"]
-    Files["api/files.ts"]
-    Mail["api/mail.ts"]
-    Tasks["api/tasks.ts"]
-    Meetings["api/meetings.ts"]
-
-    ChatStore["api/chatStore.ts"]
-    Upload["uploadStore.ts"]
-    Download["downloadStore.ts"]
-    Sent["sentFilesStore.ts"]
-    AuthC["auth/AuthContext.tsx"]
-
-    ChatPage["pages/ChatPage.tsx"]
-    FilesPage["pages/FilesPage.tsx"]
-    MailPage["pages/MailPage.tsx"]
-    TodoPage["pages/TodoPage.tsx"]
-    MeetingsPage["pages/MeetingsPage.tsx"]
-
-    Upload --> Files
-    Upload --> IM
-    FilesPage --> Files
-    FilesPage --> Download
-    ChatPage --> IM
-    ChatPage --> Files
-    ChatPage --> ChatStore
-    ChatPage --> Upload
-    ChatPage --> Download
-    MailPage --> Mail
-    TodoPage --> Tasks
-    MeetingsPage --> Meetings
-    AuthC --> Auth
-    AuthC --> Client
+    subgraph "表现层"
+        Pages["pages/*<br/>聊天/邮件/文件/会议/待办/AI/设置"]
+        UI["ui/*<br/>button/dialog/contextMenu/tokens"]
+    end
+    subgraph "应用编排层"
+        AppRoot["App.tsx<br/>路由 + 懒加载 + 守卫"]
+        ShellComp["Shell.tsx<br/>导航 + 通知 + 标题栏"]
+        AuthC["AuthContext.tsx<br/>会话 + MFA + 401"]
+        PresentP["PresenceProvider.tsx<br/>心跳轮询"]
+    end
+    subgraph "能力层"
+        ApiLayer["api/*<br/>auth/im/mail/meetings/files/etc."]
+        Stores["downloadStore / uploadStore / sentFilesStore"]
+        Configs["config/<br/>brand/navPrefs/todoPrefs/myProfile"]
+        Notif["notifications.ts<br/>通知历史/偏好/公告"]
+        Alerts["alerts/*<br/>notify/mailWatch/mailPrefs"]
+        Meeting["meeting/livekitClient.ts"]
+    end
+    subgraph "传输层"
+        HttpClient["api/client.ts<br/>fetch + 401 刷新"]
+        WsChannel["api/imSocket.ts<br/>Ticket + WS"]
+        Tauri["api/tauriBridge.ts"]
+    end
+    Pages --> AppRoot
+    Pages --> ShellComp
+    ShellComp --> PresentP
+    ShellComp --> Notif
+    ShellComp --> Alerters["alerts/*"]
+    AppRoot --> AuthC
+    AuthC --> ApiLayer
+    ApiLayer --> HttpClient
+    ApiLayer --> WsChannel
+    ApiLayer --> Tauri
+    Configs --> ShellComp
+    Configs --> PageView["各页面"]
 ```
 
-**图表来源 **
-- [client.ts:1-157](file://clients/web/src/api/client.ts#L1-L157)
-- [chatStore.ts:1-152](file://clients/web/src/api/chatStore.ts#L1-L152)
-- [uploadStore.ts:1-136](file://clients/web/src/uploadStore.ts#L1-L136)
+**Diagram sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
+- [Shell.tsx:1-200](file://clients/web/src/components/Shell.tsx#L1-L200)
+- [client.ts:1-177](file://clients/web/src/api/client.ts#L1-L177)
+- [imSocket.ts:1-200](file://clients/web/src/api/imSocket.ts#L1-L200)
+
+## 详细组件分析
+
+### API 客户端层
+
+#### 统一 fetch 封装（client.ts）
+
+`api()` 是全部 REST 调用的基础：
+
+- 自动携带 Bearer token；`FormData` 不强制 JSON。
+- 遇到 401 且非认证路径时，先等待其他标签页刷新成功，否则发起 `/api/v1/auth/refresh`，成功后用新 token 重试一次。
+- refresh token 过期或刷新失败则清除本地 token 并派发 `UNAUTHORIZED_EVENT`，驱动全局登出。
+- 返回 `ApiError`，携带 `code` 与 `status`。
+
+`wsTicketUrl()` 先通过 POST `/api/v1/ws-ticket` 换取一次性票据，再拼接 `/ws?ticket=...`，避免 JWT 出现在 URL 中。开发模式可通过 `VITE_WS_URL` 直连。
+
+```mermaid
+sequenceDiagram
+    participant Page as "页面调用方"
+    participant Api as "api(client.ts)"
+    participant Server as "网关/后端"
+    participant Cookie as "HttpOnly refresh Cookie"
+    Page->>Api: api(path, init)
+    Api->>Server: GET/POST path (携带 Bearer token)
+    Server-->>Api: 401 Unauthorised
+    Api->>Api: waitForNewToken(等待其他标签页刷新)
+    Api->>Cookie: POST /api/v1/auth/refresh
+    Cookie-->>Api: 新 token（写入 localStorage）
+    Api->>Api: 派发 TOKEN_REFRESHED_EVENT
+    Api->>Server: 用新 token 重试原请求
+    Server-->>Page: 200 OK + 数据
+```
+
+**Diagram sources**
+- [client.ts:1-177](file://clients/web/src/api/client.ts#L1-L177)
+
+#### IM 消息通道（imSocket.ts）
+
+IM WebSocket 是全局单例，生命周期跟随登录态：
+
+- `startImSocket()` 幂等建立连接；`stopImSocket()` 登出关闭。
+- 心跳每 25 秒发 `ping`；75 秒无帧主动断开触发指数退避重连（最大间隔 15 秒，加抖动）。
+- 通过 `subscribeImFrames` 订阅下行帧，通过 `subscribeImOpen` 在重连成功后做已读上报与未回显消息补发。
+- 无订阅者时的兜底提醒：仅对 chat 类型、非自己发送、且用户授予过权限的消息弹出系统通知。
+- 通过 `sendImFrame` 发送，未就绪时返回 false 由调用方决定暂存或提示。
+
+**Section sources**
+- [imSocket.ts:1-200](file://clients/web/src/api/imSocket.ts#L1-L200)
+
+#### 消息同步与补拉（messageSync.ts）
+
+`createMessageSync` 实现了一个**仅推进连续序号**的状态机：
+
+- `cursor` 表示已确认的最大连续序列号，`target` 表示已知最大值。
+- `receive(seq)` 记录远端到达序号；`mergeMessages` 负责历史补拉合并去重。
+- 若出现空洞（缺下一条），请求分页并退避重试；允许后续没有新帧也继续补拉。
+- `start(base, page)` 初始化基线；`reconcile(latest)` 接收服务端公布的最新序号。
+
+`mergeMessages` 保证乐观发送在历史补拉后也不会重复显示。
+
+**Section sources**
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
+
+#### 通知中心客户端（notifications.ts）
+
+封装了通知/会话事件/设备/公告的 REST API，并维护一个**单例通知状态**：
+
+- 游标持久化、增量同步、去重、debounce 补拉、已读同步。
+- 监听 WS 的 `notification` / `notification_read` 事件实时更新，并通过 `NOTIFICATION_EVENT`（`eim:notification`）通知提醒层。
+- 偏好读写 `notify.prefs`（类别开关、免打扰时段、桌面通知、声音）。
+- 提供 `getConversationEvents`、`markNotificationRead`、`listAnnouncements`、`registerDevice` 等能力。
+
+**Section sources**
+- [notifications.ts:1-200](file://clients/web/src/api/notifications.ts#L1-L200)
+
+#### 在线态（presence.ts）
+
+`fetchPresence()` 拉取在线用户及状态并同时续期当前用户的心跳；`setMyPresence()` 设置自己的状态（支持 keepalive）。默认文案通过 `PRESENCE_LABELS` 映射。
+
+**Section sources**
+- [presence.ts:1-47](file://clients/web/src/api/presence.ts#L1-L47)
+
+#### 邮件 API（mail.ts）
+
+邮件 API 经网关代理到 mail-service，支持：
+
+- 文件夹列表、邮件列表（分页/搜索/过滤）、邮件详情、发送、草稿保存、删除、星标、移动/归档（`server`/`flag`/`database`/`noop` 多种结果语义）、附件上传与下载。
+- 附件下载直接拿二进制 blob 并通过 `<a download>` 触发浏览器保存。
+
+**Section sources**
+- [mail.ts:1-200](file://clients/web/src/api/mail.ts#L1-L200)
+
+#### 认证 API（auth.ts）
+
+`api/auth.ts` 对外暴露登录相关接口：
+
+- `deviceClass()` 区分 pc/mobile（同设备类后踢前，pc 与 mobile 可同时在线）。
+- `login()`、`fetchMe()`、`logout()`、`totpStatus()`、`totpBind()`、`totpConfirm()`、`register()`、`bootstrapAdmin()`、`changePassword()`。
+
+**Section sources**
+- [auth.ts:1-99](file://clients/web/src/api/auth.ts#L1-L99)
+
+#### 会话作用域（sessionScope.ts）
+
+`scopedKey(key)` 为存储键加上 `:${scope}` 后缀，使不同窗口的凭据彼此隔离；`bindSessionScope()` 会在作用域变化时清理旧作用域下的 key 并写入 `eim_desktop_scope`。测试覆盖了“换服务地址时凭据隔离、旧页晚刷新不会污染新页”的行为。
+
+**Section sources**
+- [sessionScope.ts:1-22](file://clients/web/src/api/sessionScope.ts#L1-L22)
+
+### 状态管理 Store
+
+三个全局 Store 均通过 `useSyncExternalStore` 暴露稳定快照引用，供 React 订阅：
+
+| Store | 文件 | 职责 |
+| --- | --- | --- |
+| 下载仓库 | `downloadStore.ts` | 按 file_id 记录 idle/downloading/paused/done/error 状态，持久化已完成路径，支持续传与进度轮询 |
+| 上传仓库 | `uploadStore.ts` | 全局上传任务（跨页面存续），上传完成后入待发队列 |
+| 已发文件登记 | `sentFilesStore.ts` | file_id → 发送人本地路径，用于“打开文件/打开位置” |
+
+`uploadStore` 的流程：调用 `uploadFile` 分片上传并回调进度 → 组装消息 payload → `enqueue` 写入待发队列 → 定位本地原文件并登记路径。`startUpload` 返回任务 id，`cancelUpload` 中止，`retryUpload` 支持上传失败重传与发送失败只重发消息。
+
+```mermaid
+flowchart TD
+    Start(["startUpload(file, convId, userId)"]) --> Create["创建 UploadTask"]
+    Create --> Emit["emit() 通知 UI"]
+    Emit --> Run["run(task)"]
+    Run --> UpPhase["stage=upload, pct=0, phase=uploading"]
+    UpPhase --> CallUpload["uploadFile(file, onProgress, convId, signal)"]
+    CallUpload --> Progress["onProgress(pct, phase)"]
+    Progress --> MetaGot{"拿到 meta ?"}
+    MetaGot -->|是| Assemble["stage=send, phase=assembling"]
+    Assemble --> Enqueue["enqueue({msg_id,tmp, client_msg_id, sender_id, conv_id, ts, pending})"]
+    Enqueue --> Remove["remove(task)"]
+    Remove --> Remember["locateLocalFile → rememberSentPath"]
+    MetaGot -->|否| Err["patch error + stage"]
+```
+
+**Diagram sources**
+- [uploadStore.ts:1-151](file://clients/web/src/uploadStore.ts#L1-L151)
+
+**Section sources**
 - [downloadStore.ts:1-200](file://clients/web/src/downloadStore.ts#L1-L200)
-- [ChatPage.tsx:1-200](file://clients/web/src/pages/ChatPage.tsx#L1-L200)
-- [FilesPage.tsx:1-200](file://clients/web/src/pages/FilesPage.tsx#L1-L200)
-- [MailPage.tsx:1-200](file://clients/web/src/pages/MailPage.tsx#L1-L200)
-- [TodoPage.tsx:1-200](file://clients/web/src/pages/TodoPage.tsx#L1-L200)
-- [MeetingsPage.tsx:1-200](file://clients/web/src/pages/MeetingsPage.tsx#L1-L200)
+- [uploadStore.ts:1-151](file://clients/web/src/uploadStore.ts#L1-L151)
+- [sentFilesStore.ts:1-48](file://clients/web/src/sentFilesStore.ts#L1-L48)
 
-### 会议室客户端依赖
+### 主题与 UI 系统
 
-`useMeetingRoom` 是 React Hook 层面与 LiveKit 的边界，负责：
+主题通过 `theme.ts` 把 `data-theme="dark|light"` 写入 `<html>`，偏好存入 `localStorage('eim-theme')`；`App.tsx` 挂载后读取一次，并以 120/400/900ms 延迟校准 WebView 异步恢复的场景，同时监听 `storage` 跨标签同步。UI 原子组件集中在 `src/ui/`（按钮、对话框、右键菜单、CSS tokens），并在 `index.ts` 集中导出。
 
-- 进入会议前申请 LiveKit 票据。
-- 创建 Room、绑定事件、连接与断线处理。
-- 发布麦克风，区分设备缺失与权限拒绝。
-- 将 LiveKit 事件转换为参与者视图，交由页面渲染。
-- 主持人可通过 Data Packet 要求停止屏幕共享。
-- 设备热插拔时重新枚举。
-- 后端不可用时降级为本地演示。
+**Section sources**
+- [theme.ts:1-23](file://clients/web/src/theme.ts#L1-L23)
+- [App.tsx:60-95](file://clients/web/src/App.tsx#L60-L95)
 
-`livekitClient.ts` 封装了 Room 创建参数、发布者编码策略、参与者快照与会室事件订阅。摄像头优先使用 1080p，屏幕共享关闭 simulcast 低层以避免观看端选中低分辨率导致文字发虚。
+### 配置体系（brand / navPrefs / todoPrefs / myProfile）
 
-**本节来源**
-- [useMeetingRoom.ts:1-200](file://clients/web/src/meeting/useMeetingRoom.ts#L1-L200)
+| 模块 | 文件 | 关键能力 |
+| --- | --- | --- |
+| 品牌 | `config/brand.ts` | 从 `GET /api/v1/brand` 拉取 app_name/company_name/logo；默认 fallback；同步 favicon |
+| 导航偏好 | `config/navPrefs.ts` | 用户隐藏导航项；最终列表 = base 顺序过滤 hidden；`useNavPrefs` 派生 items/all/toggle/reset |
+| 待办偏好 | `config/todoPrefs.ts` | 提前提醒分钟数、便利贴停留秒数、到期提醒开关、系统通知开关；按账号隔离存储（`eim.todo.prefs.<userId>`）并广播事件 |
+| 我的资料 | `config/myProfile.ts` | 登录后加载一次，个人中心的设置写回后全站即时更新；失败静默降级 |
+
+**Section sources**
+- [brand.ts:1-90](file://clients/web/src/config/brand.ts#L1-L90)
+- [navPrefs.ts:1-86](file://clients/web/src/config/navPrefs.ts#L1-L86)
+- [todoPrefs.ts:1-120](file://clients/web/src/config/todoPrefs.ts#L1-L120)
+- [myProfile.ts:1-61](file://clients/web/src/config/myProfile.ts#L1-L61)
+
+### 公告与通知（alerts / NotificationCenter）
+
+`alerts/notify.ts` 实现了网页“置顶窗口”的合法近似方案：
+
+- 标题栏闪烁：标签不可见时交替显示“🔔 新消息”与应用标题，回到前台自动停止。
+- favicon 角标：canvas 绘制品牌 LOGO（圆角 cover 裁剪）或默认蓝底气泡，右上角红点 + 数字。
+- 提示音：WebAudio 合成 `msg`(ding) 与 `shake`(wob) 两种音色。
+- 桌面通知：优先系统通知，失败回退网页通知。
+
+`Shell.tsx` 在收到 `NOTIFICATION_EVENT` 时按偏好判断是否告警，并可选择桌面弹窗、系统通知、标题闪烁与提示音；邮件新到时使用“屏幕便利贴”（桌面壳）或系统通知兜底。
+
+**Section sources**
+- [notify.ts:1-200](file://clients/web/src/alerts/notify.ts#L1-L200)
+- [Shell.tsx:150-200](file://clients/web/src/components/Shell.tsx#L150-L200)
+
+### 会议集成（LiveKit）
+
+`meeting/livekitClient.ts` 封装了 LiveKit：
+
+- `createMeetingRoom()` 创建 Room，开启自适应码率与动态码率，摄像头 1080p / 3Mbps，共享视频 4Mbps / 15fps，并关闭共享的 simulcast 层以避免文字发虚。
+- `snapshotParticipants(room)` 生成宫格/成员列表需要的参与者视图（含 micOn/camOn/speaking/quality/videoTrack/screenTrack/audioTracks）。
+- `bindRoomEvents(room, sync)` 订阅会中全量事件（连接、参与进出、轨道发布/取消/订阅/静音、活跃发言人、连接质量、音频播放），每次仅触发 sync，具体状态从 room 快照读取。
+
+```mermaid
+classDiagram
+    class Room {
+        +localParticipant
+        +remoteParticipants
+        +on(event, handler)
+        +off(event, handler)
+    }
+    class RoomParticipantView {
+        +string identity
+        +string name
+        +bool isLocal
+        +bool micOn
+        +bool camOn
+        +bool speaking
+        +ConnectionQuality quality
+        +Track videoTrack
+        +Track screenTrack
+        +Track[] audioTracks
+    }
+    class LiveKitClient {
+        +createMeetingRoom() Room
+        +snapshotParticipants(room) RoomParticipantView[]
+        +bindRoomEvents(room, sync) () => void
+    }
+    LiveKitClient --> Room : "创建"
+    LiveKitClient --> RoomParticipantView : "生成"
+```
+
+**Diagram sources**
 - [livekitClient.ts:1-123](file://clients/web/src/meeting/livekitClient.ts#L1-L123)
 
-### 主题与配置体系
+**Section sources**
+- [livekitClient.ts:1-123](file://clients/web/src/meeting/livekitClient.ts#L1-L123)
 
-| 配置 | 位置 | 作用 |
-|---|---|---|
-| 品牌 | `config/brand.ts` | 应用名、公司名、Logo，失败回退默认 |
-| 个人资料 | `config/myProfile.ts` | 头像、昵称、职务，登录后按需加载 |
-| 导航偏好 | `config/navPrefs.ts` | 用户隐藏导航项；顺序由后端控制 |
-| 待办偏好 | `config/todoPrefs.ts` | 待办默认提醒分钟等 |
-| 主题 | `theme.ts` | 主题色与暗色模式 |
-| CSS 变量 | `ui/tokens.css` | 设计令牌 |
-| 基础 UI | `ui/button.tsx`、`ui/dialog.tsx`、`ui/contextMenu.tsx` | 无框架基础控件 |
-| 环境变量 | `vite-env.d.ts` | 如 `VITE_WS_URL` 等 |
+### 页面族概览
 
-主题会在 `main.tsx` 和 `App.tsx` 中被应用；WebView 场景下还会通过 `storage` 事件和延时重试同步主题变更，以减少 localStorage 晚于模块脚本就绪造成的首屏闪烁。
+| 页面 | 说明 |
+| --- | --- |
+| 聊天（ChatPage） | 消息收发、附件上传、图片查看、@提及、表情、消息历史、会话通知等级、侧边联系人 |
+| 邮件（MailPage / MailComposer） | 收件箱、发件/草稿、星标、归档、搜索、附件下载与发送 |
+| 文件（FilesPage） | 文件浏览、上传、下载（暂停/取消/续传）、已下载打开 |
+| 会议（MeetingsPage） | 会议列表与邀请卡片 |
+| 会议（MeetingRoomPage） | 全屏会中画面，LiveKit Room 管理 |
+| 会议记录（MeetingRecords.tsx） | 会议录制回放 |
+| 待办（TodoPage） | 待办列表与提醒（便利贴 + 系统通知） |
+| 任务详情（TaskDetail.tsx） | 任务详情与操作 |
+| AI（AiPage） | AI 助手对话 |
+| 登录（LoginPage） | 登录/注册/动码令绑定 |
+| 设置（SettingsPage） | 通用设置、安全设置等标签页 |
+| 安全设置（SecuritySettingsPage） | 安全策略与账户安全 |
 
-## 性能考虑
+这些页面均由 `App.tsx` 中的 `lazy(() => import(...))` 按需加载，进入时才进入对应 vendor chunk。
 
-从代码结构中可以看到多处明确的性能考量：
+**Section sources**
+- [App.tsx:20-136](file://clients/web/src/App.tsx#L20-L136)
 
-1. **路由级懒加载**：所有页面通过 `lazy` 异步导入，避免首次加载会议音视频、富文本编辑器与邮件相关资源。
-2. **内存上限保护**：聊天消息按会话数量、每条消息数和去重集合做上限裁剪，避免长聊天页面内存膨胀。
-3. **图片优化**：文件缩略图和预览使用 `fetchFileUrl` 内建缓存，并设置 `loading="lazy"`。
-4. **事件订阅最小化**：`livekit-client.ts` 集中订阅必要事件，并通过返回函数统一解绑，避免泄漏。
-5. **外部 Store 同步机制**：上传与下载使用 `useSyncExternalStore`，仅在状态快照变化时通知 React。
-6. **会议媒体参数合理**：摄像头 1080p、最大帧率 30fps，屏幕共享关闭低分辨率 simulcast，减少弱网抖动风险。
-7. **轮询频率收敛**：在线状态轮询间隔为 15 秒，失败不影响已有状态。
-8. **主题同步次数限制**：WebView 中只做有限次数的主题刷新并监听 `storage` 事件，避免频繁刷新。
+## 依赖关系分析
 
-[本节未直接分析具体代码文件，故不列出来源]
+`App.tsx` 作为入口，向下依赖 `AuthContext`、`Shell`、`PresenceProvider`、`theme`、`config/brand` 与各 pages。各 domain API 依赖 `api/client`，IM 通道进一步依赖 `client` 提供的 `getToken`、`sessionGeneration`、`wsTicketUrl`。通知中心依赖 IM 帧订阅以实时增量同步。
 
-## 常见问题与调试技巧
+```mermaid
+graph LR
+    App["App.tsx"] --> Shell["Shell.tsx"]
+    App --> Auth["AuthContext.tsx"]
+    App --> Pres["PresenceProvider.tsx"]
+    App --> Brand["config/brand.ts"]
+    Shell --> Notif["api/notifications.ts"]
+    Shell --> Prefs["config/navPrefs.ts"]
+    Shell --> Profile["config/myProfile.ts"]
+    Shell --> Alerts["alerts/notify.ts"]
+    Auth --> ApiAuth["api/auth.ts"]
+    Auth --> ApiSock["api/imSocket.ts"]
+    ApiSock --> Client["api/client.ts"]
+    ApiSock --> Scope["api/sessionScope.ts"]
+    Notif --> Client
+    Notif --> PrefApi["api/preferences.ts"]
+    Meeting["meeting/livekitClient.ts"] --> Client
+    MsgSync["api/messageSync.ts"] --> Client
+    Upload["uploadStore.ts"] --> FileApi["api/files.ts"]
+    Download["downloadStore.ts"] --> FileApi
+    Upload --> Outbox["api/outbox.ts"]
+```
 
-### 登录后立即被登出
+**Diagram sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
+- [AuthContext.tsx:1-200](file://clients/web/src/auth/AuthContext.tsx#L1-L200)
+- [imSocket.ts:1-200](file://clients/web/src/api/imSocket.ts#L1-L200)
+- [notifications.ts:1-200](file://clients/web/src/api/notifications.ts#L1-L200)
 
-典型原因是 refresh token 失效或被服务端吊销。应检查：
+**Section sources**
+- [App.tsx:1-136](file://clients/web/src/App.tsx#L1-L136)
+- [client.ts:1-177](file://clients/web/src/api/client.ts#L1-L177)
 
-1. `localStorage` 中的 `eim_token` 与 `eim_refresh_token` 是否存在。
-2. `/api/v1/auth/refresh` 是否返回可用 token。
-3. 多标签同时刷新 access token 时的等待策略是否在 300ms 内拿到新 token。
-4. 服务端是否主动吊销过期 refresh token。
+## 性能考量
 
-**建议调试方法：** 在 `api/client.ts` 的 401 分支观察 `waitForNewToken`、`refreshAccessToken` 的返回值；在 `AuthContext` 中观察 `UNAUTHORIZED_EVENT` 的触发时机。
+### 构建优化
 
-### 聊天消息重复或未对齐
+`vite.config.ts` 配置了：
 
-聊天协议使用 `conv_seq` 有序、`client_msg_id` 幂等与全局消息 id 去重。若出现重复，可能原因是：
+- 开发时 HTTP API 与 WS 全部走网关（同源 `/api` 与 `/ws`），生产由网关托管 SPA 并反向代理。
+- 构建产物 `rollupOptions.manualChunks` 将 `livekit-client` 抽为 `vendor-livekit`，将 `react/react-dom/react-router/scheduler` 抽为 `vendor-react`。注释明确指出：首屏体积优化，会议 SDK 仅由会议页懒加载 chunk 引用，不会进入首屏。
+- `sourcemap: false`，输出目录 `dist`。
 
-- 去重集合被意外清空。
-- 服务器重新广播旧消息。
-- 本机缓存恢复后又被服务器刷新完全覆盖。
-- `chatStore.seenRef` 的 Trim 过早删除历史消息 id。
+### 运行时优化
 
-**建议调试方法：** 打印 `seenRef.current` 大小与 `lastSeqRef` 最新序号，检查 `setMessages` 是否把乐观消息误写入缓存。
+- **路由级懒加载**：页面全部 `lazy`，进入才加载。
+- **`useSyncExternalStore`**：所有 Store 与配置均使用该 Hook，避免不必要的重渲染。
+- **主题延迟校准**：120/400/900ms 多次读取，兼容 WebView 异步 `localStorage`。
+- **在线态 15s 轮询**：不阻塞任何渲染。
+- **心跳/退避**：WS 心跳 25s、断线重连指数退避并上限封顶。
 
-### 上传成功但消息未发送
+[本节为一般性指导，无需具体源码引用]
 
-上传任务分为上传阶段与发送阶段。若上传成功但 `sendMessage` 失败，任务会保留为“发送失败”，不会消失，并可重试。排查点：
+## 故障排查指南
 
-- `stage` 是否停留在 `send`。
-- `phase` 是否为 `assembling`。
-- `error` 是否为网络或服务端错误。
-- 发送通道是否是 WebSocket 正常建立。
+### WebSocket 断线重连
 
-**建议调试方法：** 在聊天历史区直接观察“上传中消息气泡”的状态栏，确认最终是上传阶段失败还是发送阶段失败。
+现象：聊天消息中断、角标不再更新。
 
-### 会议无法加入或退回到本地演示
+排查要点（依据 `imSocket.ts`）：
 
-如果出现“实时音视频未连接，当前为本地演示模式”，可能原因包括：
+1. 确认 `wanted` 状态：登出后 `stopImSocket()` 会将 `wanted = false`，重连将被忽略。
+2. 检查心跳计时器是否被销毁：`onclose` 会先 `stopHeartbeat()`。
+3. 75 秒无帧即认为链路僵死会主动 `socket.close()`，从而进入 `scheduleReconnect`，按 `2^retry` 退避（上限 15000ms，加 ±20% 抖动）。
+4. 重连时会再次调用 `wsTicketUrl()` 拿票据；若 10s 未拿到票据 `AbortController` 会被触发。
+5. 若频繁重连，检查 `getToken()` 是否因 401 流程被清空——此时需先确认 `/api/v1/auth/refresh` 是否可达。
 
-- meet-service 颁发 ticket 失败。
-- LiveKit 服务器不可达。
-- 浏览器不支持 `getDisplayMedia`。
-- 麦克风权限被拒绝。
-- 设备枚举失败但不影响通话。
-- 断开后正确降级为 fallback，此时不应认为页面崩溃。
+### 通知不触发
 
-**建议调试方法：** 观察 `useMeetingRoom` 的 `mode`、`phase` 与 `error`；在 `livekitClient.ts` 中确认 `syncView` 是否仍在响应事件。
+现象：有消息但没有标题闪烁/提示音/系统通知。
 
-### 桌面端下载进度不更新
+排查要点（依据 `Shell.tsx`、`notifications.ts`、`notify.ts`）：
 
-桌面下载依赖原生层回传进度、`download_progress` 事件与轮询状态。若进度不变：
+1. `getNotifyPrefs()` 读取失败不应阻断提醒（内部 try/catch），但若偏好本身关闭了 sound/desktop，就不会播。
+2. `shouldAlertNotification(item, prefs)` 会结合类别开关与免打扰时段过滤。
+3. 桌面通知需要先调用 `Notification.requestPermission()`，该调用必须由用户手势触发（例如聊天页顶栏铃铛按钮）。
+4. 如果当前标签页可见，只会闪烁标题；只有 `document.hidden` 才会持续闪烁。
+5. 若浏览器禁用通知权限，会回退为网页内提示音与标题闪烁。
+6. 邮件提醒还受 `mailNotifyEnabled()` 控制，并且正在 `/mail` 路径上时不计角标也不弹提示。
 
-- 检查 `getDownloadStatus` 是否返回有效值。
-- 检查是否已经取消或完成，完成后的条目会从 Map 删除。
-- 检查 `persistDone` 是否因 `localStorage` 不可用而静默失败。
+### 会议入会失败
 
-**建议调试方法：** 观察 `downloadStore` 的 `status`、`pct`、`received`、`total` 和 `path`，并确认浏览器控制台是否报出原生能力不可用的错误。
+现象：进入 `/meetings/room/:id` 后无法加入房间。
 
-### 邮件页面空白
+排查要点（依据 `livekitClient.ts`、`App.tsx`）：
 
-`MailPage` 在 `me` 为空时不渲染任何内容，因此若看到空白页，通常是：
+1. 会中页面是独立全屏路由，不使用 Shell 的导航壳，因此 `PresenceProvider` 仍需保持有效心跳。
+2. `createMeetingRoom` 已启用 `adaptiveStream` 与 `dynacast`；若入会后立即卡顿，检查网络带宽与 simulcast 配置（共享视频无 simulcast 层）。
+3. 若页面长时间未收到任何帧（无 `onmessage`），可能是 WS 票据失效或网关代理异常，需重新拿票并重建房间。
+4. 入会后需通过 `bindRoomEvents` 订阅事件才能刷新宫格视图；未订阅会导致参与者列表不更新。
 
-- 会话尚未恢复。
-- 认证上下文抛出错误导致组件卸载。
-- 邮箱账户既未配置也处于非演示模式。
+### 会话与作用域问题
 
-**建议调试方法：** 先确认 `AuthContext.loading` 变为 false，再检查当前模式、账户配置与服务端能力。
+现象：切换服务地址或账号后，仍看到旧凭据或报错。
 
-### 导航项未显示
+排查要点（依据 `sessionScope.ts`、`client.ts`）：
 
-导航顺序由后端决定，前端只控制隐藏状态。若模块仍不显示：
+- `scopedKey` 会为 key 追加 `:${scope}`，`bindSessionScope` 在作用域变更时清理 `eim_token`、`eim_refresh_token`、`eim_tauri_session_confirmed` 三项。
+- 测试 `sessionScope.test.mjs` 验证了“旧窗口异步刷新不能覆盖新环境会话”、“重启绑定的新作用域能正确持有 token”。
+- 若出现“令牌被另一标签页替换”，应检查 `storage` 监听是否仍在正常工作（`AuthContext` 内）。
 
-- 检查服务端模块清单是否正常返回。
-- 检查服务端是否已将模块设置为 `enabled`。
-- 检查用户偏好 `hidden` 是否包含该 id。
-- 若服务端不可用，应回退到本地 `NAV_REGISTRY`。
+### 消息序号补拉异常
 
-**建议调试方法：** 查看 `Shell` 中 `serverNav` 与 `base` 的值，确认 `useNavPrefs.items` 最终过滤结果。
+现象：离线后上线丢失历史消息，或在快速切换会话后看到重复消息。
 
-### 会议中仍显示在线而非会议中
+排查要点（依据 `messageSync.ts`）：
 
-进入会中会调用 `setMeetingMode(true)`，离开会恢复手动状态。若一直显示在线：
+- `cursor` 只推进连续收到的序号；遇到空洞会自动退避重试，直到补齐。
+- `mergeMessages` 会按 `sender_id === me` 并用 `client_msg_id` 去重乐观发送项，避免历史补拉后重复。
+- `receive()` 应在收到远端帧后调用；`reconcile(latest)` 用于服务端公布最新序号时推进目标。
 
-- 检查 `PresenceProvider.setMeetingMode` 是否正确携带自身用户 id。
-- 检查 `manualStatus` 持久化键是否被其他设置覆盖。
-- 检查 15 秒轮询是否覆盖了会议状态。
+### 鉴权 401 循环
 
-**建议调试方法：** 在 `PresenceProvider` 中打印 `statuses[meId]`，对比 `manualStatus` 与会议模式。
+现象：页面反复 401 然后登出。
+
+排查要点（依据 `client.ts`）：
+
+- 非认证路径 401 会先等待其他标签页刷新（最长 300ms），再尝试本地刷新；两次尝试都会校验 `sessionGeneration()` 是否一致。
+- refresh 成功后会派发 `TOKEN_REFRESHED_EVENT`，`AuthContext` 会把新 token 推给桌面原生层，以便后台 WS 重连。
+- 刷新后仍 401 会 `clearToken()` 并派发 `UNAUTHORIZED_EVENT`，进入全局登出流程。
+
+**Section sources**
+- [imSocket.ts:1-200](file://clients/web/src/api/imSocket.ts#L1-L200)
+- [client.ts:1-177](file://clients/web/src/api/client.ts#L1-L177)
+- [notifications.ts:1-200](file://clients/web/src/api/notifications.ts#L1-L200)
+- [notify.ts:1-200](file://clients/web/src/alerts/notify.ts#L1-L200)
+- [Shell.tsx:150-200](file://clients/web/src/components/Shell.tsx#L150-L200)
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
+- [sessionScope.ts:1-22](file://clients/web/src/api/sessionScope.ts#L1-L22)
+- [livekitClient.ts:1-123](file://clients/web/src/meeting/livekitClient.ts#L1-L123)
 
 ## 结论
 
-员工端 Web 应用采用清晰的三层结构：`App` 负责路由与懒加载，`Shell` 负责导航外壳与全局事件分发，`Pages` 按业务能力拆分为独立页面。状态管理没有集中式单一 store，而是按领域拆分为认证上下文、在线状态提供者、会话 store、上传任务仓库、桌面下载仓库与发送人文件登记。API 层统一经过 `api/client.ts`，内置 401 自动轮换和 WebSocket 票据获取。
-
-这一架构的优点是责任边界清晰：聊天、邮件、会议、文件和待办都有各自的数据源与状态区间；缺点是全局行为分散在各页面和 store 中，新增全局副作用时需要谨慎添加事件总线或 Provider。未来若希望进一步收敛，可以考虑把上传、下载、会议设备和通知等横向关注点抽象为更细粒度的 Hook，而不是继续增加大页面的内部状态。
-
-对于使用者而言，最常见的问题集中在鉴权轮换、WebSocket 票据、会议降级、聊天去重与桌面端原生能力四个方面。通过本文给出的调试切入点，可以快速定位前端状态、网络请求与原生桥接中的异常情况。
+`clients/web` 以 `App.tsx` 为单一入口，通过 `AuthContext` 管理认证与会话，通过 `Shell` 聚合导航、通知与邮件提醒，通过 `PresenceProvider` 维持在线态，借助 `api/client.ts` 统一处理 HTTP 鉴权刷新与错误，再经 `imSocket.ts` 建立唯一 WS 长连接处理 IM 消息，并以 `messageSync.ts` 保障序号连续性与去重。通知、偏好与品牌配置均以外部 store + `useSyncExternalStore` 的形式与 React 视图解耦，便于跨组件同步。会议通过独立的 `livekitClient` 封装，避免页面直接耦合 LiveKit 事件细节。整体在保证交互体验的同时，将首次加载体积与运行时开销控制在合理范围。

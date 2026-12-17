@@ -1,632 +1,540 @@
 # 待办服务（task-service）
 
 <cite>
-**本文档引用的文件**   
-- [crates/task-service/Cargo.toml](file://crates/task-service/Cargo.toml)
-- [crates/task-service/src/lib.rs](file://crates/task-service/src/lib.rs)
-- [crates/task-service/src/main.rs](file://crates/task-service/src/main.rs)
-- [crates/task-service/src/store.rs](file://crates/task-service/src/store.rs)
-- [crates/task-service/src/memory.rs](file://crates/task-service/src/memory.rs)
-- [crates/task-service/src/postgres.rs](file://crates/task-service/src/postgres.rs)
-- [crates/task-service/src/routes.rs](file://crates/task-service/src/routes.rs)
-- [crates/task-service/tests/api.rs](file://crates/task-service/tests/api.rs)
-- [clients/web/src/api/tasks.ts](file://clients/web/src/api/tasks.ts)
-- [clients/web/src/pages/TodoPage.tsx](file://clients/web/src/pages/TodoPage.tsx)
-- [clients/web/src/pages/TaskDetail.tsx](file://clients/web/src/pages/TaskDetail.tsx)
-- [clients/web/src/components/TodoReminder.tsx](file://clients/web/src/components/TodoReminder.tsx)
-- [config/task.example.toml](file://config/task.example.toml)
+**本文档引用的文件**
+- [Cargo.toml](file://crates/task-service/Cargo.toml)
+- [lib.rs](file://crates/task-service/src/lib.rs)
+- [main.rs](file://crates/task-service/src/main.rs)
+- [routes.rs](file://crates/task-service/src/routes.rs)
+- [store.rs](file://crates/task-service/src/store.rs)
+- [memory.rs](file://crates/task-service/src/memory.rs)
+- [postgres.rs](file://crates/task-service/src/postgres.rs)
+- [tests/api.rs](file://crates/task-service/tests/api.rs)
+- [task.example.toml](file://config/task.example.toml)
+- [tasks.ts](file://clients/web/src/api/tasks.ts)
+- [TodoPage.tsx](file://clients/web/src/pages/TodoPage.tsx)
+- [TaskDetail.tsx](file://clients/web/src/pages/TaskDetail.tsx)
+- [TodoReminder.tsx](file://clients/web/src/components/TodoReminder.tsx)
 </cite>
 
 ## 目录
 
 1. [简介](#简介)
-2. [项目结构](#项目结构)
-3. [核心组件](#核心组件)
-4. [架构总览](#架构总览)
-5. [REST API 与请求响应 Schema](#rest-api-与请求响应-schema)
-6. [详细组件分析](#详细组件分析)
-7. [依赖关系分析](#依赖关系分析)
-8. [性能考虑](#性能考虑)
-9. [故障排查指南](#故障排查指南)
-10. [结论](#结论)
+2. [项目结构](#project-structure)
+3. [核心组件](#core-components)
+4. [架构总览](#architecture-overview)
+5. [数据模型](#data-model)
+6. [接口与交互流程](#api-and-flows)
+7. [存储实现切换](#storage-backend-switch)
+8. [列表筛选、排序与统计聚合](#list-filter-sort-and-aggregation)
+9. [鉴权、用户上下文与服务联动](#auth-user-context-and-service-coupling)
+10. [测试断言要点](#test-assertions)
+11. [数据一致性与性能建议](#consistency-and-performance)
+12. [故障排查](#troubleshooting)
+13. [结论](#conclusion)
 
 ## 简介
 
-`task-service` 是 IMChat 中的任务服务，提供个人/团队待办的创建、指派、提醒、完成与评论功能。它暴露一组基于 JWT 的 REST 接口，前端通过 Web 端的 `TodoPage` 与 `TaskDetail` 操作待办；同时客户端侧还维护一个本地定时提醒组件 `TodoReminder`，在“开始时间”或“截止时间到达”时弹出桌面端置顶便利贴或浏览器内浮窗，并可驱动系统通知。
+`task-service` 是 IMChat 中负责“任务与待办”的独立服务，提供个人及团队任务的创建、指派、提醒、完成、重开、删除与评论能力，并通过 `source_conv_id` / `source_msg_id` 字段保留聊天消息转待办的来源外链。对外暴露基于 JSON 的 REST API，所有业务路径均以 Bearer JWT 鉴权；公共健康检查、Prometheus 指标以及系统统计则对调用方开放。
 
-服务的存储由 `store::TaskStore` trait 抽象，当前包含两个实现：
-
-- `memory::MemoryStore`：内存版，适合开发与测试，重启后数据丢失；
-- `postgres::PgStore`：PostgreSQL 版，使用连接池、索引与幂等建表语句，适合生产部署。
-
-服务启动入口会从 `EIM_TASK_CONFIG`（默认 `config/task.toml`）加载配置，并允许 `EIM_JWT_SECRET` 覆盖 token 密钥、`EIM_DATABASE_URL` 覆盖数据库地址；若 `[database].url` 为空则使用内存存储，否则通过 sqlx 连接 PostgreSQL。所有业务接口均经过统一的认证中间件校验 Bearer JWT，并把 Claims 注入到请求扩展对象中供路由处理器使用。服务还会按应用名 `task-service` 开启统一速率限制与请求 ID 注入，健康检查 `/healthz`、Prometheus 指标 `/metrics` 以及内部节点统计 `/api/v1/system/stats` 为公开路径。
-
-**本节来源**
-- [crates/task-service/src/lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
-- [crates/task-service/src/main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
-- [crates/task-service/src/store.rs:1-10](file://crates/task-service/src/store.rs#L1-L10)
-- [crates/task-service/src/routes.rs:1-704](file://crates/task-service/src/routes.rs#L1-L704)
+服务在启动时根据 `[database].url` 是否为空，在内存 Store 与 PostgreSQL Store 之间二选一：内存版用于开发与单元测试，PostgreSQL 版使用连接池、幂等建表语句与索引，适合多副本生产部署。
 
 ## 项目结构
 
-`task-service` 采用按职责拆分的 crate 结构：公共类型与持久化契约集中在 `src/store.rs`，两种持久化实现分别在 `memory.rs` 与 `postgres.rs`，HTTP 路由与校验集中在 `routes.rs`，`main.rs` 负责配置加载、环境变量覆盖、存储选择与应用启动。
-
 ```mermaid
 graph TB
-    A["main.rs<br/>配置加载与环境变量覆盖、HTTP 启动"] --> B["lib.rs<br/>AppState 与模块声明"]
-    B --> C["store.rs<br/>TaskStore trait、Task、TaskFilter、TaskPatch"]
-    B --> D["routes.rs<br/>REST 路由、JWT 中间件、校验器"]
-    C --> E["memory.rs<br/>RwLock + HashMap 内存实现"]
-    C --> F["postgres.rs<br/>sqlx + PgPool 数据库实现"]
-    D --> G["前端 clients/web<br/>tasks.ts / TodoPage.tsx / TaskDetail.tsx"]
-    D --> H["配置 config/task.example.toml"]
+    Main["main.rs<br/>配置加载、环境变量覆盖、Store 选择、HTTP 启动"] --> Lib["lib.rs<br/>AppState 与应用模块"]
+    Lib --> Routes["routes.rs<br/>路由、JWT 中间件、DTO、校验"]
+    Lib --> Store["store.rs<br/>TaskStore trait、Task、Filter、Patch"]
+    Store --> Memory["memory.rs<br/>RwLock + HashMap"]
+    Store --> Pg["postgres.rs<br/>sqlx PgPool、幂等建表、索引"]
+    Routes --> TasksTS["前端 tasks.ts<br/>TypeScript 类型与封装"]
+    TasksTS --> Todo["前端 TodoPage.tsx"]
+    TasksTS --> Detail["前端 TaskDetail.tsx"]
+    TasksTS --> Reminder["前端 TodoReminder.tsx"]
 ```
 
 **图表来源**
-- [crates/task-service/src/lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
-- [crates/task-service/src/main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
-- [crates/task-service/src/store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
-- [crates/task-service/src/routes.rs:1-744](file://crates/task-service/src/routes.rs#L1-L744)
+- [main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
+- [lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
+- [routes.rs:1-200](file://crates/task-service/src/routes.rs#L1-L200)
+- [store.rs:1-200](file://crates/task-service/src/store.rs#L1-L200)
+- [memory.rs:1-100](file://crates/task-service/src/memory.rs#L1-L100)
+- [postgres.rs:1-124](file://crates/task-service/src/postgres.rs#L1-L124)
+- [tasks.ts:1-130](file://clients/web/src/api/tasks.ts#L1-L130)
 
 **本节来源**
-- [crates/task-service/Cargo.toml:1-26](file://crates/task-service/Cargo.toml#L1-L26)
-- [crates/task-service/src/lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
+- [Cargo.toml:1-26](file://crates/task-service/Cargo.toml#L1-L26)
+- [lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
+- [main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
 
 ## 核心组件
 
-### Task 实体
+### `TaskStore` 抽象
 
-`Task` 是待办的核心数据结构，包含标识、标题、描述、状态、优先级、起止时间、截止时间、提前提醒分钟数、负责人、创建者、创建/更新时间、完成时间、聊天来源字段、项目、标签、星标、子任务与评论。它还提供 `accessible_by(user_id)` 方法，用于判断某用户是否有权查看或修改该任务——仅当 user_id 等于 assignee_id 或 creator_id 时才放行。
+`TaskStore` 是所有持久化实现的统一契约。它定义创建、查询、按条件分页列表、部分更新、状态变更、追加或删除评论，以及删除任务等方法；`list` 返回当前页任务集合与过滤后的总数，`update` 与 `remove_comment` 找不到记录时使用 `NotFound` 表示异常路径。该 Trait 还要求 `Send + Sync`，使后端可以在异步运行时安全切换实现。
 
-### TaskStatus、TaskPriority、TaskScope
+### `Task` 实体
 
-这三个枚举定义了任务的三态生命周期、三级优先级和三种列表范围：
+`Task` 包含标识、标题、描述、三态状态、优先级、起止时间、截止时间、提前提醒分钟数、负责人、创建者、创建更新时间、完成时间、来源会话与消息 ID、项目、标签、星标、子任务与评论。方法 `accessible_by(user_id)` 仅当用户等于负责人或创建者时放行，是列表可见性检查的基础。
 
-- `TaskStatus` 取值 `todo` / `doing` / `done`，支持兼容旧值 `open` 作为 `todo` 的别名，并提供 `is_open()` 判断是否未完成；
-- `TaskPriority` 取值 `low` / `normal` / `high`；
-- `TaskScope` 取值 `assigned`（默认）、`created`、`all`，决定列表只查“我负责的”、“我创建的”还是两者并集。
+### DTO 与请求体
 
-### TaskFilter、TaskCursor 与 TaskPatch
+- `CreateTaskRequest`：支持标题、描述、时间窗口、截止时间、提前提醒、优先级、负责人、来源消息、项目、标签、星标等输入。
+- `AddCommentRequest`：评论文本可缺省作者，此时回退到令牌用户名。
+- `PatchTaskRequest`：每个字段都是可选值；`due_at` / `project` 通过兜底 `HashMap` 区分“未传”“显式 null”“数值”，从而支持清除截止时间或替换标签数组。
 
-- `TaskFilter` 用于列表查询，包含 scope、status、模糊搜索 query、limit、offset 以及可选的 `cursor` 游标；
-- `TaskCursor` 把 `{ done, due: Option<i64>, created, id }` 序列化为字符串作为分页指针，由 `key()` 生成排序键；
-- `TaskPatch` 表示部分更新语义：每个字段都是 `Option`，`None` 代表不修改，`Some(value)` 代表设置新值。时间字段（如 `due_at`）使用双层 `Option<Option<i64>>`，以区分“未传”“显式 null”“数值”三种语义。
+### 应用状态
 
-### TaskStore trait
-
-`TaskStore` 是持久化契约，定义 create、get、list、update、set_status、add_comment、remove_comment、delete 八个异步方法。`list` 返回 `(Vec<Task>, u64)`，其中第二个值是过滤后的总数；`update` 不存在任务时返回 `StoreError::NotFound`；`remove_comment` 找不到对应评论同样返回 `NotFound`。
-
-### AppState
-
-`AppState` 持有 Arc 包装的 `TaskStore` 实例以及 `TaskSettings`，是整个应用的状态上下文，被 Axum 的 State 中间件注入到路由处理器中。
-
-```mermaid
-classDiagram
-    class TaskStore {
-        <<interface>>
-        +create(task) Task
-        +get(id) Task
-        +list(user_id, filter) (Vec&lt;Task&gt;, u64)
-        +update(id, patch) Task
-        +set_status(id, status) Task
-        +add_comment(id, comment) Task
-        +remove_comment(id, comment_id) Task
-        +delete(id) bool
-    }
-
-    class MemoryStore {
-        -tasks Map
-        +new() MemoryStore
-    }
-
-    class PgStore {
-        -pool PgPool
-        +connect(url, max_connections) PgStore
-        -write_back(id, task) void
-    }
-
-    class Task {
-        +id Uuid
-        +title String
-        +description String
-        +status TaskStatus
-        +priority TaskPriority
-        +due_at Option&lt;i64&gt;
-        +start_at Option&lt;i64&gt;
-        +end_at Option&lt;i64&gt;
-        +remind_before_min Option&lt;i64&gt;
-        +assignee_id Uuid
-        +creator_id Uuid
-        +created_at i64
-        +updated_at i64
-        +done_at Option&lt;i64&gt;
-        +source_conv_id Option&lt;Uuid&gt;
-        +source_msg_id Option&lt;Uuid&gt;
-        +project Option&lt;String&gt;
-        +tags Vec&lt;String&gt;
-        +starred bool
-        +subtasks Vec&lt;Subtask&gt;
-        +comments Vec&lt;TaskComment&gt;
-        +accessible_by(user_id) bool
-    }
-
-    class TaskFilter {
-        +scope TaskScope
-        +status Option&lt;TaskStatus&gt;
-        +query Option&lt;String&gt;
-        +limit u32
-        +offset u32
-        +cursor Option&lt;TaskCursor&gt;
-    }
-
-    class TaskPatch {
-        +title Option&lt;String&gt;
-        +description Option&lt;String&gt;
-        +priority Option&lt;TaskPriority&gt;
-        +assignee_id Option&lt;Uuid&gt;
-        +due_at Option&lt;Option&lt;i64&gt;&gt;
-        +start_at Option&lt;Option&lt;i64&gt;&gt;
-        +end_at Option&lt;Option&lt;i64&gt;&gt;
-        +remind_before_min Option&lt;Option&lt;i64&gt;&gt;
-        +project Option&lt;Option&lt;String&gt;&gt;
-        +tags Option&lt;Vec&lt;String&gt;&gt;
-        +starred Option&lt;bool&gt;
-        +subtasks Option&lt;Vec&lt;Subtask&gt;&gt;
-    }
-
-    TaskStore <|.. MemoryStore : "实现"
-    TaskStore <|.. PgStore : "实现"
-    TaskFilter ..&gt; Task : "过滤"
-    TaskPatch ..&gt; Task : "部分更新"
-    Task *-- Subtask : "包含"
-    Task *-- TaskComment : "包含"
-```
-
-**图表来源**
-- [crates/task-service/src/store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
-- [crates/task-service/src/memory.rs:1-200](file://crates/task-service/src/memory.rs#L1-L200)
-- [crates/task-service/src/postgres.rs:100-124](file://crates/task-service/src/postgres.rs#L100-L124)
+`AppState` 持有 `Arc<dyn TaskStore>` 与 `Arc<TaskSettings>`。Axum 将 `State<AppState>` 注入认证中间件、路由处理器和限流层。
 
 **本节来源**
-- [crates/task-service/src/store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
-- [crates/task-service/src/memory.rs:1-200](file://crates/task-service/src/memory.rs#L1-L200)
-- [crates/task-service/src/postgres.rs:100-124](file://crates/task-service/src/postgres.rs#L100-L124)
+- [store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
+- [routes.rs:1-200](file://crates/task-service/src/routes.rs#L1-L200)
+- [lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
 
 ## 架构总览
 
-整体调用链从 Axios/Fetch 出发，经网关转发至 `task-service`，再由 Axum 中间件解析 JWT、构造 Claims，最后路由到 handler，handler 通过 `state.store` 委托给 `TaskStore` 的某一具体实现。
-
-服务启动时先初始化 tracing，再加载 TOML 配置；随后用 `common::security::env_nonempty` 把 `EIM_JWT_SECRET` 覆写到 `jwt.secret`、把 `EIM_DATABASE_URL` 覆写到 `database.url`，再用 `secure_startup` 校验密钥非空，并通过 `guard_database_url` 与 `guard_memory_store` 做安全兜底（生产禁止内存存储）。随后根据 `[database].url` 是否为空选择 `MemoryStore` 或 `PgStore`。最终组装的链路顺序为：body 大小限制 → 基于 `task-service` 名称的 API 级限速 → 请求 ID 注入 → CORS → 认证 → 路由。
-
 ```mermaid
-sequenceDiagram
-    participant FE as "Web 前端"
-    participant GW as "Gateway"
-    participant TS as "task-service main"
-    participant RT as "Axum routes"
-    participant ST as "TaskStore"
-    participant MEM as "MemoryStore"
-    participant PG as "PgStore"
-
-    FE->>GW: "POST /api/v1/tasks"
-    GW->>TS: "转发请求"
-    TS->>RT: "router().layer(auth)"
-    RT->>RT: "require_auth 解析 Bearer Token"
-    RT->>RT: "me_of(claims) 取 user_id"
-    RT->>ST: "create(task)"
-    ST->>MEM: "写入 HashMap"
-    MEM-->>ST: "Task"
-    ST-->>RT: "Task"
-    RT-->>FE: "JSON Task"
-
-    Note over FE,PG: "GET /api/v1/tasks 走 list -> ORDER BY due_at/created_at"
-    PG->>PG: "SELECT COUNT(*) + SELECT ... LIMIT OFFSET"
-    PG-->>RT: "(tasks, total)"
-    RT-->>FE: "TaskListView{tasks,total,next_cursor}"
+graph TB
+    Client["Web 客户端<br/>TodoPage / TaskDetail / TodoReminder"] --> Gateway["网关代理"]
+    Gateway --> Service["task-service"]
+    Service --> Auth["common::jwt<br/>验证 access_token"]
+    Service --> Store["TaskStore 抽象"]
+    Store --> Mem["MemoryStore"]
+    Store --> DB["PgStore<br/>eim_tasks"]
+    Service --> Metrics["/metrics<br/>/healthz<br/>/api/v1/system/stats"]
 ```
 
 **图表来源**
-- [crates/task-service/src/main.rs:20-67](file://crates/task-service/src/main.rs#L20-L67)
-- [crates/task-service/src/routes.rs:38-70](file://crates/task-service/src/routes.rs#L38-L70)
-- [crates/task-service/src/routes.rs:300-365](file://crates/task-service/src/routes.rs#L300-L365)
-- [crates/task-service/src/memory.rs:46-100](file://crates/task-service/src/memory.rs#L46-L100)
-- [crates/task-service/src/postgres.rs:200-300](file://crates/task-service/src/postgres.rs#L200-L300)
+- [main.rs:34-67](file://crates/task-service/src/main.rs#L34-L67)
+- [routes.rs:30-66](file://crates/task-service/src/routes.rs#L30-L66)
+- [postgres.rs:1-124](file://crates/task-service/src/postgres.rs#L1-L124)
+
+服务启动过程的关键顺序为：初始化 tracing → 加载 `EIM_TASK_CONFIG` → 用环境变量覆盖 JWT 密钥与数据库 URL → 执行安全检查 → 依据 `[database].url` 选择内存或 PostgreSQL Store → 组装响应大小限制、API 级速率限制、请求 ID、CORS、JWT 中间件与路由。
 
 **本节来源**
-- [crates/task-service/src/main.rs:20-67](file://crates/task-service/src/main.rs#L20-L67)
-- [crates/task-service/src/routes.rs:38-100](file://crates/task-service/src/routes.rs#L38-L100)
+- [main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
+- [config/task.example.toml:1-14](file://config/task.example.toml#L1-L14)
 
-## REST API 与请求响应 Schema
+## 数据模型
 
-以下列出全部公开接口。路径前缀为 `/api/v1`，除健康检查、Prometheus 指标与系统统计外均要求 `Authorization: Bearer <token>`。
+### 任务生命周期
 
-| 方法 | 路径 | 说明 | 主要请求体字段 | 成功响应 | 常见错误 |
-| --- | --- | --- | --- | --- | --- |
-| GET | `/healthz` | 健康检查 | 无 | `{ service, status, version }` | 无 |
-| GET | `/metrics` | Prometheus 指标 | 无 | 文本指标 | 无 |
-| GET | `/api/v1/system/stats` | 本节点统计 | 需内网鉴权头 | `{ type, app, addr, uptime, ... }` | 非内部请求返回权限错误 |
-| GET | `/api/v1/tasks` | 列表 | `scope?`、`status?`、`q?`、`limit?`、`offset?`、`cursor?` | `{ tasks, next_cursor, total }` | `scope`/`status` 无效返回参数错误 |
-| POST | `/api/v1/tasks` | 创建待办 | `title`、`description?`、`due_at?`、`start_at?`、`end_at?`、`remind_before_min?`、`priority?`、`assignee_id?`、`source_conv_id?`、`source_msg_id?`、`project?`、`tags?`、`starred?` | `Task` | 标题为空或过长、时间非法、提醒超出 0~1440、标签超限等 |
-| GET | `/api/v1/tasks/{id}` | 获取详情 | 无 | `Task` | 404 不存在；非负责人/创建者 403 |
-| PATCH | `/api/v1/tasks/{id}` | 部分更新或改状态 | `title?`、`description?`、`priority?`、`assignee_id?`、`status?`、`tags?`、`starred?`、`subtasks?`、兜底 `rest` 中的 `due_at/start_at/end_at/remind_before_min/project` | `Task` | 404、403、参数校验失败 |
-| DELETE | `/api/v1/tasks/{id}` | 删除 | 无 | `204 No Content` | 404、403 |
-| POST | `/api/v1/tasks/{id}/comments` | 追加评论 | `text`、`author?` | `Task` | 评论为空、超过 2000 字、已达 50 条上限、403/404 |
-| DELETE | `/api/v1/tasks/{id}/comments/{cid}` | 删除评论 | 无 | `Task` | 404、403 |
+| 语义 | 枚举值 | 说明 |
+|---|---|---|
+| 待办 | `todo` | 默认状态 |
+| 进行中 | `doing` | 执行阶段 |
+| 已完成 | `done` | 完成并记录 `done_at` |
 
-### 列表查询参数
+`TaskStatus::parse("open")` 兼容历史值 `"open"`，将其解析为 `todo`。`is_open()` 把 `todo` 和 `doing` 视为未完成。
 
-| 参数 | 类型 | 默认 | 可选值 | 说明 |
-| --- | --- | --- | --- | --- |
-| `scope` | string | `assigned` | `assigned`、`created`、`all` | 可见范围 |
-| `status` | string | 不筛选 | `todo`、`doing`、`done`（旧值 `open` 也接受） | 支持旧值 `open` |
-| `q` | string | 无 | — | 标题与描述不区分大小写模糊匹配 |
-| `limit` | integer | 50 | 最大 200 | 分页大小（内部会 +1 以探测下一页） |
-| `offset` | integer | 0 | — | 起始偏移 |
-| `cursor` | string | 无 | 序列化游标 | 游标分页指针；与 offset 不能同时指定 |
+### 到期分级
 
-### Patch 的字段级语义
+服务端不维护独立等级字段。消费方应依据 `due_at` 与当前时刻计算等级：
 
-PATCH 既支持标准字段，也通过 `serde(flatten)` 接收兜底键。对于因 JSON 无法区分“缺失字段”与“null 字段”而难以表达的场景：
+| 等级 | 判定方式 |
+|---|---|
+| 已过期 | `due_at IS NOT NULL` 且早于当前时间 |
+| 即将到期 | 距离当前时间不足约定阈值 |
+| 今天到期 | `due_at` 落在当天区间 |
+| 未来到期 | 晚于阈值但仍在未来 |
+| 无截止时间 | `due_at IS NULL` |
 
-- `due_at`：未出现 = 不修改；`= null` = 清除截止时间；`= 数字` = 设置为毫秒时间戳；
-- `start_at` / `end_at`：语义相同，且服务端合并已有值后再校验结束不得早于开始；
-- `remind_before_min`：必须为非负整数，不得超过 1440；
-- `project`：字符串则校验长度并按空串视为清除，`null` 亦为清除；
-- `tags`：缺失时不修改；有值则整体替换，单条不超过 20 个字符，总量不超过 8；
-- `subtasks`：缺失时不修改；有值则整体替换，最多 20 条，每条标题不超过 100 个字符。
+由于数据库列是 `BIGINT` unix 毫秒，消费端应与服务端保持一致时区策略。
 
-### Task 响应字段
+### 权限范围
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string UUID | 唯一标识 |
-| `title` | string | 标题，最长 200 |
-| `description` | string | 描述，最长 2000 |
-| `status` | string | `todo` / `doing` / `done` |
-| `priority` | string | `low` / `normal` / `high` |
-| `due_at` | number or null | 截止 unix 毫秒；null 表示无截止日期 |
-| `start_at` | number or null | 开始 unix 毫秒 |
-| `end_at` | number or null | 结束 unix 毫秒 |
-| `remind_before_min` | number or null | 开始前 N 分钟提醒 |
-| `assignee_id` | string | 负责人 |
-| `creator_id` | string | 创建者 |
-| `created_at` | number | 创建时间 |
-| `updated_at` | number | 最后修改时间 |
-| `done_at` | number or null | 完成时间 |
-| `source_conv_id` | string or null | 聊天会话 id（预留） |
-| `source_msg_id` | string or null | 源消息 id（预留） |
-| `project` | string or null | 清单/项目名 |
-| `tags` | string[] | 标签数组 |
-| `starred` | boolean | 重要标记 |
-| `subtasks` | object[] | `{ title, done }` |
-| `comments` | object[] | `{ id, author, text, ts }` |
+`TaskScope` 决定列表可见域：
 
-### 列表返回列表 `TaskListView`
+| 范围 | 含义 |
+|---|---|
+| `assigned` | 默认，只返回我负责的任务 |
+| `created` | 返回我创建的任务 |
+| `all` | 我负责与我创建的并集 |
 
-列表请求统一返回 `TaskListView`：
+直接获取详情时仍需要 `creator_id` / `assignee_id` 校验，否则返回禁止访问。
 
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `tasks` | `Task[]` | 当页数据 |
-| `next_cursor` | string or null | 下一游标；若有第 `limit+1` 条则回写末条记录的游标 |
-| `total` | u64 | 过滤后总数 |
+### 数据库表结构
 
-注意：后端会在 `limit` 基础上申请 `limit + 1` 条数据，只有当实际数量超过 limit 时才回填 `next_cursor`，并在内存中截断到 limit 条后再返回，从而避免一次性拉取超长结果集。
+```mermaid
+erDiagram
+  EIM_TASKS {
+    uuid id PK
+    text title
+    text description
+    text status
+    text priority
+    bigint due_at
+    bigint start_at
+    bigint end_at
+    bigint remind_before_min
+    uuid assignee_id
+    uuid creator_id
+    bigint created_at
+    bigint updated_at
+    bigint done_at
+    uuid source_conv_id
+    uuid source_msg_id
+    text project
+    text tags
+    boolean starred
+    text subtasks
+    text comments
+  }
+```
+
+**图表来源**
+- [postgres.rs:14-42](file://crates/task-service/src/postgres.rs#L14-L42)
+
+相关字段由幂等 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 补齐，包括项目、标签、星标、子任务、评论、开始时间、结束时间与提前提醒分钟数。
 
 **本节来源**
-- [crates/task-service/src/routes.rs:1-744](file://crates/task-service/src/routes.rs#L1-L744)
-- [crates/task-service/src/store.rs:60-200](file://crates/task-service/src/store.rs#L60-L200)
-- [clients/web/src/api/tasks.ts:1-130](file://clients/web/src/api/tasks.ts#L1-L130)
+- [store.rs:15-190](file://crates/task-service/src/store.rs#L15-L190)
+- [postgres.rs:14-60](file://crates/task-service/src/postgres.rs#L14-L60)
+- [tasks.ts:1-130](file://clients/web/src/api/tasks.ts#L1-L130)
 
-## 详细组件分析
+## 接口与交互流程
 
-### 存储抽象与双后端
+### 路由注册
 
-`TaskStore` 把领域建模与持久细节解耦，使路由层与业务逻辑对后端不可见。
-
-`MemoryStore` 以 `RwLock<HashMap<Uuid, Task>>` 保存数据：
-
-- `create` 直接插入；
-- `list` 先过滤 scope/status/query，再计算 total，再以 `TaskCursor.key()` 排序并分页；默认排序规则为“未完成优先 → 无截止排在之后 → 截止时间近优先 → 创建时间新在前”；
-- `update` 逐项覆盖字段，并刷新 `updated_at`；
-- `set_status` 在置为 `done` 时填写 `done_at`；
-- `add_comment` / `remove_comment` 维护评论数组，后者按是否实际移除记录来判定 404；
-- `delete` 返回是否存在记录。
-
-`PgStore` 以 sqlx 直连 Postgres：
-
-- 启动时执行幂等建表脚本，包含 `eim_tasks` 主结构与后续新增的 `project/tags/starred/subtasks/comments`、`start_at/end_at/remind_before_min` 等列的 `ALTER TABLE IF NOT EXISTS`；
-- 建立针对 `assignee_id/status`、`creator_id/status`、`due_at`（仅非空）的索引；
-- `list` 动态拼装 WHERE，并对 `ILIKE` 做 `%` 与 `_` 转义，防止注入；uuid 列使用 `::uuid` 显式转型避免 PG 报错；同时执行一条独立的 `COUNT(*)` 获得过滤后总数；
-- `update` 采用“先读取、内存合并、再回写固定列 SQL”的策略，避免动态 SET 拼接复杂度；
-- `set_status` 用 `RETURNING COLS` 一次拿到更新后的完整记录；
-- 评论增删不走全量 write-back 之外的复杂拼接，改为单独写回 comments JSON 与 `updated_at`。
+| 方法 | 路径 | 行为 |
+|---|---|---|
+| `GET` | `/healthz` | 健康检查 |
+| `GET` | `/metrics` | Prometheus 指标 |
+| `GET` | `/api/v1/system/stats` | 内部系统统计 |
+| `GET` | `/api/v1/tasks` | 分页列表 |
+| `POST` | `/api/v1/tasks` | 创建任务 |
+| `GET` | `/api/v1/tasks/{id}` | 读取任务 |
+| `PATCH` | `/api/v1/tasks/{id}` | 部分更新 |
+| `DELETE` | `/api/v1/tasks/{id}` | 删除任务 |
+| `POST` | `/api/v1/tasks/{id}/comments` | 追加评论 |
+| `DELETE` | `/api/v1/tasks/{id}/comments/{cid}` | 删除评论 |
 
 **本节来源**
-- [crates/task-service/src/store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
-- [crates/task-service/src/memory.rs:1-200](file://crates/task-service/src/memory.rs#L1-L200)
-- [crates/task-service/src/postgres.rs:1-200](file://crates/task-service/src/postgres.rs#L1-L200)
-- [crates/task-service/src/postgres.rs:200-360](file://crates/task-service/src/postgres.rs#L200-L360)
+- [routes.rs:30-66](file://crates/task-service/src/routes.rs#L30-L66)
 
-### 到期分级与统计卡计算
+### 创建任务
 
-到期分级由前端在列表层判定，服务层只提供原始时间字段。`TodoPage` 中定义了三个关键判断：
+典型请求包含标题、可选描述、截止时间、优先级、指派对象及来源信息。服务端会把标题做裁剪，补全创建者与当前时间，并将 `priority` 默认化为 `normal`。
 
-- `isLate(task)`：未完成且存在 `due_at`，并且 `due_at` 早于当天零点；
-- `dueToday(task)`：`due_at` 落在当天零点之后、明天零点之前；
-- `dueWeek(task)`：`due_at` 落在本周七天区间内；
-- `doneSince(task, start)`：已完成任务且 `done_at` 不早于给定起点。
+```mermaid
+sequenceDiagram
+    participant Client as "Web 客户端"
+    participant Gateway as "网关"
+    participant Task as "task-service routes"
+    participant Auth as "JWT 中间件"
+    participant Store as "TaskStore"
+    participant Backend as "MemoryStore 或 PgStore"
 
-组分类函数按“已完成 → 已逾期 → 无截止 → 今天 → 本周 → 以后”划分，从而形成页面左侧分组标题“已逾期 / 今天 / 本周 / 以后 / 今日已完成 / 已完成”。
+    Client->>Gateway: "POST /api/v1/tasks"
+    Gateway->>Task: "转发请求"
+    Task->>Auth: "校验 Bearer token"
+    Auth-->>Task: "SessionClaims"
+    Task->>Task: "校验标题长度、标签数量、优先级"
+    Task->>Store: "create(Task)"
+    Store->>Backend: "持久化"
+    Backend-->>Store: "成功结果"
+    Store-->>Task: "Task"
+    Task-->>Client: "200 OK 与新建任务"
+```
 
-统计卡计算集中在同一页面：
+**图表来源**
+- [routes.rs:30-200](file://crates/task-service/src/routes.rs#L30-L200)
+- [memory.rs:20-46](file://crates/task-service/src/memory.rs#L20-L46)
+- [postgres.rs:126-169](file://crates/task-service/src/postgres.rs#L126-L169)
 
-- 顶部统计栏统计“待完成数”“今日待办数”“本周完成数”；
-- 今日进度环形卡片根据 `todayDone / todayPool.length` 计算百分比；
-- 本周进度环形卡片根据 `weekDone / weekPool.length` 计算百分比；
-- 视图导航项右侧显示各视图中匹配条目数。
+**本节来源**
+- [routes.rs:90-190](file://crates/task-service/src/routes.rs#L90-L190)
 
-服务层排序保证列表本身具有稳定顺序：内存实现按 `TaskCursor` 的排序键（`done`、`due.is_none()`、`due`、`created`、`id`）；Postgres 实现按 `status = 'done'`、`due_at IS NULL`、`due_at`、`created_at DESC` 排序并在 SQL 层面完成 LIMIT/OFFSET 分页。
+### 列表查询
+
+列表参数包括 `scope`、`status`、`q`、`limit`、`offset` 与游标。`scope=assigned` 是默认值；`status=open` 作为 `todo` 别名参与搜索。内存实现会在内存中先按 scope 过滤，再按状态、模糊查询过滤，最后按光标键排序并切片；PostgreSQL 实现动态拼接 WHERE、参数绑定并返回过滤后总数。
 
 ```mermaid
 flowchart TD
-    Start(["遍历任务"]) --> CheckDone{"是否已完成?"}
-    CheckDone -->|是| GroupDone["归入「已完成」"]
-    CheckDone -->|否| CheckDueNull{"是否有截止日期?"}
-    CheckDueNull -->|否| GroupLater["归入「以后」"]
-    CheckDueNull -->|是| CheckLate{"due_at &lt; 当天零点?"}
-    CheckLate -->|是| GroupLate["归入「已逾期」"]
-    CheckLate -->|否| CheckToday{"落在今天?"}
-    CheckToday -->|是| GroupToday["归入「今天」"]
-    CheckToday -->|否| CheckWeek{"落在此周?"}
-    CheckWeek -->|是| GroupWeek["归入「本周」"]
-    CheckWeek -->|否| GroupLater
+    Start(["进入 list"]) --> Scope{"选择 scope"}
+    Scope --> Assigned["assignee_id = 当前用户"]
+    Scope --> Created["creator_id = 当前用户"]
+    Scope --> All["assignee_id OR creator_id"]
+    Assigned --> Status{"是否过滤状态？"}
+    Created --> Status
+    All --> Status
+    Status --> Query{"是否存在 q？"}
+    Query --> Yes["title ILIKE 或 description ILIKE"]
+    Query --> No["继续"]
+    Yes --> Count["SELECT COUNT(*)"]
+    No --> Count
+    Count --> Page["按排序规则取 limit/offset"]
+    Page --> End(["返回 tasks 与 total"])
 ```
 
 **图表来源**
-- [clients/web/src/pages/TodoPage.tsx:90-200](file://clients/web/src/pages/TodoPage.tsx#L90-L200)
-- [crates/task-service/src/memory.rs:25-45](file://crates/task-service/src/memory.rs#L25-L45)
-- [crates/task-service/src/postgres.rs:225-260](file://crates/task-service/src/postgres.rs#L225-L260)
+- [memory.rs:47-90](file://crates/task-service/src/memory.rs#L47-L90)
+- [postgres.rs:200-284](file://crates/task-service/src/postgres.rs#L200-L284)
 
 **本节来源**
-- [clients/web/src/pages/TodoPage.tsx:90-210](file://clients/web/src/pages/TodoPage.tsx#L90-L210)
+- [store.rs:208-245](file://crates/task-service/src/store.rs#L208-L245)
+- [tests/api.rs:78-152](file://crates/task-service/tests/api.rs#L78-L152)
 
-### 提醒与便利贴通知联动
+### 部分更新
 
-提醒完全由客户端驱动，不涉及服务端调度。`TodoReminder` 承担三类职责：
+`PATCH` 的请求体采用 `Option` 语义：缺少字段不变，显式传入值才覆盖，`due_at: null` 会清除截止时间。后端对时间字段做毫秒时间戳校验，对优先级做枚举解析；标签整体替换，`project` 通过兜底 Map 区分“缺失”和“null”。
 
-- 每 60 秒拉取一次 `listTasks({ scope: 'all', limit: 200 })`，并排除 `status === 'done'` 的任务；
-- 每 10 秒遍历剩余任务，判断“开始前”和“结束到期”两种时机；
-- 对同一任务在同一时间点只做去重，缓存键形如 `eim-todo-remind:{taskId}:{kind}:{at}`，并存入 `localStorage` 持久化。
+**本节来源**
+- [routes.rs:140-200](file://crates/task-service/src/routes.rs#L140-L200)
+- [memory.rs:92-160](file://crates/task-service/src/memory.rs#L92-L160)
+- [postgres.rs:286-351](file://crates/task-service/src/postgres.rs#L286-L351)
+- [tests/api.rs:250-290](file://crates/task-service/tests/api.rs#L250-L290)
 
-通知策略分为两类：
+### 完成与重开
 
-- 桌面端检测到 Tauri shell 存在时，调用 `showTodoSticky` 弹出系统级置顶便利贴；若桌面调用失败，再退化为页内浮窗；
-- 浏览器环境在非前台标签页且开启系统通知时，发出桌面通知并闪烁标题；无论前后台都会播放提示音并把便利贴挂到页面上，但最多保留最近 3 条。
+`PATCH` 的 `status=done` 会写入 `done_at`；`status=doing` 与 `status=todo` 会清空 `done_at`；`open` 会映射为 `todo`。测试同时断言已完成状态与重开后 `done_at` 的空值语义。
 
-提醒时间取自任务 `start_at` 与 `remind_before_min`：
+**本节来源**
+- [tests/api.rs:154-200](file://crates/task-service/tests/api.rs#L154-L200)
+- [memory.rs:161-173](file://crates/task-service/src/memory.rs#L161-L173)
+- [postgres.rs:353-371](file://crates/task-service/src/postgres.rs#L353-L371)
 
-- “即将开始”在 `now >= start_at - remind_before_min 分钟 && now < start_at + 5 分钟` 时触发；
-- “已到期”在 `prefs.endReminderEnabled` 打开且 `now >= end_time && now < end_time + 5 分钟` 时触发，其中 `end_time = end_at ?? due_at`。
+### 删除任务与评论
 
-便利贴显示时长由 `prefs.startStickySeconds` 或 `prefs.endStickySeconds` 控制，每项自带 `expiresAt`，由 1 秒定时器自动清理过期项。
+删除任务是幂等语义的“存在即删除成功”模式：不存在时通过下游 `NOT_FOUND` 传播；评论删除若找不到对应评论也返回 `NOT_FOUND`，防止静默失败。
 
 ```mermaid
-flowchart TD
-    Tick(["每 10 秒"]) --> Load{"是否已到触发窗口?"}
-    Load -->|开始提醒| KeyStart["生成 key:start:<timestamp>"]
-    KeyStart --> DupStart{"localStorage 或内存中重复?"}
-    DupStart -->|是| SkipStart["跳过"]
-    DupStart -->|否| PushStart["推入便利贴批次"]
-    Load -->|到期提醒| EndCheck{"已结束且未到 5 分钟?"}
-    EndCheck -->|否| SkipEnd["跳过"]
-    EndCheck -->|是| KeyEnd["生成 key:end:<timestamp>"]
-    KeyEnd --> DupEnd{"重复?"}
-    DupEnd -->|是| SkipEnd
-    DupEnd -->|否| PushEnd["推入便利贴批次"]
-    PushStart --> Limit{"批次多于 3?"}
-    PushEnd --> Limit
-    Limit -->|是| Slice["保留最近 3 条"]
-    Limit -->|否| Keep["全部保留"]
-    Slice --> Notify{"是否桌面终端?"}
-    Keep --> Notify
-    Notify -->|是| Sticky["Tauri showTodoSticky"]
-    Notify -->|否| Browser["桌面通知+标题闪烁+页内便利贴"]
-    Sticky --> Mark["写入 localStorage"]
-    Browser --> Mark
+stateDiagram-v2
+    [*] --> 待办 : "创建"
+    待办 --> 进行中 : "PATCH doing"
+    进行中 --> 已完成 : "PATCH done"
+    已完成 --> 待办 : "PATCH todo 或 open"
+    进行中 --> 待办 : "重开"
+    待办 --> 已删除 : "DELETE"
+    进行中 --> 已删除 : "DELETE"
+    已完成 --> 已删除 : "DELETE"
 ```
 
 **图表来源**
-- [clients/web/src/components/TodoReminder.tsx:1-200](file://clients/web/src/components/TodoReminder.tsx#L1-L200)
+- [tests/api.rs:292-314](file://crates/task-service/tests/api.rs#L292-L314)
+- [postgres.rs:373-381](file://crates/task-service/src/postgres.rs#L373-L381)
 
 **本节来源**
-- [clients/web/src/components/TodoReminder.tsx:1-208](file://clients/web/src/components/TodoReminder.tsx#L1-L208)
+- [routes.rs:30-66](file://crates/task-service/src/routes.rs#L30-L66)
 
-### 前端 TodoPage 与 TaskDetail 的数据交互
+## 存储实现切换
 
-`TodoPage` 是待办的入口与列表容器：
+### 启动时的判断逻辑
 
-- 加载阶段循环分页拉取 `listTasks({ scope: 'all', limit: 200 })`，直到取完 `total`，并用 `Map` 按 id 去重；
-- 默认选中第一条“未完成且有截止日期、且已逾期一天以内”的任务，方便用户开箱即用；
-- 提供 `view`（`today` / `week` / `all` / `done` / `project:{name}`）与 `filter`（`all` / `late` / `high` / `sub`）两级筛选；
-- 快速提交时把输入框的标题设为任务标题，`due_at` 填当天零点，`project` 由当前活动的项目视图推导出来；
-- 所有写操作统一走 `mutate(work)`，在进入时加锁 `busy`，异常时输出全局错误提示，finally 释放；
-- 行内星标、勾选完成、删除都走 `replace(await patchTask(...))` 的乐观回写策略。
+| 条件 | 行为 |
+|---|---|
+| `EIM_DATABASE_URL` 为空或配置文件 `[database].url` 为空 | 启用内存 Store，并发出重启丢失数据的告警 |
+| 非空 | 连接 PostgreSQL，并在连接时应用幂等 schema 与索引 |
+| 安全守卫允许时 | 生产环境默认拒绝内存 Store |
 
-`TaskDetail` 负责单个任务的编辑区：
+`guard_memory_store` 会在检测到正在使用内存存储时对部署者发出明确日志提示。
 
-- 标题、备注、项目、标签、优先级、起止时间、提醒分钟数、截止日期、负责人、状态等均为独立可提交字段；
-- 备注修改带 700 毫秒防抖，避免频繁请求；
-- 标签最多 8 个，每个 12 个字符；子任务最多 20 个，每个 100 个字符；
-- 负责人列表来自独立调用的 `users`，最多显示前 8 人，点击即提交 `assignee_id`；
-- 状态段提供“待办 / 进行中 / 已完成”按钮，点击后发送 `status` 字段，最终通过 `set_status` 或读取最新记录；
-- 动态区域展示历史评论，最多 50 条，评论框提交后清空；
-- 页面通过 `onDirtyChange` 把修改脏状态回调给父级，以便离开详情页时决定是否弹窗确认。
+### 双实现职责对比
 
-```mermaid
-sequenceDiagram
-    participant PD as "TodoPage"
-    participant API as "tasks.ts"
-    participant RT as "routes.list/create/patch/delete"
-    participant ST as "TaskStore"
-
-    PD->>API: "listTasks(scope=all, limit=200)"
-    API->>RT: "GET /api/v1/tasks"
-    RT->>ST: "list(user_id, TaskFilter)"
-    ST-->>RT: "(tasks, total)"
-    RT-->>API: "TaskListView{tasks, next_cursor, total}"
-    API-->>PD: "tasks + total"
-
-    PD->>API: "patchTask(id, { status, tags, subtasks, ... })"
-    API->>RT: "PATCH /api/v1/tasks/{id}"
-    RT->>ST: "update / set_status"
-    ST-->>RT: "Task"
-    RT-->>API: "Task"
-    API-->>PD: "Task，并由 replace 局部更新列表"
-```
-
-**图表来源**
-- [clients/web/src/pages/TodoPage.tsx:60-110](file://clients/web/src/pages/TodoPage.tsx#L60-L110)
-- [clients/web/src/pages/TodoPage.tsx:210-270](file://clients/web/src/pages/TodoPage.tsx#L210-L270)
-- [clients/web/src/api/tasks.ts:70-130](file://clients/web/src/api/tasks.ts#L70-L130)
-- [crates/task-service/src/routes.rs:350-480](file://crates/task-service/src/routes.rs#L350-L480)
+| 能力 | `MemoryStore` | `PgStore` |
+|---|---|---|
+| 数据结构 | `RwLock<HashMap<Uuid, Task>>` | `eim_tasks` 表 |
+| 写入方式 | `HashMap.insert` | SQL INSERT 占位绑定 |
+| 列表 | 内存遍历 + 排序 + skip/take | 动态 WHERE + LIMIT/OFFSET + 游标 |
+| 事务 | 无 | `REPEATABLE READ, READ ONLY` 计数与翻页在同一事务内 |
+| 适用场景 | 单进程开发、并行测试 | 多副本、需要持久化的生产 |
 
 **本节来源**
-- [clients/web/src/pages/TodoPage.tsx:1-471](file://clients/web/src/pages/TodoPage.tsx#L1-L471)
-- [clients/web/src/pages/TaskDetail.tsx:1-288](file://clients/web/src/pages/TaskDetail.tsx#L1-L288)
-- [clients/web/src/api/tasks.ts:1-130](file://clients/web/src/api/tasks.ts#L1-L130)
+- [main.rs:40-62](file://crates/task-service/src/main.rs#L40-L62)
+- [postgres.rs:126-169](file://crates/task-service/src/postgres.rs#L126-L169)
+- [memory.rs:20-46](file://crates/task-service/src/memory.rs#L20-L46)
 
-### 从聊天消息转待办的流程
+## 列表筛选、排序与统计聚合
 
-聊天消息转待办目前属于预留能力：`CreateTaskRequest` 提供 `source_conv_id` 与 `source_msg_id`，`Task` 相应字段也持久化，并在 `SystemStats` 中反映底层存储类型。当前路由与校验并未强制这两个字段成对出现或引用真实消息，因此外部系统（例如后续对接 im-service）可通过调用方传递这两个 id 来追踪待办来源。
+### 排序规则
 
-```mermaid
-sequenceDiagram
-    participant Chat as "聊天会话"
-    participant Caller as "调用方"
-    participant RS as "routes.create_task"
-    participant DB as "TaskStore.create"
+服务端使用 `{ done, due_is_null, due_at, created_at, id }` 作为稳定排序键：
 
-    Chat->>Caller: "将某条消息转化为待办"
-    Caller->>RS: "POST /api/v1/tasks<br/>{ title, source_conv_id, source_msg_id, ... }"
-    RS->>RS: "validate_title / validate_tags / validate_project"
-    RS->>DB: "insert with source_conv_id + source_msg_id"
-    DB-->>RS: "Task"
-    RS-->>Caller: "Task"
-```
+1. 已完成排在末尾。
+2. 没有截止日期的排在有截止日期之前。
+3. `due_at` 升序。
+4. `created_at` 降序。
+5. `id` 升序作最终稳定器。
 
-**图表来源**
-- [crates/task-service/src/routes.rs:365-430](file://crates/task-service/src/routes.rs#L365-L430)
-- [crates/task-service/src/store.rs:100-180](file://crates/task-service/src/store.rs#L100-L180)
+`TaskCursor` 把上述维度编码成有序字符串，后端据此生成游标指针；PostgreSQL 在翻页 SQL 中使用相同表达式进行比较。
+
+### 前端分组
+
+前端把任务分成逾期、今天、本周、以后、已完成等组，并按“高优先级优先、因日期次之、最近更新优先”的本地权重排序。前端还会从 `start_at` / `end_at` / `due_at` 推导展示文案，并把 `completed_at` 用于已完成组的排序。
 
 **本节来源**
-- [crates/task-service/src/routes.rs:365-430](file://crates/task-service/src/routes.rs#L365-L430)
-- [crates/task-service/src/store.rs:120-180](file://crates/task-service/src/store.rs#L120-L180)
+- [store.rs:202-238](file://crates/task-service/src/store.rs#L202-L238)
+- [postgres.rs:218-284](file://crates/task-service/src/postgres.rs#L218-L284)
+- [TodoPage.tsx:80-170](file://clients/web/src/pages/TodoPage.tsx#L80-L170)
+- [TodoPage.tsx:196-200](file://clients/web/src/pages/TodoPage.tsx#L196-L200)
 
-## 依赖关系分析
+### 统计卡聚合
 
-服务运行期依赖由 `Cargo.toml` 声明，主要包括 web 框架 axum、tokio、http 中间件 tower-http、序列化 serde/serde_json、日志 tracing/tracing-subscriber、错误 thiserror/anyhow、uuid、chrono、数据库驱动 sqlx、通用能力 common 与协议协议 protocol。此外新增了 `async-trait` 用于 trait 的异步版本。
+服务本身不提供独立统计接口，因此各统计卡的聚合责任在前端或服务集成方：
 
-```mermaid
-graph LR
-    TASK["task-service"] --> COMMON["common"]
-    TASK --> PROTOCOL["protocol"]
-    TASK --> AXUM["axum"]
-    TASK --> TOKIO["tokio"]
-    TASK --> TOWER["tower-http"]
-    TASK --> SERDE["serde / serde_json"]
-    TASK --> CHRONO["chrono"]
-    TASK --> UUID["uuid"]
-    TASK --> TRACING["tracing / tracing-subscriber"]
-    TASK --> SQLX["sqlx"]
-    TASK --> THISERROR["thiserror"]
-    TASK --> ANYHOW["anyhow"]
-    TASK --> ASYNCTRAIT["async-trait"]
-    PAGE["TodoPage"] --> TASK_API["tasks.ts"]
-    DETAIL["TaskDetail"] --> TASK_API
-    REMINDER["TodoReminder"] --> TASK_API
-    TASK_API --> HTTP["HTTP JSON"]
-    HTTP --> TASK
-```
+| 统计卡 | 推荐数据来源 | 判定条件 |
+|---|---|---|
+| 已过期 | 全部未完成任务 | `due_at < now` |
+| 即将到期 | 全部任务 | `now <= due_at && due_at <= now + soon_threshold` |
+| 今天到期 | 全部任务 | `due_at` 落在当日区间 |
+| 未来到期 | 全部任务 | `due_at > now + soon_threshold` |
+| 无截止时间 | 全部任务 | `due_at IS NULL` |
+| 已完成 | 所有完成记录 | `status = done` 并可使用 `done_at` |
+| 高优先级 | 全部未完成任务 | `priority = high && !done` |
 
-**图表来源**
-- [crates/task-service/Cargo.toml:1-26](file://crates/task-service/Cargo.toml#L1-L26)
-- [clients/web/src/pages/TodoPage.tsx:1-20](file://clients/web/src/pages/TodoPage.tsx#L1-L20)
-- [clients/web/src/pages/TaskDetail.tsx:1-15](file://clients/web/src/pages/TaskDetail.tsx#L1-L15)
-- [clients/web/src/components/TodoReminder.tsx:1-25](file://clients/web/src/components/TodoReminder.tsx#L1-L25)
+前端在拉取任务后会按视图、过滤器和本地时间再做二次切分；若数据量增长，建议将统计项改为按需查询或后台预聚合，避免每次都扫描整个任务集合。
 
 **本节来源**
-- [crates/task-service/Cargo.toml:1-26](file://crates/task-service/Cargo.toml#L1-L26)
+- [TodoPage.tsx:130-200](file://clients/web/src/pages/TodoPage.tsx#L130-L200)
+- [store.rs:120-190](file://crates/task-service/src/store.rs#L120-L190)
 
-## 性能考虑
+## 鉴权、用户上下文与服务联动
 
-服务与前端共同构成一套轻量、面向个人/中小团队的待办方案，现有设计已在多处体现性能意识：
+### JWT 与用户上下文
 
-- 列表分页：`list` 请求默认 50、最大 200，Postgres 通过 `LIMIT` / `OFFSET` 与独立 `COUNT(*)` 完成总数统计；
-- 游标探测：后端实际读取 `limit + 1` 条，仅在超限时回填 `next_cursor` 并截断，避免一次传输超长结果集；
-- 数据库索引：为 `assignee_id/status`、`creator_id/status`、`due_at` 建立了索引，命中常用 scope 与排序条件；
-- 查询优化：Postgres 列表使用 `ILIKE` 参数绑定并转义 `%/_`，SQL 列集合使用常量；
-- 分批拉取：Web 端默认以 200 条一批循环拉取，直到满足 `page.tasks.length < limit` 或累计达到 `total`；
-- 内存存储排序：`sort_tasks` 为 `O(n log n)`，适用于开发规模；生产下排序由数据库 `ORDER BY` 完成；
-- 补丁合并：Postgres `update` 采用读-改-写模式，避免大字段动态 SET 拼接带来的开销与可读性问题；
-- 评论写回：单独写 comments JSON 与 `updated_at`，减少不必要的全列写回；
-- 前端懒刷新：待办列表在任务变更后只进行 `replace` 局部映射，而不是整页重新请求；
-- 详情自审：`TaskDetail` 对备注启用 700 毫秒防抖，降低网络抖动导致的请求风暴；
-- 标签与子任务上限：服务端限制最多 8 个标签、20 条子任务、50 条评论，避免超长数组拖慢序列化与前端渲染；
-- 应用级限流：通过 `common::rate_limit::ApiRateLimit::from_env("task-service")` 按应用名下发速率限制，减轻突发流量压力；
-- 请求追踪：注入统一 `request_id`，便于定位跨服务的请求链路。
+`require_auth` 中间件从 `Authorization` 头解析 Bearer token，使用 `common::jwt::verify_access` 完成验签与吊销/过期分支处理，然后把 `SessionClaims` 放入请求扩展。认证通过后，处理器通过 `me_of(claims)` 取出 `user_id` 作为当前用户；公开路径不需要 token。
 
-需要特别注意的两个现状是：
+### 与 `auth-service` 的关系
 
-- `due_at` 排序仅在“同为未完成任务”或同为已完成时有明确比较结果，跨状态混合下的稳定性取决于数据库排序表达式；
-- 当前 `list` 不做服务器端时间分面聚合，早到/将到/已到/逾期的分组统计完全落在前端，这对单次拉取较大数据集的前端内存带来一定压力。
+`task-service` 并不直接调用认证服务保存用户，而是复用共享的 JWT 签发参数和校验库：
+
+- 启动时从环境变量 `EIM_JWT_SECRET` 覆写 `settings.jwt.secret`。
+- 测试使用 `common::jwt::issue` 生成测试令牌，说明服务端与客户端均依赖同一 JWT 结构。
+- `AuthContext` 与 `useAuth()` 提供 Web 端的 `me`，便于前端构造 `assignee_id` 或直接显示负责人。
+
+生产环境中，`EIM_JWT_SECRET` 必须与其他服务保持一致，否则跨服务的身份校验会出现差异。
 
 **本节来源**
-- [crates/task-service/src/postgres.rs:1-124](file://crates/task-service/src/postgres.rs#L1-L124)
-- [crates/task-service/src/postgres.rs:200-360](file://crates/task-service/src/postgres.rs#L200-L360)
-- [crates/task-service/src/memory.rs:25-100](file://crates/task-service/src/memory.rs#L25-L100)
-- [crates/task-service/src/routes.rs:420-490](file://crates/task-service/src/routes.rs#L420-L490)
-- [crates/task-service/src/main.rs:20-67](file://crates/task-service/src/main.rs#L20-L67)
-- [clients/web/src/pages/TodoPage.tsx:70-110](file://clients/web/src/pages/TodoPage.tsx#L70-L110)
-- [clients/web/src/pages/TaskDetail.tsx:50-100](file://clients/web/src/pages/TaskDetail.tsx#L50-L100)
+- [routes.rs:70-139](file://crates/task-service/src/routes.rs#L70-L139)
+- [main.rs:23-37](file://crates/task-service/src/main.rs#L23-L37)
+- [tests/api.rs:34-40](file://crates/task-service/tests/api.rs#L34-L40)
+- [tasks.ts:1-20](file://clients/web/src/api/tasks.ts#L1-L20)
 
-## 故障排查指南
+### 与 `im-service` 的预留集成点
 
-| 现象 | 可能原因 | 定位方向 |
-| --- | --- | --- |
-| 所有接口返回未授权 | 缺少 `Authorization: Bearer` 或 token 失效 | 检查路由中间件返回码，对照 `Unauthorized` / `TokenExpired` |
-| 查询任务返回 403 | 当前登录用户既不是 assignee 也不是 creator | 查看 `Task.accessible_by` 判定与 Claims 中的 `user_id` |
-| 修改任务返回 404 | 任务不存在 | 核对 `TaskDetail` 传入 id 与后端存储一致性 |
-| 截止时间报“无效” | 传入了 0 或负数 | 校验逻辑要求 `due_at > 0` |
-| 结束时间报错 | `end_at < start_at` | 服务端合并已有值后再次校验 |
-| 提醒不生效 | `start_at` 为 null 且 `remind_before_min` 为 0 | 提醒只在 `lead > 0` 且 `start_at` 存在时触发 |
-| 桌面便利贴不出现 | 不在前台且未开启系统通知，或 Tauri 桥不可用 | 查看 `TodoReminder` 的 `isDesktopShell` 分支与 `prefs.systemNotify` |
-| 同一任务反复提醒 | `localStorage` 未写入或被清除 | 检查 `firedKey` 格式及同机不同浏览器的隔离情况 |
-| PostgreSQL 列表无数据 | uuid 列与文本参数类型不匹配 | pg 实现中对 uuid 列做了显式转型处理 |
-| 内存模式下重启后待办消失 | `[database].url` 为空时使用 `MemoryStore` | 参照 main.rs 中的启动警告信息 |
-| 列表分页没有下一页 | `cursor` 与 `offset` 同时指定或 `limit` 不足 | 后端会拒绝二者共存，并只在超限时回填 `next_cursor` |
-| 指标/健康检查可用但业务 401 | 未携带 Authorization | 公共路径（`/healthz`、`/metrics`、`/api/v1/system/stats`）无需鉴权 |
+待办目前只保留链接字段，不自动接收聊天消息。预留点集中在：
 
-服务健康检查与节点统计是两个不受业务鉴权保护的路径：`/healthz` 始终可用；`/api/v1/system/stats` 需要通过内部鉴权头访问，适合管理后台采集任务服务的存储类型等元信息，其 `storage` 字段会根据 `[database].url` 是否为空输出 `memory` 或 `postgres`。
+- `source_conv_id`：来源会话 ID。
+- `source_msg_id`：来源消息 ID。
+- `CreateTaskRequest` 中的同名字段。
+
+未来 `im-service` 可通过以下方式接入：
+
+1. 在聊天消息操作成功后，向 `task-service` 发送携带 `source_conv_id` 与 `source_msg_id` 的创建请求。
+2. 任务详情页可把这两个 ID 作为“原消息外链”入口。
+3. 如需把消息正文转为任务内容，应在网关或调用方层做好敏感信息与 HTML 消毒。
+4. 通知侧可以沿用 `im-service` 的通知通道向负责人推送新待办，但仍应由业务层决定是否需要实时通知。
 
 **本节来源**
-- [crates/task-service/src/routes.rs:70-130](file://crates/task-service/src/routes.rs#L70-L130)
-- [crates/task-service/src/routes.rs:490-704](file://crates/task-service/src/routes.rs#L490-L704)
-- [crates/task-service/src/main.rs:20-67](file://crates/task-service/src/main.rs#L20-L67)
-- [clients/web/src/components/TodoReminder.tsx:20-140](file://clients/web/src/components/TodoReminder.tsx#L20-L140)
+- [store.rs:160-186](file://crates/task-service/src/store.rs#L160-L186)
+- [routes.rs:110-140](file://crates/task-service/src/routes.rs#L110-L140)
+- [postgres.rs:22-42](file://crates/task-service/src/postgres.rs#L22-L42)
+
+## 测试断言要点
+
+集成测试使用 tower oneshot + 内存存储，避免开启真实数据库。主要断言如下：
+
+| 测试目标 | 断言要点 |
+|---|---|
+| 未授权请求 | 返回 `UNAUTHORIZED`，错误码为 `1006` |
+| 健康检查 | `/healthz` 返回 `OK`，服务名为 `task-service` |
+| 创建与列表 | 标题被裁剪；`priority`、`assignee_id`、`creator_id` 正确；负责人默认可见 |
+| 权限隔离 | 无关用户 `all` 列表为空；直接访问详情返回 `FORBIDDEN` |
+| 状态过滤 | `todo` 与 `open` 等价；`done` 为空 |
+| 模糊搜索 | 命中关键词返回 1；不存在词返回 0 |
+| 完成与重开 | `done` 设置 `done_at`；`open` 回到 `todo` 并清空 `done_at`；`doing` 保持空完成时间 |
+| FlowTask 字段 | `project`、`tags`、`starred`、`subtasks` 可创建、替换、清空 |
+| 评论 | 追加评论、删除评论、空文本被拒、标签超限被拒 |
+| 部分更新 | 标题、优先级、`due_at: null` 清除均生效 |
+| 校验错误 | 空标题返回 `BadRequest`，非法优先级、非法 scope 返回错误码 |
+| 删除 | `DELETE` 返回 `NO_CONTENT`，随后 GET 返回 `NOT_FOUND` |
+| 游标往返 | 返回 `next_cursor`；第二次返回剩余一页；`total` 保持过滤后总数；非法 cursor 返回 `BAD_REQUEST` |
+
+其中 `cursor_round_trip` 对游标做了字节级编码后再拼回 URI，是最接近真实网络传输的游标用例。
+
+**本节来源**
+- [tests/api.rs:1-384](file://crates/task-service/tests/api.rs#L1-L384)
+
+## 数据一致性与性能建议
+
+### 一致性注意点
+
+| 风险 | 现状 | 建议 |
+|---|---|---|
+| 切换后端导致数据不共享 | 内存与 PostgreSQL 是不同物理存储 | 上线前切换到 `PgStore` 并完成数据迁移 |
+| 重复建表或索引 | 使用 `IF NOT EXISTS` | 升级 schema 时仍需人工核对版本，避免多环境不一致 |
+| 列表总数 | PostgreSQL 使用 `REPEATABLE READ` 只读事务保证本次查询内的总量稳定 | 高并发下不要假设跨请求的 total 严格单调 |
+| 评论更新 | Postgres 对新增/删除评论单独 write_back `comments` 列 | 大评论阵列会增加序列化成本 |
+| 软权限 | `PATCH` / `DELETE` 的具体权限判断需与路由处理器保持一致 | 任何绕过路由的直接数据库调用都要重新评估权限 |
+| JWT 切换 | 通过环境变量覆盖 secret | 多实例部署必须保证密钥一致 |
+
+### 性能优化建议
+
+1. **生产启用 PostgreSQL**  
+   使用连接池、`idx_tasks_assignee`、`idx_tasks_creator`、`idx_tasks_due`。避免在大量数据上使用内存 Store。
+
+2. **合理使用列表限制**  
+   现有常量定义了默认 `limit=50`、上限 `MAX_LIMIT=200`。大数据页面应采用游标而不是无限累加 offset。
+
+3. **分页复杂度控制**  
+   PostgreSQL 在 `list` 中先 `COUNT`，再 `SELECT ... LIMIT OFFSET`。复杂 AND 条件越多，第一次 count 越重；热点视图可考虑缓存 total。
+
+4. **JSON 列体积**  
+   `tags`、`subtasks`、`comments` 都存为文本 JSON。如果单条任务评论很多，应考虑拆分到评论表或使用分区与懒加载。
+
+5. **前端批量去重**  
+   当前 `TodoPage` 以固定 200 偏移逐页拉取，并用 `Map` 按 id 去重。若后端分页出现 id 重合，应保持后端稳定排序。
+
+6. **提醒频率**  
+   前端每分钟拉取一次任务、每 10 秒检查提醒，并对同一 `task:id:kind:time` 使用 `localStorage` 与内存 Set 去重。生产应加入超时与错误上报，避免定时器泄漏。
+
+7. **鉴权开销**  
+   JWT 校验在每个业务请求执行一次。若后续增加细粒度权限检查，可缓存 `user_id`，不要在每次 handler 内反复解码完整 claims。
+
+8. **数据库连接管理**  
+   `PgStore.connect` 接受 `max_connections`。多副本高并发时应配合连接池上限与请求批量化，避免瞬时连接风暴。
+
+**本节来源**
+- [postgres.rs:14-60](file://crates/task-service/src/postgres.rs#L14-L60)
+- [postgres.rs:200-284](file://crates/task-service/src/postgres.rs#L200-L284)
+- [routes.rs:20-27](file://crates/task-service/src/routes.rs#L20-L27)
+- [TodoReminder.tsx:1-120](file://clients/web/src/components/TodoReminder.tsx#L1-L120)
+- [TodoPage.tsx:76-100](file://clients/web/src/pages/TodoPage.tsx#L76-L100)
+
+## 故障排查
+
+| 现象 | 可能原因 | 排查建议 |
+|---|---|---|
+| 所有接口返回未授权 | 缺少 `Authorization` 头或 token 格式不是 `Bearer xxx` | 检查 `headers.AUTHORIZATION` 与中间件的 `strip_prefix("Bearer ")` |
+| 返回 `TokenExpired` | access token 过期或被撤销 | 刷新 token 并确认 JWT 密钥一致 |
+| `403 Forbidden` | 当前用户既非负责人也非创建者 | 确认 `assignee_id` / `creator_id` 与登录用户一致 |
+| 创建成功但其他人看不到 | 默认 `assignee_id` 是创建者本人 | 显式传入 `assignee_id`，或在调用前使用 `me.user_id` |
+| 列表 `status=open` 无效 | 值拼写错误或上游传递大写 | 使用小写 `open`、`todo`、`doing`、`done` |
+| `due_at` 清除不生效 | 前端传了未定义字段而非 `null` | 确保 patch 中显式赋值 `due_at: null` |
+| 标签没替换而是追加 | 使用 update 的标签字段时未整体传入数组 | PATCH 标签语义为整体替换 |
+| 删除任务后仍返回列表 | 客户端缓存未失效 | 清理本地 store 或触发 reload |
+| 游标返回下一页为空 | cursor 编码错误或被篡改 | 使用测试中的 `%{b:02X}` 字节编码模式验证 |
+| 上线后任务丢失 | 使用了内存 Store | 修改 `[database].url` 并执行数据库迁移 |
+| 多副本行为不一致 | JWT secret 或配置未统一 | 检查 `EIM_JWT_SECRET` 与各实例 TOML |
+| 性能下降 | 频繁大列表或超大评论数组 | 改用 cursor、限制 limit、减少 comment JSON |
+
+**本节来源**
+- [routes.rs:70-139](file://crates/task-service/src/routes.rs#L70-L139)
+- [postgres.rs:373-381](file://crates/task-service/src/postgres.rs#L373-L381)
+- [tests/api.rs:42-70](file://crates/task-service/tests/api.rs#L42-L70)
+- [tests/api.rs:316-384](file://crates/task-service/tests/api.rs#L316-L384)
 
 ## 结论
 
-`task-service` 以清晰的 trait 抽象完成了任务 CRUD、到期分级数据供给、聊天来源预留字段与评论能力的闭环：领域模型集中在 `store.rs`，双后端通过统一契约无缝切换，路由层集中处理鉴权、范围解析、参数校验与返回格式，Postgres 实现兼顾了索引、分页、数量统计与兼容性升级。
+`task-service` 使用清晰的服务端分层：`main.rs` 负责配置与安全启动，`lib.rs` 暴露应用状态，`routes.rs` 集中鉴权、路由与 DTO，`store.rs` 定义任务领域契约，`memory.rs` 与 `postgres.rs` 分别承载开发和生产两种存储。任务数据的核心约束围绕“三态状态、三级优先级、负责人可见、时间戳与游标分页”展开。
 
-本版本在服务启动与安全防护方面做了进一步收敛：通过 `EIM_JWT_SECRET` 与 `EIM_DATABASE_URL` 环境变量覆盖配置，配合 `secure_startup`、`guard_database_url`、`guard_memory_store` 完成密钥防护、URL 白名单与生产内存存储拦截；在链路顶层接入统一的 body 大小限制、API 级限速与 request_id 注入；列表 API 引入游标探测机制，返回 `TaskListView{tasks, next_cursor, total}`，避免一次性拉取超长结果集。
+对于文档目标中的关键问题，可以得出以下结论：
 
-前端方面，`TodoPage` 承担了视图切换、分组、统计卡与快速创建，`TaskDetail` 承载完整的编辑、属性调整、子任务与评论能力，两者通过 `tasks.ts` 共享一致的 TS 类型与接口形态。提醒能力没有放在服务端调度，而是由 `TodoReminder` 以本地定时拉取 + `localStorage` 去重的形式落地，并兼顾桌面端置顶便利贴与浏览器端系统通知两种体验。
-
-如果要在此基础上继续演进，建议优先补充服务器端到期分组与统计接口，以减少前端拉取全量数据的负担；其次可以为 `source_conv_id/source_msg_id` 增加后端约束，使其从预留字段升级为真正联动的溯源字段；最后可以考虑把“开始提醒 / 结束提醒”接入统一的服务端调度通道，以弥补浏览器标签关闭后提醒停止的局限。
-
-**本节来源**
-- [crates/task-service/src/lib.rs:1-21](file://crates/task-service/src/lib.rs#L1-L21)
-- [crates/task-service/src/store.rs:1-331](file://crates/task-service/src/store.rs#L1-L331)
-- [crates/task-service/src/main.rs:1-67](file://crates/task-service/src/main.rs#L1-L67)
-- [clients/web/src/api/tasks.ts:1-130](file://clients/web/src/api/tasks.ts#L1-L130)
+- 到期等级不在服务端建模，而应基于 `due_at` 在服务外计算。
+- 记忆体与 PostgreSQL 通过 `using_memory` 开关切换，两者在开发测试和生产上各有明确职责。
+- CRUD、列表筛选、排序由 DTO、Store trait 与数据库索引共同保证。
+- 统计卡属于消费方职责，可用现有 `list` 接口在客户端完成简单聚合。
+- 与聊天消息的集成点已预留，但目前只是外链引用，尚未实现自动同步或通知联动。
+- 最需要注意的风险是数据持久性、JWT 一致性、游标点兼容性以及高负载下的 JSON 列与列表总数查询成本。

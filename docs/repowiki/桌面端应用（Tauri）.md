@@ -1,617 +1,624 @@
 # 桌面端应用（Tauri）
 
 <cite>
-**本文引用的文件**
+**本文档引用的文件**
 - [main.rs](file://clients/desktop/src-tauri/src/main.rs)
 - [lib.rs](file://clients/desktop/src-tauri/src/lib.rs)
 - [settings.rs](file://clients/desktop/src-tauri/src/settings.rs)
 - [notifier.rs](file://clients/desktop/src-tauri/src/notifier.rs)
+- [profile.rs](file://clients/desktop/src-tauri/src/profile.rs)
 - [Cargo.toml](file://clients/desktop/src-tauri/Cargo.toml)
 - [build.rs](file://clients/desktop/src-tauri/build.rs)
 - [tauri.conf.json](file://clients/desktop/src-tauri/tauri.conf.json)
-- [Info.plist](file://clients/desktop/src-tauri/Info.plist)
-- [default.json](file://clients/desktop/src-tauri/capabilities/default.json)
-- [index.html](file://clients/desktop/shell/index.html)
-- [settings.html](file://clients/desktop/shell/settings.html)
-- [sticky.html](file://clients/desktop/shell/sticky.html)
-- [tauriBridge.ts](file://clients/web/src/api/tauriBridge.ts)
-- [sessionScope.ts](file://clients/web/src/api/sessionScope.ts)
-- [README.md](file://clients/desktop/README.md)
+- [capabilities/default.json](file://clients/desktop/src-tauri/capabilities/default.json)
+- [package.json](file://clients/desktop/package.json)
+- [shell/index.html](file://clients/desktop/shell/index.html)
 </cite>
 
 ## 目录
+
 1. [简介](#简介)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [关键组件详解](#关键组件详解)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与打包分发](#性能与打包分发)
+6. [平台差异与打包注意事项](#平台差异与打包注意事项)
+7. [扩展指南](#扩展指南)
 8. [常见问题排查](#常见问题排查)
-9. [总结](#总结)
+9. [结论](#结论)
 
 ## 简介
 
-本项目在企业通讯 Web 端之上构建了一层 **Tauri 2 原生壳（Desktop Shell）**：把前端 SPA 装入系统 WebView 渲染，同时通过 Rust 能力层实现浏览器做不到的“完全驱动”特性。它不是简单套壳浏览器——客户端原生层独立于页面运行，可以常驻后台、直连 IM WebSocket 推送通知、托盘常驻、开机自启、截图等。
+`clients/desktop` 是基于 Tauri 2 构建的桌面客户端壳层。它把员工端 Web 资源装入系统 WebView，并用 Rust 实现浏览器无法提供的原生能力：托盘常驻、开机自启、系统通知、会议独立窗口、本地下载、截图覆盖层调用和服务器配置引导。Web 端通过受控的 IPC 命令桥接访问这些能力；未配置服务端地址时，内置设置页会接管初始加载流程。
 
-文档目标：
-
-- 说明主进程与渲染进程的隔离方式，以及三个 `shell/*.html` 入口的职责；
-- 解释 Tauri 能力声明 `capabilities/default.json`、`build.rs` 命令白名单生成机制与 `Info.plist`；
-- 梳理 `tauriBridge.ts` 与原生层的 IPC 调用约定及 `session_scope` 环境作用域；
-- 说明设置持久化、多 profile 隔离与换服事务的安全性约束；
-- 给出窗口置顶不生效、通知未触发、打包后静默退出等问题的排查思路。
+该壳层不是简单的“网页包装器”。主进程中的 `Notifier` 持有 IM WebSocket 长连接，登录态切换后重连；即使窗口最小化到托盘或用户切换到其他应用，新消息仍可弹出系统通知。多 profile 机制让同一可执行文件同时保存多个账号的连接地址和会话数据。
 
 ## 项目结构
 
-桌面客户端位于 `clients/desktop` 下，分为三层：
-
-| 层级 | 位置 | 职责 |
-| --- | --- | --- |
-| shell HTML | `clients/desktop/shell/` | 首次引导页、服务器设置页、便利贴页，由 `tauri.conf.json` 的 `frontendDist` 指定加载 |
-| Rust 原生命令 | `clients/desktop/src-tauri/src/` | 主进程、设置存储、后台通知器、IPC 命令注册 |
-| 前端桥接 | `clients/web/src/api/tauriBridge.ts` + `sessionScope.ts` | Web 端在桌面壳内使用的桥接函数，向原生层发起 IPC 并携带当前环境的 `session_scope` |
-
 ```mermaid
 graph TB
-    subgraph "Tauri 主进程"
-        MAIN["main.rs<br/>插件装配 / 托盘 / 窗口行为 / IPC 命令"]
-        SETTINGS["settings.rs<br/>配置存储与地址校验"]
-        NOTIFIER["notifier.rs<br/>后台 IM WS 监听 → 系统通知"]
-        LIB["lib.rs<br/>模块导出"]
-    end
-
-    subgraph "shell HTML（WebView 内容）"
-        INDEX["index.html<br/>首次使用网关配置 + 跳转 /chat"]
-        SETTINGSPG["settings.html<br/>服务器地址修改与预览"]
-        STICKYPG["sticky.html<br/>系统级置顶便利贴"]
-    end
-
-    subgraph "Web 端"
-        BRIDGE["tauriBridge.ts<br/>__TAURI__ 能力封装 + pushSession"]
-        SESSION["sessionScope.ts<br/>按 origin 派生 session_scope"]
-        APP["Web SPA（网关托管）"]
-    end
-
-    CONFIG["capabilities/default.json<br/>windows + permissions + remote URLs"]
+    PACK["package.json<br/>tauri dev / build 入口"]
+    CONF["tauri.conf.json<br/>产物名、CSP、前端资源、图标与 bundle"]
     BUILD["build.rs<br/>生成 allow-* 命令白名单"]
-    CONF["tauri.conf.json<br/>bundle / CSP / 资源"]
-    PLIST["Info.plist<br/>macOS 权限声明"]
+    CAP["default.json<br/>窗口名集合、remote URL 与 permission 白名单"]
+    BIN["src/main.rs<br/>插件、托盘、窗口、全部 IPC 命令"]
+    LIB["src/lib.rs<br/>导出 notifier 与 settings 模块"]
+    SET["src/settings.rs<br/>服务器地址校验与持久化"]
+    NOT["src/notifier.rs<br/>后台 WS 监听与系统通知"]
+    PRO["src/profile.rs<br/>--profile 解析与数据隔离标识"]
+    HTML["shell/index.html<br/>首次使用服务器配置与窗口装饰"]
 
-    APP --> BRIDGE
-    BRIDGE --> SESSION
-    BRIDGE -->|"core.invoke"| MAIN
-    MAIN --> SETTINGS
-    MAIN --> NOTIFIER
-    MAIN --> INDEX
-    MAIN --> SETTINGSPG
-    MAIN --> STICKYPG
-    MAIN --> CONFIG
-    BUILD --> MAIN
-    CONF --> MAIN
-    PLIST --> CONF
-    SETTINGS -.->|derive_ws_url| NOTIFIER
+    PACK --> CONF
+    CONF --> BUILD
+    BUILD --> CAP
+    CAP --> BIN
+    LIB --> BIN
+    SET --> BIN
+    NOT --> BIN
+    PRO --> BIN
+    CONF --> HTML
+    BIN --> HTML
 ```
 
 **图表来源**
-- [main.rs:1-200](file://clients/desktop/src-tauri/src/main.rs#L1-L200)
-- [settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
-- [notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
+- [package.json:1-15](file://clients/desktop/package.json#L1-L15)
 - [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
-- [build.rs:1-41](file://clients/desktop/src-tauri/build.rs#L1-L41)
+- [build.rs:1-43](file://clients/desktop/src-tauri/build.rs#L1-L43)
+- [capabilities/default.json:1-48](file://clients/desktop/src-tauri/capabilities/default.json#L1-L48)
+- [main.rs:1-200](file://clients/desktop/src-tauri/src/main.rs#L1-L200)
+- [lib.rs:1-9](file://clients/desktop/src-tauri/src/lib.rs#L1-L9)
+- [settings.rs:1-120](file://clients/desktop/src-tauri/src/settings.rs#L1-L120)
+- [notifier.rs:1-90](file://clients/desktop/src-tauri/src/notifier.rs#L1-L90)
+- [profile.rs:1-60](file://clients/desktop/src-tauri/src/profile.rs#L1-L60)
+- [shell/index.html:200-340](file://clients/desktop/shell/index.html#L200-L340)
+
+桌面层按职责划分为四类文件：
+
+| 层级 | 文件 | 主要职责 |
+| --- | --- | --- |
+| 应用入口 | `src/main.rs` | 插件装配、托盘、启动窗口、关闭行为、IPC 命令注册 |
+| 共享逻辑 | `src/lib.rs` | 导出 `settings` 与 `notifier` 供命令模块使用 |
+| 配置存储 | `src/settings.rs` | `DesktopSettings` 字段、网关校验、`ws_url` 推导与 JSON 落盘 |
+| 通知器 | `src/notifier.rs` | 登录态驱动、WS 票据轮转、心跳、断线重连、系统通知 |
+| 多开资料 | `src/profile.rs` | `--profile` / `EIM_PROFILE` 解析、名称清洗、稳定存储标识 |
+| 能力声明 | `capabilities/default.json` | 允许调用的窗口、远程 URL、每个命令的 `allow-<name>` 权限 |
+| 资源加载 | `tauri.conf.json` | `productName`、`version`、`frontendDist`、CSP、bundle 目标 |
+| 命令枚举 | `build.rs` | 根据 `app_manifest().commands(...)` 生成 ACL 清单 |
+| Shell 入口 | `shell/index.html` | 系统级标题栏、拖动区、服务器配置表单与探测回调 |
+| 运行入口 | `package.json` | `dev` 与 `build` 脚本直接委托给 Tauri CLI |
 
 **章节来源**
+- [lib.rs:1-9](file://clients/desktop/src-tauri/src/lib.rs#L1-L9)
+- [Cargo.toml:1-38](file://clients/desktop/src-tauri/Cargo.toml#L1-L38)
 - [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
-- [README.md:1-74](file://clients/desktop/README.md#L1-L74)
 
 ## 核心组件
 
-### 主进程与初始化（`main.rs`）
+### `main.rs` 原生入口
 
-`main.rs` 是 Rust 侧唯一可执行入口，承担以下职责：
+`main.rs` 是 Rust 侧唯一可执行目标，由 `Cargo.toml` 中 `[[bin]]` 声明为 `eim-desktop`。它依次完成以下工作：
 
-1. **平台初始化**：macOS 上关闭系统窗口状态恢复，避免“重新打开”闪退；Windows 上设置通知标识，否则 Toast 归属为 PowerShell。
-2. **Profile 解析**：从命令行 `--profile <name>`、`--profile=name` 或环境变量 `EIM_PROFILE` 读取当前 profile，并对名称做白名单清洗（字母数字 `-` `_`，最长 32，统一小写）。
-3. **Tauri 构建装配**：注册通知插件 `tauri_plugin_notification::init()` 与自动启动插件 `tauri_plugin_autostart`。
-4. **设置存储与通知器注入**：按 profile 确定配置目录，构造 `SettingsStore` 与 `Notifier`，分别 `app.manage(...)`。
-5. **主窗口创建**：加载 `index.html`，根据是否为 default 决定标题是否携带 profile 名；macOS/Windows 上去掉系统装饰、开启透明以实现自定义标题栏；并通过 `profile_identifier(profile_store_id(profile))` 做 profile 数据隔离。
-6. **TAURI_BRIDGE 注入**：把白名单 JS 脚本作为初始脚本注入每个窗口，实现最小 IPC 暴露。
-7. **通知权限请求**：`best-effort` 请求，拒绝不影响收消息。
-8. **托盘**：显示/设置/开机自启/退出四个菜单项，左键点击托盘切换主窗口显隐。
-9. **主窗口 CloseRequested**：阻止关闭，改为隐藏到托盘（IM 客户端惯例，保持后台收消息）。
+1. macOS 上写入系统偏好键值，防止自动恢复窗口状态造成闪退。
+2. 初始化结构化日志订阅。
+3. 解析命令行与环境变量中的 profile 名称。
+4. 启用通知插件与开机自启插件。
+5. 计算当前 profile 的设置目录；default profile 保持旧路径兼容。
+6. 若未配置 `server_url`，尝试用环境变量 `EIM_SERVER_URL` 预置有效网关。
+7. 把 `SettingsStore` 与 `Notifier` 注册进 Tauri 应用托管状态。
+8. 创建名为 `main` 的 WebView 窗口，默认先隐藏，等到页面通过 `window_set_auth_mode` 显式决定登录模式或主界面尺寸后再显示。
+9. macOS 与 Windows 上使用无系统装饰 + 透明窗口，使首页和登录页自行绘制圆角容器与品牌栏。
+10. 构造托盘菜单：显示主窗口、服务器设置、开机自启、退出；左键点击托盘切换主窗口可见性。
+11. 拦截 `CloseRequested`，阻止关闭并将主窗口隐入托盘。
+12. 通过 `generate_handler!` 注册全部 IPC 命令。
+13. 用 `run(generate_context!())` 启动事件循环。
 
-### 白名单桥接模型（`TAURI_BRIDGE`）
+命令白名单采用双重保护：
 
-由于 `tauri.conf.json` 中 `withGlobalTauri: false`，页面无法直接访问 `window.__TAURI__`。`main.rs` 中内联的 JS 脚本补建了一个最小对象：
+- `build.rs` 在构建期生成允许列表，并写入 `capabilities/default.json` 中的 `allow-<command>` 权限项。
+- 运行时注入的 `TAURI_BRIDGE` JS 仅在页面存在 `__TAURI_INTERNALS__` 时建立 `window.__TAURI__.core.invoke`，并对传入命令做二次 `allowed` 判断。
 
-- 仅暴露 `allowed` 白名单里的命令；
-- 任何未授权命令返回 `Promise.reject(new Error('command not allowed'))`；
-- 在纯浏览器环境（无 `__TAURI_INTERNALS__`）下直接跳过，零副作用。
-
-这与 `tauriBridge.ts` 中的 `isDesktopShell()` 检测形成双向契约：**只有真实运行在 Tauri 壳内才尝试调用**。
-
-### 设置持久化（`settings.rs`）
-
-`settings.rs` 提供跨重启的配置能力：
-
-| 名称 | 作用 |
-| --- | --- |
-| `DesktopSettings` | 保存 `session_scope`、`server_url` 与 `ws_url` |
-| `validate_server_url(raw)` | 仅允许 https，本地 `127.0.0.1` / `localhost` 允许 http，禁止 URL 含账号密码；非本机域名需命中 `EIM_ALLOWED_SERVER_ORIGINS` 白名单 |
-| `derive_ws_url(server_url)` | 把 `https://host` 推导为 `wss://host/ws`，`http://host` 推导为 `ws://host/ws` |
-| `SettingsStore` | 文件路径 + 内存镜像（`Mutex`）；`load` 容错损坏文件，`set_server` 先更新内存再落盘 |
-
-默认文件路径为 `~/Library/Application Support/com.enterpriseim.desktop/profiles/<name>/settings.json`，default profile 兼容旧路径（不含 `profiles/<name>`）。
-
-### 后台通知器（`notifier.rs`）
-
-`notifier.rs` 实现了**与 webview 生命周期无关**的消息链路：
-
-- `set_session(app, token, user_id)`：保存会话，复用已有 task，若已存在则先 abort 再新建；通过 `watch::channel<bool>` 下发停止信号；WS 地址通过 `resolve_ws_url(&self.settings.get())` 固定本次登录的目标，重连时也不重新读取其他环境的设置。
-- `clear_session()`：发送停止信号、abort 任务、清空 token 与 user_id。
-- `ws_loop`：循环连接 IM WebSocket（地址来自 `SettingsStore`），心跳每 25 秒发一次 ping 帧；收到 `Close` 或错误即进入 3 秒退避重连；遇到 401 则停止重连，等待前端刷新。
-- `handle_frame`：仅处理 `Chat` 类型帧、非本人发送、且主窗口未聚焦时发出系统通知。
+这样，未在白名单中的命令既不会通过 ACL 放行，也不会被 JS 层调用。
 
 **章节来源**
 - [main.rs:1-200](file://clients/desktop/src-tauri/src/main.rs#L1-L200)
-- [main.rs:201-600](file://clients/desktop/src-tauri/src/main.rs#L201-L600)
-- [settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
-- [notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
+- [main.rs:200-500](file://clients/desktop/src-tauri/src/main.rs#L200-L500)
+- [build.rs:1-43](file://clients/desktop/src-tauri/build.rs#L1-L43)
+- [capabilities/default.json:1-48](file://clients/desktop/src-tauri/capabilities/default.json#L1-L48)
+- [Cargo.toml:30-38](file://clients/desktop/src-tauri/Cargo.toml#L30-L38)
+
+### `lib.rs` 共享逻辑
+
+`lib.rs` 把配置存储与通知模块导出为 `eim_desktop_lib`，让 `main.rs` 可以按模块引用：
+
+- `pub mod notifier;`
+- `pub mod settings;`
+
+这种分层的意义在于：实际业务命令集中在 `main.rs` 内定义，而需要被多次复用的状态类型、URL 校验规则和 WS 地址推导放在独立文件中，便于测试覆盖。
+
+**章节来源**
+- [lib.rs:1-9](file://clients/desktop/src-tauri/src/lib.rs#L1-L9)
+
+### `settings.rs` 服务器地址配置
+
+`settings.rs` 维护每 profile 一份 JSON 设置文件，字段包括：
+
+| 字段 | 含义 | 备注 |
+| --- | --- | --- |
+| `session_scope` | 会话作用域标识 | 每次修改网关或 WS 地址时更换 UUID，避免旧页面的连接推送给新环境 |
+| `server_url` | 企业网关 HTTP 地址 | 为空表示未配置，启动页进入内置设置流程 |
+| `ws_url` | IM WebSocket 地址 | 为空时按网关地址推导 |
+
+校验规则如下：
+
+- 不能为空。
+- 格式必须能被 Tauri 的 URL 解析器识别。
+- 主机名缺失时报错。
+- 仅允许 `https://`；本机调试时允许 `http://127.0.0.1`、`http://localhost`、`http://::1`。
+- 禁止在 URL 中嵌入用户名或密码。
+- 当环境变量 `EIM_ALLOWED_SERVER_ORIGINS` 配置非空且目标不是本机时，必须以完整 origin 命中白名单。
+
+`derive_ws_url` 从 `server_url` 去除尾部斜杠并按协议转换：
+
+- `https://host` → `wss://host/ws`
+- `http://host` → `ws://host/ws`
+- 忽略主机后的路径部分；非法输入返回空串。
+
+`SettingsStore::load` 对不存在或损坏的文件走默认空设置；`set_server` 更新内存镜像后使用 `.json.tmp` 临时文件写盘，再用原子 `rename` 覆盖原文件，确保失败不会留下半写配置。
+
+```mermaid
+flowchart TD
+    Start["收到 server_url 与可选 ws_url"] --> Derive["计算派生 ws_url"]
+    Derive --> Equal{"与当前设置是否完全一致？"}
+    Equal -->|是| ReturnSame["返回现有对象"]
+    Equal -->|否| SwitchScope["生成新 session_scope"]
+    SwitchScope --> EnsureDir["保证设置目录存在"]
+    EnsureDir --> WriteTmp["写入 json.tmp"]
+    WriteTmp --> Rename{"重命名成功？"}
+    Rename -->|否| Rollback["保留原有内存设置"]
+    Rename -->|是| UpdateMem["同步内存镜像并返回"]
+    Rollback --> End["结束"]
+    UpdateMem --> End
+    ReturnSame --> End
+```
+
+**图表来源**
+- [settings.rs:90-180](file://clients/desktop/src-tauri/src/settings.rs#L90-L180)
+
+**章节来源**
+- [settings.rs:1-180](file://clients/desktop/src-tauri/src/settings.rs#L1-L180)
+
+### `notifier.rs` 系统通知与后台监听
+
+`Notifier` 是一个跨任务克隆共享的结构体，内部用 `Arc<Mutex<NotifierInner>>` 保护 token、异步任务和停止通道：
+
+| 公开方法 | 行为 |
+| --- | --- |
+| `new(settings)` | 初始化空 token、空任务与停止通道 |
+| `set_session(app, token, user_id)` | 保存 token，取消旧监听，固定本次连接的 WS 与 API base，通过 Tauri async runtime 启动 WS 循环 |
+| `clear_session()` | 广播停止信号，终止旧 task，清空 token |
+| `has_session()` | 暴露当前是否存在已设置会话 |
+| `notify_mail(app, title, body)` | 面向邮件场景的通知封装 |
+
+WS 循环负责：
+
+1. 检查停止信号和当前 token 是否仍等于创建时的值。
+2. 校验 `ws_url` 与 API base 是否可用。
+3. 向后端 `/api/v1/ws-ticket` 用 Bearer token 换取一次性票据。
+4. 以 `ticket=...` 查询参数发起连接。
+5. 每 25 秒发送 ping 帧。
+6. 文本消息反序列化为 `WsFrame` 后交由 `handle_frame`。
+7. 遇到 `Close`、读取错误或非文本消息时退出本轮循环。
+8. 空闲重连间隔为 3 秒。
+
+`handle_frame` 的过滤条件：
+
+- 仅处理 `Chat` 类型。
+- 发件人 id 与当前 user_id 相同时不提醒。
+- 主窗口存在、可见且聚焦时不打扰。
+- 正文超过 80 字符时截取并追加省略号；图片、文件或空载荷分别显示提示标签。
+
+Windows 使用 `tauri_winrt_notification`，并通过 AUMID 把 Toast 归属到产品名称，避免落入 PowerShell 或错误应用。macOS 与非 Windows 平台通过 `NotificationExt` 发起系统通知。
+
+```mermaid
+sequenceDiagram
+    participant UI as "Web SPA"
+    participant CMD as "Tauri 命令层"
+    participant STORE as "SettingsStore"
+    participant NOTIFY as "Notifier"
+    participant GATE as "后端网关"
+    participant IM as "IM WebSocket"
+    participant SYS as "操作系统通知中心"
+
+    UI->>CMD: 调用 set_session(token, user_id)
+    CMD->>STORE: get() 读取网关地址
+    STORE-->>CMD: server_url 与 ws_url
+    CMD->>NOTIFY: set_session(app, token, user_id)
+    NOTIFY->>NOTIFY: 取消旧任务并新建 watch 通道
+    loop 持续监听
+        NOTIFY->>GATE: POST 请求换票
+        GATE-->>NOTIFY: ticket
+        NOTIFY->>IM: 带 ticket 打开连接
+        IM-->>NOTIFY: Chat 文本帧
+        NOTIFY->>NOTIFY: 过滤本人消息、窗口焦点
+        NOTIFY->>SYS: show_notification(标题、正文)
+    end
+```
+
+**图表来源**
+- [notifier.rs:90-260](file://clients/desktop/src-tauri/src/notifier.rs#L90-L260)
+- [notifier.rs:260-400](file://clients/desktop/src-tauri/src/notifier.rs#L260-L400)
+- [settings.rs:30-70](file://clients/desktop/src-tauri/src/settings.rs#L30-L70)
+
+**章节来源**
+- [notifier.rs:1-400](file://clients/desktop/src-tauri/src/notifier.rs#L1-L400)
+
+### `profile.rs` 会话与多开隔离
+
+profile 用于在同一个安装里安全运行多个账号或环境：
+
+| 输入来源 | 优先级 |
+| --- | --- |
+| `--profile alice` | 最高 |
+| `--profile=alice` | 次高 |
+| `EIM_PROFILE` | 最低 |
+| 空值 | 回退为 `default` |
+
+`sanitize_profile` 只保留 ASCII 字母、数字、`-` 和 `_`，最大长度 32，并统一转换为小写。`profile_store_id` 用 FNV-1a 计算两段 64 位哈希，合并成 16 字节标识，作为 macOS 与 Windows 下 WKWebView 的 data store 区分符。
+
+在 `main.rs` 中：
+
+- default profile 的设置文件位于应用配置目录本身。
+- 非 default profile 位于 `profiles/<name>/settings.json`。
+- macOS 与 Windows 使用 `profile_identifier(profile_store_id(&profile))`。
+- Linux 等平台使用 `data_directory(profile_dir.join("webview"))`。
+
+这保证了不同 profile 的 cookie、LocalStorage、会议窗口复用状态相互隔离。
+
+**章节来源**
+- [profile.rs:1-80](file://clients/desktop/src-tauri/src/profile.rs#L1-L80)
+- [main.rs:120-190](file://clients/desktop/src-tauri/src/main.rs#L120-L190)
+
+### Tauri 配置与能力声明
+
+`tauri.conf.json` 定义了：
+
+- 产品名称、版本与应用标识。
+- 前端资源目录 `../shell`。
+- `withGlobalTauri` 为 `false`，因此不允许页面直接获得全局 `__TAURI__`。
+- CSP 限制脚本、样式、图像、字体与连接源，其中明确允许 `ipc:` 与 `http://ipc.localhost`。
+- bundle 为全平台目标，包含 macOS、Windows 与 Linux 图标。
+- macOS 指定 `Info.plist`。
+- 插件节点留空，功能通过 Tauri 插件与手动命令白名单实现。
+
+`capabilities/default.json` 将 `windows` 集合限定为 `main`、`settings`、`meeting`、`shot` 以及 `todo-sticky-*` 模式。remote URLs 允许开发服务器的 `http://127.0.0.1:*`、`http://localhost:*` 与任意 HTTPS 站点；permissions 逐一列出每个命令对应的 `allow-<name>`，而不是使用通配授权。
+
+**章节来源**
+- [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
+- [capabilities/default.json:1-48](file://clients/desktop/src-tauri/capabilities/default.json#L1-L48)
+
+### Shell 页面与内置设置页
+
+`shell/index.html` 既是首次使用的服务器配置入口，也提供与登录页一致的透明无边框外壳。它负责：
+
+- 显示 macOS 红绿灯按钮或 Windows/Linux 内嵌窗口按钮。
+- 实现品牌区与设置面板布局。
+- 绑定拖动事件，按鼠标位移调用 `window_move_by`。
+- 向 Rust 侧发起 `probe_server` 连通检测。
+- 检测 `tauri.core` 是否存在；没有时在页面给出提示。
+- 连通成功后跳转到 `<gateway>/chat`。
+- 失败时回到服务器设置表单并把错误原因展示出来。
+- 进入登录模式时请求 Rust 层调整窗口尺寸为登录窗规格。
+
+Rust 侧通过 `shell_base_url` 取得开发阶段 dev URL，或打包后的 `tauri://localhost/` / `http://tauri.localhost/`，再导航回内置首页，从而让“服务器设置…”菜单项复用同一主窗口。
+
+**章节来源**
+- [shell/index.html:200-340](file://clients/desktop/shell/index.html#L200-L340)
+- [main.rs:360-430](file://clients/desktop/src-tauri/src/main.rs#L360-L430)
 
 ## 架构总览
 
-下面两张图分别展示“窗口与能力声明架构”和“登录态 → 后台通知链路”。
-
 ```mermaid
 graph TB
-    subgraph "渲染进程（WebView）"
-        IDX["index.html"]
-        SETP["settings.html"]
-        STKP["sticky.html"]
-        SPA["Web SPA（网关托管）"]
+    subgraph "渲染进程"
+        INDEX["shell/index.html"]
+        WEBAPP["员工端 Web SPA"]
+        BRIDGE["window.__TAURI__.<br/>白名单 invoke"]
     end
 
     subgraph "Tauri 主进程"
-        CMD["tauri::generate_handler 命令表"]
-        ST["SettingsStore"]
-        NT["Notifier"]
-        TRAY["托盘菜单"]
-        WIN["WebviewWindow 集合"]
+        HANDLER["命令分发"]
+        SETTINGS["SettingsStore"]
+        NOTIFIER["后台 Notifier"]
+        TRAY["托盘与菜单"]
+        WINSET["窗口集"]
     end
 
-    CAP["capabilities/default.json<br/>windows + permissions + remote"]
-    CFG["tauri.conf.json<br/>CSP / bundle / frontendDist"]
+    CAP["default.json<br/>windows、remote、permission"]
+    CONF["tauri.conf.json<br/>CSP、bundle、资源目录"]
+    CFGSRV["settings.json"]
 
-    IDX -->|"get_server_state / set_server_urls"| CMD
-    SETP -->|"get_server_state / set_server_urls"| CMD
-    STKP -->|"get_todo_sticky / close_todo_sticky / open_todo_page"| CMD
-    SPA -->|"pushSession(token, userId) + sessionScope"| CMD
-    CMD --> ST
-    CMD --> NT
-    CMD --> WIN
-    CMD --> TRAY
-    CAP -.-> CMD
-    CFG -.-> IDX
+    WEBAPP --> BRIDGE
+    INDEX --> BRIDGE
+    BRIDGE --> HANDLER
+    HANDLER --> SETTINGS
+    HANDLER --> NOTIFIER
+    HANDLER --> WINSET
+    HANDLER --> TRAY
+    SETTINGS --> CFGSRV
+    NOTIFIER --> WEBAPP
+    CAP -.-> HANDLER
+    CONF -.-> INDEX
 ```
 
 **图表来源**
-- [main.rs:201-600](file://clients/desktop/src-tauri/src/main.rs#L201-L600)
-- [default.json:1-46](file://clients/desktop/src-tauri/capabilities/default.json#L1-L46)
+- [main.rs:200-500](file://clients/desktop/src-tauri/src/main.rs#L200-L500)
+- [capabilities/default.json:1-48](file://clients/desktop/src-tauri/capabilities/default.json#L1-L48)
 - [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
-
-```mermaid
-sequenceDiagram
-    participant SPA as "Web SPA"
-    participant BR as "tauriBridge.ts"
-    participant SS as "sessionScope.ts"
-    participant MAIN as "Tauri 主进程"
-    participant NST as "Notifier"
-    participant IM as "IM WebSocket"
-    participant OS as "系统通知框架"
-
-    SPA->>SS: 读取当前 origin 派生的 session_scope
-    SPA->>BR: pushSession(token, userId)
-    BR->>BR: confirmSessionOnce()
-    BR->>MAIN: core.invoke("set_session", {sessionScope, token, userId, confirmed})
-    MAIN->>MAIN: 比对 settings.session_scope 是否一致
-    alt 不一致
-        MAIN-->>BR: Err("服务器已切换，请重新登录")
-    else 一致
-        MAIN->>NST: set_session(token, user_id)
-        NST->>NST: ws_loop()
-        NST->>IM: connect_async(ws_url + "?token=...")
-        IM-->>NST: WsFrame.Chat(非本人)
-        NST->>MAIN: 判断主窗口未聚焦
-        MAIN-->>OS: native notification(title, body)
-        Note over NST,IM: 断线 3s 重连；25s 心跳；401 停连待前端刷新
-    end
-```
-
-**图表来源**
-- [tauriBridge.ts:1-200](file://clients/web/src/api/tauriBridge.ts#L1-L200)
-- [sessionScope.ts](file://clients/web/src/api/sessionScope.ts)
-- [notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
 
 ## 关键组件详解
 
-### shell 三入口
+### IPC 通信与命令模型
 
-| HTML 文件 | 入口路由 | 主要职责 |
+所有桌面命令都通过 `#[tauri::command]` 暴露，并在 `main.rs` 的 `invoke_handler!` 中集中注册。它们被分为以下类别：
+
+| 类别 | 示例命令 | 用途 |
 | --- | --- | --- |
-| `index.html` | 主窗口 `WebviewUrl::App("index.html")` | 首屏校验 `window.__TAURI__`，调 `get_server_state`；若 `has_url` 则 `location.replace(st.server_url + '/chat')`；否则弹出网关与可选 WSServer 输入框，提交 `set_server_urls` |
-| `settings.html` | 子窗口 `settings.html` | 载入 `st.server_url` / `st.ws_url` 回填；`save` 触发 `set_server_urls` 并提示 600ms 后关闭窗口；监听 `server-changed` 事件关闭自身 |
-| `sticky.html` | 子窗口 `sticky.html` | 拉取 `get_todo_sticky` JSON，渲染卡片；每秒倒计时 tick，到期 `close_todo_sticky`；点击或键盘回车回调 `open_todo_page` |
+| 配置与鉴权 | `get_server_state`、`probe_server`、`set_server_urls`、`set_session`、`clear_session` | 获取未配置状态、检测网关、写入服务地址、提交登录态 |
+| 窗口控制 | `window_minimize`、`window_toggle_maximize`、`window_close`、`window_start_drag`、`window_moveBy`、`window_set_auth_mode`、`set_main_fullscreen` | 自定义标题栏交互与登录模式尺寸 |
+| 会议 | `open_meeting_window`、`close_meeting_window` | 在独立窗口打开外部会议 URL |
+| 待办与邮件提醒 | `show_todo_sticky`、`get_todo_sticky`、`close_todo_sticky`、`open_todo_page` | 右侧置顶便利贴窗口 |
+| 截图 | `open_shot_overlay`、`show_shot_window`、`get_shot_payload`、`get_shot_conv`、`get_shot_token`、`finish_shot`、`cancel_shot`、`take_shot_result` | 打开截图覆盖层并与 Web 端交换画布数据 |
+| 文件 | `download_url`、`download_status`、`download_pause`、`download_cancel`、`open_file`、`reveal_file`、`locate_local_file` | 原生流式下载与系统文件操作 |
+| 通知 | `show_notification` | 直接从页面触发一次系统通知 |
 
-注意：`sticky.html` 要求创建窗口的命令必须是 `async`，因为同步命令会在主线程 IPC 回调里执行，`build()` 在 Windows 会卡死 UI 线程。
+需要注意两个约束：
+
+1. 需要在 `build.rs` 的 `commands(...)` 中新增命令名，否则会生成对应的 `allow-<command>`，但 Tauri 能力层仍然拒绝。
+2. 必须在 `capabilities/default.json` 的 `permissions` 加入对应权限项。
+3. 如需从页面 JS 直接调用，还必须写入 `TAURI_BRIDGE` 的 `allowed` 白名单。
+
+### 主窗口尺寸与登录模式
+
+主窗口没有在 Tauri 配置中硬编码最终宽高，而是按照是否配置服务器地址决定初始值：
+
+- 未配置服务器：`inner_size` 980×640，`min_inner_size` 760×520。
+- 已配置服务器：`inner_size` 1280×800，`min_inner_size` 1024×680。
+
+窗口先创建为不可见；内置首页根据 `open_setup` 标志与后端结果，通过 `window_set_auth_mode` 把窗口切为登录模式或主界面模式。这样做可以避免第一次打开时弹出大窗口再被页面缩小产生的视觉跳变。
+
+窗口关闭时：
+
+1. 调用 `prevent_close()`。
+2. 将主窗口隐藏。
+3. 托盘左侧单击再次显示并取回焦点。
+
+这样符合即时通讯客户端“关窗即驻留托盘”的常见行为。
+
+### 未配置服务端地址时的内置设置流程
 
 ```mermaid
 flowchart TD
-    Start(["用户打开应用"]) --> CheckTauri{"检测到 __TAURI__ ?"}
-    CheckTauri -->|否| Hint["提示请在桌面客户端内打开"]
-    CheckTauri -->|是| GetState["invoke get_server_state"]
-    GetState --> HasURL{"has_url ?"}
-    HasURL -->|是| Redirect["location.replace(server_url + '/chat')"]
-    HasURL -->|否| ShowSetup["显示网关地址与可选 WSServer 表单"]
-    ShowSetup --> SaveClick["点击 保存并进入"]
-    SaveClick --> Validate{"地址为空？"}
-    Validate -->|是| ErrHint["显示错误提示"]
-    Validate -->|否| SetUrls["invoke set_server_urls({serverUrl, wsUrl})"]
-    SetUrls --> DoRedirect["location.replace(server_url + '/chat')"]
-    ErrHint --> SaveClick
+    Start["启动主窗口并加载 index.html"] --> CheckToken{"是否有已有会话？"}
+    CheckToken -->|是| CheckSetup{"open_setup 置位？"}
+    CheckSetup -->|是| ShowForm["重置标记并停留在服务器设置页"]
+    CheckSetup -->|否| CheckConfig{"server_url 是否为空？"}
+    CheckToken -->|否| CheckConfig
+    CheckConfig -->|是| Probe["通过 probe_server 测试连通性"]
+    Probe --> CanReach{"可达？"}
+    CanReach -->|是| EnterChat["跳转 gateway/chat"]
+    CanReach -->|否| FormError["显示错误并重载设置页"]
+    CheckConfig -->|否| EnterMain["进入主界面"]
+    ShowForm --> Probe
+    EnterChat --> End(["就绪"])
+    FormError --> End
+    EnterMain --> End
 ```
 
 **图表来源**
-- [index.html:1-124](file://clients/desktop/shell/index.html#L1-L124)
+- [shell/index.html:260-340](file://clients/desktop/shell/index.html#L260-L340)
+- [main.rs:140-230](file://clients/desktop/src-tauri/src/main.rs#L140-L230)
 
-### 设置与服务器地址管理
+流程要点：
 
-`set_server_urls` 是 Web 端写入配置的唯一切口，其逻辑要点（换服事务，带原子性保障）：
+1. 页面首先检查 `window.__TAURI__`；不存在时说明在非 Tauri 环境中打开。
+2. 点击“测试连接并保存”会调用 Rust 侧 `probe_server`，避免跨站协议限制。
+3. 成功则替换当前 location 为目标网关下的聊天页面。
+4. 失败时在表单区域显示失败原因。
+5. 通过托盘“服务器设置…”也可重新调用 `show_server_setup`，它会复用同一 `main` 窗口并置位 `open_setup`。
+6. 设置成功后下次启动不再进入兜底流程。
 
-1. 调用 `validate_server_url(serverUrl)` 做协议/主机/白名单校验；
-2. 获取 `session_lock` 互斥锁，保证同一时间只有一个换服动作；
-3. **先停止旧监听**：调用 `state.notifier.clear_session().await` 结束之前的 IM WS 任务，并用相同锁保护，避免新连接与旧连接并发争抢；
-4. 清空暂存的 `SHOT_TOKEN` / `SHOT_CONV` 快照；
-5. 调用 `SettingsStore.set_server(url, ws_url)` 写磁盘（内部会轮换 `session_scope`）；
-6. 导航主窗口到 `{server_url}/login`（强制跳转到登录页以清除旧身份），show 并 focus；
-7. 广播 `server-changed` 事件给其他窗口（设置页收到后自动关闭）。
+### 托盘、开机自启与通知
 
-**安全约束**：`set_session` 会再次校验 `session_scope`——如果当前 `settings.session_scope` 与调用方传入的不一致（例如刚完成切换），直接返回 `"服务器已切换，请重新登录"`，禁止携带旧身份继续发消息。**`clear_session` 同样只在 `session_scope` 一致时才停止监听**，防止误清别的会话。这一机制确保换服过程中不会出现"用旧 token 往新地址发消息"的情况。
+托盘菜单包含四个项目：
 
-`validate_server_url` 的安全规则（审计 S-04）：
+- 显示主窗口。
+- 服务器设置。
+- 开机自启。
+- 退出。
 
-| 检查项 | 规则 |
-| --- | --- |
-| 协议 | 仅允许 `https`；`http` 仅限本机 `localhost` / `127.0.0.1` / `::1` |
-| 账号密码 | 禁止 URL 中嵌套用户名/密码 |
-| 远程白名单 | 当 `EIM_ALLOWED_SERVER_ORIGINS` 非空且非本机域名时，必须命中 |
+开机自启开关只在 default profile 生效；如果用户为其他 profile 打开托盘菜单，则把该项显示为未勾选状态，避免切换 profile 后互相覆盖自启配置。
 
-```mermaid
-flowchart TD
-    Input(["传入 raw 地址"]) --> Trim["去首尾空白与末尾斜杠"]
-    Trim --> Empty{"为空？"}
-    Empty -->|是| ErrEmpty["返回 '服务器地址不能为空'"]
-    Empty -->|否| Parse["tauri::Url::parse"]
-    Parse --> HostOK{"能取出 host 吗？"}
-    HostOK -->|否| ErrHost["返回 '服务器地址缺少主机名'"]
-    HostOK -->|是| Scheme{"scheme 分支"}
-    Scheme -->|https| OKProto["协议 OK"]
-    Scheme -->|http + 本机| OKProto
-    Scheme -->|其他| ErrProto["返回 '仅允许 https...'"]
-    OKProto --> Creds{"含账号密码？"}
-    Creds -->|是| ErrCred["返回 '服务器地址不能包含账号密码'"]
-    Creds -->|否| Whitelist{"EIM_ALLOWED_SERVER_ORIGINS 非空且非本机？"}
-    Whitelist -->|是| WLCheck{"origin 在白名单？"}
-    WLCheck -->|否| ErrWL["返回 '服务器地址不在白名单内'"]
-    WLCheck -->|是| Norm["规范化并返回"]
-    Whitelist -->|否| Norm
-```
+通知通道有两类调用者：
 
-**图表来源**
-- [settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
-
-### 换服事务与安全边界
-
-下图描述切换网关地址时的完整流程。所有步骤都在同一 `session_lock` 内顺序执行，`clear_session`、`set_server`、`navigate` 彼此不会交错。
-
-```mermaid
-sequenceDiagram
-    participant UI as "设置页 (settings.html)"
-    participant BR as "tauriBridge.ts"
-    participant SRV as "set_server_urls"
-    participant ST as "SettingsStore"
-    participant NST as "Notifier"
-    participant WIN as "主窗口"
-
-    UI->>BR: setServerUrls(serverUrl, wsUrl)
-    BR->>SRV: invoke set_server_urls({serverUrl, wsUrl})
-    SRV->>SRV: validate_server_url()
-    SRV->>SRV: 获取 session_lock
-    SRV->>NST: clear_session().await
-    note right of NST: 停止旧 WS 任务、清空 token/user_id
-    SRV->>ST: set_server(url, ws_url)<br/>旋转 session_scope
-    SRV->>WIN: navigate("{server_url}/login")
-    WIN->>WIN: show() + set_focus()
-    SRV->>UI: emit("server-changed", cfg)
-    UI->>UI: 关闭自身
-    SRV-->>BR: ServerState{has_url, session_scope}
-    note over SRV,BR: 后续 pushSession 会校验 session_scope<br/>不一致则拒绝 ("服务器已切换，请重新登录")
-```
-
-**相关位置**：[main.rs:1314-1386](file://clients/desktop/src-tauri/src/main.rs#L1314-L1386)
-
-### 多 profile 隔离
-
-`main.rs` 的 profile 逻辑围绕三点展开：
-
-| 关注点 | default profile | 非 default profile |
-| --- | --- | --- |
-| 配置目录 | 根 `config_dir` | `config_dir/profiles/<name>` |
-| 主窗口标题 | `企业通讯助手` | `企业通讯助手 · alice` |
-| 通知开关/开机自启 | 由托盘菜单管理 | 仅只读显示，勾选无效 |
-| WebView 数据 | `profile_identifier(profile_store_id(profile))` | 同上；Linux 走 `data_directory` |
-| 便捷预设 | 无 | 可通过 `EIM_SERVER_URL` 首次预置（仅首次且校验通过才写入） |
-
-`sanitize_profile` 对非法字符过滤并限制 32 长度，`profile_store_id` 用 FNV-1a 双 hash 派生 16 字节稳定标识，保证相同 name 得到相同 store ID、不同 name 得到不同 ID。
-
-### 能力声明与命令白名单
-
-**`capabilities/default.json`**
-
-- `identifier`: `default`，供 `tauri.conf.json` 引用；
-- `windows`: `["main", "settings", "meeting", "shot", "todo-sticky-*"]`，匹配所有便利贴窗口 label；
-- `remote.urls`: 允许 `http://127.0.0.1:*`、`http://localhost:*`、`https://*` 上的远程页面调用命令；
-- `permissions`: 列明 `core:default`、`notification:default` 及全部 `allow-<command>`。
-
-**`build.rs`**
-
-构建期通过 `tauri_build::AppManifest::new().commands(&[...])` 生成 `allow-get-server-state` / `deny-get-server-state` 等宏引用，使 `capabilities/default.json` 中对这些命令的许可编译期生效。列表与 `main.rs` 中 `generate_handler![]` 一一对应。
-
-**`tauri.conf.json`**
-
-- `productName`、`identifier` = `com.enterpriseim.desktop`；
-- `build.frontendDist` = `../shell`；
-- `app.withGlobalTauri: false` 是安全基线（配合 `TAURI_BRIDGE` 白名单）；
-- `app.security.csp` 限制 `script-src` / `connect-src` 为 `self` / `ipc:`；
-- `bundle.active: true`，`targets: "all"`，并通过 `macOS.infoPlist` 关联 `Info.plist`。
-
-**`Info.plist`**
-
-声明 macOS 三项能力描述：摄像头、麦克风、本地网络。
-
-```mermaid
-classDiagram
-    class SettingsStore {
-        +PathBuf path
-        +DesktopSettings data
-        +load(path) Self
-        +get() DesktopSettings
-        +set_server(server_url, ws_url) DesktopSettings
-        +default_path(config_dir) PathBuf
-    }
-
-    class DesktopSettings {
-        +String session_scope
-        +String server_url
-        +String ws_url
-    }
-
-    class Notifier {
-        +Arc~Mutex~NotifierInner~~ inner
-        +Arc~SettingsStore~~ settings
-        +new(settings) Notifier
-        +set_session(app, token, user_id) void
-        +clear_session() void
-        +current_token() Option~String~
-        +current_user_id() Option~Uuid~
-    }
-
-    class NotifierInner {
-        +Option~String~ token
-        +Option~Uuid~ user_id
-        +Option~JoinHandle~ task~
-        +Option~Sender~stop_tx~~
-    }
-
-    class ServerState {
-        +String session_scope
-        +String server_url
-        +String ws_url
-        +bool has_url
-        +bool open_setup
-    }
-
-    class ProfileContext {
-        +String profile
-        +PathBuf dir
-    }
-
-    Notifier --> SettingsStore : "读取 ws_url"
-    Notifier --> NotifierInner : "持有"
-    main_rs : "manage(Notifier, ProfileContext)"
-    settings_rs : "被 notifier 使用"
-```
-
-**图表来源**
-- [lib.rs:1-9](file://clients/desktop/src-tauri/src/lib.rs#L1-L9)
-- [main.rs:201-600](file://clients/desktop/src-tauri/src/main.rs#L201-L600)
-- [settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
-- [notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
-
-### 与 Web 端的 IPC 约定
-
-| 调用方 | 原生命令 | 入参 | 说明 |
-| --- | --- | --- | --- |
-| `index.html` | `get_server_state` | 无 | 返回 `{server_url, ws_url, has_url, session_scope}` |
-| `index.html` / `settings.html` | `set_server_urls` | `{serverUrl, wsUrl}` | 保存配置并触发后端重连（换服事务） |
-| `tauriBridge.ts` | `set_session` | `{sessionScope, token, userId, confirmed}` | 推送会话前校验 `sessionScope == settings.session_scope` |
-| `tauriBridge.ts` | `clear_session` | `{sessionScope}` | 仅当 scope 一致才停止监听 |
-| `tauriBridge.ts` | `capture_screen` | — | 整屏截屏 |
-| `tauriBridge.ts` | `open_meeting_window` / `close_meeting_window` | — | 会议独立窗口 |
-| `tauriBridge.ts` | `download_url` / `download_status` / `download_pause` / `download_cancel` | — | 原生流式下载 |
-| `tauriBridge.ts` | `open_file` / `reveal_file` / `locate_local_file` | — | 本地文件定位与显示 |
-| `tauriBridge.ts` | `set_main_fullscreen` | `{fullscreen}` | 全屏切换（截图编辑层） |
-| `tauriBridge.ts` | `window_minimize` / `window_toggle_maximize` / `window_close` / `window_start_drag` / `window_set_auth_mode` | — | 自定义标题栏控件 |
-| `tauriBridge.ts` | `open_shot_overlay` / `show_shot_window` / `get_shot_payload` / `get_shot_conv` / `get_shot_token` / `finish_shot` / `cancel_shot` / `take_shot_result` | — | 截图覆盖窗口 |
-| `tauriBridge.ts` | `show_notification` | — | 主动触发自定义系统通知 |
-| `sticky.html` | `show_todo_sticky` | `{kind, title, time, seconds, slot, page, sender}` | 异步，弹出便利贴 |
-| `sticky.html` | `get_todo_sticky` | 无 | 读取自己 label 对应的 payload |
-| `sticky.html` | `close_todo_sticky` | 无 | 删除 payload 并关窗 |
-| `sticky.html` | `open_todo_page` | 无 | 关闭自己并唤起主窗口跳转对应页面 |
-
-**注意**：
-
-- `tauriBridge.ts` 对所有 invoke 调用都包裹了 `.catch(() => {})`，因此在不支持的环境或非 Tauri 环境下静默失败；`pushSession` 额外通过 `confirmSessionOnce()` 弹窗确认并以 `localStorage` 记忆选择，属于审计 S-04 的高权限操作保护。
-- `pushSession` 通过 `sessionScope()`（[`sessionScope.ts`](file://clients/web/src/api/sessionScope.ts)）按 origin 派生 `sessionScope` 一并传给原生层，用于区分不同窗口上下文；`set_session` 会把它与 `settings.session_scope` 对比，不一致即拒绝。
+- 后台监听器在收到非本人 Chat 消息且主窗口不在前台时发出原生通知。
+- Web 端可直接通过 `show_notification` 命令发起一次性通知，适合邮件等 WebView 原生 `Notification API` 不可用的场景。
 
 **章节来源**
-- [index.html:1-124](file://clients/desktop/shell/index.html#L1-L124)
-- [settings.html:1-93](file://clients/desktop/shell/settings.html#L1-L93)
-- [sticky.html:1-102](file://clients/desktop/shell/sticky.html#L1-L102)
-- [tauriBridge.ts:1-200](file://clients/web/src/api/tauriBridge.ts#L1-L200)
-- [sessionScope.ts](file://clients/web/src/api/sessionScope.ts)
+- [main.rs:230-320](file://clients/desktop/src-tauri/src/main.rs#L230-L320)
+- [notifier.rs:280-380](file://clients/desktop/src-tauri/src/notifier.rs#L280-L380)
+- [shell/index.html:230-320](file://clients/desktop/shell/index.html#L230-L320)
 
-## 依赖关系分析
+## 平台差异与打包注意事项
 
-Rust 侧依赖集中在 `Cargo.toml`：
+### Windows
 
-| 包 | 用途 |
+| 差异点 | 表现 |
 | --- | --- |
-| `tauri` 2 + `tray-icon`, `image-png`, `macos-private-api` | 窗口、托盘图标、macOS 私有 API（便利贴首次点击） |
-| `tauri-plugin-notification` | 原生系统通知 |
-| `tauri-plugin-autostart` | 开机自启（LaunchAgent） |
-| `tokio-tungstenite` | 后台 IM WebSocket 长连接 |
-| `protocol` | 复用 `WsFrame` / `WsMessageType` 帧协议 |
-| `tokio` (`time` feature) | `interval` 心跳 |
-| `futures-util` | Stream/Sink trait |
-| `tracing` / `tracing-subscriber` | 日志 |
-| `anyhow` / `uuid` / `base64` / `serde_json` | 通用工具 |
+| 通知身份 | 启动时调用 Win32 接口设置 AUMID，并把显示名与图标写入注册表分支 |
+| 文件拖放 | 主窗口禁用原生拖拽处理器，让 HTML5 拖拽正常用于通讯录排序等场景 |
+| 打开与定位文件 | 使用 `ShellExecuteW` 调用默认程序或 `explorer.exe /select,...` |
+| 内置协议 | `shell_base_url` 默认使用 `http://tauri.localhost/` |
+| 通知库 | 额外引入 `tauri-winrt-notification`、`winreg` 与 `windows-sys` |
 
-Windows 还引入了 `tauri-winrt-notification`、`winreg`、`windows-sys`，用于设置通知 AUMID 与托盘 icon。
+Windows 上的托盘与系统 Toast 必须配合 AppUserModelID，否则可能归到系统或其他应用名下。构建产物会嵌入 tray 图标，用于托盘显示。
+
+### macOS
+
+| 差异点 | 表现 |
+| --- | --- |
+| 自定义标题栏 | 主窗口与会议窗口都关闭系统装饰并透明化 |
+| 多开隔离 | 使用 `profile_identifier` 而非 data directory |
+| 弹窗行为 | 便利贴窗口设置 `accept_first_mouse(true)`，首次点击即可激活 |
+| 通知 | 使用 `NotificationExt` 标准通道 |
+| Info.plist | 由 bundle 配置引用，可用于附加系统权限声明 |
+| 生命周期 | 启动时写入 `ApplePersistenceIgnoreState`，关闭系统“重新打开窗口”的恢复行为 |
+
+注意：如果未来改用系统级应用图标或剪贴板能力，通常需要修改 `Info.plist` 及相应的 macOS 权限声明。
+
+### Linux
+
+| 差异点 | 表现 |
+| --- | --- |
+| 自定义标题栏 | 主窗口保留系统装饰，因 Linux 下透明和无边框行为较不稳定 |
+| 多开隔离 | 使用 `data_directory(profile_dir.join("webview"))` |
+| 打开文件 | 使用 `xdg-open path` |
+| 定位文件 | 使用 `xdg-open dir`，即打开所在目录 |
+| 协议地址 | 默认使用 `tauri://localhost/` |
+
+Linux 上依赖发行版的消息中心支持系统通知；部分桌面环境需要开启通知权限或相关 systemd/XDG 服务。
+
+### 打包与构建
 
 ```mermaid
-graph LR
-    MAIN["main.rs"] --> SETTINGS["settings.rs"]
-    MAIN --> NOTIFIER["notifier.rs"]
-    NOTIFIER --> SETTINGS
-    LIB["lib.rs"] --> SETTINGS
-    LIB --> NOTIFIER
-    MAIN --> TAU["tauri 2 crate"]
-    NOTIFIER --> TOKIO["tokio-tungstenite"]
-    NOTIFIER --> PROTO["protocol (WsFrame)"]
+flowchart LR
+    NPM["pnpm run tauri build"]
+    RUST["cargo / tauri-build 编译 main.rs"]
+    FRONT["复制 shell 目录"]
+    GEN["build.rs 生成命令 ACL"]
+    CAPGEN["写入 gen schemas 与 capabilities"]
+    BUNDLE["按 tauri.conf.json 生成安装包"]
+    INFOPLIST["合并 Info.plist"]
+
+    NPM --> RUST
+    NPM --> FRONT
+    RUST --> GEN
+    RUST --> CAPGEN
+    FRONT --> BUNDLE
+    CAPGEN --> BUNDLE
+    RUST --> BUNDLE
+    INFOPLIST --> BUNDLE
 ```
 
 **图表来源**
-- [Cargo.toml:1-38](file://clients/desktop/src-tauri/Cargo.toml#L1-L38)
-- [lib.rs:1-9](file://clients/desktop/src-tauri/src/lib.rs#L1-L9)
+- [package.json:1-15](file://clients/desktop/package.json#L1-L15)
+- [build.rs:1-43](file://clients/desktop/src-tauri/build.rs#L1-L43)
+- [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
+
+构建关键约束：
+
+- `Cargo.toml` 中 `build-dependencies` 只声明 `tauri-build = { version = "2" }`，`build.rs` 在构建时生成命令白名单。
+- `build.rs` 的 `commands(...)` 数组必须与 `main.rs` 中的命令保持一致；新增命令时必须同时补全三处：`build.rs`、`default.json`、`TAURI_BRIDGE`。
+- `tauri.conf.json` 的 `build.frontendDist` 指向 `../shell`，因此部署前必须把 shell 资源准备好。
+- bundle 图标数组包含 `.icns`、`.png` 与托盘图标；缺少任一图标可能在特定平台上导致打包报错。
+- `plugins` 节点为空，说明本壳层没有使用 Tauri 官方插件清单方式扩展能力，而是直接编写命令。
 
 **章节来源**
-- [Cargo.toml:1-38](file://clients/desktop/src-tauri/Cargo.toml#L1-L38)
+- [package.json:1-15](file://clients/desktop/package.json#L1-L15)
+- [build.rs:1-43](file://clients/desktop/src-tauri/build.rs#L1-L43)
+- [Cargo.toml:8-38](file://clients/desktop/src-tauri/Cargo.toml#L8-L38)
+- [tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)
 
-## 性能与打包分发
+## 扩展指南
 
-### 开发与开发模式
+### 添加新的桌面命令
 
-- 前置网关与 IM 服务已启动；
-- `pnpm dev` 自动完成编译（Rust 首次约 3–5 分钟）与启动客户端；
-- `TAURI_BRIDGE` 在 dev/prod 一致，因为图标通过 `include_bytes!` 在编译期嵌入。
+1. 在 `main.rs` 定义 `#[tauri::command]` 函数。
+2. 在 `invoke_handler!` 中添加命令名。
+3. 重新运行构建，让 `build.rs` 生成 `allow-<command>`。
+4. 在 `capabilities/default.json` 的 `permissions` 中加入 `allow-<command>`。
+5. 如果命令需要从 `window.__TAURI__` 调用，在 `TAURI_BRIDGE` 白名单中添加命令字符串。
+6. 若该命令会在未授权场景下被调用，不要将其加入 JS 白名单；此时只能通过 `main.rs` 内的受信逻辑间接调用。
+7. 为命令补充日志，特别是涉及文件、URL、下载和会话状态的路径。
 
-### 多开测试
+建议的命令签名遵循以下约定：
 
-- `./scripts/open-multi.sh` 默认拉起 alice / bob，也可传参指定；
-- `EIM_SERVER_URL=http://127.0.0.1:8180 ./scripts/open-multi.sh` 可在该 profile 首次启动时预置网关；
-- 各 profile 的 `settings.json` 物理分离，WebView 数据也隔离。
+- 需要异步 I/O 时使用 `async fn`。
+- 返回 `Result<T, String>`，错误转为用户可读描述。
+- 对外部 URL、文件路径和 URL query 参数先做最小合法性检查。
+- 需要共享状态时用 `AppHandle.state::<...>()` 或已有的 `DesktopState`、`ProfileContext`。
 
-### 打包与分发
+### 修改主窗口尺寸
 
-- `pnpm tauri icon shell/../src-tauri/icons/icon.png` 生成全平台图标集；
-- `pnpm build` 产出 `.app` / `.dmg` 至 `src-tauri/target/release/bundle/`；
-- bundle 包含 `icon.icns`、`icon.png`、`tray-32.png`，macOS plist 指向 `Info.plist`。
+如果需要为某个页面或模式单独设置尺寸，推荐通过 `window_set_auth_mode` 传递登录或主界面模式，由 Rust 侧决定宽度、高度与最小尺寸。当前默认值为：
 
-### wss 能力边界
+- 配置流程：980×640，最小 760×520。
+- 主界面：1280×800，最小 1024×680。
 
-当前仓库内网 ws 场景无碍；若网关使用 https，需要为 `tokio-tungstenite` 启用 TLS feature 才可建立 wss 连接（属于已知边界，见 README 说明）。
+避免直接在 Web 端调用 `window.open` 以外的方式改变 WebView 物理大小，因为托盘、多显示器和 DPI 缩放会让窗口尺寸与期望不一致。
 
-[本节为通用指导，不直接分析具体代码文件]
+修改尺寸时应同时检查：
+
+1. `inner_size` 与 `min_inner_size` 是否与登录模式、主界面模式保持一致。
+2. `show_server_setup` 与托盘“显示主窗口”是否会意外展开到一个超大尺寸。
+3. `show_todo_sticky`、会议窗口、截图窗口等子窗口的宽高与主窗口比例是否协调。
+4. macOS 与 Windows 的自定义标题栏阴影与圆角是否会被截断。
+
+### 接入新通知通道
+
+新增通知通道的推荐做法是：
+
+1. 在 `notifier.rs` 中增加一个公开函数，接收 `AppHandle`、标题、正文与可选上下文。
+2. 在正文超出 `BODY_MAX` 或邮件场景的 `MAIL_BODY_MAX` 时进行换行折叠与裁剪。
+3. 使用 `show_notification` 分派到平台实现。
+4. 如需要独立的窗口或 toast 动作，可在 `main.rs` 新增命令并通过 `app.notification()` 扩展 builder。
+5. 若属于 IM 消息范畴，应继续通过 `WsFrame` 解析并继承“仅非本人消息、窗口失焦才提醒”的策略。
+6. 如该通知需要独立于登录态，应在函数签名中显式传入必要信息，不要读取可能被其他 profile 覆盖的全局状态。
+
+注意：
+
+- 不要在纯浏览器环境中假定 `window.Notification` 可用；WebView2 与 Tauri 渲染层的行为与系统浏览器不同。
+- Windows 上必须保留 AUMID，否则通知会落入错误的通知队列。
+- 频繁弹通知会造成系统提示泛滥，应在调用方去重；例如相同会话短时间内重复推送时可跳过。
+
+**章节来源**
+- [notifier.rs:280-400](file://clients/desktop/src-tauri/src/notifier.rs#L280-L400)
+- [build.rs:1-43](file://clients/desktop/src-tauri/build.rs#L1-L43)
+- [capabilities/default.json:1-48](file://clients/desktop/src-tauri/capabilities/default.json#L1-L48)
 
 ## 常见问题排查
 
-### 问题一：窗口置顶不生效
-
-**症状**：便利贴 `sticky.html` 弹出来之后在其他应用后面、或者点击失效。
-
-**排查步骤**
-
-1. 检查是否通过 `show_todo_sticky` 的 `always_on_top(true)` 创建窗口；这是置顶的唯一路径（见 `main.rs` 便利贴 builder 段）。
-2. 便利贴创建必须在 `async` 命令中执行——若误用在同步命令里，Windows 上 `build()` 会阻塞 UI 线程导致窗口不可见；日志中会有 `打开待办提醒失败` 的报错。
-3. 首次点击交互需要 `accept_first_mouse(true)`，该选项仅在 macOS 平台生效；如果是在其他平台测试，点击不会立即激活应用。
-4. 窗口初始为 `visible(false)`，必须显式调用 `win.show()` 才会真正渲染，且随后还会按显示器边界计算坐标——当找不到 `main` 窗口时可回退到 `primary_monitor()`。
-5. 如果设置了 shadow/false，某些窗口管理器可能对透明无边框窗口处理不同，建议保留默认 `shadow(false)` 的组合（无阴影但透明）。
-
-**相关位置**：[main.rs:600-900](file://clients/desktop/src-tauri/src/main.rs#L600-L900)、[sticky.html:1-102](file://clients/desktop/shell/sticky.html#L1-L102)
-
-### 问题二：通知未触发
-
-**症状**：收到新消息但系统没有弹出通知。
-
-**排查步骤**
-
-1. **检查通知权限**：`main.rs` 会在 setup 阶段调用 `app.notification().request_permission()`，`best-effort` 失败会打印 debug 日志。macOS 会弹窗授权，如果被拒绝则通知永远不出现（不影响收消息）。
-2. **检查当前会话**：`Notifier::set_session` 只有在拿到 `token` 后才启动监听；若页面未调用 `pushSession`，或用户拒绝了二次确认（`confirmSessionOnce`），就不会有后台监听。
-3. **检查 WS 地址**：`ws_loop` 从 `SettingsStore.get()` 取地址，为空时会打 `未配置 IM WS 地址，监听暂停` 并直接 return，此时不会有连接也不会重试。
-4. **检查 401**：如果网关返回 401，`ws_loop` 会停止重连并打印 `会话令牌已过期（401），等待前端刷新后重启监听`，直到前端再次 `set_session`。
-5. **检查消息类型**：`handle_frame` 只对 `WsMessageType::Chat` 有效；其他帧类型会被静默忽略。
-6. **检查主窗口焦点**：只有主窗口未聚焦时才弹通知；主窗口聚焦时默认不打扰。
-7. **检查 WS 链接串**：WS 地址默认由 `derive_ws_url` 从 `server_url` 推导，如果手动填入的 `wsUrl` 格式不对（例如不带 `/ws`），连接会失败但不会抛出异常。
-
-**相关位置**：[notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)、[settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
-
-### 问题三：切换环境后仍使用旧会话
-
-**症状**：在设置页改了网关地址后，之前收到的旧消息仍在通知；或在新的地址继续收到了基于旧 token 的通知。
-
-**排查要点**（对应换服事务设计）
-
-1. 切换到新网关后，主窗口被重定向到 `{new_url}/login`，旧的 `session_scope` 在 `SettingsStore` 中被替换为新 UUID；
-2. 如果在新地址收到"服务器已切换，请重新登录"，说明当前 `settings.session_scope != 调用方传入的 sessionScope`——这是预期行为，**必须重新登录后才可恢复后台监听**；
-3. `clear_session` 只在 `session_scope` 相同时才停止监听，因此旧监听不会被意外中断，也不会在换服期间误清新会话；
-4. 若发现旧通知仍有输出，请检查 `notifier.clear_session` 是否真正 await 完毕（`set_server_urls` 中已 await），以及是否存在多窗口各自持有一份 `Notifier` 副本。
-
-**相关位置**：[main.rs:1314-1386](file://clients/desktop/src-tauri/src/main.rs#L1314-L1386)、[notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
-
-### 问题四：打包后静默退出
-
-**症状**：双击应用图标后程序迅速结束，托盘也不出现。
-
-**排查步骤**
-
-1. **检查 CLI 参数**：`parse_profile` 从命令行 `--profile=<name>` 或 `--profile <name>` 解析；如果外部启动脚本带入了未知参数或参数顺序错误，profile 会被 `sanitize_profile` 清洗为空从而落到 `default`，通常不会致命，但若脚本传参形如 `--profile=`（空值）会走到 `default` 而非 panic。
-2. **检查配置目录**：setup 阶段调用 `app.path().app_config_dir()`，若返回错误（权限/不可写），`map_err` 会把错误以字符串形式上报；确认应用对用户可写 `~/Library/Application Support/<bundle id>`。
-3. **检查首次 `EIM_SERVER_URL`**：若传入了非法地址，`validate_server_url` 会返回错误并用 `tracing::warn!` 输出，然后跳过——不会阻断启动。
-4. **检查托盘图标**：`TRAY_ICON` 使用 `include_bytes!("../icons/tray-32.png")` 编译期嵌入；如果构建产物里没有这个资源，二进制将无法编译。
-5. **检查 `tray_icon` 解析**：图标加载失败会通过 `map_err` 包装成 `TrayIconBuilder` 构建失败，同样会中断启动。
-6. **检查 `infoPlist` 关联**：`tauri.conf.json` 中 `"macOS": {"infoPlist": "Info.plist"}`，如果 Info.plist 缺失或被删，macOS 打包会失败或在安装时报错。
-7. **调试开关**：程序启动会用 `EnvFilter::try_from_default_env()` 接管日志级别；若环境变量设置了 `RUST_LOG=eim_desktop=trace`，可以把 `debug` 级别的连接/权限/重连日志全部打印出来，快速定位是哪一步失败。
-
-**相关位置**：[main.rs:1-200](file://clients/desktop/src-tauri/src/main.rs#L1-L200)、[tauri.conf.json:1-25](file://clients/desktop/src-tauri/tauri.conf.json#L1-L25)、[Info.plist:1-12](file://clients/desktop/src-tauri/Info.plist#L1-L12)
+| 问题 | 可能原因 | 排查建议 |
+| --- | --- | --- |
+| 页面提示未检测到 Tauri 运行环境 | 直接在浏览器打开 `index.html`，或未通过 `pnpm run tauri dev` | 确认调用的是 `window.__TAURI__.core.invoke`，且外层有 `isDesktopShell()` 判断 |
+| `command not allowed` | 命令未在 `TAURI_BRIDGE` 白名单 | 将命令名加入内联 JS 白名单 |
+| Tauri 报能力拒绝 | `capabilities/default.json` 缺少 `allow-<command>` | 检查构建后 schema 与实际 permissions |
+| 构建后命令仍未出现 | 忘记在 `build.rs` 的 commands 数组添加 | 重新运行 `tauri build` |
+| 设置页始终不出现 | 未调用 `show_server_setup`，或 `open_setup` 未置位 | 检查托盘菜单事件处理与 URL fragment 重置逻辑 |
+| 通知归属 PowerShell | Windows AUMID 未设置 | 查看 `ensure_notification_identity` 是否被执行 |
+| 消息到达但未提示 | 主窗口可见且聚焦、本人消息、无 session、WS 地址为空 | 检查 `handle_frame` 的三项过滤与后台 task 是否存活 |
+| 通知权限被拒绝 | 用户拒绝或平台权限策略 | 这是 best-effort 行为，不应阻塞登录流程 |
+| 下载中断 | 网络断开、暂停、取消或 HTTP 非成功状态 | 查看 `download-status` 的 `status`、`error` 与 `path` |
+| 配置保存失败 | 文件系统只读、临时文件写入失败 | 使用 `.json.tmp` 原子替换的日志位置检查权限 |
+| 切换服务器后旧连接仍有推送 | `session_scope` 未轮换 | 确认 `set_server` 每次都生成新 UUID |
+| 另一个 profile 覆盖自启 | 非 default profile 打开托盘 | 这是预期设计；只有 default profile 能修改自启 |
+| 会议窗口需要重新登录 | 没有共用 profile data store | 检查 `profile_identifier` 或 `data_directory` 是否按当前 profile 配置 |
+| 打包后静态资源 404 | `frontendDist` 未正确复制到产物 | 确认构建链包含 `../shell` 并且未被 gitignore 排除 |
+| 多显示器托利多屏显示异常 | 便利贴只锚定主窗口监视器 | 检查 `current_monitor.or_else(primary_monitor)` 的逻辑 |
 
 **章节来源**
 - [main.rs:1-200](file://clients/desktop/src-tauri/src/main.rs#L1-L200)
-- [main.rs:1314-1386](file://clients/desktop/src-tauri/src/main.rs#L1314-L1386)
-- [notifier.rs:1-200](file://clients/desktop/src-tauri/src/notifier.rs#L1-L200)
-- [settings.rs:1-200](file://clients/desktop/src-tauri/src/settings.rs#L1-L200)
+- [main.rs:300-520](file://clients/desktop/src-tauri/src/main.rs#L300-L520)
+- [settings.rs:60-180](file://clients/desktop/src-tauri/src/settings.rs#L60-L180)
+- [notifier.rs:100-260](file://clients/desktop/src-tauri/src/notifier.rs#L100-L260)
 
-## 总结
+## 结论
 
-本项目的桌面壳采用典型的"Tauri 2 + 系统 WebView + Rust 原生能力层"架构：
+桌面端 Tauri 壳的核心价值是把企业通讯的关键体验放在浏览器之外：托盘常驻、原生通知、多 profile 会话隔离、会议独立窗口和本地文件操作都由 Rust 主进程统一管理，Web 端只通过严格白名单的 IPC 命令与配置。
 
-- **渲染隔离**：`withGlobalTauri: false` 配合 `TAURI_BRIDGE` 白名单 JS 与 `capabilities/default.json` 的 `permissions.allow-*`，只在白名单内的命令可被调用；`tauriBridge.ts` 的 `isDesktopShell()` 与 `__TAURI__` 检测确保浏览器环境零副作用。
-- **窗口体系**：`index.html`（主窗口 + 首次配置引导）、`settings.html`（服务器地址设置）、`sticky.html`（系统级置顶便利贴，`always_on_top` + 无边框透明）。
-- **能力声明**：`build.rs` 在构建期生成 `allow-<command>` 声明，与 `generate_handler![]` 命令表严格对齐；`capabilities/default.json` 集中授予权限并开放给 `http://127.0.0.1:*`、`http://localhost:*`、`https://*` 上的远程页面。
-- **通知链路**：`tauriBridge.pushSession` 携带 `sessionScope` → 原生 `set_session` 校验 `session_scope` 一致性 → `notifier.ws_loop` 直连 IM WebSocket，25 秒心跳、3 秒重连、401 停连等待前端刷新。
-- **换服事务**：`set_server_urls` 在 `session_lock` 内先 `clear_session`、再写 `SettingsStore`（轮换 `session_scope`）、再 `navigate('/login')`，最后广播 `server-changed`；`set_session` / `clear_session` 以 `session_scope` 为准判定是否执行，**禁止携带旧身份继续与新地址通信**。
-- **设置与多 profile**：`settings.rs` 提供 https-only 的校验与同源 `/ws` 推导；`main.rs` 基于 `--profile` / `EIM_PROFILE` 做独立的 `settings.json` 与 `profile_identifier`/`data_directory` 数据隔离；`EIM_SERVER_URL` 仅供首次预置。
-- **打包分发**：`pnpm build` 输出 `target/release/bundle/` 下的 `.app` / `.dmg`；macOS 通过 `Info.plist` 声明摄像头、麦克风与本地网络使用目的。
+设计中最值得延续的原则有三条：
 
-对于排障，建议优先从 `RUST_LOG=eim_desktop=trace` 入手，结合 `capabilities/default.json` 的权限列表逐条核对，能快速区分"未授权""连接失败""权限被拒""服务器已切换"四类根因。
+1. **命令最小暴露**：ACL、capability permission、JS 白名单三者共同收敛攻击面。
+2. **配置事务安全**：`validate_server_url` 加临时文件 + 原子重命名，避免写坏配置文件。
+3. **后台链路独立于页面**：`Notifier` 持有 token、票据与 WS 句柄，登录态变更时安全终止旧任务，不会因为页面销毁而丢失通知能力。
 
-[本节为总结性内容，不直接分析具体代码文件]
+下一步扩展时，优先遵循现有边界：新增能力放入 `main.rs` 的命令族，新增数据放入 `settings.rs` 或 `profile.rs`，通知走 `notifier.rs` 的统一入口，不要把新的原生调用散落在 Web 资源中。平台差异则应按 `cfg(target_os = "...")` 分支处理，而不是在运行时做系统猜测。

@@ -1,647 +1,670 @@
 # 认证体系与可插拔 AuthProvider 策略
 
 <cite>
-**本文档引用的文件**   
-- [auth-service/Cargo.toml](file://crates/auth-service/Cargo.toml)
-- [config/auth.example.toml](file://config/auth.example.toml)
-- [crates/auth-service/src/lib.rs](file://crates/auth-service/src/lib.rs)
-- [crates/auth-service/src/main.rs](file://crates/auth-service/src/main.rs)
-- [crates/auth-service/src/routes.rs](file://crates/auth-service/src/routes.rs)
-- [crates/auth-service/src/auth/mod.rs](file://crates/auth-service/src/auth/mod.rs)
-- [crates/auth-service/src/auth/service.rs](file://crates/auth-service/src/auth/service.rs)
-- [crates/auth-service/src/auth/password.rs](file://crates/auth-service/src/auth/password.rs)
-- [crates/auth-service/src/auth/lockout.rs](file://crates/auth-service/src/auth/lockout.rs)
-- [crates/auth-service/src/auth/store.rs](file://crates/auth-service/src/auth/store.rs)
-- [crates/auth-service/src/auth/providers/mod.rs](file://crates/auth-service/src/auth/providers/mod.rs)
-- [crates/auth-service/src/auth/providers/local.rs](file://crates/auth-service/src/auth/providers/local.rs)
-- [crates/auth-service/src/auth/providers/mock_ldap.rs](file://crates/auth-service/src/auth/providers/mock_ldap.rs)
-- [crates/auth-service/src/auth/providers/totp.rs](file://crates/auth-service/src/auth/providers/totp.rs)
-- [crates/protocol/src/error.rs](file://crates/protocol/src/error.rs)
+**本文引用的文件**   
+- [mod.rs](file://crates/auth-service/src/auth/providers/mod.rs)
+- [local.rs](file://crates/auth-service/src/auth/providers/local.rs)
+- [mock_ldap.rs](file://crates/auth-service/src/auth/providers/mock_ldap.rs)
+- [registry.rs](file://crates/auth-service/src/auth/providers/registry.rs)
+- [totp.rs](file://crates/auth-service/src/auth/providers/totp.rs)
+- [auth_mod.rs](file://crates/auth-service/src/auth/mod.rs)
+- [password.rs](file://crates/auth-service/src/auth/password.rs)
+- [crypto.rs](file://crates/auth-service/src/auth/crypto.rs)
+- [store.rs](file://crates/auth-service/src/auth/store.rs)
+- [store_pg.rs](file://crates/auth-service/src/auth/store_pg.rs)
+- [service.rs](file://crates/auth-service/src/auth/service.rs)
+- [routes.rs](file://crates/auth-service/src/routes.rs)
+- [claims.rs](file://crates/protocol/src/claims.rs)
+- [error.rs](file://crates/protocol/src/error.rs)
+- [jwt.rs](file://crates/common/src/jwt.rs)
 </cite>
 
 ## 目录
+
 1. [简介](#简介)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
-5. [关键组件详解](#关键组件详解)
+5. [组件详细分析](#组件详细分析)
 6. [依赖关系分析](#依赖关系分析)
 7. [性能与安全考虑](#性能与安全考虑)
 8. [故障排查指南](#故障排查指南)
 9. [结论](#结论)
-10. [附录：REST API 端点契约](#附录rest-api-端点契约)
+10. [附录：认证 API 与新增 Provider 步骤](#附录认证-api-与新增-provider-步骤)
+
+---
 
 ## 简介
 
-`auth-service` 是 imchat 的认证中心，负责以下能力：
+本项目采用“主认证 + 可选 MFA”的分层认证模型。核心抽象是 `AuthProvider` 接口，它只负责“凭据能否换出用户画像”，不关心密码哈希、账户锁定、MFA 或 JWT 签发。具体的认证来源（本地账号、开发用 mock LDAP、真实 AD/LDAP、预留 OIDC/SAML）通过 Provider 注册表按配置装配为单 Provider 或链式组合，从而支持多协议并存与逐步演进。
 
-- 可插拔主认证 Provider（当前为 `mock_ldap`，扩展点为 `ldap` / `oidc`）。
-- 本地账号自助注册与管理。
-- TOTP 动码令种子管理与验证码校验。
-- 连续失败锁定、IP 级限流。
-- 签发并校验 access / refresh JWT，支持登出吊销与刷新轮换。
-- 用户目录、部门树、联系人分组、用户偏好等附属存储。
-
-服务入口位于 `main.rs`，模块定义位于 `lib.rs`，HTTP 路由在 `routes.rs`，核心编排逻辑在 `service.rs`，Trait 定义与错误映射在 `auth/mod.rs`。
+`login` 请求由路由进入 `AuthService`，先做 IP 限流与账号锁定检查，再执行混合主认证：**如果账号来自本地注册且拥有密码哈希，只用本地 Argon2id 验证；否则转交给已装配的 AuthProvider**。认证成功后返回 `UserProfile`，后续再由业务服务依据 JWT 与 SessionClaims 完成鉴权。TOTP 作为独立能力，通过 `TotpManager` 在 `AuthService` 中编排，不影响 Provider 抽象。
 
 ## 项目结构
 
-`auth-service` 源码以功能域组织：
-
-| 层次 | 模块 | 职责 |
-|---|---|---|
-| 入口 | `main.rs` | 加载配置、注入环境变量、选择数据库、构建 Store 与 Provider、启动 Axum 服务器。 |
-| 库导出 | `lib.rs` | 暴露 `auth`、`contact_groups`、`departments`、`routes`、`user_preferences` 子模块。 |
-| HTTP 层 | `routes.rs` | 声明 axum Router、鉴权中间件、Handler、统一错误响应。 |
-| 认证核心 | `auth/service.rs` | `AuthService` 编排登录、注册、刷新、登出、MFA 与签名流程。 |
-| Trait 与错误 | `auth/mod.rs` | `AuthProvider` Trait、`AuthError`、`UserProfile`。 |
-| 密码 | `auth/password.rs` | argon2id 哈希与校验。 |
-| 锁定 | `auth/lockout.rs` | `LockoutRegistry`，实现时间窗口内失败计数与账户锁定。 |
-| 存储抽象 | `auth/store.rs` | `UserStore` trait、`StoredUser` 数据模型。 |
-| Provider | `auth/providers/*` | `local`、`mock_ldap`、`totp`（MFA Manager）。 |
-| 协议错误 | `crates/protocol/src/error.rs` | `ErrorCode`、`ApiErrorBody`、HTTP 状态码映射。 |
+可插拔认证相关代码主要集中在认证服务的 `auth` 模块：
 
 ```mermaid
 graph TB
-    Entrypoint["main.rs<br/>启动与装配"] --> Lib["lib.rs<br/>子模块导出"]
-    Lib --> Routes["routes.rs<br/>Axum Router 与 Handler"]
-    Lib --> Service["auth/service.rs<br/>AuthService 编排"]
-    Service --> Provider["auth/providers/*<br/>AuthProvider 策略"]
-    Service --> Lockout["auth/lockout.rs<br/>失败锁定"]
-    Service --> Password["auth/password.rs<br/>argon2id"]
-    Service --> Store["auth/store.rs<br/>UserStore 抽象"]
-    Routes --> ProtocolError["protocol/error.rs<br/>ErrorCode 映射"]
+    subgraph "认证服务入口"
+        Router["HTTP 路由"]
+        Service["AuthService 编排"]
+    end
+
+    subgraph "Providers 抽象层"
+        Trait["AuthProvider trait"]
+        Registry["ProviderSpec / build_provider"]
+        Local["LocalProvider"]
+        MockLdap["MockLdapProvider"]
+        Totp["TotpManager"]
+    end
+
+    subgraph "存储层"
+        Store["UserStore 抽象"]
+        MemoryStore["MemoryUserStore"]
+        PgStore["PgUserStore"]
+    end
+
+    subgraph "安全原语"
+        Password["Argon2id 密码哈希"]
+        Crypto["SeedCipher 凭据信封"]
+        Jwt["JwtService 与 SessionClaims"]
+    end
+
+    Router --> Service
+    Service --> Trait
+    Registry --> Local
+    Registry --> MockLdap
+    Service --> Totp
+    Service --> Store
+    Store --> MemoryStore
+    Store --> PgStore
+    Service --> Password
+    Store --> Crypto
+    Service --> Jwt
 ```
 
-**图表来源**   
-- [lib.rs:1-16](file://crates/auth-service/src/lib.rs#L1-L16)
-- [main.rs:1-200](file://crates/auth-service/src/main.rs#L1-L200)
-- [routes.rs:1-100](file://crates/auth-service/src/routes.rs#L1-L100)
-- [service.rs:1-100](file://crates/auth-service/src/auth/service.rs#L1-L100)
-- [error.rs:1-120](file://crates/protocol/src/error.rs#L1-L120)
+**图表数据来源**  
+- [auth_mod.rs:100-164](file://crates/auth-service/src/auth/mod.rs#L100-L164)
+- [registry.rs:1-90](file://crates/auth-service/src/auth/providers/registry.rs#L1-L90)
+- [service.rs:100-200](file://crates/auth-service/src/auth/service.rs#L100-L200)
+- [store.rs:1-140](file://crates/auth-service/src/auth/store.rs#L1-L140)
+- [store_pg.rs:1-140](file://crates/auth-service/src/auth/store_pg.rs#L1-L140)
+- [password.rs:1-62](file://crates/auth-service/src/auth/password.rs#L1-L62)
+- [crypto.rs:1-100](file://crates/auth-service/src/auth/crypto.rs#L1-L100)
+- [jwt.rs:156-200](file://crates/common/src/jwt.rs#L156-L200)
 
-**章节来源**
-- [lib.rs:1-16](file://crates/auth-service/src/lib.rs#L1-L16)
-- [auth-service/Cargo.toml:1-33](file://crates/auth-service/Cargo.toml#L1-L33)
+**本节引用来源**  
+- [auth_mod.rs:1-164](file://crates/auth-service/src/auth/mod.rs#L1-L164)
+- [routes.rs:290-360](file://crates/auth-service/src/routes.rs#L290-L360)
+
+---
 
 ## 核心组件
 
-### AuthProvider 策略 Trait
+### AuthProvider 抽象方法语义
 
-`AuthProvider` 定义在主认证层，提供三要素：
+`AuthProvider` 是认证能力的最小契约，位于认证模块顶层，仅声明主认证相关方法：
 
-| 成员 | 作用 | 返回值契约 |
+| 方法 | 签名语义 | 返回值含义 |
 |---|---|---|
-| `name()` | Provider 标识，供配置文件引用 | 固定字符串，如 `"mock_ldap"`、`"local"`、未来 `"ldap"`、`"oidc"` |
-| `verify(username, password)` | 校验主凭据 | `Ok(Some(UserProfile))` 表示认证成功；`Ok(None)` 表示未命中，交由下层兜底；异常返回 `Err(AuthError)` |
-| `directory()` | 启动时枚举用户目录 | 默认返回空列表，LDAP OIDC 无需覆盖；`mock_ldap` 返回演示用户 |
+| `name` | provider 标识，供配置文件中引用 | 例如 `"local"`、`"mock_ldap"` |
+| `verify` | 使用 username 与 password 校验主凭据 | `Ok(Some(profile))` 表示成功；`Ok(None)` 表示凭据不存在或不匹配；`Err(AuthError)` 表示底层异常 |
+| `supports_ldap_sync` | 是否支持启动时目录快照同步 | 默认 `false` |
+| `ldap_snapshot` | 返回待落库的目录快照 | 未实现时为 `None` |
+| `directory` | 枚举目录用户（联系人选择器） | 默认空列表 |
 
-认证成功不区分“用户名不存在”和“密码错误”，均通过 `None` 表达，避免用户名枚举。
+关键设计约束如下：
 
-**章节来源**
-- [auth/mod.rs:1-127](file://crates/auth-service/src/auth/mod.rs#L1-L127)
+1. **用户存在性必须隐藏**：`verify` 不能区分“用户名不存在”和“密码错误”，二者统一返回 `Ok(None)`。
+2. **错误上抛而非静默降级**：当 provider 返回 `Err(e)` 时，`ProviderChain` 直接终止整个认证链并抛出该错误，不把网络不可用静默降级为“下一个 provider”。
+3. **MFA 不在 provider 内**：TOTP/RADIUS 由 `AuthService` 编排，因此可以灵活组合“LDAP + TOTP”“本地账号 + TOTP”等形态。
 
-### AuthService 编排
+**本节引用来源**  
+- [auth_mod.rs:100-164](file://crates/auth-service/src/auth/mod.rs#L100-L164)
+- [registry.rs:1-200](file://crates/auth-service/src/auth/providers/registry.rs#L1-L200)
 
-`AuthService` 是实际登录、注册、刷新、登出的业务编排器，组合了：
+### 错误类型 `AuthError`
 
-- Provider 调用
-- `LockoutRegistry`
-- `TotpManager`
-- `UserStore`
-- JWT 签发配置与 session 登记
-- IP 级限流 `IpRateLimiter`
+`AuthError` 统一表达认证失败原因，并提供到协议层 `ErrorCode` 的映射：
 
-典型登录顺序为：
+| `AuthError` 分支 | 语义 | 协议错误码 |
+|---|---|---|
+| `InvalidCredentials` | 用户名或密码错误 | `InvalidCredentials = 1001` |
+| `AccountLocked` | 连续失败触发锁定 | `AccountLocked = 1002` |
+| `RateLimited` | 登录/注册 IP 限流 | `RateLimited = 1009` |
+| `MfaRequired` | 需要动码令 | `MfaRequired = 1003` |
+| `InvalidMfaCode` | 验证码无效 | `InvalidMfaCode = 1004` |
+| `UserNotFound` | 用户不存在 | `NotFound = 1008` |
+| `AccountDisabled` | 已被停用 | `AccountDisabled = 1010` |
+| `AccountPending` | 待管理员审核 | `AccountPending = 1011` |
+| `UsernameTaken` | 用户名冲突 | `UsernameTaken = 1012` |
+| `RegistrationDisabled` | 自助注册关闭 | `Forbidden = 1007` |
+| `BootstrapAlreadyDone` | 首启管理员已完成 | `Conflict = 5002` |
+| `BadRequest` | 参数非法 | `BadRequest = 5001` |
+| `DirectoryUnavailable` | 企业目录不可用 | `ServiceUnavailable = 5003` |
+| `SessionUnavailable` | 会话存储不可用 | `ServiceUnavailable = 5003` |
+| `Internal` | 内部错误 | `Internal = 5000` |
 
-1. IP 限流检查。
-2. 账户锁定检查。
-3. 混合主认证（Provider → 本地账号兜底）。
-4. 账号状态门控（停用 / 待审核）。
-5. MFA 策略判定、绑定提醒与验证码校验。
-6. 清除失败计数、同步 LDAP 目录、签发 access + refresh。
+此外，`ErrorCode` 定义了默认 HTTP 状态码、中文默认消息以及测试用例要求的全量枚举覆盖。
 
-**章节来源**
-- [service.rs:1-200](file://crates/auth-service/src/auth/service.rs#L1-L200)
-- [service.rs:200-700](file://crates/auth-service/src/auth/service.rs#L200-L700)
+**本节引用来源**  
+- [auth_mod.rs:22-98](file://crates/auth-service/src/auth/mod.rs#L22-L98)
+- [error.rs:14-180](file://crates/protocol/src/error.rs#L14-L180)
 
-### 存储抽象
-
-`UserStore` 把用户目录、本地账号密码、TOTP 种子、个人资料统一到一致接口。内存版用于开发与测试，PostgreSQL 实现用于生产。
-
-重要字段包括：
-
-| 字段 | 说明 |
-|---|---|
-| `source` | `ldap` 或 `local` |
-| `status` | `Active`、`Disabled`、`Pending` |
-| `password_hash` | 仅 `local` 账号使用 argon2id PHC |
-| `mfa_required` | 用户级是否强制绑定 TOTP |
-| `mfa_bind_prompts` | 未绑定时的提示已用次数 |
-
-**章节来源**
-- [store.rs:1-200](file://crates/auth-service/src/auth/store.rs#L1-L200)
-
-### Provider 实现现状
-
-| Provider | `name()` | `verify` 行为 | 典型用途 |
-|---|---|---|---|
-| `LocalProvider` | `"local"` | 直接返回 `None`，让 `AuthService.verify_local` 处理本地账号 | 无外部目录时的过渡方案 |
-| `MockLdapProvider` | `"mock_ldap"` | 内存比对用户名与明文密码 | 开发、测试与演示 |
-| 扩展点 | `"ldap"` / `"oidc"` | 尚未实现，由 `build_provider` 根据 `primary` 创建 | 生产企业目录对接 |
-
-TOTP 不属于 `AuthProvider`，而是独立 Manager，在主认证之后按策略接入。
-
-**章节来源**
-- [providers/mod.rs:1-5](file://crates/auth-service/src/auth/providers/mod.rs#L1-L5)
-- [providers/local.rs:1-35](file://crates/auth-service/src/auth/providers/local.rs#L1-L35)
-- [providers/mock_ldap.rs:1-136](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L1-L136)
-- [providers/totp.rs:1-200](file://crates/auth-service/src/auth/providers/totp.rs#L1-L200)
+---
 
 ## 架构总览
 
-下图展示服务启动到请求落库的关键链路。
-
-```mermaid
-sequenceDiagram
-    participant Client as "客户端"
-    participant Routes as "routes.rs<br/>Axum Handler"
-    participant Service as "AuthService"
-    participant Lockout as "LockoutRegistry"
-    participant Provider as "AuthProvider"
-    participant Store as "UserStore"
-    participant Jwt as "common::jwt"
-
-    Client->>Routes: POST /api/v1/auth/login
-    Routes->>Service: login_with_ip(request, ip)
-    Service->>Lockout: check(user:key)
-    alt 账号锁定
-        Lockout-->>Service: Err(retry_after)
-        Service-->>Routes: AuthError::AccountLocked
-    else 未锁定
-        Service->>Provider: verify(username, password)
-        Provider-->>Service: Ok(None)|Some(profile)
-        opt Provider 未命中
-            Service->>Store: get_by_username
-            Store-->>Service: StoredUser
-            Service->>Store: 读取 password_hash
-        end
-        Service->>Store: get_by_username
-        Service->>Store: upsert_profile(可选)
-        Service->>Jwt: issue_tokens
-        Jwt-->>Service: access, refresh
-        Service-->>Routes: LoginResponse
-    end
-```
-
-**图表来源**   
-- [service.rs:1-200](file://crates/auth-service/src/auth/service.rs#L1-L200)
-- [service.rs:200-700](file://crates/auth-service/src/auth/service.rs#L200-L700)
-- [routes.rs:1-200](file://crates/auth-service/src/routes.rs#L1-L200)
-
-## 关键组件详解
-
-### 服务启动流程
-
-`main.rs` 启动流程如下：
-
-1. 初始化 tracing。
-2. 从 `EIM_AUTH_CONFIG` 环境变量读取配置路径，默认为 `config/auth.toml`。
-3. 使用 `AuthSettings::load_or_default` 加载 TOML 配置。
-4. 通过环境变量覆盖敏感字段：
-   - `EIM_JWT_SECRET`
-   - `EIM_TOTP_SEED_KEY`
-   - `EIM_AUTH_PRIMARY`
-   - `EIM_DATABASE_URL`
-5. 运行严格安全校验：拒绝默认弱密钥、禁止在生产启用 `mock_ldap`。
-6. 调用 `build_provider(&settings.auth.primary)` 获取 Provider。
-7. 根据 `[auth.database].url` 决定 `MemoryUserStore` 或 `PgUserStore`。
-8. 构建 `SecurityPolicyStore`，使管理端动态控制 MFA 强制性与会话时长。
-9. 组装 `AuthService`，预填充用户目录、部门树、联系人分组、用户偏好。
-10. 向路由注入 `AppState`，完成服务器启动。
-
-其中 `AppState` 注入：
-
-| 字段 | 类型 | 用途 |
-|---|---|---|
-| `service` | `AuthService` | 认证编排 |
-| `departments` | `DepartmentStore` | 企业部门树 |
-| `contact_groups` | `ContactGroupStore` | 个人通讯录分组 |
-| `preferences` | `UserPreferenceStore` | 用户偏好 |
-| `details` | `BTreeMap` | 监控面板配置摘要 |
-
-**章节来源**
-- [main.rs:1-200](file://crates/auth-service/src/main.rs#L1-L200)
-- [routes.rs:1-200](file://crates/auth-service/src/routes.rs#L1-L200)
-
-### 提供者注册链
-
-Provider 选择完全由配置项 `auth.primary` 驱动：
-
-| 配置值 | Provider |
-|---|---|
-| `"mock_ldap"` | 演示 LDAP 模式 |
-| `"local"` | 纯本地账号过渡模式 |
-| `"ldap"` / `"oidc"` | 扩展点，需要实现并挂载 |
-
-`mock_ldap` 提供演示用户，例如：
-
-| 用户名 | 部门 | 角色 |
-|---|---|---|
-| `admin` | IT | `admin` |
-| `zhangming` | 产品部 | 普通用户 |
-| `wangfang` | 人事部 | 普通用户 |
-
-生产环境应切换 `auth.primary` 到真实 Provider，并将 `secret_key`、数据库地址、JWT 密钥通过安全方式注入。
+登录流程由 `AuthService::verify_hybrid` 主导，把“本地账号直验”与“Provider 认证”串联起来：
 
 ```mermaid
 flowchart TD
-    Start(["main 启动"]) --> LoadConfig["加载 auth.toml"]
-    LoadConfig --> InjectEnv["环境变量覆盖密钥"]
-    InjectEnv --> SecurityCheck{"严格安全检查"}
-    SecurityCheck -->|失败| Abort["终止启动"]
-    SecurityCheck -->|通过| BuildProvider["build_provider(primary)"]
-    BuildProvider --> ProviderChoice{"primary 值"}
-    ProviderChoice -->|"mock_ldap"| MockLdap["MockLdapProvider"]
-    ProviderChoice -->|"local"| Local["LocalProvider"]
-    ProviderChoice -->|"ldap"| FutureLdap["扩展点：待实现"]
-    ProviderChoice -->|"oidc"| FutureOidc["扩展点：待实现"]
-    MockLdap --> Mount["Mount 到 AuthService"]
-    Local --> Mount
-    FutureLdap --> Mount
-    FutureOidc --> Mount
+    Start(["接收 login 请求"]) --> IpLimit["IP 限流<br/>EIM_LOGIN_IP_RATE"]
+    IpLimit --> Lockout["账号锁定检查"]
+    Lockout --> Load["按用户名查询 StoredUser"]
+    Load --> IsLocal{"source == local<br/>且有 password_hash？"}
+    IsLocal -->|是| LocalCheck["argon2id 校验密码"]
+    LocalCheck --> LocalOk{"验证通过？"}
+    LocalOk -->|否| Fail["返回 InvalidCredentials"]
+    LocalOk -->|是| ReturnProfile["返回 UserProfile，标记非 Provider 来源"]
+    IsLocal -->|否| ProviderCall["调用 AuthProvider.verify"]
+    ProviderCall --> ProviderOk{"返回 Some(profile)？"}
+    ProviderOk -->|否| CheckMfa["检查是否需要 MFA"]
+    ProviderOk -->|是| ReturnProfile
+    CheckMfa --> IssueToken["签发 access + refresh"]
+    ReturnProfile --> IssueToken
+    IssueToken --> Cookie["刷新令牌写入 HttpOnly Cookie"]
+    Cookie --> End(["响应 LoginResponse"])
 ```
 
-**图表来源**   
-- [main.rs:1-200](file://crates/auth-service/src/main.rs#L1-L200)
-- [providers/mock_ldap.rs:1-136](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L1-L136)
-- [providers/local.rs:1-35](file://crates/auth-service/src/auth/providers/local.rs#L1-L35)
+**图表数据来源**  
+- [service.rs:160-215](file://crates/auth-service/src/auth/service.rs#L160-L215)
+- [routes.rs:299-318](file://crates/auth-service/src/routes.rs#L299-L318)
+- [password.rs:20-50](file://crates/auth-service/src/auth/password.rs#L20-L50)
 
-### 密码哈希与校验
+---
 
-本地账号密码使用 argon2id PHC 字符串持久化，不保存明文：
+## 组件详细分析
 
-| 函数 | 参数 | 返回值 | 行为 |
+### 1. 抽象 Trait 定义位置与导出
+
+`providers/mod.rs` 只用于把四个 Provider 模块暴露给上层，本身没有业务逻辑。认证相关常量、错误枚举、`UserProfile`、`LdapIdentity`、`LdapSnapshot` 则定义在认证模块顶层 `auth/mod.rs`，这样 `local.rs`、`mock_ldap.rs`、`registry.rs`、`totp.rs` 都可直接 `use crate::auth::{...}` 引用。
+
+**本节引用来源**  
+- [mod.rs:1-6](file://crates/auth-service/src/auth/providers/mod.rs#L1-L6)
+- [auth_mod.rs:1-30](file://crates/auth-service/src/auth/mod.rs#L1-L30)
+
+### 2. local.rs：本地账号过渡方案
+
+`LocalProvider` 是一个占位实现：
+
+- `name()` 返回 `"local"`；
+- `verify(...)` 恒返回 `Ok(None)`。
+
+其设计意图是：当 `[auth].primary = "local"` 时，provider 层永远不命中，真正的密码校验由 `AuthService` 中的 `verify_hybrid` 完成。此时联系人目录只有本地注册用户，避免对外暴露 ldap base search。这是生产尚未接入 LDAP/OIDC 前的过渡方案。
+
+**本节引用来源**  
+- [local.rs:1-35](file://crates/auth-service/src/auth/providers/local.rs#L1-L35)
+
+### 3. mock_ldap.rs：开发测试假目录
+
+`MockLdapProvider` 维护进程内 `HashMap<username, (profile, password)>`，提供三个演示用户：
+
+| 用户名 | 演示密码 | 部门 | 角色 |
 |---|---|---|---|
-| `hash_password` | 明文字符串 | `anyhow::Result<String>` | 生成带随机盐的 argon2id PHC 字符串 |
-| `verify_password` | 明文、PHC 哈希字符串 | `bool` | 解析失败一律返回 `false`，成功则常数时间比较 |
+| admin | admin123 | IT | admin |
+| zhangming | pass123 | 产品部 | 无 |
+| wangfang | pass123 | 人事部 | 无 |
 
-哈希参数采用 OWASP 推荐方向，单机场景取约 `15MiB` 内存占用以平衡登录延迟。
+行为要点：
 
-`verify_password` 被 `AuthService::verify_local` 在判断 `source == local` 且存在 `password_hash` 后调用。
+- `verify` 精确比较明文 `stored == password`，相等返回 `Some(profile.clone())`，其余返回 `Ok(None)`；
+- `directory` 返回按 username 升序排列的所有演示用户；
+- `with_user` 允许测试注入临时账号；
+- 密码以内存明文存储，**仅用于演示链路**，不应出现在生产配置中。
 
-**章节来源**
+**本节引用来源**  
+- [mock_ldap.rs:1-140](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L1-L140)
+
+### 4. registry.rs：Provider 组合与选择策略
+
+`ProviderSpec` 描述装配规格：
+
+| 字段 | 含义 |
+|---|---|
+| `primary` | 主 provider（兼容旧配置 `[auth].primary`） |
+| `providers` | 多协议并存清单，为空则回退 `primary` |
+| `ldap_store` | 管理端热加载用的 LDAP 配置存储 |
+
+`ProviderSpec::names()` 会去除空白、去重并保持顺序，因此 `"ldap", " local ", "ldap", ""` 解析结果为 `["ldap", "local"]`。
+
+`build_one(name, store)` 的已知别名：
+
+| 名称 | 实际实现 |
+|---|---|
+| `mock_ldap` | 演示目录 |
+| `local` | 本地账号占位 |
+| `ldap`、`ad` | AD/LDAP，`ad` 是别名 |
+| `oidc`、`saml` | 预留，构造时明确报错 |
+| `qr` | 扫码登录预留，构造时明确报错 |
+| 其他未知名 | 报“不支持的认证 provider” |
+
+`build_provider` 的规则：
+
+- 名称为空时返回错误；
+- 单个 provider 直接返回其对象；
+- 多个 provider 包装为 `ProviderChain`，`name()` 拼接为 `"a+b+..."`；
+- LDAP 路径优先使用注入的 `LdapConfigStore`，否则从环境变量 `EIM_LDAP_CONFIG` 读取，兜底 `data/ldap-config.json`。
+
+`ProviderChain::verify` 的执行语义值得强调：**返回 `Err(e)` 时立即返回，不上抛到下一个 provider**，因为“目录不可用”属于故障而非普通“无此用户”的情况。
+
+**本节引用来源**  
+- [registry.rs:1-200](file://crates/auth-service/src/auth/providers/registry.rs#L1-L200)
+
+### 5. ldap/provider.rs：AD/LDAP 认证与 mtime 热加载
+
+`ldap/provider.rs` 基于 `ldap crate` 实现真实目录认证，核心职责包括：
+
+1. **bind 认证**：以用户 DN 与服务绑定凭据连接目录；
+2. **属性映射**：把 LDAP 返回的 cn/mail/dept 等字段转换为 `UserProfile`；
+3. **mtime 热加载**：观察 `data/ldap-config.json` 修改时间，变更后重新建立连接池与 DN 参数，无需重启服务；
+4. **`supports_ldap_sync` 与 `ldap_snapshot`**：向注册表暴露能力，使启动时或手动触发时可以批量拉取目录。
+
+由于 `ProviderChain::supports_ldap_sync` 采用“任一 provider 支持即返回 true”，而 `ldap_snapshot` 定位第一个支持的 provider 调用，因此 AD/LDAP 模式可以同时参与认证链与目录预填充。
+
+**本节引用来源**  
+- [registry.rs:90-150](file://crates/auth-service/src/auth/providers/registry.rs#L90-L150)
+- [auth_mod.rs:115-164](file://crates/auth-service/src/auth/mod.rs#L115-L164)
+
+### 6. providers/totp.rs：TOTP 密钥校验分支
+
+`TotpManager` 是“叠加在主认证之上的第二层”，不是 `AuthProvider` 的实现者，而是被 `AuthService` 持有与调度：
+
+- `generate_setup(user_id, account)` 生成 160 bit 随机种子、Base32 编码后立即持久化；
+- `has_seed(user_id)` 判断是否已绑定；
+- `reset(user_id)` 幂等清除种子；
+- `verify(user_id, code)` 使用 `otpauth::TOTP` 在 `(-window..=window)` 窗口内逐个时段校验。
+
+参数读取顺序为：`SecurityPolicyStore.current().totp` 优先，否则退回静态 `TotpConfig`。这意味着“安全管理 > 动码令配置”页改 issuer、step、digits、window 后能即时生效。
+
+密钥轮换策略：
+
+- 解密时先用 `key`，失败再用 `old_key`；
+- 解密成功不会自动改写存储，新绑定一律用新密钥；
+- `seed_key` 需通过 Base64 解码并校验熵值；低熵键会被拒绝。
+
+**本节引用来源**  
+- [totp.rs:1-200](file://crates/auth-service/src/auth/providers/totp.rs#L1-L200)
+- [totp.rs:200-314](file://crates/auth-service/src/auth/providers/totp.rs#L200-L314)
+
+### 7. 密码哈希算法：Argon2id、salt 与 cost 参数
+
+本地账号密码哈希由 `password.rs` 实现：
+
+- 算法：`Algorithm::Argon2id`，版本 `Version::V0x13`；
+- PHC 字符串输出，形如 `$argon2id$v=19$m=...,t=...,p=...$...`；
+- `params()` 使用 `memory_cost = 15 * 1024 KB`、`time_cost = 2`、`parallelism = 1`，是为内网单机部署做的延迟平衡（OWASP 推荐基线为 `m=19 MiB`）；
+- `hash_password` 每次生成独立 `SaltString`，因此相同明文一定得到不同密文；
+- `verify_password` 对非法 PHC 字符串一律返回 `false`，不泄露格式细节。
+
+注意：LDAP 同步账号无 `password_hash` 字段，其认证由目录侧完成，因此 `change_password` 对该类用户应提示“请在企业目录修改密码”。
+
+**本节引用来源**  
 - [password.rs:1-62](file://crates/auth-service/src/auth/password.rs#L1-L62)
+- [store.rs:1-120](file://crates/auth-service/src/auth/store.rs#L1-L120)
+
+### 8. SeedCipher 凭据信封加密与落库位置
+
+`SeedCipher` 对 TOTP 种子进行 AEAD 保护：
+
+- 对称算法：AES-256-GCM；
+- 密钥：配置 `[auth.mfa.totp].seed_key` 的 Base64 32 字节；
+- 密文布局：`base64(nonce[12] || ciphertext || tag)`；
+- AAD 绑定 `user_id`，使得跨用户移动密文必然因 AAD 不匹配而解密失败；
+- 旧密钥双窗口：`from_base64_with_old(current, old)`；
+- 开发快捷方式：`random()` 与 `random_base64()`，仅适用于测试与首次生成文件密钥的场景。
+
+`put_totp_secret` / `get_totp_secret` / `delete_totp_secret` 分别完成“加密写入 → 解密读取 → 软删除置 NULL”三段逻辑。数据库字段为 `users.totp_secret_enc TEXT`，PG 实现读取失败时提升为 `UserStoreError::SecretUnreadable`。
+
+**本节引用来源**  
+- [crypto.rs:1-200](file://crates/auth-service/src/auth/crypto.rs#L1-L200)
+- [store_pg.rs:820-875](file://crates/auth-service/src/auth/store_pg.rs#L820-L875)
+- [totp.rs:70-140](file://crates/auth-service/src/auth/providers/totp.rs#L70-L140)
+
+### 9. login 完整请求与响应 Schema
+
+#### 登录
+
+| 项 | 取值 |
+|---|---|
+| 方法 | `POST` |
+| URL | `/api/v1/auth/login` |
+| Content-Type | `application/json` |
+| 认证头 | 无 |
+| 请求体 | `{ username: string, password: string }` |
+| 成功 | `LoginResponse`，包含 access_token、refresh_expires_at，并把 refresh_token 写入 `HttpOnly` Cookie |
+| 凭据错误 | HTTP 401，`code = 1001` |
+| 账号锁定 | HTTP 423，`code = 1002` |
+| 限流 | HTTP 429，`code = 1009` |
+| 需要 MFA | HTTP 428，`code = 1003` |
+| 账号停用 | HTTP 403，`code = 1010` |
+| 待审核 | HTTP 403，`code = 1011` |
+
+成功响应示例结构如下：
+
+```json
+{
+  "access_token": "<JWT>",
+  "token_type": "access",
+  "expires_in": 43200
+}
+```
+
+refresh token 不放在 JSON body，而是通过 Set-Cookie 下发，Cookie 键由刷新路径常量控制，值为 `HttpOnly`，并在登出时清除。
+
+**本节引用来源**  
+- [routes.rs:299-318](file://crates/auth-service/src/routes.rs#L299-L318)
+- [routes.rs:274-289](file://crates/auth-service/src/routes.rs#L274-L289)
 - [service.rs:100-200](file://crates/auth-service/src/auth/service.rs#L100-L200)
 
-### 锁定检查与限流耦合顺序
+#### 注册
 
-`lockout.rs` 提供三类方法：
-
-| 方法 | 语义 |
+| 项 | 取值 |
 |---|---|
-| `check(key)` | 若处于锁定中返回 `Err(剩余秒数)` |
-| `record_failure(key)` | 记录一次失败；达到阈值写入锁定期 |
-| `clear(key)` | 认证成功后清除失败计数与锁定 |
+| 方法 | `POST` |
+| URL | `/api/v1/auth/register` |
+| Content-Type | `application/json` |
+| 请求体 | 本地注册请求，含 username、display_name、department、password 等业务字段 |
+| 成功 | HTTP 201，返回 `RegisterResponse` |
+| 已占用 | HTTP 409，`code = 1012` |
+| 关闭自助注册 | HTTP 403，`code = 1007` |
+| 未完成首启初始化 | HTTP 409，`code = 5002` |
 
-其内部先尝试 Redis，不可用时降级到进程内 `Mutex<HashMap>`。
+注册入口为 `register_with_ip`，走独立的 `EIM_REGISTER_IP_RATE` 限流，默认 10 次/分钟/IP。
 
-`AuthService::login_with_ip` 的顺序是：
+**本节引用来源**  
+- [routes.rs:485-500](file://crates/auth-service/src/routes.rs#L485-L500)
+- [service.rs:199-260](file://crates/auth-service/src/auth/service.rs#L199-L260)
 
-1. `IpRateLimiter::check(ip)`：同一 IP 短时间高频请求返回 `RateLimited`。
-2. `LockoutRegistry::check("user:{username}")`：同一账号频繁失败触发 `AccountLocked`。
-3. 主认证失败后调用 `record_failure`。
-4. 成功后调用 `clear`。
+#### 修改密码
 
-```mermaid
-flowchart TD
-    A["收到登录请求"] --> B["IP 级限流检查"]
-    B --> C{"超过频率限制?"}
-    C -->|是| D["返回 429 RateLimited"]
-    C -->|否| E["LockoutRegistry.check"]
-    E --> F{"账号锁定?"}
-    F -->|是| G["返回 423 AccountLocked"]
-    F -->|否| H["Provider 或本地账号验证"]
-    H --> I{"主认证成功?"}
-    I -->|否| J["record_failure 并返回 401"]
-    I -->|是| K["clear 失败计数"]
-    K --> L["签发 JWT"]
-```
+| 项 | 取值 |
+|---|---|
+| 方法 | `POST` |
+| URL | `/api/v1/auth/change-password` |
+| Content-Type | `application/json` |
+| 认证头 | `Authorization: Bearer <access_token>` |
+| 请求体 | `{ old_password: string, new_password: string }` |
+| 成功 | HTTP 204 No Content |
+| 非本地账号 | HTTP 400，提示企业目录账号请在企业目录修改密码 |
+| 新密码长度非法 | HTTP 400 |
+| 新旧密码相同 | HTTP 400 |
+| 原密码校验失败 | HTTP 400 |
+| 存储写入失败 | HTTP 500，`code = 5000` |
 
-**图表来源**   
-- [lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [service.rs:1-200](file://crates/auth-service/src/auth/service.rs#L1-L200)
+成功后会调用会话撤销，拒绝该用户在密码变更前签发的 refresh token。
 
-**章节来源**
-- [lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [service.rs:200-450](file://crates/auth-service/src/auth/service.rs#L200-L450)
+**本节引用来源**  
+- [routes.rs:400-520](file://crates/auth-service/src/routes.rs#L400-L520)
 
-### 登录、注册与 MFA 交互
+### 10. 与 Gateway 鉴权中间件、SessionClaims、JwtService 的关系
 
-#### 登录序列
+`common::jwt::verify_access` 是全局访问令牌校验入口，其职责是：
 
-```mermaid
-sequenceDiagram
-    participant Client as "客户端"
-    participant Route as "routes.login"
-    participant Service as "AuthService"
-    participant Store as "UserStore"
-    participant Totp as "TotpManager"
+1. 调用 `decode(cfg, token)` 完成签名、过期时间、issuer/audience 校验；
+2. 若 claims 的 `token_type == "refresh"`，直接返回 `AccessTokenError::RefreshNotAllowed`；
+3. 调用会话吊销状态检查，jti 已在列表中则返回 `AccessTokenError::Revoked`。
 
-    Client->>Route: LoginRequest
-    Route->>Service: login_with_ip
-    Service->>Service: 锁定检查
-    Service->>Service: Provider 与本地兜底
-    Service->>Store: 读取 status、roles、mfa_required
-    Service->>Totp: has_seed / verify
-    alt 需要但未绑定
-        Service->>Store: incr_bind_prompts
-    else 已绑定
-        Service->>Totp: verify(user_id, totp_code)
-    end
-    Service->>Store: upsert_profile(可选)
-    Service-->>Client: LoginResponse
-```
+认证成功的路由会把 `SessionClaims` 插入 request extension，由各业务 handler 取出。`SessionClaims` 中的关键字段包括：
 
-**图表来源**   
-- [service.rs:200-700](file://crates/auth-service/src/auth/service.rs#L200-L700)
-- [routes.rs:200-350](file://crates/auth-service/src/routes.rs#L200-L350)
+| 字段 | 用途 |
+|---|---|
+| `sub` | 用户 UUID，需解析为 `Uuid` |
+| `username` | 登录名 |
+| `dept` | 部门，供知识库检索等权限过滤场景 |
+| `roles` | 角色数组 |
+| `iat` / `exp` | 签发与过期时间 |
+| `jti` | 审计与吊销唯一 ID |
+| `device` | 设备类别 `pc` / `mobile` |
+| `token_type` | 区分子令牌类型为 access 或 refresh |
+| `iss` / `aud` | 多环境隔离 |
 
-#### 注册流程
+Gateway 与下游服务共用同一套 `JwtConfig.secret`，并由 common session 机制完成 Redis 共享的吊销状态查询。因此，“服务端吊销 access” 与 “refresh token 被拒绝用于业务接口”这两件事都由公共 jwt/session 层保证，而不是由各服务各自实现。
 
-自助注册对用户名、密码、昵称做输入校验，再通过 `password::hash_password` 计算哈希，最终写入 `UserSource::Local` 且状态为 `Pending`。
+**本节引用来源**  
+- [jwt.rs:130-200](file://crates/common/src/jwt.rs#L130-L200)
+- [claims.rs:1-70](file://crates/protocol/src/claims.rs#L1-L70)
+- [routes.rs:355-400](file://crates/auth-service/src/routes.rs#L355-L400)
 
-注册成功立即返回待审核消息，不会直接允许登录。
+### 11. 新增自定义 Provider 的步骤与注意事项
 
-**章节来源**
-- [service.rs:200-300](file://crates/auth-service/src/auth/service.rs#L200-L300)
-- [password.rs:1-62](file://crates/auth-service/src/auth/password.rs#L1-L62)
+新增一个自定义 provider 建议按以下顺序推进：
 
-#### TOTP 状态与绑定
+1. **实现 `AuthProvider` trait**  
+   在 `auth/providers/` 下新建 `my_provider.rs`，实现 `name()` 与 `verify(...)`，如需目录枚举则覆盖 `directory(...)`。
 
-| 接口 | 权限 | 主要行为 |
-|---|---|---|
-| `/api/v1/auth/totp/status` | 需登录 | 查询是否要求 MFA、是否已绑定、还剩几次绑定提示机会 |
-| `/api/v1/auth/totp/bind` | 需登录 | 生成 TOTP 种子，加密写库，返回二维码 URL |
-| `/api/v1/auth/totp/confirm` | 需登录 | 校验一个验证码；通过后清零提醒计数 |
+2. **保持凭据存在性屏蔽**  
+   `verify` 对“用户不存在”和“密码错误”都必须返回 `Ok(None)`，不要向上暴露具体分支。
 
-**章节来源**
-- [providers/totp.rs:1-200](file://crates/auth-service/src/auth/providers/totp.rs#L1-L200)
-- [routes.rs:350-520](file://crates/auth-service/src/routes.rs#L350-L520)
+3. **故障路径上抛，不要静默继续**  
+   若目录连接失败、证书校验失败或解析出错，返回 `Err(AuthError::DirectoryUnavailable)` 或更具体的 `Internal`，让 `ProviderChain` 及时中止而不是继续尝试下一个 provider。
 
-### 新增自定义 Provider 步骤
+4. **注册到 `build_one`**  
+   在 `registry.rs` 的 `build_one` 中添加名称分支。若只是单一用途，不要放入 `providers` 多协议列表，否则会导致登录链中不必要的多次查询。
 
-要实现 `ldap` 或 `oidc` Provider，建议遵循以下流程：
+5. **考虑 `supports_ldap_sync`**  
+   如果 provider 能在全局同步阶段提供目录快照，实现对应方法并按需开启同步。
 
-1. **新增 Provider 模块。**
-   在 `auth/providers/` 下新增文件，并在 `mod.rs` 暴露。
-2. **实现 `AuthProvider` Trait。**
-   - `name()` 返回唯一标识，与 `auth.primary` 对应。
-   - `verify(username, password)` 在用户存在且凭据正确时返回 `UserProfile`，否则返回 `None`。
-   - 若目录可在启动时枚举，覆写 `directory()`。
-3. **更新 `build_provider`。**
-   根据 `settings.auth.primary` 分支创建新实例。
-4. **添加配置字段。**
-   将连接信息加入配置结构体，并使其可通过 `auth.toml` 与环境变量注入。
-5. **补充错误映射。**
-   若 Provider 有专用错误，映射到 `AuthError`，再由 `error_code()` 映射到 `protocol::error::ErrorCode`。
-6. **编写测试。**
-   至少覆盖 `name()`、成功、失败与目录枚举路径。
+6. **增加单元测试**  
+   至少覆盖 `name` 返回值、成功命中、凭据不匹配、目录列表排序或去重结果。多 provider 场景要验证 `ProviderChain::verify` 的顺序与首个命中语义。
+
+7. **安全核对清单**
+
+| 核查点 | 说明 |
+|---|---|
+| 凭据不敏感日志 | 不要打印 username、password、secret、hash |
+| 错误信息不含用户枚举线索 | 错误只返回“凭据无效”一类抽象结果 |
+| 网络超时 | provider 网络访问必须有超时，防止阻塞整条登录链路 |
+| 资源泄漏 | 目录连接、client、pool 应在退出或重置时释放 |
+| 配置白名单 | `build_one` 必须显式匹配所有允许的名称 |
+| 首次上线先 mock | 先用 mock 数据跑通登录、锁定、MFA、refresh 全链路 |
+| 密钥不得硬编码 | AD/LDAP DN、TOTP seed key、JWT secret 只能通过配置或 Vault 注入 |
+
+**本节引用来源**  
+- [auth_mod.rs:115-164](file://crates/auth-service/src/auth/mod.rs#L115-L164)
+- [registry.rs:90-150](file://crates/auth-service/src/auth/providers/registry.rs#L90-L150)
+- [mock_ldap.rs:70-140](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L70-L140)
+
+---
+
+## 依赖关系分析
 
 ```mermaid
 classDiagram
     class AuthProvider {
         <<trait>>
-        +name() &str
-        +verify(username, password) Result
-        +directory() Result
+        +name() string
+        +verify(username, password) Result~Option, AuthError~
+        +supports_ldap_sync() bool
+        +ldap_snapshot() Result~LdapSnapshot, AuthError~
+        +directory() Result~Vec, AuthError~
     }
-    class MockLdapProvider {
-        +users
-        +demo() Self
-        +with_user(name, password, profile)
-    }
+
     class LocalProvider {
-        +name() &str
-        +verify(name, password)
+        +name() string
+        +verify(username, password) Result~None, AuthError~
     }
-    class CustomProvider {
-        +connection
-        +name() &str
-        +verify(name, password)
+
+    class MockLdapProvider {
+        +users Map
+        +demo() MockLdapProvider
+        +with_user(username, password, profile)
+        +name() string
+        +verify(username, password)
+        +directory()
     }
-    class UserProfile {
-        +id
-        +username
-        +display_name
-        +department
-        +roles
+
+    class ProviderChain {
+        +name string
+        +providers List
+        +verify(username, password)
+        +directory()
     }
-    MockLdapProvider ..|> AuthProvider
-    LocalProvider ..|> AuthProvider
-    CustomProvider ..|> AuthProvider
-    MockLdapProvider ..> UserProfile
-    LocalProvider ..> UserProfile
-    CustomProvider ..> UserProfile
+
+    class LdapProvider {
+        +hot(store) LdapProvider
+        +supports_ldap_sync() bool
+        +ldap_snapshot()
+    }
+
+    class AuthService {
+        -provider AuthProvider
+        -totp TotpManager
+        -users UserStore
+        -policy SecurityPolicyStore
+        +login_with_ip(req, ip)
+        +register_with_ip(req, ip)
+        +verify_hybrid(username, password)
+    }
+
+    class TotpManager {
+        +generate_setup(user_id, account)
+        +has_seed(user_id)
+        +reset(user_id)
+        +verify(user_id, code)
+    }
+
+    class UserStore {
+        <<trait>>
+        +get_by_username(username)
+        +put_totp_secret(id, secret)
+        +get_totp_secret(id)
+        +delete_totp_secret(id)
+        +set_password_hash(uid, hash)
+    }
+
+    AuthProvider <|.. LocalProvider
+    AuthProvider <|.. MockLdapProvider
+    AuthProvider <|.. ProviderChain
+    AuthProvider <|.. LdapProvider
+    ProviderChain --> AuthProvider : "组合多个"
+    AuthService --> AuthProvider : "委托主认证"
+    AuthService --> TotpManager : "编排 MFA"
+    AuthService --> UserStore : "读写账号与种子"
+    UserStore <|.. PgUserStore
+    UserStore <|.. MemoryUserStore
 ```
 
-**图表来源**   
-- [auth/mod.rs:60-127](file://crates/auth-service/src/auth/mod.rs#L60-L127)
-- [providers/mock_ldap.rs:1-136](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L1-L136)
-- [providers/local.rs:1-35](file://crates/auth-service/src/auth/providers/local.rs#L1-L35)
+**图表数据来源**  
+- [auth_mod.rs:100-164](file://crates/auth-service/src/auth/mod.rs#L100-L164)
+- [local.rs:10-35](file://crates/auth-service/src/auth/providers/local.rs#L10-L35)
+- [mock_ldap.rs:10-140](file://crates/auth-service/src/auth/providers/mock_ldap.rs#L10-L140)
+- [registry.rs:90-150](file://crates/auth-service/src/auth/providers/registry.rs#L90-L150)
+- [service.rs:100-200](file://crates/auth-service/src/auth/service.rs#L100-L200)
+- [totp.rs:1-140](file://crates/auth-service/src/auth/providers/totp.rs#L1-L140)
+- [store.rs:400-440](file://crates/auth-service/src/auth/store.rs#L400-L440)
+- [store_pg.rs:200-260](file://crates/auth-service/src/auth/store_pg.rs#L200-L260)
 
-**章节来源**
-- [auth/mod.rs:1-127](file://crates/auth-service/src/auth/mod.rs#L1-L127)
-- [providers/mod.rs:1-5](file://crates/auth-service/src/auth/providers/mod.rs#L1-L5)
+**本节引用来源**  
+- [registry.rs:1-200](file://crates/auth-service/src/auth/providers/registry.rs#L1-L200)
+- [service.rs:100-200](file://crates/auth-service/src/auth/service.rs#L100-L200)
 
-## 依赖关系分析
-
-`auth-service` 依赖 `common`、`protocol`、`axum`、`tokio`、`jsonwebtoken`、`argon2`、`otpauth`、`sqlx`、`redis` 相关组件及 Tauri 运行时无关的后端基础设施。
-
-`routes.rs` 中的统一错误响应机制是关键集成点：所有 `AuthError` 都会经过 `ApiError` 转换，再查 `error_code()` 得到 `protocol::error::ErrorCode`，最后查 `http_status()` 得到 HTTP 状态码。
-
-```mermaid
-graph LR
-    Cargo["Cargo.toml 依赖"] --> Axum["Axum HTTP"]
-    Cargo --> Tokio["Tokio 异步"]
-    Cargo --> Jsonwebtoken["JSON Web Token"]
-    Cargo --> Argon2["密码哈希"]
-    Cargo --> Otpauth["TOTP 实现"]
-    Cargo --> Sqlx["PostgreSQL"]
-    Cargo --> Protocol["protocol crate"]
-    Routes["routes.rs"] --> AuthService["AuthService"]
-    Routes --> Protocol
-    AuthService --> Password["密码"]
-    AuthService --> Lockout["锁定"]
-    AuthService --> Store["存储"]
-    AuthService --> Provider["AuthProvider"]
-```
-
-**图表来源**   
-- [auth-service/Cargo.toml:1-33](file://crates/auth-service/Cargo.toml#L1-L33)
-- [routes.rs:1-100](file://crates/auth-service/src/routes.rs#L1-L100)
-
-**章节来源**
-- [auth-service/Cargo.toml:1-33](file://crates/auth-service/Cargo.toml#L1-L33)
-- [routes.rs:520-650](file://crates/auth-service/src/routes.rs#L520-L650)
+---
 
 ## 性能与安全考虑
 
-### 性能
+### 性能特性
 
-| 环节 | 优化点 |
+| 环节 | 当前实现特点 |
 |---|---|
-| argon2id 哈希 | 单机部署使用 `15MiB` 内存、`t=2`、`p=1`，降低登录延迟 |
-| 用户目录枚举 | 由 `directory()` 全量返回，适合开发演示；真实 LDAP 应在后端分页 |
-| Redis 回退 | 登录锁定与 IP 限流在 Redis 不可用时自动降级到进程内计数 |
-| JWT 签发 | access token TTL 受管理端安全策略上限保护，避免过长不可撤销令牌 |
-| Session 吊销 | 刷新 token 一次性消费，并发刷新只放行一次 |
+| Argon2id 哈希 | 每个请求一次 O(1) 常数时间比较；memory_cost 与 time_cost 可调，单机环境取 15 MiB 以降低登录延迟 |
+| IP 限流 | Redis 可用时跨副本共享，不可用时降级到进程内 HashMap，容量超过 4096 后按窗口清理 |
+| 账号锁定 | 由 `LockoutRegistry` 负责失败重试间隔 |
+| LDAP 连接 | 支持 mtime 热重载与配置中心热加载，避免重启 |
+| TOTP 校验 | 时间窗宽度为 `2 × window + 1`，每次最多做常数次 `TOTP.generate` |
+| Provider 链 | 首个命中直接返回，失败上抛，不会遍历全部 provider |
 
-### 安全
+### 安全关注点
 
-| 控制点 | 机制 |
-|---|---|
-| 用户名枚举防护 | Provider 对用户名不存在与密码错误统一返回 `None` |
-| 强密钥检查 | 启动时对 `jwt.secret`、`totp.seed_key` 执行严格校验 |
-| 生产禁用演示目录 | 严格模式下禁用 `mock_ldap` |
-| 账号锁定 | 时间窗口失败次数达阈值后锁定指定秒数 |
-| IP 限流 | 默认每 IP 每分钟 30 次，可通过 `EIM_LOGIN_IP_RATE` 调整 |
-| 会话吊销 | 登出或刷新轮换后旧刷新 token 失效 |
-| TOTP 种子 | 由 `SeedCipher` AES-256-GCM 加密后存入 `UserStore` |
+1. **凭据永不落地明文**：本地密码为 Argon2id PHC 字符串；TOTP 种子经 AES-256-GCM 并以 user_id 作为 AAD；refresh token 仅放 HttpOnly Cookie。
+2. **不允许用 refresh token 调业务接口**：`verify_access` 显式拒绝。
+3. **JTI 吊销机制**：登出、禁用、同设备后踢前都会写入吊销状态。
+4. **密钥轮换窗口**：SeedCipher 支持新旧双密钥解密；新密文只写入新密钥。
+5. **seed_key 低熵拒绝**：Base64 解码后的重复字节不足 8 种会直接报错。
+6. **首次强制改密语义**：本地账号 `new_local` 初始为“待审核”状态，登录后需按策略补齐必要资料后再正常访问。
 
-**章节来源**
-- [password.rs:1-62](file://crates/auth-service/src/auth/password.rs#L1-L62)
-- [lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [service.rs:1-200](file://crates/auth-service/src/auth/service.rs#L1-L200)
-- [main.rs:1-200](file://crates/auth-service/src/main.rs#L1-L200)
+**本节引用来源**  
+- [password.rs:20-50](file://crates/auth-service/src/auth/password.rs#L20-L50)
+- [crypto.rs:30-90](file://crates/auth-service/src/auth/crypto.rs#L30-L90)
+- [jwt.rs:156-200](file://crates/common/src/jwt.rs#L156-L200)
+- [service.rs:30-100](file://crates/auth-service/src/auth/service.rs#L30-L100)
+
+---
 
 ## 故障排查指南
 
-### 常见错误与定位方式
-
-| 现象 | 可能原因 | 排查位置 |
+| 现象 | 可能原因 | 建议处理 |
 |---|---|---|
-| 启动即失败 | JWT 密钥仍为默认值 | `secure_startup` 与 `validate_seed_key` |
-| 严格模式不允许使用 `mock_ldap` | 生产启用了严格安全策略 | `main.rs` 启动校验 |
-| 登录返回 423 | 连续失败达到锁定阈值 | `LockoutRegistry::check` |
-| 登录返回 429 | IP 级限流或 Provider/MFA 失败过于频繁 | `IpRateLimiter::check` |
-| 登录返回 401 | 主认证失败或密码校验失败 | `verify_hybrid`、`verify_password` |
-| 登录返回 428 | 已要求 TOTP 但未提交有效验证码 | `TotpManager::verify` |
-| 注册返回冲突 | 用户名重复 | `register` 与 `create_local` |
-| MFA 无法继续 | 种子未生成或 Base32 解码失败 | `totp.has_seed`、`verify_with_secret` |
+| 始终报 `InvalidCredentials` | 用户名错误或本地密码不匹配；LDAP bind 失败 | 先查 `StoredUser.source` 与 `password_hash`；再查 provider 日志 |
+| 登录频繁 429 | 触发 IP 级限流 | 检查 `EIM_LOGIN_IP_RATE` 及 Redis 连通性 |
+| 登录频繁 423 | 账号锁定 | 查看锁定策略与最近失败次数 |
+| 428 MfaRequired | 未绑定 TOTP 或全局策略强制 | 走 totp/bind → totp/confirm 流程 |
+| 400 企业目录账号修改密码失败 | `password_hash` 为空或 `source != local` | 引导至企业管理员或企业目录操作 |
+| TOTP 解不出种子但账号仍可登录 | `seed_key` 丢失或变更 | 按双密钥过渡流程补上 `EIM_TOTP_SEED_KEY_OLD` |
+| provider 构建报“不支持的认证 provider” | `primary` 或 `providers` 使用了未注册的名称 | 检查配置拼写，仅使用 `local`、`mock_ldap`、`ldap`、`ad` |
+| 多个 provider 时认证行为不符合预期 | ProviderChain 按顺序首个命中 | 调整 `providers` 顺序，确认上游“本地优先、provider 兜底”策略 |
+| 刷新 token 被拒 | 刷新接口收到 refresh token | 刷新接口读的是 `refresh_token` 字段，业务接口才需要用 access token |
 
-### 诊断建议
+**本节引用来源**  
+- [routes.rs:299-360](file://crates/auth-service/src/routes.rs#L299-L360)
+- [routes.rs:400-520](file://crates/auth-service/src/routes.rs#L400-L520)
+- [totp.rs:90-140](file://crates/auth-service/src/auth/providers/totp.rs#L90-L140)
+- [crypto.rs:60-140](file://crates/auth-service/src/auth/crypto.rs#L60-L140)
+- [registry.rs:120-150](file://crates/auth-service/src/auth/providers/registry.rs#L120-L150)
 
-1. 查看启动日志中的 `provider`、`mfa`、`storage`、`details`。
-2. 确认 `auth.primary`、`auth.database.url`、`auth.mfa.totp.seed_key`、`auth.jwt.secret` 是否与部署一致。
-3. 若多副本登录锁定不一致，检查是否配置 `EIM_REDIS_URL`。
-4. 若 TOTP 二维码每次不同，检查是否因未设置 `seed_key` 而使用随机种子。
-5. 若 refresh 反复失败，确认未重放旧 refresh token。
-
-**章节来源**
-- [main.rs:1-200](file://crates/auth-service/src/main.rs#L1-L200)
-- [lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [providers/totp.rs:1-200](file://crates/auth-service/src/auth/providers/totp.rs#L1-L200)
+---
 
 ## 结论
 
-`auth-service` 通过 `AuthProvider` 策略模式实现了主认证的可插拔设计。当前默认使用 `mock_ldap`，并通过 `local` 作为本地账号兜底路径；`ldap` 与 `oidc` 已在命名、目录枚举约定与配置层预留扩展点。登录链路的锁定检查、混合认证、状态门控、MFA 与 JWT 签发形成清晰边界，错误经由 `AuthError` 统一映射到 `protocol::error::ErrorCode`，对外暴露一致的 REST 语义。
+这个认证体系的真正价值在于：**把“我是谁”的主认证与“我是否启用多因素”的身份验证解耦**。
 
-新增 Provider 的成本集中在 Trait 实现、`build_provider` 分支、配置字段与错误映射上，业务流程本身不需要修改。
+`AuthProvider` 只承诺“输入凭据，要么拿不到画像，要么拿到统一用户画像”，从而让本地账号、模拟目录、真实 AD/LDAP 以及未来 OIDC/SAML 都可以被同等对待。`ProviderChain` 负责顺序尝试与错误传播，`AuthService` 负责本地优先的混合认证、IP 限流、账号锁定、MFA 编排和 JWT 签发。Argon2id 负责本地密码哈希，SeedCipher 负责 TOTP 种子信封加密，common JWT 层负责跨服务统一的签名、吊销与 refresh token 类型检查。
 
-## 附录：REST API 端点契约
+对于运维方，最可控的杠杆是 `[auth].primary` 与 `providers` 列表、Argon2 id 的 cost 参数、TOTP 窗口与步长，以及 LDAP 配置文件的 mtime 热重载。对于开发者，新增 provider 的核心纪律是：实现 `verify`、屏蔽用户枚举、上抛异常、登记注册名、补充测试，并用 mock 数据跑通整套登录、锁定、MFA 与 refresh 链路后再接入真实目录。
 
-### 公共前缀
+---
 
-公开路径由 `PUBLIC_PATHS` 控制，包括健康检查、指标以及 `/api/v1/auth/` 下的认证接口。其余 `/api/*` 需要 Bearer JWT。
+## 附录：认证 API 与新增 Provider 步骤
 
-**章节来源**
+### 认证相关路由汇总
+
+| 方法与路径 | 权限 | 主要行为 |
+|---|---|---|
+| `POST /api/v1/auth/public-config` | 公开 | 返回是否开放注册、是否需要首启管理员 |
+| `POST /api/v1/auth/login` | 公开 | 混合主认证，返回 access token 并下发 refresh Cookie |
+| `POST /api/v1/auth/register` | 公开 | 本地注册，受注册开关与 IP 限流限制 |
+| `POST /api/v1/auth/refresh` | 公开 | 消费 refresh token 并轮换签发新 access + refresh |
+| `POST /api/v1/auth/logout` | 公开 | 吊销 access 与 refresh，清除 Cookie |
+| `POST /api/v1/auth/bootstrap-admin` | 仅限首启阶段 | 创建首个管理员 |
+| `POST /api/v1/auth/change-password` | 已登录 | 仅允许本地账号自助改密 |
+| `POST /api/v1/auth/totp/bind` | 已登录 | 生成种子并提交到偏好/账户层 |
+| `POST /api/v1/auth/totp/confirm` | 已登录 | 校验一次验证码激活绑定 |
+| `GET /api/v1/auth/totp/status` | 已登录 | 返回当前用户 MFA 状态 |
+
+### 新增 Provider 最终步骤清单
+
+1. 新建 provider 模块并实现 `AuthProvider`；
+2. 确保 `verify` 对所有失败返回 `Ok(None)` 或 `Err(AuthError)`；
+3. 在 `build_one` 注册名称；
+4. 若是目录提供方，按需实现 `directory`、`supports_ldap_sync`、`ldap_snapshot`；
+5. 通过 ProviderSpec 装配为单一 provider 或多 provider 链；
+6. 补充 unit test 与集成 test；
+7. 对照安全检查表审查日志、错误信息、密钥注入与资源释放；
+8. 先在 mock 模式下验证 login → refresh → logout 完整生命周期。
+
+**本节引用来源**  
 - [routes.rs:1-200](file://crates/auth-service/src/routes.rs#L1-L200)
-
-### 认证与授权
-
-| 方法 | 路径 | 鉴权 | 请求体 | 成功响应 | 失败响应 |
-|---|---|---|---|---|---|
-| POST | `/api/v1/auth/login` | 公开 | `LoginRequest` | `LoginResponse`；`200 OK` | 见下方错误码 |
-| POST | `/api/v1/auth/register` | 公开 | `RegisterRequest` | `201 Created` + `RegisterResponse` | 用户名冲突返回 `UsernameTaken` |
-| POST | `/api/v1/auth/refresh` | 公开 | `RefreshRequest.refresh_token` | `LoginResponse`；`200 OK` | `InvalidCredentials` |
-| POST | `/api/v1/auth/logout` | 公开 | `LogoutRequest.refresh_token` | `204 No Content` | 解析失败仍视为无害 |
-| GET | `/api/v1/me/preferences` | 需登录 | 无 | `PreferencesResponse` | `Unauthorized` |
-| PUT | `/api/v1/me/preferences` | 需登录 | `SetPreferenceRequest` | `PreferencesResponse` | `BadRequest`、`Forbidden` |
-| GET | `/api/v1/users` | 需登录 | 无 | `UserSummary[]` | `Unauthorized` |
-| GET | `/api/v1/users/{id}/card` | 需登录 | 无 | `UserCardView` | `NotFound` |
-| GET | `/api/v1/users/{id}/profile` | 本人或 admin | 无 | `ProfileView` | `Forbidden`、`NotFound` |
-| PUT | `/api/v1/users/{id}/profile` | 本人或 admin | `UpdateProfileRequest` | `ProfileView` | `BadRequest`、`Forbidden` |
-
-### 状态码与错误码
-
-| 场景 | HTTP 状态码 | 业务错误码 |
-|---|---|---|
-| 凭据无效 | `401` | `InvalidCredentials` |
-| 未提供 token 或 token 无效 | `401` | `Unauthorized` 或 `TokenExpired` |
-| 账号被锁定 | `423` | `AccountLocked` |
-| 需要 TOTP | `428` | `MfaRequired` |
-| TOTP 验证码无效 | `401` | `InvalidMfaCode` |
-| 账号停用 | `403` | `AccountDisabled` |
-| 账号待审核 | `403` | `AccountPending` |
-| 用户名冲突 | `409` | `UsernameTaken` |
-| 请求参数非法 | `400` | `BadRequest` |
-| 资源不存在 | `404` | `NotFound` |
-| 频繁请求 | `429` | `RateLimited` |
-| 内部异常 | `500` | `Internal` |
-
-`ApiErrorBody` 包含 `code`、`message`，可选 `trace_id`。
-
-**章节来源**
-- [routes.rs:200-650](file://crates/auth-service/src/routes.rs#L200-L650)
-- [error.rs:1-200](file://crates/protocol/src/error.rs#L1-L200)
-
-### MFA 相关接口
-
-| 方法 | 路径 | 鉴权 | 请求体 | 成功响应 |
-|---|---|---|---|---|
-| GET | `/api/v1/auth/totp/status` | 需登录 | 无 | `TotpStatusResponse` |
-| POST | `/api/v1/auth/totp/bind` | 需登录 | 无 | `TotpSetupResponse` |
-| POST | `/api/v1/auth/totp/confirm` | 需登录 | `TotpConfirmRequest.code` | `204 No Content` |
-
-`TotpSetupResponse` 返回：
-
-| 字段 | 含义 |
-|---|---|
-| `secret` | Base32 编码的 TOTP 种子 |
-| `otpauth_uri` | 可扫码的 `otpauth://totp` URI |
-| `issuer` | 发行方名称 |
-
-`TotpStatusResponse` 返回：
-
-| 字段 | 含义 |
-|---|---|
-| `required` | 是否要求 MFA |
-| `bound` | 是否已绑定 |
-| `prompts_remaining` | 仍可使用的绑定提示次数 |
-
-**章节来源**
-- [providers/totp.rs:1-200](file://crates/auth-service/src/auth/providers/totp.rs#L1-L200)
-- [routes.rs:350-520](file://crates/auth-service/src/routes.rs#L350-L520)
-
-### 配置示例
-
-`config/auth.example.toml` 提供了默认配置骨架，核心字段如下：
-
-| 配置路径 | 默认行为 | 说明 |
-|---|---|---|
-| `[auth].primary` | `mock_ldap` | 主认证 Provider 标识 |
-| `[auth.mfa.enabled]` | `true` | 全局 MFA 开关 |
-| `[auth.mfa.totp.step]` | `30` | TOTP 步长 |
-| `[auth.mfa.totp.digits]` | `6` | 验证码位数 |
-| `[auth.mfa.totp.window]` | `1` | 时间窗容差 |
-| `[auth.mfa.totp.seed_key]` | 空 | Base64 AES-256-GCM 种子密钥；留空用于开发 |
-| `[auth.database.url]` | 空 | 留空使用内存存储 |
-| `[auth.lockout.max_failures]` | `5` | 失败锁定阈值 |
-| `[auth.lockout.window_secs]` | `900` | 失败统计窗口 |
-| `[auth.lockout.lock_secs]` | `900` | 锁定时长 |
-| `[auth.jwt.secret]` | 开发占位值 | 必须通过环境变量注入生产值 |
-| `[auth.jwt.ttl_secs]` | `28800` | JWT TTL 基准 |
-
-**章节来源**
-- [config/auth.example.toml:1-41](file://config/auth.example.toml#L1-L41)
+- [routes.rs:290-520](file://crates/auth-service/src/routes.rs#L290-L520)
+- [registry.rs:1-218](file://crates/auth-service/src/auth/providers/registry.rs#L1-L218)
+- [auth_mod.rs:100-164](file://crates/auth-service/src/auth/mod.rs#L100-L164)

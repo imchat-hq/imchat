@@ -2,25 +2,23 @@
 
 <cite>
 **本文档引用的文件**
-- [crates/auth-service/src/auth/lockout.rs](file://crates/auth-service/src/auth/lockout.rs)
-- [crates/auth-service/src/auth/service.rs](file://crates/auth-service/src/auth/service.rs)
-- [crates/auth-service/src/auth/mod.rs](file://crates/auth-service/src/auth/mod.rs)
-- [crates/auth-service/src/routes.rs](file://crates/auth-service/src/routes.rs)
-- [crates/common/src/config.rs](file://crates/common/src/config.rs)
-- [crates/common/src/client_ip.rs](file://crates/common/src/client_ip.rs)
-- [crates/common/src/runtime_config.rs](file://crates/common/src/runtime_config.rs)
-- [crates/gateway/src/middleware.rs](file://crates/gateway/src/middleware.rs)
-- [config/auth.example.toml](file://config/auth.example.toml)
-- [data/security-policy.json](file://data/security-policy.json)
-- [crates/protocol/src/error.rs](file://crates/protocol/src/error.rs)
+- [lockout.rs](file://crates/auth-service/src/auth/lockout.rs)
+- [rate_limit.rs](file://crates/common/src/rate_limit.rs)
+- [security-policy.json](file://data/security-policy.json)
+- [config.rs](file://crates/common/src/config.rs)
+- [error.rs](file://crates/protocol/src/error.rs)
+- [routes.rs](file://crates/auth-service/src/routes.rs)
+- [main.rs](file://crates/auth-service/src/main.rs)
+- [mod.rs](file://crates/auth-service/src/auth/mod.rs)
+- [service.rs](file://crates/auth-service/src/auth/service.rs)
 </cite>
 
 ## 目录
 1. [简介](#简介)
-2. [项目结构](#项目结构)
+2. [项目结构定位](#项目结构定位)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
-5. [详细组件分析](#详细组件分析)
+5. [组件详细分析](#组件详细分析)
 6. [依赖关系分析](#依赖关系分析)
 7. [性能考量](#性能考量)
 8. [故障排查指南](#故障排查指南)
@@ -28,463 +26,400 @@
 
 ## 简介
 
-本文档聚焦于认证服务（auth-service）中的**登录失败锁定机制**与**IP 级请求限流**两个安全控制面，完整说明：
+本文面向需要理解 IM 平台「登录安全」这一侧的读者，围绕两个相互互补的安全原语展开：
 
-- 默认锁定阈值（连续失败 **5 次**）与锁定窗口（**15 分钟**）的配置来源；
-- 每次失败后的计数器递增语义、超时归零语义，以及成功登录后计数清零语义；
-- 锁定状态的**持久化结构**（基于 Redis 的 `eim:lockout:*` / `eim:lockout:fail:*` 键空间，降级为进程内 HashMap），及其读写路径；
-- IP 限流的实现方式与 IP 来源判定逻辑；
-- 被限流时的统一错误响应格式（HTTP 状态码与 `ApiErrorBody`）；
-- 生产调优建议：适当放宽阈值、使用 Redis 共享锁定时钟以实现多实例一致性、结合 gateway 的日志透传便于排查批量爆破。
+- **登录锁定（Lockout）**：针对**单个用户名**在时间窗口内连续输错密码，达到阈值后拒绝登录一段时间。实现位于 `crates/auth-service/src/auth/lockout.rs`，键空间为 `eim:lockout:*` 与 `eim:lockout:fail:*`。
+- **IP 限流（Rate Limit）**：针对**来源 IP** 的请求频率做 60 秒固定窗口计数，防止暴力扫描接口。实现位于 `crates/common/src/rate_limit.rs`，键空间为 `eim:api-rate:{service}:{ip}:{bucket}`。
 
-该机制对应需求文档 FR-AUTH-05 与审计条目 S-02 / S-06，属于“防撞库”的第一道防线：账号级锁定保护单个账户，IP 级限流保护整个认证入口。
+二者共享同一套设计哲学：**优先使用 Redis 保证多副本一致性，Redis 不可用时优雅降级为进程内内存状态**；失败时均只记告警日志，不中断请求。此外本文还说明运行时安全策略 `SecurityPolicy`（来自 `data/security-policy.json` 与管理后台）如何被认证流程读取生效，并澄清「登录锁定 / IP 限流」与「多端在线策略 `eim:slot`」的区别，避免混淆。
 
-[无源码引用：本节为概念性介绍]
+> **术语对齐**：业务错误码使用 `ErrorCode::AccountLocked = 1002`（HTTP 423）与 `ErrorCode::RateLimited = 1009`（HTTP 429）。文档中提到的「LOCKED_OUT」是语义上的等价描述，实际枚举名为 `AccountLocked`。
 
-## 项目结构
+## 项目结构定位
 
-登录锁定与 IP 限流涉及三个 crate 之间的协作：
+登录锁定与 IP 限流横跨三个 crate：
 
-| 职责 | Crate | 关键文件 |
+| 层级 | 路径 | 职责 |
 | --- | --- | --- |
-| 锁定策略 + IP 限流核心逻辑 | `auth-service` | `src/auth/lockout.rs`、`src/auth/service.rs` |
-| 配置加载与安全策略热加载 | `common` | `src/config.rs`、`src/runtime_config.rs` |
-| 真实客户端 IP 解析 | `common` | `src/client_ip.rs` |
-| 网关侧 IP 注入中间件 | `gateway` | `src/middleware.rs` |
-| 配置示例 | 配置目录 | `config/auth.example.toml`、`data/security-policy.json` |
-| 统一错误码映射 | `protocol` | `src/error.rs` |
+| 认证服务内部 | `crates/auth-service/src/auth/lockout.rs` | 账号级连续失败锁定策略 |
+| 公共库 | `crates/common/src/rate_limit.rs` | 通用接口 IP 限流中间件 |
+| 协议层 | `crates/protocol/src/error.rs` | 统一错误码与 HTTP 状态码映射 |
+| 配置 | `crates/common/src/config.rs`、`data/security-policy.json` | `LockoutConfig` 字段定义与安全策略数据模型 |
+| 组装 | `crates/auth-service/src/auth/service.rs`、`crates/auth-service/src/main.rs` | 把锁与限流挂到登录路由上 |
 
 ```mermaid
 graph TB
-    subgraph "gateway"
-        GW["网关中间件<br/>client_ip()"]
+    subgraph "认证服务 auth-service"
+        ROUTE["routes.rs<br/>login 路由"]
+        SERVICE["auth/service.rs<br/>AuthService::login_with_ip"]
+        LOCK["auth/lockout.rs<br/>LockoutRegistry"]
     end
-    subgraph "auth-service"
-        RT["routes.login()<br/>提取 ClientIp"]
-        SRV["AuthService::login_with_ip()<br/>IP 限流 → 锁定检查 → 主认证"]
-        LOCK["LockoutRegistry<br/>check / record_failure / clear"]
-        IPL["IpRateLimiter<br/>固定窗口计数"]
+    subgraph "公共库 common"
+        RL["rate_limit.rs<br/>ApiRateLimit"]
+        CFG["config.rs<br/>LockoutConfig"]
+        SEC["security-policy.json<br/>SecurityPolicy 数据源"]
     end
-    subgraph "common"
-        CIP["client_ip<br/>resolve_client_ip / client_ip_from_header"]
-        CFG["config::LockoutConfig"]
-        RCFG["runtime_config::SecurityPolicyStore"]
+    subgraph "协议协议 layer"
+        ERR["protocol/error.rs<br/>ErrorCode"]
     end
-    subgraph "Redis(可选)"
-        REDIS["eim:lockout:*<br/>eim:lockout:fail:*<br/>eim:login-ip:*"]
+    subgraph "存储层"
+        REDIS["Redis<br/>eim:lockout* / eim:api-rate*"]
     end
-    subgraph "本地内存"
-        MAP["HashMap 计数<br/>locked_until"]
-    end
-
-    GW --> RT
-    RT --> SRV
-    SRV --> IPL
-    SRV --> LOCK
+    ROUTE --> SERVICE
+    SERVICE --> LOCK
+    SERVICE --> RL
+    SERVICE --> ERR
     LOCK --> REDIS
-    LOCK --> MAP
-    IPL --> REDIS
-    IPL --> MAP
-    RT --> CIP
-    SRV --> RCFG
-    SRV --> CFG
+    RL --> REDIS
+    CFG --> LOCK
+    SEC -.->|"SecurityPolicyStore 热加载"| SERVICE
 ```
 
 **图表来源**
-- [crates/auth-service/src/routes.rs:225-266](file://crates/auth-service/src/routes.rs#L225-L266)
-- [crates/auth-service/src/auth/service.rs:240-320](file://crates/auth-service/src/auth/service.rs#L240-L320)
-- [crates/auth-service/src/auth/lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [crates/common/src/client_ip.rs:1-200](file://crates/common/src/client_ip.rs#L1-L200)
-- [crates/common/src/config.rs:116-150](file://crates/common/src/config.rs#L116-L150)
-- [crates/common/src/runtime_config.rs:1-60](file://crates/common/src/runtime_config.rs#L1-L60)
-- [crates/gateway/src/middleware.rs:30-60](file://crates/gateway/src/middleware.rs#L30-L60)
+- [routes.rs:1-60](file://crates/auth-service/src/routes.rs#L1-L60)
+- [service.rs:340-420](file://crates/auth-service/src/auth/service.rs#L340-L420)
+- [lockout.rs:1-60](file://crates/auth-service/src/auth/lockout.rs#L1-L60)
+- [rate_limit.rs:1-60](file://crates/common/src/rate_limit.rs#L1-L60)
+- [config.rs:120-200](file://crates/common/src/config.rs#L120-L200)
+- [error.rs:1-80](file://crates/protocol/src/error.rs#L1-L80)
 
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
-- [crates/auth-service/src/auth/service.rs:1-120](file://crates/auth-service/src/auth/service.rs#L1-L120)
-- [crates/common/src/config.rs:116-160](file://crates/common/src/config.rs#L116-L160)
+**章节来源**
+- [routes.rs:1-200](file://crates/auth-service/src/routes.rs#L1-L200)
+- [main.rs:290-320](file://crates/auth-service/src/main.rs#L290-L320)
 
 ## 核心组件
 
-### LockoutRegistry：账号级登录失败锁定
+### LockoutRegistry —— 账号级连续失败锁定
 
-`LockoutRegistry` 是实现 FR-AUTH-05 的核心，其设计要点包括：
+`LockoutRegistry` 是登录锁定的核心实现，对外暴露三个方法：
 
-- **配置项**：`LockoutConfig` 提供 `max_failures`（窗口内最大失败次数）、`window_secs`（失败计数窗口秒数）、`lock_secs`（触发锁定后的锁定时长）。
-- **双存储后端**：优先使用 Redis（键前缀 `eim:lockout:*` 与 `eim:lockout:fail:*`），未配置或不可用时自动降级为进程内 `MemoryState`（`HashMap<String, Vec<i64>>` 保存时间戳列表，`HashMap<String, i64>` 保存锁定截止时间戳）。
-- **启动告警**：当 `EIM_REDIS_URL` 未配置时，通过 `tracing::warn!` 输出“登录锁定为进程内状态，多副本部署时无法共享（审计 S-02）”。
-- **三个对外方法**：`check(key)` 判断是否锁定（返回 `Err(retry_after_secs)`）、`record_failure(key)` 递增失败计数并在达到阈值时写入锁定标记、`clear(key)` 认证成功/绑定成功后清除记录。
+| 方法 | 语义 | 返回值 |
+| --- | --- | --- |
+| `check(key)` | 判断是否处于锁定状态 | `Ok(())` 未锁定；`Err(retry_after_secs)` 已锁定 |
+| `record_failure(key)` | 记录一次失败；达到阈值则触发锁定 | 无返回值 |
+| `clear(key)` | 认证成功 / 绑定动码令成功后清除记录 | 无返回值 |
 
-默认值定义于 `LockoutConfig::default()`：**`max_failures = 5`、`window_secs = 15 * 60`、`lock_secs = 15 * 60`**。这些默认值可通过 `config/auth.toml` 中的 `[auth.lockout]` 段覆盖，示例见 `config/auth.example.toml`。
+其关键设计点：
 
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:1-90](file://crates/auth-service/src/auth/lockout.rs#L1-L90)
-- [crates/common/src/config.rs:116-150](file://crates/common/src/config.rs#L116-L150)
-- [config/auth.example.toml:33-38](file://config/auth.example.toml#L33-L38)
+- **键约定**：`lock_key` 生成 `eim:lockout:{key}`，存放锁定截止时间戳；`fail_key` 生成 `eim:lockout:fail:{key}`，存放失败计数器。
+- **双后端**：优先 Redis（`redis.get / incr / expire / set_ex / del`），任一 Redis 调用抛错即 `tracing::warn!` 并回退到内存分支。
+- **窗口清理**：`fail_key` 首次 `incr == 1` 时设置过期时间为 `window_secs`；`check` 读到已过期的 `lock_key` 会同时删除 `lock_key` 与 `fail_key`。
+- **进程内态**：`MemoryState` 维护 `HashMap<String, Vec<i64>>`（窗口内失败时间戳列表）和 `HashMap<String, i64>`（锁定截止时间），加 `Mutex` 保护。
 
-### IpRateLimiter：IP 级请求频率限流
+默认阈值为 `max_failures = 5`、`window_secs = 15 * 60`、`lock_secs = 15 * 60`，可在 TOML 的 `[auth.lockout]` 段覆盖。
 
-位于 `service.rs` 内部的 `IpRateLimiter` 提供登录接口级别的固定窗口限流（默认 **30 次/分钟/IP**），配置来自环境变量 `EIM_LOGIN_IP_RATE`，最小值为 1。
+**章节来源**
+- [lockout.rs:1-160](file://crates/auth-service/src/auth/lockout.rs#L1-L160)
+- [config.rs:120-160](file://crates/common/src/config.rs#L120-L160)
 
-- **键命名**：`eim:login-ip:{ip}`。
-- **双后端**：同 `LockoutRegistry`，优先 Redis，否则降级为进程内 `HashMap<IpAddr, (Instant, u32)>`；内存表超过 4096 条时按窗口清理过期项。
-- **返回约定**：`Ok(())` 放行；`Err(剩余秒数)` 拒绝并附带重试等待时长。
-- **与账号锁定的关系**：两者互补——账号锁定保护单个账户，IP 限流保护整个认证入口，共同防撞库。
+### ApiRateLimit —— 基于固定窗口的 IP 限流器
 
-**小节来源**
-- [crates/auth-service/src/auth/service.rs:25-120](file://crates/auth-service/src/auth/service.rs#L25-L120)
+`ApiRateLimit` 由 `common::rate_limit.rs` 提供，作为 Axum 中间件挂载在 `auth-service` 与 `gateway` 上：
 
-### 错误体系：AuthError → ErrorCode → HTTP 响应
+- **窗口长度**：固定 60 秒（`window_secs`），默认上限 600 次/分钟/IP，可通过环境变量 `EIM_API_RATE_LIMIT` 覆盖（解析失败或 0 时归一为 1）。
+- **Redis 键设计**：`eim:api-rate:{service}:{ip}:{bucket}`，其中 `bucket = floor(unix_timestamp / 60)`，天然形成按分钟切分的时间桶；`incr` 返回计数，第一次命中时 `expire(bucket_key, 120)` 留 2 倍缓冲。
+- **降级语义**：Redis `err` 分支记 `tracing::warn!` 并走 `check_memory`；内存版用 `HashMap<IpAddr, (Instant, u32)>` 保存每个 IP 的首时间与计数，容量超过 4096 时按窗口收缩。
+- **超时值**：`Err(retry)` 中的 `retry` 通过 `saturating_sub` 计算剩余秒数，再经 `Header::RETRY_AFTER` 回传给客户端。
+- **无法解析来源 IP**：当 `client_ip_from_header` 无法拿到 IP（如测试 direct oneshot）时直接放行，交由网关层按真实 IP 拦截。
 
-`AuthError` 在 `mod.rs` 中统一定义，并通过 `error_code()` 映射到 `protocol::error::ErrorCode`。其中与锁定/限流相关的关键变体包括：
+**章节来源**
+- [rate_limit.rs:1-142](file://crates/common/src/rate_limit.rs#L1-L142)
 
-| AuthError 变体 | ErrorCode | HTTP 状态码 | 默认消息 |
-| --- | --- | --- | --- |
-| `AccountLocked { retry_after_secs }` | `AccountLocked` | 423 | “账号已锁定，请稍后再试” |
-| `RateLimited { retry_after_secs }` | `RateLimited` | 429 | “请求过于频繁，请稍后再试” |
-| `InvalidCredentials` | `InvalidCredentials` | 401 | “用户名或密码错误” |
-| `InvalidMfaCode` | `InvalidMfaCode` | 401 | “动态口令无效或已过期” |
+### 与路由的挂载
 
-HTTP 响应体由 `ApiErrorBody` 统一封装，路由层通过 `ApiError` 的 `IntoResponse` 实现（含 `with_code` / `new` 两种构造）返回 `{ code, message }` 形式。
+`main.rs` 在构建 axum 应用时，通过 `.layer(from_fn_with_state(ApiRateLimit::from_env("auth-service"), api_rate_limit))` 挂载全局限流；而账号锁定则通过 `AuthService` 构造函数注入 `LockoutRegistry`，在登录入口显式调用。
 
-**小节来源**
-- [crates/auth-service/src/auth/mod.rs:20-60](file://crates/auth-service/src/auth/mod.rs#L20-L60)
-- [crates/protocol/src/error.rs:1-120](file://crates/protocol/src/error.rs#L1-L120)
-- [crates/auth-service/src/routes.rs:540-560](file://crates/auth-service/src/routes.rs#L540-L560)
+**章节来源**
+- [main.rs:290-320](file://crates/auth-service/src/main.rs#L290-L320)
+- [service.rs:140-150](file://crates/auth-service/src/auth/service.rs#L140-L150)
 
 ## 架构总览
 
-下图展示一次带 IP 来源的登录请求在整个链路中的流转顺序：从网关中间件注入真实 IP，到 auth-service 路由提取、IP 限流、账号锁定检查、主认证、状态门控、MFA、最终签发令牌与清零计数。
+下图展示从 HTTP 请求进入 `auth-service` 到最终返回 423/429 或 200 的完整决策链路，包含 IP 限流 → 账号锁定 → 主认证 → 会话槽位四个阶段。
+
+```mermaid
+flowchart TD
+    Start(["客户端 POST /api/v1/auth/login"]) --> GlobalRL["ApiRateLimit 中间件<br/>60 秒固定窗口"]
+    GlobalRL --> IpOK{"未达全局配额?"}
+    IpOK -->|否| R429["返回 429 RateLimited<br/>带 Retry-After"]
+    IpOK -->|是| LoginFn["login handler"]
+    LoginFn --> AuthSvc["AuthService::login_with_ip"]
+    AuthSvc --> SvcRL["IP 注册限流 IpRateLimiter<br/>namespace: login-ip"]
+    SvcRL --> IpRegOK{"未达登录频率?"}
+    IpRegOK -->|否| R429b["返回 429 RateLimited"]
+    IpRegOK -->|是| LockCheck["LockoutRegistry::check('user:' + username)"]
+    LockCheck --> Locked{"已锁定?"}
+    Locked -->|是| R423["返回 423 AccountLocked<br/>retry_after_secs"]
+    Locked -->|否| Verify["verify_hybrid 主认证"]
+    Verify --> Ok{"认证成功?"}
+    Ok -->|否| Record["record_failure('user:' + username)"]
+    Record --> R401["返回 401 InvalidCredentials"]
+    Ok -->|是| Slot["写入 eim:slot:{user}:{device}<br/>刷新会话令牌"]
+    Slot --> Done(["返回 200 + token"])
+```
+
+**图表来源**
+- [service.rs:340-420](file://crates/auth-service/src/auth/service.rs#L340-L420)
+- [lockout.rs:60-120](file://crates/auth-service/src/auth/lockout.rs#L60-L120)
+- [rate_limit.rs:60-142](file://crates/common/src/rate_limit.rs#L60-L142)
+
+## 组件详细分析
+
+### 组件 A：LockoutRegistry 的实现与降级
+
+`LockoutRegistry::new` 尝试通过 `RedisClient::from_env()` 取得 Redis；失败时仅打一条 `tracing::warn!` 提示审计 S-02（多副本共享失效）。此后所有读写均遵循「先 Redis、失败写内存」的顺序。
+
+`check` 的 Redis 分支逻辑要点：
+
+1. 读取 `eim:lockout:{key}`，若能解析成时间戳且仍大于当前时间，返回 `Err(until - now)`；
+2. 若过期（`until <= now`），顺带删除 `lock_key` 与 `fail_key`，视为已解锁；
+3. 任何 `Err(e)` 都记 warn 并走到 `check_memory`。
+
+`record_failure` 的 Redis 分支逻辑要点：
+
+1. `incr eim:lockout:fail:{key}`；首次命中时设 `expire(window_secs)`；
+2. 若 `count >= max_failures`，写 `set_ex eim:lockout:{key}` 为 `now + lock_secs`，随后删掉 fail key，并输出告警日志；
+3. Redis 异常时走 `record_failure_memory`。
+
+`record_failure_memory` 会在 `locked_until` 表里落一个「截止时间戳」，下次 `check` 时按窗口裁剪旧时间戳后再入队，达到阈值即写入锁定期。
+
+```mermaid
+classDiagram
+    class LockoutRegistry {
+        -LockoutConfig cfg
+        -Option~Arc~RedisClient~~ redis
+        -Mutex~MemoryState~ memory
+        +new(cfg) Self
+        +check(key) Result<(),u64>
+        +record_failure(key) void
+        +clear(key) void
+        -lock_key(key) String
+        -fail_key(key) String
+        -check_memory(key,now) Result<(),u64>
+        -record_failure_memory(key,now) void
+        -clear_memory(key) void
+    }
+    class MemoryState {
+        -HashMap~String,Vec~i64~~ failures
+        -HashMap~String,i64~ locked_until
+    }
+    class LockoutConfig {
+        +u32 max_failures
+        +u64 window_secs
+        +u64 lock_secs
+    }
+    LockoutRegistry --> LockoutConfig : "持有配置"
+    LockoutRegistry --> MemoryState : "互斥访问"
+```
+
+**图表来源**
+- [lockout.rs:1-198](file://crates/auth-service/src/auth/lockout.rs#L1-L198)
+- [config.rs:120-160](file://crates/common/src/config.rs#L120-L160)
+
+**章节来源**
+- [lockout.rs:1-160](file://crates/auth-service/src/auth/lockout.rs#L1-L160)
+- [config.rs:120-160](file://crates/common/src/config.rs#L120-L160)
+
+### 组件 B：IpRateLimiter / ApiRateLimit 的滑动窗口替代方案（固定窗口）
+
+需要特别说明：`crates/common/src/rate_limit.rs` 使用的是**固定窗口**而非滑动窗口——键形参是 `bucket = floor(unix_timestamp / 60)`，即把时间切成离散的 60 秒块。它没有实现逐毫秒粒度的滑动窗口算法（如漏桶/令牌桶），但通过「桶键 + 2 倍过期缓冲」缓解了边界跨窗放大问题。若需求严格为滑动窗口，应基于此 `ApiRateLimit` 扩展出按秒级 sliding counter。
+
+`api_rate_limit` 中间件的执行顺序：
+
+1. 从 `req.extensions()` 取 `ConnectInfo<SocketAddr>` 得到 peer IP；
+2. 经 `client_ip_from_header` 解析出真实来源 IP；解析失败则 `next.run(req).await` 放行；
+3. `limiter.check(ip)` 成功则放行，失败则构造 `StatusCode::TOO_MANY_REQUESTS` 配合 `ErrorCode::RateLimited`，并插入 `Retry-After` 头。
+
+**章节来源**
+- [rate_limit.rs:1-142](file://crates/common/src/rate_limit.rs#L1-L142)
+
+### 组件 C：SecurityPolicy 数据结构与其生效路径
+
+`SecurityPolicy` 对应的磁盘数据源为 `data/security-policy.json`。当前文件中存在的字段包括 `mfa_force`、`radius_enabled`、`session_ttl_hours`、`totp.*`。**需要注意：它并不包含 `max_failed_attempts`、`lockout_duration`、`rate_limit_per_minute`**——这三个阈值属于 `LockoutConfig`，来自 TOML 配置的 `[auth.lockout]` 段（`max_failures`、`window_secs`、`lock_secs`）。
+
+| 配置项 | 数据来源 | 作用位置 |
+| --- | --- | --- |
+| `max_failures` | `auth.toml` / `auth.example.toml` 的 `[auth.lockout].max_failures`，默认 5 | `LockoutRegistry.record_failure` 判断阈值 |
+| `window_secs` | 同上，默认 15×60 | 失败计数器 `fail_key` 的过期时长；内存分支窗口裁剪 |
+| `lock_secs` | 同上，默认 15×60 | `lock_key` 的过期时长；决定 `retry_after_secs` 上限 |
+| `mfa_force` / `session_ttl_hours` / `totp.*` | `data/security-policy.json`，`SecurityPolicyStore` 按 mtime 热加载 | 认证编排（MFA 强制、JWT TTL、TOTP 参数） |
+
+`SecurityPolicyStore::current()` 每次读取前触发 `reload_if_changed()`，以文件 `mtime` 差值短路重载；`set()` 对 `session_ttl_hours` 钳制到 1–720 小时、`bind_prompt_limit` 钳制到 0–99，避免管理员输入导致逻辑异常。
+
+```mermaid
+flowchart LR
+    TOML["auth.toml<br/>[auth.lockout]"] --> CFG["LockoutConfig"]
+    JSON["data/security-policy.json"] --> STORE["SecurityPolicyStore"]
+    CFG --> LOCK["LockoutRegistry"]
+    STORE --> AUTH["AuthService 编排 MFA/TTL"]
+    LOCK --> LOCKOUT["账号锁定/解锁"]
+```
+
+**图表来源**
+- [config.rs:120-200](file://crates/common/src/config.rs#L120-L200)
+- [lockout.rs:1-60](file://crates/auth-service/src/auth/lockout.rs#L1-L60)
+- [security-policy.json:1-12](file://data/security-policy.json#L1-L12)
+
+**章节来源**
+- [config.rs:120-200](file://crates/common/src/config.rs#L120-L200)
+- [security-policy.json:1-12](file://data/security-policy.json#L1-L12)
+
+### 组件 D：错误码映射与 HTTP 响应体
+
+`AuthError` 与 `protocol::error::ErrorCode` 的映射集中在 `auth/mod.rs`：
+
+| AuthError 变体 | ErrorCode | 默认消息 | HTTP 状态码 |
+| --- | --- | --- | --- |
+| `InvalidCredentials` | `InvalidCredentials` | 用户名或密码错误 | 401 |
+| `AccountLocked { retry_after_secs }` | `AccountLocked` | 账号已锁定，请稍后再试 | 423 |
+| `RateLimited { retry_after_secs }` | `RateLimited` | 请求过于频繁，请稍后再试 | 429 |
+| `MfaRequired` | `MfaRequired` | 需要动态口令验证 | 428 |
+| `TokenExpired` | `TokenExpired` | 会话已过期 | 401 |
+
+`ApiErrorBody` 序列化结构为 `{code, message, trace_id?}`。限流分支额外附加 `Retry-After` 响应头（数值单位为秒），便于客户端指数退避重试。
+
+**章节来源**
+- [mod.rs:1-164](file://crates/auth-service/src/auth/mod.rs#L1-L164)
+- [error.rs:1-200](file://crates/protocol/src/error.rs#L1-L200)
+- [rate_limit.rs:100-142](file://crates/common/src/rate_limit.rs#L100-L142)
+
+### unlock 机制与手动解锁命令
+
+代码库中不存在独立的「解锁 REST 接口」（`routes.rs` 中未注册 `unlock` 相关路由）。解锁通过两种方式完成：
+
+1. **自动解锁**：等待 `lock_secs`（默认 15 分钟）到期后，下一次 `check` 发现 `until <= now`，会自动删除 `lock_key` 与 `fail_key`，用户即可重新尝试登录。
+2. **主动清理**：认证成功后调用 `lockouts.clear(&key)`（`service.rs` 登录成功路径），同时调用 `self.ip_limiter.clear(ip)` 清理该 IP 的累计计数。运维侧若需立即解锁某账号，可直连 Redis 执行 `DEL eim:lockout:{user} eim:lockout:fail:{user}` 等效操作。
+
+对于「连续输错密码 → 触发锁定 → 等待解锁 → 解锁成功」这条完整路径，可参考以下示意流程：
 
 ```mermaid
 sequenceDiagram
     participant Client as "客户端"
-    participant GW as "Gateway<br/>client_ip 中间件"
-    participant Route as "auth routes.login()"
-    participant SRV as "AuthService::login_with_ip"
-    participant IPL as "IpRateLimiter"
-    participant LCK as "LockoutRegistry"
-    participant PROV as "AuthProvider"
-    participant DB as "用户存储"
+    participant Auth as "auth-service"
+    participant Lk as "LockoutRegistry"
+    participant Rds as "Redis"
 
-    Client->>GW: POST /api/v1/auth/login
-    GW->>GW: resolve_client_ip(XFF, peer)<br/>写入 x-eim-client-ip
-    GW->>Route: 转发请求
-    Route->>Route: ClientIp::from_request_parts<br/>client_ip_from_header(仅内网可信)
-    Route->>SRV: login_with_ip(req, ip)
-    SRV->>IPL: check(ip)
-    alt 超限
-        IPL-->>SRV: Err(retry_after_secs)
-        SRV-->>Client: 429 RateLimited
-    else 通过
-        IPL-->>SRV: Ok
-        SRV->>LCK: check("user:" + username)
-        alt 命中锁定
-            LCK-->>SRV: Err(retry_after)
-            SRV-->>Client: 423 AccountLocked
-        else 未锁定
-            LCK-->>SRV: Ok
-            SRV->>PROV: verify(username, password)
-            alt 认证失败
-                PROV-->>SRV: None
-                SRV->>LCK: record_failure("user:" + username)
-                SRV-->>Client: 401 InvalidCredentials
-            else 认证成功
-                SRV->>DB: get_by_username()
-                SRV->>SRV: MFA 校验
-                SRV->>LCK: clear("user:" + username)
-                SRV->>IPL: clear(ip)
-                SRV-->>Client: JWT + LoginResponse
-            end
-        end
-    end
+    Client->>Auth: POST /api/v1/auth/login (错误密码)
+    Auth->>Lk: check("user:admin")
+    Lk->>Rds: GET eim:lockout:admin
+    Rds-->>Lk: nil
+    Lk-->>Auth: Ok(())
+    Auth->>Lk: record_failure("user:admin")
+    Lk->>Rds: INCR eim:lockout:fail:admin
+    Rds-->>Lk: 1
+    Lk-->>Auth: 未达阈值
+    Auth-->>Client: 401 InvalidCredentials
+
+    Client->>Auth: 重复 3 次失败
+    Lk->>Rds: SET_EX eim:lockout:admin until=now+900
+    Lk->>Rds: DEL eim:lockout:fail:admin
+
+    Client->>Auth: 再次尝试
+    Lk->>Rds: GET eim:lockout:admin
+    Rds-->>Lk: until > now
+    Lk-->>Auth: Err(retry_after_secs)
+    Auth-->>Client: 423 AccountLocked
+
+    Note over Client,Auth: 等待 lock_secs 后重试
+    Client->>Auth: 第 N 次尝试（过期）
+    Lk->>Rds: GET eim:lockout:admin
+    Rds-->>Lk: until <= now
+    Lk->>Rds: DEL lock + DEL fail
+    Lk-->>Auth: Ok(())
+    Auth-->>Client: 200 + token
 ```
 
 **图表来源**
-- [crates/gateway/src/middleware.rs:30-60](file://crates/gateway/src/middleware.rs#L30-L60)
-- [crates/auth-service/src/routes.rs:225-266](file://crates/auth-service/src/routes.rs#L225-L266)
-- [crates/auth-service/src/auth/service.rs:240-380](file://crates/auth-service/src/auth/service.rs#L240-L380)
-- [crates/auth-service/src/auth/lockout.rs:50-160](file://crates/auth-service/src/auth/lockout.rs#L50-L160)
+- [service.rs:340-420](file://crates/auth-service/src/auth/service.rs#L340-L420)
+- [lockout.rs:60-120](file://crates/auth-service/src/auth/lockout.rs#L60-L120)
 
-## 详细组件分析
-
-### 组件一：LockoutRegistry 的锁定语义
-
-#### 数据结构
-
-`LockoutRegistry` 内部包含三部分：
-
-| 字段 | 类型 | 含义 |
-| --- | --- | --- |
-| `cfg` | `LockoutConfig` | 窗口阈值与锁定时长配置 |
-| `redis` | `Option<Arc<RedisClient>>` | 可选的跨实例共享后端 |
-| `memory` | `Mutex<MemoryState>` | 进程内降级后端 |
-
-`MemoryState` 持有两个哈希表：
-
-| 键 | 值类型 | 语义 |
-| --- | --- | --- |
-| `failures` | `HashMap<String, Vec<i64>>` | key → 窗口内失败时间戳列表 |
-| `locked_until` | `HashMap<String, i64>` | key → 锁定截止时间戳 |
-
-对应的 Redis 键空间为：
-
-| 键模式 | 用途 | TTL |
-| --- | --- | --- |
-| `eim:lockout:{key}` | 锁定截止时间戳（整数字符串） | `lock_secs` |
-| `eim:lockout:fail:{key}` | 失败计数器 | `window_secs` |
-
-其中 `key` 形如 `user:{username}`，由调用方在 `login_with_ip` 中拼接。
-
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:15-45](file://crates/auth-service/src/auth/lockout.rs#L15-L45)
-- [crates/auth-service/src/auth/service.rs:250-260](file://crates/auth-service/src/auth/service.rs#L250-L260)
-
-#### 三种方法的行为
-
-```mermaid
-flowchart TD
-    Start(["调用 lockouts.check(key)"]) --> HasRedis{"存在 Redis?"}
-    HasRedis -->|是| GetLock["读取 eim:lockout:key"]
-    GetLock --> LockHit{"读到 until > now ?"}
-    LockHit -->|是| RetErr["返回 Err(until - now)"]
-    LockHit -->|否| CleanKeys["删除 lock_key 与 fail_key"]
-    CleanKeys --> RetOk["返回 Ok"]
-    GetLock -->|None| RetOk
-    GetLock -->|Err| WarnDowngrade["warn 降级为进程内"]
-    WarnDowngrade --> MemCheck["check_memory(key, now)"]
-
-    HasRedis -->|否| MemCheck
-    MemCheck --> MemLocked{"memory 中 locked_until 存在且未过期?"}
-    MemLocked -->|是| MemRetErr["返回 Err(until - now)"]
-    MemLocked -->|否| ClearMem["移除 locked_until 与 failures"]
-    ClearMem --> MemRetOk["返回 Ok"]
-
-    subgraph record_failure 流程
-      RFStart(["record_failure(key)"]) --> RFRedis{"有 Redis?"}
-      RFRedis -->|是| Incr["incr eim:lockout:fail:key"]
-      Incr --> First{"count == 1 ?"}
-      First -->|是| Expire["expire window_secs"]
-      First -->|否| CheckThresh{"count >= max_failures ?"}
-      CheckThresh -->|是| SetLock["set_ex lock_key = now+lock_secs<br/>delete fail_key"]
-      SetLock --> RFEnd(["完成"])
-      CheckThresh -->|否| RFEnd
-      Incr -->|Err| RFClean["删除 fail_key"]
-      RFClean --> RFEnd
-      RFRedis -->|否| RFMem["record_failure_memory"]
-    end
-```
-
-**图表来源**
-- [crates/auth-service/src/auth/lockout.rs:50-160](file://crates/auth-service/src/auth/lockout.rs#L50-L160)
-
-`check` 方法的判定顺序为：
-
-1. 若 Redis 中存在 `lock_key` 且 `until > now`，则直接返回 `Err(until - now)`，表示仍处锁定中；
-2. 若 `until <= now`，则删除 `lock_key` 与 `fail_key`（锁定自然到期）；
-3. Redis 异常时降级到 `check_memory`。
-
-`record_failure` 方法的语义为：
-
-1. Redis 分支：`incr` 失败计数；首次写入时设置 `expire(window_secs)`；当计数达到 `max_failures` 时，写入 `lock_key = now + lock_secs`，同时删除 `fail_key`，避免后续再次计数；
-2. Redis 异常时降级到 `record_failure_memory`。
-
-`record_failure_memory` 的内存语义为：
-
-1. 保留窗口内 (`now - t < window_secs`) 的时间戳，丢弃过期项；
-2. 追加当前时间戳；
-3. 若 `list.len() >= max_failures`，则插入 `locked_until = now + lock_secs` 并清空 `failures`。
-
-`clear` 方法用于认证成功或绑定动码令成功后，删除 Redis 两端及内存中的失败与锁定记录，实现“解锁即重置计数”。
-
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:50-160](file://crates/auth-service/src/auth/lockout.rs#L50-L160)
-
-#### 锁定阈值的配置来源
-
-锁定阈值的默认值定义于 `common::config::LockoutConfig::default()`，生产环境通过 TOML 覆盖：
-
-| 配置项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `auth.lockout.max_failures` | 5 | 窗口内最大失败次数 |
-| `auth.lockout.window_secs` | 900（15 分钟） | 失败计数窗口 |
-| `auth.lockout.lock_secs` | 900（15 分钟） | 触发锁定后的锁定时长 |
-
-注意：`security-policy.json` 并不承载 `max_failures` / `window_secs` / `lock_secs` 字段，它承载的是**安全策略**（`mfa_force`、`radius_enabled`、`session_ttl_hours`、`totp.*`），由 `runtime_config::SecurityPolicyStore` 管理并以 mtime 变更驱动热加载。因此，**锁定阈值来自 TOML 配置（`auth.example.toml` / `auth.toml`），而会话时长与 MFA 强制造成来 `security-policy.json`**。这是两者容易混淆之处。
-
-**小节来源**
-- [crates/common/src/config.rs:116-150](file://crates/common/src/config.rs#L116-L150)
-- [crates/common/src/runtime_config.rs:90-140](file://crates/common/src/runtime_config.rs#L90-L140)
-- [config/auth.example.toml:33-38](file://config/auth.example.toml#L33-L38)
-- [data/security-policy.json:1-12](file://data/security-policy.json#L1-L12)
-
-### 组件二：IP 限流与 IP 来源判定
-
-#### IP 来源判定链
-
-IP 来源判定分为两层，遵循“只信任受信代理”的安全原则：
-
-1. **网关侧（gateway）**：中间件 `client_ip()` 读取 TCP 对端地址与 `x-forwarded-for`，经 `common::client_ip::resolve_client_ip()` 解析真实客户端 IP，并将结果**覆盖写入**内部头 `x-eim-client-ip`（常量 `CLIENT_IP_HEADER`）。
-2. **认证服务侧（auth-service）**：自定义提取器 `ClientIp` 通过 `common::client_ip::client_ip_from_header()` 读取 `x-eim-client-ip`。该函数在**非内网对端**时直接忽略该头并回退为原始 peer；仅在内网对端（loopback / 私网 / 链路本地 / CGNAT 100.64/10）时才信任该头。
-
-这样设计的目的是**阻断客户端伪造 XFF 以绕过 IP 限流或锁定**：外部直连的请求无法改写内部头，只有来自 `EIM_TRUSTED_PROXIES` 中声明的受信代理才会被信任。
-
-关键函数语义：
-
-| 函数 | 输入 | 输出 | 语义 |
-| --- | --- | --- | --- |
-| `trusted_proxies_from_env()` | 无 | `Vec<IpNet>` | 解析 `EIM_TRUSTED_PROXIES`（逗号分隔 CIDR） |
-| `parse_ip_net(spec)` | CIDR / 单 IP 字符串 | `Option<IpNet>` | 解析单个网段，无 `/` 视为单主机 |
-| `resolve_client_ip(headers, peer, trusted)` | 请求头、TCP 对端、受信代理集合 | `IpAddr` | 仅对受信代理解析 XFF，从左到右拼接后从右向左跳过受信代理 |
-| `is_internal_peer(ip)` | IP | `bool` | 判断是否为 loopback / 私网 / 链路本地 / 100.64/10 |
-| `client_ip_from_header(headers, peer)` | 请求头、peer | `Option<IpAddr>` | 仅内网对端信任 `x-eim-client-ip`，否则回退 peer |
-
-**小节来源**
-- [crates/common/src/client_ip.rs:1-200](file://crates/common/src/client_ip.rs#L1-L200)
-- [crates/gateway/src/middleware.rs:30-60](file://crates/gateway/src/middleware.rs#L30-L60)
-- [crates/auth-service/src/routes.rs:225-266](file://crates/auth-service/src/routes.rs#L225-L266)
-
-#### IP 限流实现
-
-`IpRateLimiter::new()` 初始化时从环境变量 `EIM_LOGIN_IP_RATE` 解析阈值，缺省为 30，下限为 1。`check(ip)` 的时序如下：
-
-1. 有 Redis 时：`incr("eim:login-ip:{ip}")`；首次命中时设置 expire 为 `window_secs = 60`；超出阈值时返回 `tll(key)`（缺省 60）作为重试等待时长。
-2. Redis 异常时降级到 `check_memory()`：维护 `(Instant, u32)` 元组，当 map 超 4096 条时按窗口清理，窗口越界则重置计数。
-3. `clear(ip)` 在认证成功时被调用，同步删除 Redis 与内存中的计数。
-
-**小节来源**
-- [crates/auth-service/src/auth/service.rs:25-120](file://crates/auth-service/src/auth/service.rs#L25-L120)
-
-### 组件三：登录流程中的两重防护
-
-`AuthService::login_with_ip()` 是登录流程的统一编排点，其执行顺序为：
-
-1. **IP 级限流**：若提供了 `ip`，先调用 `ip_limiter.check(ip)`，超限则返回 `AuthError::RateLimited { retry_after_secs }`。
-2. **账号级锁定检查**：构造 key `"user:" + req.username`，调用 `lockouts.check(&key)`，命中则返回 `AuthError::AccountLocked { retry_after_secs }`。
-3. **主认证**：`verify_hybrid()` 先尝试 provider（LDAP/OIDC/mock_ldap），未命中再回退 `verify_local()`。任一失败则调用 `lockouts.record_failure(&key)` 并返回 `AuthError::InvalidCredentials`。
-4. **状态门控**：读取目录记录，`Disabled` 返回 `AccountDisabled`，`Pending` 返回 `AccountPending`。
-5. **MFA 校验**：按需校验动码令；MFA 验证码错误同样计入锁定失败计数。
-6. **成功清理**：调用 `lockouts.clear(&key)` 与 `ip_limiter.clear(ip)`，清除失败与锁定计数。
-
-值得注意的是，**失败的认证路径会累计计数，成功的认证路径会清零计数**，形成清晰的“失败递增 / 成功归零”语义闭环。
-
-**小节来源**
-- [crates/auth-service/src/auth/service.rs:240-380](file://crates/auth-service/src/auth/service.rs#L240-L380)
+**章节来源**
+- [service.rs:340-420](file://crates/auth-service/src/auth/service.rs#L340-L420)
+- [lockout.rs:100-160](file://crates/auth-service/src/auth/lockout.rs#L100-L160)
 
 ## 依赖关系分析
 
 ```mermaid
 graph LR
-    ROUTES["routes.rs<br/>login / ApiError"] --> SERVICE["service.rs<br/>AuthService"]
-    SERVICE --> LOCKOUT["lockout.rs<br/>LockoutRegistry"]
-    SERVICE --> CCONF["common/config.rs<br/>LockoutConfig"]
-    SERVICE --> RC["common/runtime_config.rs<br/>SecurityPolicyStore"]
-    ROUTES --> CIP["common/client_ip.rs<br/>client_ip_from_header"]
-    GWMW["gateway/middleware.rs<br/>client_ip()"] --> ROUTES
-    ROUTES --> ERR["protocol/error.rs<br/>ErrorCode / ApiErrorBody"]
-    LOCKOUT --> CREDIS["common/redis.rs<br/>RedisClient"]
+    AUTH_ROUTES["auth/routes.rs"] --> AUTH_SVC["auth/service.rs"]
+    AUTH_SVC --> LOCKOUT["auth/lockout.rs"]
+    AUTH_SVC --> ERROR_MAP["auth/mod.rs error_code()"]
+    AUTH_MAIN["auth-service/main.rs"] --> RATE_LIM["common/rate_limit.rs"]
+    AUTH_SVC --> CONFIG["common/config.rs LockoutConfig"]
+    AUTH_SVC --> POLICY["runtime_config SecurityPolicyStore"]
+    RATE_LIM --> REDIS["RedisClient"]
+    LOCKOUT --> REDIS
+    ERROR_MAP --> PROTO_ERR["protocol/error.rs ErrorCode"]
 ```
 
 **图表来源**
-- [crates/auth-service/src/routes.rs:1-60](file://crates/auth-service/src/routes.rs#L1-L60)
-- [crates/auth-service/src/auth/service.rs:1-60](file://crates/auth-service/src/auth/service.rs#L1-L60)
-- [crates/auth-service/src/auth/lockout.rs:1-20](file://crates/auth-service/src/auth/lockout.rs#L1-L20)
-- [crates/common/src/config.rs:116-150](file://crates/common/src/config.rs#L116-L150)
-- [crates/common/src/runtime_config.rs:1-60](file://crates/common/src/runtime_config.rs#L1-L60)
-- [crates/common/src/client_ip.rs:1-30](file://crates/common/src/client_ip.rs#L1-L30)
-- [crates/gateway/src/middleware.rs:1-60](file://crates/gateway/src/middleware.rs#L1-L60)
-- [crates/protocol/src/error.rs:1-120](file://crates/protocol/src/error.rs#L1-L120)
+- [routes.rs:1-60](file://crates/auth-service/src/routes.rs#L1-L60)
+- [main.rs:290-320](file://crates/auth-service/src/main.rs#L290-L320)
+- [service.rs:110-150](file://crates/auth-service/src/auth/service.rs#L110-L150)
+- [lockout.rs:1-40](file://crates/auth-service/src/auth/lockout.rs#L1-L40)
+- [rate_limit.rs:1-40](file://crates/common/src/rate_limit.rs#L1-L40)
+- [config.rs:120-160](file://crates/common/src/config.rs#L120-L160)
+- [error.rs:1-80](file://crates/protocol/src/error.rs#L1-L80)
 
-### 耦合与内聚性评估
-
-- **高内聚**：`LockoutRegistry` 将配置、Redis 客户端与内存状态封装在一个结构中，对外仅暴露 `check` / `record_failure` / `clear` 三个方法，职责单一。
-- **松耦合**：`AuthService` 通过构造函数注入 `LockoutRegistry` 与 `IpRateLimiter`，测试可替换为 `LockoutRegistry::new(cfg)` 并传入定制 `LockoutConfig`。
-- **潜在环依赖**：`common::config` 被 `auth-service` 导入，`common::client_ip` 被 `auth-service` 与 `gateway` 共用，均为单向依赖，无反向依赖，不存在循环。
-- **外部依赖**：`common::redis::RedisClient`（条件式引入）、`chrono::Utc`（时间戳）、`axum::http::HeaderMap`（IP 解析）。
-
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:1-45](file://crates/auth-service/src/auth/lockout.rs#L1-L45)
-- [crates/auth-service/src/auth/service.rs:100-140](file://crates/auth-service/src/auth/service.rs#L100-L140)
+**章节来源**
+- [service.rs:110-150](file://crates/auth-service/src/auth/service.rs#L110-L150)
+- [main.rs:290-320](file://crates/auth-service/src/main.rs#L290-L320)
 
 ## 性能考量
 
-锁定与限流模块的性能特征与分析：
+| 操作场景 | Redis 路径复杂度 | 内存降级路径复杂度 | 备注 |
+| --- | --- | --- | --- |
+| `record_failure`（Redis） | O(1) | — | 单次 `incr` + 条件 `set_ex/del` |
+| `record_failure`（内存） | — | O(n) | n 为窗口内失败次数，需 `retain` 裁剪旧时间戳 |
+| `check`（Redis） | O(1) | — | 单次 `get` + 条件 `del` |
+| `check`（内存） | — | O(1) | HashMap 查找 |
+| 全局 IP 限流 | O(1) | O(1) | bucket 切片；哈希表单条 `incr` / `entry` 追加 |
 
-| 场景 | 复杂度 | 说明 |
-| --- | --- | --- |
-| `check`（Redis 命中） | O(1) | 单次 GET + 整数比较 |
-| `check`（降级内存） | O(n) n=窗口内失败次数 | `retain` 过滤旧时间戳，随后 O(1) 查询 |
-| `record_failure`（Redis） | O(1) | 单次 incr + 条件 set_ex/del |
-| `record_failure`（降级内存） | O(n) | 同上，n 为窗口内失败次数 |
-| `clear` | O(1) | 单次 del（Redis）或 remove（内存） |
-| IP 限流内存表扩容保护 | O(n) 全量扫描 | `map.len() > 4096` 时触发按窗口清理 |
+- 内存退化不会无限增长：`check_memory` 内以 `4096` 为阈值做 `retain` 收缩。
+- 锁定期结束后 `check` 会顺手删除过期键，避免 Redis 堆积脏键。
+- `api_rate_limit` 中间件在无法解析 IP 时直接放行，将防护压力上移至网关。
 
-关键优化点：
-
-- **Redis 原子性**：失败计数使用 `incr`，避免了并发下的竞态，天然支持多副本共享。
-- **失效裁剪**：`fail_key` 在达到阈值后会被立即删除（`redis.del`），避免无效的后续计数与多余的 TTL 管理。
-- **内存降级保护**：进程内 map 超过 4096 条时按窗口清理，防止大流量下内存无限增长。
-- **TTL 复用**：`fail_key` 的 TTL 仅在首次写入时设置（`count == 1`），减少重复写入开销。
-- **Redis 降级路径**：所有 Redis 异常均以 `tracing::warn!` 记录并降级，不阻断主登录流程。
-
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:50-160](file://crates/auth-service/src/auth/lockout.rs#L50-L160)
-- [crates/auth-service/src/auth/service.rs:25-120](file://crates/auth-service/src/auth/service.rs#L25-L120)
+**章节来源**
+- [lockout.rs:60-160](file://crates/auth-service/src/auth/lockout.rs#L60-L160)
+- [rate_limit.rs:40-120](file://crates/common/src/rate_limit.rs#L40-L120)
 
 ## 故障排查指南
 
-### 常见问题定位
+### 同 IP 多人共享导致的「误锁」
 
-| 现象 | 可能原因 | 排查手段 |
-| --- | --- | --- |
-| 登录后立即被锁定 | `max_failures` 过小或遭遇批量爆破 | 查看 `tracing` 中的 “登录失败次数达到阈值：已锁定” 警告 |
-| 多实例下锁定不一致 | 未配置 `EIM_REDIS_URL`，降级为进程内状态 | 启动日志中出现 “未配置 EIM_REDIS_URL：登录锁定为进程内状态...” |
-| IP 限流失效 | 未配置 `EIM_TRUSTED_PROXIES`，或未经网关直连 auth-service | 确认代理网段已在 `EIM_TRUSTED_PROXIES` 中声明 |
-| 客户端伪造 XFF 绕过限流 | 直连 auth-service 服务端 | 启用网关中间件；服务端仅在 internal peer 时信任 `x-eim-client-ip` |
-| 锁定长期不释放 | Redis 不可用导致 `until` 未更新或键残留 | 检查 Redis 连接与健康度，观察 `check` 的降级警告 |
-| 同一用户连续失败但未触发锁定 | 失败计数已超过 `window_secs` 窗口 | 调整 `window_secs` 或使用 Redis 共享 |
+IP 限流器的键为 `eim:api-rate:{service}:{ip}:{bucket}`，即按 IP 聚合。若多个员工经过同一个 NAT 出口或公司代理共享同一公网 IP，任意一人频繁触发都会使全员受限（HTTP 429）。同理，若业务侧曾按 IP 维度做过「同一 IP 下禁止多次登录」这类自定义限制，也会造成此类问题。建议：
 
-### 统一错误响应格式
+- 调大 `EIM_API_RATE_LIMIT`（默认 600，最小 1）；
+- 让上游网关在传入的 Header 中带上可信客户端 IP，降低误伤面。
 
-被限流或锁定时，API 返回统一结构的 JSON 错误体，包含错误码与中文默认消息：
+### 时钟漂移导致 rate limit 异常
 
-| 错误码 | 含义 | HTTP 状态码 |
-| --- | --- | --- |
-| `1002` (`AccountLocked`) | 账号已锁定 | 423 |
-| `1009` (`RateLimited`) | 请求过于频繁 | 429 |
-| `1001` (`InvalidCredentials`) | 用户名或密码错误 | 401 |
-| `1004` (`InvalidMfaCode`) | 动态口令无效或已过期 | 401 |
+`ApiRateLimit` 使用系统时钟 `SystemTime::now()` 计算 `bucket = floor(unix_timestamp / 60)`，Redis 过期也基于服务端时钟。若容器所在主机存在时钟漂移，会出现「桶尚未过期、另一进程看到的新桶」导致的计数不准。建议启用 NTP，或在部署层确保各节点系统时间同步。
 
-响应体的业务消息由 `ErrorCode::default_message()` 提供默认文案（例如“账号已锁定，请稍后再试”、“请求过于频繁，请稍后再试”），`ApiErrorBody` 也可携带更详细的上下文信息。
+### Redis 断开后的降级行为
 
-### 批量爆破排查建议
+| 组件 | Redis 异常时的表现 |
+| --- | --- |
+| `LockoutRegistry` | 记 `tracing::warn!("Redis 锁定检查失败：降级为进程内状态")` 或 `Redis 失败计数失败：降级为进程内状态"`，后续请求走 `check_memory` / `record_failure_memory` |
+| `ApiRateLimit` | 记 `tracing::warn!(service,err,"Redis 接口限流失败：降级为进程内计数")`，走 `check_memory` |
+| `LockoutRegistry::new` | 构造时即告警「未配置 EIM_REDIS_URL：登录锁定为进程内状态」 |
 
-结合 gateway 的 request_id 与 `x-eim-client-ip` 头透传，可在同一批次攻击中快速聚合源 IP 与用户维度日志。建议在网关与 auth-service 两侧统一打点 `tracing` span，以便在 Prometheus 与集中日志平台中对以下指标进行监控：
+关键点：**降级是“尽力而为”的可用策略，不是阻断**。因此多副本环境下 Redis 故障时，每个副本各自维持独立计数，此时无法做到「跨副本一致的账号锁定」——这正是启动期告警 S-02 要提醒的。排查时可优先确认 `EIM_REDIS_URL` 是否能连通，以及是否存在连接池耗尽。
 
-- 每 IP 每分钟登录请求数（用于识别爆破源）
-- 每账号每分钟失败次数（用于识别撞库目标）
-- 锁定触发的频次与平均恢复时长
+### 账号被锁定却显示「密码正确」
 
-**小节来源**
-- [crates/auth-service/src/auth/lockout.rs:30-45](file://crates/auth-service/src/auth/lockout.rs#L30-L45)
-- [crates/auth-service/src/auth/lockout.rs:80-110](file://crates/auth-service/src/auth/lockout.rs#L80-L110)
-- [crates/protocol/src/error.rs:80-120](file://crates/protocol/src/error.rs#L80-L120)
+若用户在锁定期内提交正确密码，`AuthService::login_with_ip` 会先进入 `lockouts.check`，命中后立即返回 `AccountLocked`，**根本不会校验密码**。这是有意为之的安全设计：锁定时长内禁止任何凭据校验，从而抑制爆破探测。若出现“认为没被锁定”的情况，请检查 `lock_secs` 配置是否与预期一致。
+
+**章节来源**
+- [rate_limit.rs:40-120](file://crates/common/src/rate_limit.rs#L40-L120)
+- [lockout.rs:60-120](file://crates/auth-service/src/auth/lockout.rs#L60-L120)
+- [service.rs:340-420](file://crates/auth-service/src/auth/service.rs#L340-L420)
 
 ## 结论
 
-本项目的登录锁定与 IP 限流机制呈现出一条清晰的安全分层防线：
-
-- **第一层（IP 级）**：`IpRateLimiter` 在登录入口对每个 IP 实施固定窗口限流（默认 30 次/分钟），配合 `EIM_TRUSTED_PROXIES` 与 `x-eim-client-ip` 内部头，有效阻止伪造的 XFF 绕过。
-- **第二层（账号级）**：`LockoutRegistry` 对每个 `user:{username}` 实施滑动窗口内的失败计数，达到阈值（默认 5 次）后锁定指定时长（默认 15 分钟），成功登录或绑定成功后清零。
-- **存储策略**：优先 Redis 共享计数（`eim:lockout:*` / `eim:lockout:fail:*` / `eim:login-ip:*`），不可用时优雅降级为进程内内存结构，保证可用性与审计合规（S-02 / S-06）。
-- **配置分离**：锁定阈值来自 TOML 的 `[auth.lockout]` 段（默认 5 / 900 / 900），安全策略（`security-policy.json`）负责 MFA 与会话时长等运行时可调参数。
-
-### 生产调优建议
-
-1. **适当放宽阈值**：生产环境可适当提高 `max_failures`（如 10~20），并结合速率监控逐步收敛，避免因合法用户误操作或网络抖动被误锁。
-2. **强制使用 Redis 共享**：务必配置 `EIM_REDIS_URL`，使多副本实例间共享锁定时钟，避免出现“单实例锁定、其他实例放行”的不一致问题。
-3. **精细化 IP 限流阈值**：根据实际流量模型调整 `EIM_LOGIN_IP_RATE`，并配合网关层做更严格的 burst 限制。
-4. **启用 request_id 透传**：在 gateway 层生成并透传 request_id，贯穿 auth-service 的每次登录调用，便于在分布式日志中串联一次登录调用的全部 trace。
-5. **完善监控告警**：对 `AccountLocked`、`RateLimited` 的触发频次建立告警规则，及时发现批量爆破行为。
-
-[无源码引用：本节为总结性内容]
+- **登录锁定**由 `LockoutRegistry` 实现，键空间 `eim:lockout:{key}` / `eim:lockout:fail:{key}`，阈值 `max_failures` / `window_secs` / `lock_secs` 来自 `[auth.lockout]` 配置，支持 Redis 共享与进程内降级。
+- **IP 限流**由 `ApiRateLimit` 实现，采用 60 秒固定窗口（非滑动窗口），键形参含 `bucket`，默认 600 次/分钟/IP，可通过 `EIM_API_RATE_LIMIT` 调整，并通过 Axum 中间件挂在 `auth-service` 全局路由上。
+- **安全策略** `SecurityPolicy`（`data/security-policy.json`）承载的是 MFA 强制、RADIUS 预留、会话 TTL 与 TOTP 参数，**不包含锁定与限流的阈值**；后者始终来自 TOML 的 `LockoutConfig`。
+- **错误码**：`AccountLocked` = 1002 → HTTP 423；`RateLimited` = 1009 → HTTP 429；两者均附带 `Retry-After` 头以便客户端退避重试。
+- **解锁**没有独立 API，靠 `lock_secs` 到期自动释放或通过 `DEL eim:lockout:*` 手动清理。
+- **与多端在线策略 `eim:slot` 的区别**：`eim:slot:{user}:{device}` 用于控制每个「用户 × 设备类别」只保留一个活跃会话（同类后踢前、跨类互不影响），与锁定/限流完全无关；前者关心「谁还能保持在线」，后者关心「能不能继续尝试登录」。二者不应混为一谈。

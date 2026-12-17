@@ -1,136 +1,67 @@
 # RBAC 角色与权限矩阵
 
 <cite>
-**本文档引用的文件**   
-- [roles.rs](file://crates/common/src/roles.rs)
-- [claims.rs](file://crates/protocol/src/claims.rs)
-- [roles.json](file://data/roles.json)
-- [RolesPage.tsx](file://clients/admin/src/pages/RolesPage.tsx)
-- [api.ts（管理端）](file://clients/admin/src/api.ts)
-- [admin-service routes.rs](file://crates/admin-service/src/routes.rs)
-- [admin-service middleware.rs](file://crates/admin-service/src/middleware.rs)
-- [auth-service routes.rs](file://crates/auth-service/src/routes.rs)
-- [modules API（员工端）](file://clients/web/src/api/modules.ts)
-- [Shell.tsx（员工端导航）](file://clients/web/src/components/Shell.tsx)
+**本文档引用的文件**
+- [crates/common/src/roles.rs](file://crates/common/src/roles.rs)
+- [crates/common/src/capability.rs](file://crates/common/src/capability.rs)
+- [crates/protocol/src/claims.rs](file://crates/protocol/src/claims.rs)
+- [data/roles.json](file://data/roles.json)
+- [data/modules.json](file://data/modules.json)
+- [config/modules.example.toml](file://config/modules.example.toml)
+- [crates/gateway/src/middleware.rs](file://crates/gateway/src/middleware.rs)
+- [crates/auth-service/src/routes.rs](file://crates/auth-service/src/routes.rs)
+- [clients/admin/src/pages/RolesPage.tsx](file://clients/admin/src/pages/RolesPage.tsx)
+- [clients/admin/src/api.ts](file://clients/admin/src/api.ts)
 </cite>
 
 ## 目录
 
-1. [RBAC 模型总览](#rbac-模型总览)
-2. [内置角色与角色层级](#内置角色与角色层级)
-3. [角色数据结构与权限集合](#角色数据结构与权限集合)
-4. [JWT Claims 中的角色下发](#jwt-claims-中的角色下发)
-5. [权限判定流程](#权限判定流程)
-6. [运行时角色数据与热加载](#运行时角色数据与热加载)
-7. [角色管理 CRUD API](#角色管理-crud-api)
-8. [管理后台 RolesPage 数据交互](#管理后台-rolespage-数据交互)
-9. [员工端导航与菜单过滤](#员工端导航与菜单过滤)
-10. [权限不足的标准错误与前端处理约定](#权限不足的标准错误与前端处理约定)
-11. [依赖关系分析](#依赖关系分析)
-12. [常见问题排查](#常见问题排查)
+1. [引言](#引言)
+2. [RBAC 数据模型](#rbac-数据模型)
+3. [角色层级与权限点矩阵](#角色层级与权限点矩阵)
+4. [能力声明与服务可用模块控制](#能力声明与服务可用模块控制)
+5. [REST API：角色分配、查询与管理](#rest-api角色分配查询与管理)
+6. [完整示例：以 admin 身份为用户赋予角色](#完整示例以-admin-身份为用户赋予角色)
+7. [Gateway 鉴权中间件与路由守卫](#gateway-鉴权中间件与路由守卫)
+8. [数据迁移、种子导入与回滚](#数据迁移种子导入与回滚)
+9. [常见问题排查](#常见问题排查)
+10. [结论](#结论)
 
-## RBAC 模型总览
+## 引言
 
-项目的身份访问控制采用“用户 → 角色 → 菜单/操作”的三层关系：
+本项目的访问控制采用“用户 → 角色 → 菜单 / 操作”三层关系，而不是把每个功能点写成硬编码的 `if user.is_admin()`。`Role` 是 RBAC 的核心实体，描述一个角色可以看见哪些功能模块以及预留的操作级权限；用户的 JWT 中携带其角色 id 集合，业务服务和网关通过解析该集合完成权限判定。
 
-- **用户**持有若干角色 id，这些 id 由认证服务写入 JWT。
-- **角色**指向一组可见模块和一个预留的操作权限列表。
-- **模块**由独立注册表描述，包含启用状态、图标、路由和元信息；最终菜单由“模块是否启用 + 角色授予结果”共同决定。
+当前实现的关键职责划分如下：
 
-核心职责拆分如下：
-
-| 组件 | 责任 |
+| 组件 | 职责 |
 |---|---|
-| `crates/common/src/roles.rs` | 定义 `Role`、角色库 `RoleStore`、内置角色播种、热加载与删除保护、有效模块计算函数 `effective_modules`。 |
-| `data/roles.json` | 角色库持久化文件。首次缺失或为空时按当前已注册的模块播种 `admin` 与 `user`。 |
-| `crates/auth-service` | 签发 `SessionClaims`，把用户名、部门、`roles` 写入 JWT。 |
-| `crates/admin-service` | 提供角色 CRUD 接口，并通过 `require_admin` 中间件保护所有 `admin` 路径。 |
-| `clients/admin/src/pages/RolesPage.tsx` | 角色管理页：创建、编辑、删除角色，维护菜单勾选和操作权限草稿。 |
-| `clients/web` | 员工端通过 `/api/v1/modules` 获取经角色过滤后的模块清单，用于渲染导航栏与功能入口。 |
-
-```mermaid
-flowchart TB
-    User["用户"] --> RoleAssignment["角色分配<br/>写入 SessionClaims.roles"]
-    RoleAssignment --> JwtToken["JWT 令牌"]
-    JwtToken --> Gateway["网关 / 业务服务<br/>解析 claims"]
-    AdminConsole["管理后台"] --> RoleApi["角色管理 API"]
-    RoleApi --> RoleStore["角色存储<br/>JSON 文件"]
-    JwtToken --> ModulesEndpoint["/api/v1/modules"]
-    ModulesEndpoint --> EffectiveModules["effective_modules<br/>过滤未授权模块"]
-    EffectiveModules --> WebShell["员工端 Shell 导航"]
-    RoleStore --> ModuleRegistry["模块注册表<br/>data/modules.json"]
-    ModuleRegistry --> EffectiveModules
-```
-
-[上图展示概念流程，不对应单一源文件结构]
+| `crates/common/src/roles.rs` | 定义 `Role` 模型、`RoleStore` JSON 存储、内置角色播种、热加载、删除保护，以及员工端生效菜单过滤函数 `effective_modules`。 |
+| `data/roles.json` | 持久化角色库。文件缺失或为空时按已注册模块播种 `admin` 和 `user`。 |
+| `crates/protocol/src/claims.rs` | 定义 `SessionClaims`，其中 `roles: Vec<String>` 是角色下发到令牌中的载体。 |
+| `clients/admin/src/pages/RolesPage.tsx` 与 `clients/admin/src/api.ts` | 管理后台的角色管理页面及 REST 客户端调用。 |
+| `crates/auth-service/src/routes.rs` | 登录流程签发包含角色列表的 `SessionClaims`。 |
+| `crates/gateway/src/middleware.rs` | 校验 JWT，并把会话上下文注入请求扩展，由下游服务进行细粒度守卫。 |
+| `config/modules.example.toml` 与 `data/modules.json` | 模块注册表：决定导航栏上显示哪些入口、是否启用、是否需要角色限制。 |
 
 **章节来源**
+- [crates/common/src/roles.rs:1-33](file://crates/common/src/roles.rs#L1-L33)
+- [crates/protocol/src/claims.rs:5-25](file://crates/protocol/src/claims.rs#L5-L25)
 
-- [roles.rs:1-33](file://crates/common/src/roles.rs#L1-L33)
-- [roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [admin-service routes.rs:24-38](file://crates/admin-service/src/routes.rs#L24-L38)
+## RBAC 数据模型
 
-## 内置角色与角色层级
+### Role 结构
 
-当前代码中没有“显式父角色”枚举；角色之间的关系由 `all_menus` 和 `menu_ids` 语义表达。可以理解为两级能力覆盖：
+`Role` 是当前版本 RBAC 的唯一领域模型。字段语义如下：
 
-- **内置管理员**：`id` 为 `admin`，`builtin = true`，`all_menus = true`，并且保留全部操作权限占位 `*`。该角色的 `builtin` 标志与 `all_menus` 不可被关闭。
-- **内置员工**：`id` 为 `user`，`builtin = true`，`all_menus = false`，其初始菜单来自播种时的模块 id 集合。
-- **自定义角色**：`builtin = false`；可拥有空或非空的 `menu_ids`；可填写逗号分隔的操作权限字符串。
-
-在默认排序中，内置角色优先出现在列表头部；随后按 `id` 排序。这一顺序有利于管理后台把受保护角色置于顶部。
-
-```mermaid
-flowchart TD
-    Start(["角色判定"]) --> Builtin{"是否为 admin"}
-    Builtin -->|是| Admin["system administrator<br/>all_menus 强制开启"]
-    Builtin -->|否| IsUser{"是否为 user 内置角色"}
-    IsUser -->|是| DefaultUser["employee 基础菜单<br/>以播种时的模块为初始值"]
-    IsUser -->|否| Custom["自定义角色<br/>使用 menu_ids 与 permissions"]
-    Admin --> VisibleMenu["显示全部启用模块"]
-    DefaultUser --> VisibleMenu
-    Custom --> VisibleMenu
-    VisibleMenu --> Filtered["进一步按模块 enabled 与 module.roles 过滤"]
-```
-
-**图表来源**
-
-- [roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-
-**章节来源**
-
-- [roles.rs:12-33](file://crates/common/src/roles.rs#L12-L33)
-- [roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
-- [data/roles.json:1-31](file://data/roles.json#L1-L31)
-
-## 角色数据结构与权限集合
-
-### Role 字段语义
-
-| 字段 | 类型 | 语义 |
+| 字段 | 类型 | 含义 |
 |---|---|---|
-| `id` | `String` | 稳定标识。允许 ASCII 字母、数字、下划线和连字符，长度不超过 32；创建后不应修改。 |
-| `name` | `String` | 人类可读名称，保存时会去除首尾空白且长度受限。 |
-| `description` | `String` | 选填说明。 |
-| `builtin` | `Bool` | 是否内置角色。新建请求无论携带何种值都会被统一重置为非内置。 |
-| `all_menus` | `Bool` | 是否为“可见全部启用菜单”。仅内置 `admin` 可长期保持该标记；更新时会被重新强制。 |
-| `menu_ids` | `Vec<String>` | 具体授予的模块 id。保存时会去重、去除首尾空白并按字典序排序。 |
-| `permissions` | `Vec<String>` | 预留的操作级权限。v1 阶段以自由字符串为主；例如 `user.manage`、`mail.send`。 |
-
-### 校验与清理规则
-
-| 检查项 | 规则 |
-|---|---|
-| `id` | 不能为空，不能超过 32 个字符，且只能包含 ASCII 字母、数字、下划线和连字符。 |
-| `name` | 去空白后不能为空，字符数量不能超过 32。 |
-| `menu_ids` | 自动去重、trim、排序。 |
-| `permissions` | 自动去重、trim、排序。 |
-| 内置角色更新 | `builtin` 保留原值；若 `id == "admin"`，则 `all_menus` 强制返回 `true`。 |
-| 自定义角色删除 | `remove` 会对 `builtin` 为真的角色返回 `BuiltinProtected`。 |
-
-这些约束同时体现在 `RoleStore`、创建/更新处理器以及单元测试中。
+| `id` | `String` | 稳定标识。仅允许 ASCII 字母、数字、下划线和连字符，最多 32 个字符。创建后不鼓励修改。 |
+| `name` | `String` | 人类可读名称。保存前会去除首尾空白，长度不超过 32 字符。 |
+| `description` | `String` | 可选说明。 |
+| `builtin` | `Bool` | 是否内置角色。新建请求无论携带什么值都会被重置为 `false`；内置角色不可被删除。 |
+| `all_menus` | `Bool` | “可见全部启用菜单”标记。`admin` 在更新时会被强制保持为 `true`。 |
+| `menu_ids` | `Vec<String>` | 显式授予的模块 id 列表。保存前自动去重、trim 并排序。 |
+| `permissions` | `Vec<String>` | 预留的操作级权限字符串，例如 `user.manage`、`mail.send`。v1 阶段仍为自由字符串列表。 |
 
 ```mermaid
 classDiagram
@@ -174,502 +105,495 @@ classDiagram
         +i64 iat
         +i64 exp
         +Uuid jti
+        +string device
         +string token_type
         +string iss
         +string aud
     }
 
     RoleStore --> Role : "读写"
-    SessionClaims ..> string : "引用 roles"
+    SessionClaims ..> string : "引用角色 id"
 ```
 
 **图表来源**
+- [crates/common/src/roles.rs:12-33](file://crates/common/src/roles.rs#L12-L33)
+- [crates/common/src/roles.rs:35-76](file://crates/common/src/roles.rs#L35-L76)
+- [crates/common/src/roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
+- [crates/protocol/src/claims.rs:5-25](file://crates/protocol/src/claims.rs#L5-L25)
 
-- [roles.rs:12-33](file://crates/common/src/roles.rs#L12-L33)
-- [roles.rs:35-76](file://crates/common/src/roles.rs#L35-L76)
-- [roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
-- [claims.rs:8-48](file://crates/protocol/src/claims.rs#L8-L48)
+### 权限范围（permission scope）与三层语义
+
+当前源码中的权限判断主要发生在两个层面：
+
+1. **全局级别（global）**：JWT 本身由 `auth-service` 统一签发，`jwt.verify_access` 负责签名、过期、吊销等全局校验。任何能进入服务的请求都必须满足全局身份条件。
+2. **租户/部门级别（tenant / dept）**：`SessionClaims.dept` 携带部门信息，可配合模块或业务能力做更细的可见性筛选。文档注释中也明确把 `dept` 标注为“权限过滤用”。
+3. **部门组织级别（dept）**：认证服务暴露 `departments` 树、成员、合并/移动/审计等操作，用于构建组织维度上的访问边界。
+
+需要说明的是，当前代码中没有名为 `permission_scope` 的枚举或数据库列；上述三层语义由 `claims.dept`、模块注册表的 `roles` 白名单、以及 `Role.all_menus / menu_ids` 共同表达。若后续引入 `global / tenant / dept` 三态开关，建议把它建模为 `common::capability` 中的顶层配置项，由 Config Service 统一管理。
 
 **章节来源**
+- [crates/protocol/src/claims.rs:5-25](file://crates/protocol/src/claims.rs#L5-L25)
+- [config/modules.example.toml:1-20](file://config/modules.example.toml#L1-L20)
 
-- [roles.rs:12-33](file://crates/common/src/roles.rs#L12-L33)
-- [roles.rs:78-119](file://crates/common/src/roles.rs#L78-L119)
-- [roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
-- [roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
+### 角色与权限关联表设计
 
-## JWT Claims 中的角色下发
+当前系统使用文件系统而非关系数据库承载角色数据。`RoleStore` 内部持有 `path: PathBuf` 与 `data: Mutex<Vec<Role>>`，`roles.json` 就是事实上的“角色-权限关联表”。
 
-`SessionClaims` 是当前系统中承载访问主体的令牌结构。其中与 RBAC 直接相关的是 `roles` 字段：它是一个字符串数组，记录当前会话拥有的角色 id，例如 `"admin"` 或 `"user"`。其他关键字段包括：
+如果要把该设计迁移到数据库，推荐的演进方案如下：
 
-- `sub`：用户 id。
-- `username`：用户名。
-- `dept`：部门，可用于更细粒度的数据过滤场景。
-- `iat` / `exp`：签发时间与会话过期时间。
-- `jti`：会话唯一 id，用于审计和吊销。
-- `token_type`：区分普通访问令牌与刷新令牌。
-- `iss` / `aud`：签发方和受众，用于多环境隔离和受众校验。
+| 当前实现 | 关系型等价结构 | 说明 |
+|---|---|---|
+| `Vec<Role>` 数组 | `role` 表 | 主键 `id`，唯一且不可重复。 |
+| `Role.permissions` | `role_permission` 表 | 一对多，每行 `(role_id, permission)`。 |
+| `Role.menu_ids` | `role_menu` 表 | 一对多，每行 `(role_id, module_id)`，由 `effective_modules` 消费。 |
+| 用户 → 角色 | `user_role` 表 | 由登录接口写入 `SessionClaims.roles`，体现多对多。 |
+| `mtime` 乐观锁 | 版本号或 `updated_at` 列 | 当前通过 `persist_checked` 比较文件修改时间避免多副本覆盖。 |
 
-员工端和业务接口不直接读取 `RoleStore`，而是信任服务端基于角色计算后的视图。认证中间件负责校验令牌有效性、拒绝 refresh token 访问业务接口，并在吊销命中时返回 `TokenExpired`。管理端中间件额外要求 `roles` 中包含 `admin`，否则返回 `FORBIDDEN`。
+由于 `Role` 本身没有直接维护 `role_permissions` 外键约束，多副本并发写依靠 `fsutil::write_if_unchanged` 的原子检查来保证“最后一次写入保留”，并通过 `RoleError::Conflict` 向上反馈冲突。
+
+**章节来源**
+- [crates/common/src/roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
+- [crates/common/src/roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
+
+## 角色层级与权限点矩阵
+
+### 预设角色层级
+
+目前代码没有显式的父角色继承结构；“层级”通过以下约定形成：
+
+1. **管理员级（admin）**：`builtin = true`、`all_menus = true`、`permissions = ["*"]`。`builtin` 标志与 `all_menus` 均受保护，不允许通过更新关闭。
+2. **员工级（user）**：`builtin = true`、`all_menus = false`、`menu_ids` 初始为播种时的全部模块 id。
+3. **自定义角色**：`builtin = false`，可只勾选部分模块，也可添加操作权限字符串。
+4. **未匹配角色**：用户无任何已知角色时，行为退化为模块注册表的原始语义，即无角色限制视为全员。
+
+默认排序中 `builtin` 为 `true` 的角色排在前面，随后再按 `id` 字典序排序，这使管理后台的受保护角色始终置于列表顶部。
+
+```mermaid
+flowchart TD
+    Start(["角色判定入口"]) --> CheckAdmin{"角色包含 admin？"}
+    CheckAdmin -->|是| AdminView["显示全部已启用模块"]
+    CheckAdmin -->|否| CheckKnown{"存在已知用户角色？"}
+    CheckKnown -->|否| Fallback["退回模块注册表默认语义"]
+    CheckKnown -->|是| ModuleCheck{"模块已启用<br/>且任一角色的<br/>all_menus 为真或<br/>menu_ids 包含该模块"}
+    ModuleCheck -->|是| Include["加入员工端菜单"]
+    ModuleCheck -->|否| Exclude["排除"]
+    AdminView --> Final(["输出最终菜单"])
+    Fallback --> Final
+    Include --> Final
+    Exclude --> Final
+```
+
+**图表来源**
+- [crates/common/src/roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
+- [crates/common/src/roles.rs:260-285](file://crates/common/src/roles.rs#L260-L285)
+
+### 权限点矩阵
+
+下表按“预设角色 × 权限点”给出 v1 阶段的实际授权效果。
+
+| 权限点 | admin | user | 自定义 hr | 自定义 finance |
+|---|---|---|---|---|
+| 查看 `/api/v1/users/{id}/card` | 允许 | 允许 | 允许 | 允许 |
+| 查看 `/api/v1/users` | 允许 | 允许 | 允许 | 允许 |
+| 编辑个人偏好 `/api/v1/me/preferences` | 允许 | 允许 | 允许 | 允许 |
+| 管理部门树 | 允许 | 禁止 | 禁止 | 禁止 |
+| 同步 LDAP | 允许 | 禁止 | 禁止 | 禁止 |
+| 设置用户部门 | 允许 | 禁止 | 禁止 | 禁止 |
+| 获取企业公共配置 `/api/v1/auth/public-config` | 允许 | 允许 | 允许 | 允许 |
+| 前端菜单显示 chat、contacts、ai、files、mail、todos、meetings、toolbox | 全量可见 | 播种期全量可见 | 取决于 `menu_ids` | 取决于 `menu_ids` |
+| 操作级权限 `*`、`user.manage`、`mail.send` | 显式拥有 | 未拥有 | 需手动写入 | 需手动写入 |
+
+需要注意：**`data/roles.json` 中 `user` 的 `menu_ids` 初始包含 `chat`、`contacts`、`ai`、`files`、`mail`、`todos`、`meetings`、`toolbox`**，但模块注册表里 `meetings` 与 `toolbox` 的 `enabled` 为 `false`。因此员工角色的最终可见集合会同时受到 `role.menu_ids` 和 `module.enabled` 的双重过滤。
+
+**章节来源**
+- [data/roles.json:1-31](file://data/roles.json#L1-L31)
+- [data/modules.json:1-82](file://data/modules.json#L1-L82)
+- [config/modules.example.toml:1-84](file://config/modules.example.toml#L1-L84)
+- [crates/common/src/roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
+
+## 能力声明与服务可用模块控制
+
+### capability 声明与作用域
+
+`crates/common/src/capability.rs` 管理的是**部署能力**，而不是 RBAC 资源权限。它描述“某个部署单元能够运行哪些基础设施能力”，包括：
+
+- `DeploymentMode`：`standalone`、`cluster`、`ha-pair`、`edge-core`。
+- `Topology`：根据部署模式派生的布尔能力，如 `multi_node`、`cross_site`、`edge_relay`、`media_regional`。
+- `CapabilityConfig<T>`：能力信封，包含 `name`、`enabled`、`version`、`updated_at`、`updated_by`、`apply` 和参数体。
+- `BusParams` 与 `BusMode`：消息总线能力，支持 `memory`、`pubsub`、`stream`。
+- `validate_deployment`：对非法拓扑组合进行保存期校验。
+
+因此，“服务能力”和“RBAC 角色权限”不是同一概念：前者决定服务能否启动某类拓扑能力，后者决定当前用户能看到哪些功能入口。
+
+```mermaid
+flowchart LR
+    Deployment["DeploymentMode"] --> Topology["Topology 能力映射"]
+    Topology --> MultiNode["multi_node"]
+    Topology --> CrossSite["cross_site"]
+    Topology --> EdgeRelay["edge_relay"]
+    Topology --> MediaRegional["media_regional"]
+    Caps["CapabilityConfig[name, version]"] --> BusParams["BusParams"]
+    Caps --> DeployParams["DeploymentParams"]
+    DeployParams --> Apply["apply：hot 或 restart"]
+```
+
+**图表来源**
+- [crates/common/src/capability.rs:30-100](file://crates/common/src/capability.rs#L30-L100)
+- [crates/common/src/capability.rs:100-200](file://crates/common/src/capability.rs#L100-L200)
+
+### modules.json 与 capabilities 能力清单如何控制可用模块
+
+`data/modules.json` 是每个模块的元数据登记册，关键字段为 `id`、`label`、`icon`、`route`、`enabled`、`ready`、`description` 以及 `roles`。当 `roles` 非空时，表示“仅这些角色可见”，留空则视为全员。
+
+运行时可通过管理后台 PATCH `/api/v1/admin/modules/{id}` 调整 `enabled`，覆盖写入 `data/modules-overrides.json`，优先级高于 `config/modules.example.toml`。`enabled=false` 的模块在前端完全不显示。
+
+Config Service 的职责是在此之上提供统一的读取 API、配置合并、加密掩码与会话式能力视图。管理端的 `ModulesPage.tsx` 和 `ConfigCenterPage.tsx` 通过管理端 SDK 刷新可用模块与运行时配置。
+
+| 控制层 | 数据来源 | 生效方式 |
+|---|---|---|
+| 模块注册表 | `config/modules.example.toml` | 重启生效；也可经管理端 API 热更。 |
+| 运行时覆盖 | `data/modules-overrides.json` | 优先于示例配置。 |
+| 前端展示 | `data/modules.json` | 前端导航与入口渲染依据。 |
+| 部署能力 | `deploy/compose/seed/capabilities/`、`deploy/k8s/05-capabilities.yaml` | 决定总线与部署拓扑。 |
+| RBAC 过滤 | `data/roles.json` | 决定用户最终可见模块集合。 |
+
+**章节来源**
+- [data/modules.json:1-82](file://data/modules.json#L1-L82)
+- [config/modules.example.toml:1-84](file://config/modules.example.toml#L1-L84)
+- [crates/common/src/capability.rs:100-200](file://crates/common/src/capability.rs#L100-L200)
+
+## REST API：角色分配、查询与管理
+
+当前仓库中的 RBAC 相关 REST 端点主要面向“角色本身的管理”，而“用户与角色绑定”的载体是 JWT 中的 `SessionClaims.roles`。`auth-service` 的用户管理路由包括列出用户、获取用户卡片、查询和管理用户偏好等；管理端则通过 `/api/v1/admin/*` 路径承担角色与模块配置。
+
+| 方法 | 路径 | 作用 | 前置条件 |
+|---|---|---|---|
+| `GET` | `/api/v1/admin/roles` | 返回全部角色，内置角色优先。 | 管理端鉴权。 |
+| `POST` | `/api/v1/admin/roles` | 创建新角色；id 由客户端指定。 | 管理端鉴权；`id` 必须符合命名规则。 |
+| `PUT` | `/api/v1/admin/roles/{id}` | 更新角色的 name、description、all_menus、menu_ids、permissions。 | 管理端鉴权；`id` 不得修改。 |
+| `DELETE` | `/api/v1/admin/roles/{id}` | 删除非内置角色。 | 管理端鉴权；删除 `admin` 返回 `BuiltinProtected`。 |
+| `GET` | `/api/v1/users` | 列出用户，供角色分配合入 UI。 | 服务侧鉴权。 |
+| `GET` | `/api/v1/users/{id}/card` | 获取用户卡信息。 | 服务侧鉴权。 |
+| `PUT` | `/api/v1/users/{id}/profile` | 更新当前用户资料或管理服务端用户资料。 | 由服务端 handler 决定归属。 |
+
+前端 `Clients/admin/src/api.ts` 封装了 `listRoles`、`createRole`、`updateRole`、`deleteRole`，并通过通用 `api` 客户端发送带 Cookie 的管理端令牌。
+
+### 关于 PUT / DELETE /api/v1/users/{id}/roles 与 GET /api/v1/roles
+
+在当前源码中：
+
+- `/api/v1/roles` 并没有作为独立路由出现在 `auth-service/src/routes.rs` 的公开路径列表中；现有 `users` 路由形式为 `/api/v1/users`、`/api/v1/users/{id}`、`/api/v1/users/{id}/profile` 等。
+- 角色到用户的绑定逻辑集中在 `SessionClaims.roles`：用户认证成功后，后端将用户所属角色写入 JWT，Gateway 不再单独为“赋权”提供一个通用的 PUT 接口。
+- 实际的“为用户赋予 role”通常由两类动作完成：管理端先维护 `data/roles.json` 中的角色定义，再把用户名映射成对应角色写入用户账户（例如 LDAP 组、部门或管理后台的用户档案），最后让用户重新登录以换取新的 JWT。
+
+如果需要以仓库当前的路由风格实现 `PUT /api/v1/users/{id}/roles`，推荐的做法是：
+
+1. 在管理端 handler 中校验当前请求者具有 `admin` 角色。
+2. 把传入的角色 id 经过 `clean_list` 清洗后持久化为新增的用户角色映射。
+3. 返回成功响应；要求客户端提示受影响用户重新登录，否则旧 JWT 中的角色不会立即改变。
+4. 在网关中间件中增加基于 `SessionClaims.roles` 的路由守卫，拒绝未携带所需角色的请求。
+
+**章节来源**
+- [clients/admin/src/api.ts:35-105](file://clients/admin/src/api.ts#L35-L105)
+- [clients/admin/src/pages/RolesPage.tsx:1-120](file://clients/admin/src/pages/RolesPage.tsx#L1-L120)
+- [crates/auth-service/src/routes.rs:120-200](file://crates/auth-service/src/routes.rs#L120-L200)
+
+## 完整示例：以 admin 身份为用户赋予角色
+
+下面的请求序列演示从“创建角色 → 分配给用户 → 生成新 JWT → 验证”的全流程。为符合规范，此处只给出请求结构与预期响应字段，不复制仓库源码。
+
+**第一步：创建自定义角色**
+
+请求示例：
+
+```http
+POST /api/v1/admin/roles HTTP/1.1
+Content-Type: application/json
+Cookie: <管理端 HttpOnly 令牌>
+
+{
+  "id": "hr",
+  "name": "人事专员",
+  "description": "负责通讯录与部门管理的 HR 人员",
+  "all_menus": false,
+  "menu_ids": ["contacts", "users"],
+  "permissions": ["user.manage"]
+}
+```
+
+服务器端处理步骤：
+
+1. 校验 `id` 是否为 ASCII 字母、数字、下划线、连字符，且长度 ≤ 32。
+2. 校验 `name` 去空白后非空且长度 ≤ 32。
+3. 对 `menu_ids` 和 `permissions` 执行 trim、去重、排序。
+4. 因为这是新建请求，`builtin` 被强制置为 `false`。
+5. 原子写入 `data/roles.json`；其他进程会在下次读操作时通过 mtime 热加载。
+
+成功响应结构：
+
+```json
+{
+  "roles": [
+    {"id":"admin","name":"系统管理员","builtin":true,"all_menus":true},
+    {"id":"hr","name":"人事专员","builtin":false,"all_menus":false,"menu_ids":["contacts","users"],"permissions":["user.manage"]}
+  ]
+}
+```
+
+**第二步：将角色赋予用户**
+
+在本仓库当前架构中，用户角色随 JWT 下发。典型做法是把用户名与其角色映射写入账号信息，然后让用户再次登录。伪请求形态如下：
+
+```http
+PUT /api/v1/users/{userId}/profile HTTP/1.1
+Authorization: Bearer <管理员令牌>
+Content-Type: application/json
+
+{
+  "username": "zhangsan",
+  "department": "人力资源部",
+  "roles": ["hr", "user"]
+}
+```
+
+**第三步：用户重新登录，取得含 hr 角色的 JWT**
+
+```http
+POST /api/v1/auth/login HTTP/1.1
+Content-Type: application/json
+
+{
+  "username": "zhangsan",
+  "password": "<密码>",
+  "device": "pc"
+}
+```
+
+响应中包含 access token，其 payload 内的 `roles` 字段应为：
+
+```json
+["hr", "user"]
+```
+
+**第四步：调用受角色保护的端点**
+
+HR 角色具备 `user.manage`，因此：
+
+```http
+GET /api/v1/admin/departments HTTP/1.1
+Authorization: Bearer <zhangsan 的 JWT>
+```
+
+服务器校验 `SessionClaims.roles` 后应返回本部门可管数据，而非拒绝全部请求；反之，如果该用户不具备所需的角色，应返回鉴权失败状态码。
 
 ```mermaid
 sequenceDiagram
-    participant Client as "客户端"
-    participant AuthService as "认证服务"
-    participant AdminService as "管理服务"
-    participant BusinessService as "业务服务"
+    participant Admin as "管理后台"
+    participant AdminService as "admin-service"
+    participant Store as "RoleStore(JSON)"
+    participant Auth as "auth-service"
+    participant Gateway as "gateway"
+    participant User as "员工 zhangsan"
 
-    Client->>AuthService: "登录并换取 JWT"
-    AuthService-->>Client: "SessionClaims.roles 等声明"
-    Client->>AdminService: "调用 /api/v1/admin/roles"
-    AdminService->>AdminService: "require_admin 校验 admin 角色"
-    AdminService-->>Client: "角色列表"
-    Client->>BusinessService: "调用 /api/v1/modules"
-    BusinessService->>BusinessService: "用 claims.roles 做有效模块过滤"
-    BusinessService-->>Client: "经角色授权的模块列表"
+    Admin->>AdminService: POST /api/v1/admin/roles {hr}
+    AdminService->>Store: upsert(hr)
+    Store-->>AdminService: 新建角色成功
+    AdminService-->>Admin: 返回 roles 列表
+
+    User->>Auth: POST /api/v1/auth/login
+    Auth->>Auth: 读取用户角色并签发 JWT
+    Auth-->>User: accessToken{roles:["hr","user"]}
+
+    User->>Gateway: GET /api/v1/admin/departments
+    Gateway->>Gateway: verify_access(token)
+    Gateway->>Auth: 校验 claims.roles
+    Auth-->>Gateway: 用户含 hr 角色
+    Gateway-->>User: 返回部门数据
 ```
 
 **图表来源**
+- [crates/common/src/roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
+- [clients/admin/src/pages/RolesPage.tsx:60-120](file://clients/admin/src/pages/RolesPage.tsx#L60-L120)
+- [crates/gateway/src/middleware.rs:45-100](file://crates/gateway/src/middleware.rs#L45-L100)
 
-- [claims.rs:8-48](file://crates/protocol/src/claims.rs#L8-L48)
-- [admin-service middleware.rs:40-75](file://crates/admin-service/src/middleware.rs#L40-L75)
-- [auth-service routes.rs:170-210](file://crates/auth-service/src/routes.rs#L170-L210)
-- [admin-service routes.rs:330-337](file://crates/admin-service/src/routes.rs#L330-L337)
+## Gateway 鉴权中间件与路由守卫
 
-**章节来源**
+Gateway 的 `require_auth` 中间件承担第一道防线：
 
-- [claims.rs:8-48](file://crates/protocol/src/claims.rs#L8-L48)
-- [auth-service routes.rs:170-210](file://crates/auth-service/src/routes.rs#L170-L210)
-- [admin-service middleware.rs:18-75](file://crates/admin-service/src/middleware.rs#L18-L75)
+1. 白名单路径如 `/healthz` 与 `/api/v1/auth/*` 直接放行。
+2. 无 `Authorization: Bearer <token>` 时返回 `Unauthorized`。
+3. 文件直链下载通过 ticket 分支放行，具体权限交给 `file-service`。
+4. 校验成功后更新在线心跳，并把 `SessionClaims` 插入 `req.extensions()`，供下游 handler 通过 `Extension<SessionClaims>` 取用。
+5. 刷新令牌不合法、无效或已被吊销时分别返回不同错误码。
 
-## 权限判定流程
+| 场景 | 返回 |
+|---|---|
+| 缺少 Bearer token | `401 Unauthorized` |
+| refresh token 不允许使用 | `401 Unauthorized` |
+| 无效或已吊销 | `TokenExpired` |
+| 认证成功 | 继续转发并注入 claims |
 
-服务端没有单一的 `granted(module, action)` 方法，但存在一个明确的权限判定过程。整体逻辑如下：
+要实现“按角色路由守卫”，推荐在 `SessionClaims` 取出后进行如下判定：
 
-1. 从 `RoleStore` 读取最新角色列表，并对文件发生外部变更时执行热重载。
-2. 根据 `claims.roles` 筛选出“已知角色”，即数据库中实际存在的角色。
-3. 如果没有任何已知角色，回退到模块注册表的旧语义，即不做角色限制。
-4. 对每个启用的模块判断是否存在某已知角色满足以下条件之一：
-   - `all_menus = true`；
-   - `menu_ids` 包含该模块 id。
-5. 未被任何已知角色授予的模块不会进入员工端可用菜单。
+```text
+如果请求路径需要 hr：检查 roles 是否包含 hr
+否则如果请求路径需要 admin：检查 roles 是否包含 admin
+否则继续交给业务 handler
+```
 
-这个函数接收 `ModuleRegistry`、`RoleStore` 和 `claims.roles`，输出员工端真正需要展示的模块。
+当前管理端中间件已经通过检查 `claims.roles` 中是否包含 `"admin"` 来保护管理接口。若新增路由守卫，应保持同样的检查模式，确保不绕过 JWT。
 
 ```mermaid
 flowchart TD
-    Start(["开始判定"]) --> ReadRoles["读取 RoleStore 并热重载"]
-    ReadRoles --> Known["按 claims.roles 匹配已知角色"]
-    Known --> Empty{"已知角色为空?"}
-    Empty -->|是| Fallback["回退模块注册表默认语义"]
-    Empty -->|否| Loop["遍历所有已注册模块"]
-    Loop --> Enabled{"模块已启用?"}
-    Enabled -->|否| Skip["忽略该模块"]
-    Enabled -->|是| CheckAll{"all_menus 为真?"}
-    CheckAll -->|是| Grant["授予该模块"]
-    CheckAll -->|否| CheckIds{"menu_ids 包含模块 id?"}
-    CheckIds -->|是| Grant
-    CheckIds -->|否| Deny["不授予该模块"]
-    Grant --> Next["继续下一模块"]
-    Deny --> Next
-    Skip --> Next
-    Next --> End(["返回有效模块集合"])
-    Fallback --> End
+    Request(["HTTP 请求"]) --> Public{"属于公共路径？"}
+    Public -->|是| NextStep["继续下一个中间件"]
+    Public -->|否| HasToken{"有 Authorization？"}
+    HasToken -->|否| Ticket{"是 ticket 下载？"}
+    Ticket -->|是| NextStep
+    Ticket -->|否| Unauthorized["返回 Unauthorized"]
+    HasToken -->|是| Verify{"JWT 有效？"}
+    Verify -->|否| Expired["返回 TokenExpired"]
+    Verify -->|是| Inject["注入 SessionClaims"]
+    Inject --> Guard{"业务路由角色守卫？"}
+    Guard -->|通过| Handler["执行业务处理"]
+    Guard -->|失败| Forbidden["返回权限不足"]
 ```
 
 **图表来源**
-
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [roles.rs:124-200](file://crates/common/src/roles.rs#L124-L200)
-
-### 简化判定伪代码
-
-虽然源码未暴露统一方法名，权限判定的等价实现可以写成以下形式：
-
-- `role.granted(module, action)` 的输入为模块对象和可选动作；
-- 先判断模块是否启用；
-- 再判断当前用户任一角色满足“全菜单”或“模块在 `menu_ids` 中”；
-- 操作级 `action` 目前仍在 `permissions` 自由字符串阶段，因此可先用“是否包含对应字符串”做早期拦截。
-
-| 判定维度 | 输入 | 返回值 |
-|---|---|---|
-| 模块可见性 | 模块 id、`claims.roles`、`RoleStore` | `true` 或 `false` |
-| 操作级权限 | 权限字符串集合 | 是否命中预留命名空间 |
-| 管理员接口 | `claims.roles` 是否含 `admin` | `true` 或 `false` |
+- [crates/gateway/src/middleware.rs:45-107](file://crates/gateway/src/middleware.rs#L45-L107)
+- [crates/config-service/src/middleware.rs:25-40](file://crates/config-service/src/middleware.rs#L25-L40)
 
 **章节来源**
+- [crates/gateway/src/middleware.rs:45-107](file://crates/gateway/src/middleware.rs#L45-L107)
 
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [admin-service middleware.rs:40-75](file://crates/admin-service/src/middleware.rs#L40-L75)
+## 数据迁移、种子导入与回滚
 
-## 运行时角色数据与热加载
+### 种子导入
 
-### 数据来源
+`RoleStore::load` 的行为构成天然的数据迁移起点：
 
-`data/roles.json` 是角色库的运行时数据源。它既可以是人工编辑的结果，也可以是系统播种产物。若启动时找不到该文件、内容为空或反序列化失败，系统将按传入的模块 id 列表生成 `admin` 与 `user` 两个内置角色，并落盘一次。
+1. 尝试读取路径对应的角色 JSON 文件。
+2. 如果文件不存在、解析失败或结果为空数组，调用 `seed_roles(known_module_ids)`。
+3. 内置角色 `admin` 获得 `all_menus=true` 与 `permissions=["*"]`；`user` 获得播种时刻的全部模块 id。
+4. 文件缺失或损坏后会立即执行一次持久化。
+5. 初始化完成后记录文件 mtime。
 
-文件中已定义的内容包括：
-
-| 内容 | 含义 |
-|---|---|
-| `admin` | 系统管理员，`builtin` 为真，`all_menus` 为真，操作权限占位为 `*`。 |
-| `user` | 普通员工，`builtin` 为真，`all_menus` 为假，初始 `menu_ids` 包含播种时的聊天、联系人、AI、文件、邮件、待办、会议、工具箱等模块。 |
-
-### 是否支持热加载
-
-支持。每次读取前，`RoleStore` 会对比进程内记录的 `mtime` 与磁盘文件的最后修改时间。如果发生变化，则重新序列化为角色列表，且在非空时替换内存快照。该机制服务于多副本部署下的只读一致性：新副本或服务重启后能够读到最新角色，而不一定每次都强制竞争写锁。
-
-需要注意两点：
-
-- 热重载只在“读取前”检查；写入时使用期望时间戳与原子写工具检测并发冲突。
-- 写入成功后才更新内存中的 `mtime`；如果检测到其他副本已修改，返回 `Conflict`，调用方应刷新并重试。
-
-### 与模块配置的数据差异比较
-
-角色数据与模块配置是两条独立的持久化通道：
-
-- 模块清单由 `data/modules.json` 及其覆盖文件驱动，管理端可通过切换开关广播 `MODULES_CHANGED_EVENT`，触发员工端刷新 `/api/v1/modules`。
-- 角色数据由 `data/roles.json` 驱动。前端 `RolesPage` 不是通过 diff 比较，而是在每次保存或删除后直接重新拉取完整角色列表，并用后端返回列表替换本地状态。
-
-因此，“模块列表差异比较”主要适用于模块开关广播与前端导航刷新策略，而不是 `roles.json` 的本地缓存失效方式。角色侧的失效主要通过“重新拉取整个角色数组”实现。
-
-```mermaid
-flowchart LR
-    File["data/roles.json"] --> Store["RoleStore 内存快照"]
-    File --> Mtime["mtime 比较"]
-    Mtime -->|已变化| Reload["反序列化并替换快照"]
-    Mtime -->|未变化| Keep["继续使用内存快照"]
-    Upsert["CRUD 写入"] --> AtomicWrite["write_if_unchanged"]
-    AtomicWrite -->|无冲突| Save["更新 mtime"]
-    AtomicWrite -->|有冲突| Conflict["返回 ConfigConflict"]
-```
-
-**图表来源**
-
-- [roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [modules_api:modules.ts](file://clients/web/src/api/modules.ts#L1-L29)
-
-**章节来源**
-
-- [data/roles.json:1-31](file://data/roles.json#L1-L31)
-- [roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
-- [modules_api:modules.ts:1-29](file://clients/web/src/api/modules.ts#L1-L29)
-
-## 角色管理 CRUD API
-
-### API 总览
-
-| 方法 | 路径 | 用途 | 前置条件 |
-|---|---|---|---|
-| GET | `/api/v1/admin/roles` | 列出全部角色 | 已通过管理端 JWT 校验 |
-| POST | `/api/v1/admin/roles` | 创建角色 | `id` 尚未存在；`id` 必须合法 |
-| PUT | `/api/v1/admin/roles/{id}` | 更新角色 | 角色必须存在；`id` 作为路径固定值 |
-| DELETE | `/api/v1/admin/roles/{id}` | 删除角色 | 非内置角色 |
-
-所有 `admin` 路径由 `require_admin` 保护。只有 `roles` 字段包含 `admin` 的请求者才能进入 handler。
-
-### 创建与更新
-
-创建请求同时携带 `id` 和 `RoleUpsertRequest` 主体。创建处理器会先判断 `id` 是否已存在，存在则返回 400；不存在时以 `builtin = false` 生成角色并保存。
-
-更新请求只携带变更体，处理器会先查询现有角色，再把其 `builtin` 状态带入 `to_role`，从而让 `RoleStore` 对内置角色应用保护规则。
-
-### 删除
-
-删除直接委托给 `RoleStore::remove`。如果目标角色为内置角色，后端返回 `BuiltinProtected`；如果不存在，返回 `NotFound`。
-
-### 错误码映射
-
-`RoleError` 被映射为统一的 API 错误：
-
-| 内部错误 | HTTP 行为 | 典型原因 |
-|---|---|---|
-| `NotFound` | `Not Found` | 删除或更新不存在的角色。 |
-| `Conflict` | `ConfigConflict` | 多副本写入发现文件被其他副本修改。 |
-| `InvalidId` / `InvalidName` / `BuiltinProtected` | `Bad Request` | id 不合法、名称非法或删除/更新内置角色。 |
+这意味着首次部署时不需要手工执行迁移脚本；只要知道已知模块 id，就会自动生成可用的默认角色。
 
 ```mermaid
 flowchart TD
-    Request["/api/v1/admin/roles 请求"] --> Token{"Bearer 令牌有效?"}
-    Token -->|否| Unauthorized["401 Unauthorized"]
-    Token -->|是| HasAdmin{"roles 包含 admin?"}
-    HasAdmin -->|否| Forbidden["403 Forbidden"]
-    HasAdmin -->|是| Operation{"请求类型"}
-    Operation -->|POST| CreateCheck["id 是否重复?"]
-    CreateCheck -->|是| BadRequest["400 角色已存在"]
-    CreateCheck -->|否| Insert["插入 RoleStore"]
-    Operation -->|PUT| UpdateGet["按 id 查找现有角色"]
-    UpdateGet -->|无| NotFound["404 角色不存在"]
-    UpdateGet -->|有| Apply["应用 protected 字段后 upsert"]
-    Operation -->|DELETE| DeleteCheck["是否内置?"]
-    DeleteCheck -->|是| Protected["400 内置角色受保护"]
-    DeleteCheck -->|否| Remove["删除角色"]
-    Insert --> Reload["返回最新 roles 列表"]
-    Apply --> Reload
-    Remove --> Reload
+    Load(["RoleStore.load"]) --> ReadFile["读取角色 JSON"]
+    ReadFile --> Exists{"文件存在且非空？"}
+    Exists -->|否| Seed["播种 admin 与 user"]
+    Exists -->|是| Parse["反序列化为 Vec<Role>"]
+    Seed --> PersistFirst["持久化一次"]
+    Parse --> UseLoaded["使用已有角色"]
+    PersistFirst --> RecordMtime["记录 mtime"]
+    UseLoaded --> RecordMtime
+    RecordMtime --> Ready(["存储就绪"])
 ```
 
 **图表来源**
+- [crates/common/src/roles.rs:124-200](file://crates/common/src/roles.rs#L124-L200)
+- [crates/common/src/roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
 
-- [admin-service routes.rs:555-627](file://crates/admin-service/src/routes.rs#L555-L627)
-- [admin-service middleware.rs:40-75](file://crates/admin-service/src/middleware.rs#L40-L75)
-- [roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
+### 推荐的数据迁移策略
 
-**章节来源**
-
-- [admin-service routes.rs:522-627](file://crates/admin-service/src/routes.rs#L522-L627)
-- [admin-service middleware.rs:40-75](file://crates/admin-service/src/middleware.rs#L40-L75)
-- [roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
-
-## 管理后台 RolesPage 数据交互
-
-`RolesPage.tsx` 承担 RBAC 界面层职责。它与 `api.ts` 中导出的 `listRoles`、`createRole`、`updateRole`、`deleteRole` 一一对应。
-
-### 页面状态
-
-| 状态 | 用途 |
+| 版本阶段 | 迁移动作 |
 |---|---|
-| `roles` | 后端返回的角色列表，初始为 `null`。 |
-| `modules` | 通过 `/api/v1/admin/modules` 获取的模块清单，供菜单勾选下拉使用。 |
-| `editing` | `null`、`'new'` 或当前正在编辑的角色。 |
-| `draft` | 表单草稿，包括 id、名称、描述、`all_menus`、`menu_ids` 和逗号分隔的权限文本。 |
-| `error` / `notice` | 错误提示和成功通知。 |
+| v0 → v1 | 若 `data/roles.json` 不存在，让 `load` 自动播种。 |
+| v1 → v2 | 新增 `permission_scope`、`role_parent` 字段时，遍历 `data/roles.json` 补齐默认值，再写回。 |
+| v2 → v3 | 把 `permissions` 拆分为 `role_permission` 表格时，先导出 `roles.json` 作为备份，再逐条 insert。 |
+| 上线后 | 使用版本号字段区分 seed 数据与管理员手动创建数据，避免升级时误删。 |
 
-### 初始化数据流
+### 回滚方式
 
-组件挂载时并行拉取角色列表与管理端模块清单：
-
-- `listRoles()` 请求 `/api/v1/admin/roles`。
-- 模块清单请求 `/api/v1/admin/modules`，用于在编辑界面对勾已授权模块。
-- 任一请求失败时设置 `error`；`error && !roles` 时直接渲染错误视图。
-
-### 新建与编辑
-
-保存逻辑会：
-
-1. 校验角色名称不为空白。
-2. 用正则切分权限文本，并转为去重数组。
-3. 当勾选“可见所有启用菜单”时，将 `menu_ids` 置为空；否则提交当前勾选值。
-4. 新建时要求 id 非空。
-5. 调用 `createRole` 或 `updateRole`，并把响应中的 `roles` 数组直接替换本地列表。
-6. 成功后清空 `editing`，显示成功通知。
-
-### 列表展示
-
-表格列包括：
-
-- 角色：名称、id 和可选描述。
-- 类型：用蓝色标签表示内置，其余为自定义。
-- 菜单权限：`all_menus` 时用绿色标签；空时为“无”；否则以标签列表渲染模块显示名。
-- 操作权限：以蓝色标签列表显示。
-- 操作：编辑链接、删除按钮；内置角色的删除按钮禁用。
-
-```mermaid
-flowchart LR
-    Page["RolesPage"] --> ApiList["listRoles"]
-    Page --> ApiModules["/api/v1/admin/modules"]
-    ApiList --> Table["角色表格"]
-    ApiModules --> MenuGrid["菜单勾选网格"]
-    Form["新建或编辑表单"] --> Draft["RoleDraft"]
-    Draft --> Save["createRole 或 updateRole"]
-    Save --> List["刷新 roles"]
-    Delete["删除角色"] --> ConfirmPopconfirm["确认后 deleteRole"]
-    ConfirmPopconfirm --> List
-```
-
-**图表来源**
-
-- [RolesPage.tsx:1-70](file://clients/admin/src/pages/RolesPage.tsx#L1-L70)
-- [RolesPage.tsx:71-160](file://clients/admin/src/pages/RolesPage.tsx#L71-L160)
-- [RolesPage.tsx:245-348](file://clients/admin/src/pages/RolesPage.tsx#L245-L348)
-- [api.ts（管理端）:29-92](file://clients/admin/src/api.ts#L29-L92)
+1. 先备份 `data/roles.json`。
+2. 如果是种子阶段问题，删除文件后重新启动，让 `load` 重新播种。
+3. 如果是多副本覆盖导致异常，确认哪个副本是权威写入源，恢复正确文件内容。
+4. 如果写入出现 `RoleError::Conflict`，先刷新管理后台页面对象，再重试 PUT / DELETE；冲突信息会提示“角色库已被其他副本修改，请刷新后重试”。
+5. 对于已分发出去的用户 JWT，必须等待 token 过期或主动撤销；角色变更后旧凭据仍有效，直到重新登录。
 
 **章节来源**
-
-- [RolesPage.tsx:1-70](file://clients/admin/src/pages/RolesPage.tsx#L1-L70)
-- [RolesPage.tsx:71-244](file://clients/admin/src/pages/RolesPage.tsx#L71-L244)
-- [RolesPage.tsx:245-348](file://clients/admin/src/pages/RolesPage.tsx#L245-L348)
-- [api.ts（管理端）:29-92](file://clients/admin/src/api.ts#L29-L92)
-
-## 员工端导航与菜单过滤
-
-员工端不会直接拿到完整 RBAC 角色矩阵，而是消费服务端已经过滤好的模块清单。
-
-### 模块 API
-
-`clients/web/src/api/modules.ts` 导出三个关键能力：
-
-| 函数 | 路径 | 语义 |
-|---|---|---|
-| `fetchModules` | `/api/v1/modules` | 当前用户可用模块，需登录并由服务端按角色过滤。 |
-| `adminListModules` | `/api/v1/admin/modules` | 管理端使用的全部模块清单。 |
-| `adminSetModule` | `/api/v1/admin/modules/{id}` | 管理端切换模块开关，并在完成后触发 `MODULES_CHANGED_EVENT`。 |
-
-### Shell 中的菜单渲染
-
-`Shell.tsx` 在挂载时调用 `refreshModules`，把后端模块转换为前端导航项。当管理端发出 `MODULES_CHANGED_EVENT` 时，员工端监听该事件并重新拉取模块清单。如果 `/api/v1/modules` 不可达，则回退到本地注册表，而不是抛出可见错误。
-
-这意味着：**模块隐藏的真正决策在服务端**。前端只呈现最终结果，不自行计算 `menu_ids` 是否授予。
-
-### 与角色的关联分配
-
-“用户与角色的关联”不在本文件集中体现为同一份持久化文件，而是遵循分层职责：
-
-- `common/roles.rs` 管理角色定义与菜单授予。
-- `auth-service` 负责用户的账号、部门、通讯录分组及分配类接口。
-- `admin-service` 负责管理面资源，包括角色、模块和安全策略。
-- 登录或认证流程会把最终生效的 `roles` 放入 `SessionClaims`，再由员工端消费 `/api/v1/modules`。
-
-因此，RBAC 的最终生效点不是前端缓存，也不是单纯的 JSON 文件，而是：**认证服务签发令牌中的 `roles`**，以及**服务端使用 `effective_modules` 计算后的 `/api/v1/modules`**。
-
-```mermaid
-graph TB
-    AdminAssign["管理端分配角色<br/>或调整角色授予"] --> RoleStore["roles.json + RoleStore"]
-    RoleStore --> ModulesEndpoint["/api/v1/modules"]
-    ModulesEndpoint --> EmployeeNav["员工端导航菜单"]
-    AdminSetModule["管理端切换模块开关"] --> ModulesChanged["MODULES_CHANGED_EVENT"]
-    ModulesChanged --> EmployeeRefresh["Shell 重新 fetchModules"]
-```
-
-**图表来源**
-
-- [modules_api:modules.ts:1-29](file://clients/web/src/api/modules.ts#L1-L29)
-- [Shell.tsx:156-180](file://clients/web/src/components/Shell.tsx#L156-L180)
-- [admin-service routes.rs:330-337](file://crates/admin-service/src/routes.rs#L330-L337)
-
-**章节来源**
-
-- [modules_api:modules.ts:1-29](file://clients/web/src/api/modules.ts#L1-L29)
-- [Shell.tsx:1-70](file://clients/web/src/components/Shell.tsx#L1-L70)
-- [Shell.tsx:156-180](file://clients/web/src/components/Shell.tsx#L156-L180)
-- [admin-service routes.rs:330-337](file://crates/admin-service/src/routes.rs#L330-L337)
-
-## 权限不足的标准错误与前端处理约定
-
-### 管理端标准错误
-
-管理端权限不足时有两条主路径：
-
-1. **缺少 `admin` 角色**  
-   `require_admin` 在未命中 `admin` 时返回 `403 FORBIDDEN`，错误信息提示“需要 admin 角色”。
-
-2. **令牌无效或已吊销**  
-   认证中间件解密失败返回 `401`；刷新 token 被业务接口使用、或被吊销时，同样返回未授权或令牌已过期。
-
-3. **资源或配置错误**  
-   - `NotFound`：角色不存在。
-   - `ConfigConflict`：多副本并发写入发现冲突。
-   - `InvalidId` / `InvalidName` / `BuiltinProtected`：角色标识非法、名称非法或删除或更新内置角色。
-
-这些错误统一封装为 `ApiErrorBody`，HTTP 状态由 `ErrorCode` 映射。
-
-### 前端处理约定
-
-#### 管理后台
-
-- 未携带或无效的 `Authorization` 头进入通用未授权分支。
-- 保存角色失败时捕获异常，使用 `error` 状态显示中文错误消息。
-- 删除前弹出 `Popconfirm`，内置角色的删除按钮显式禁用，避免前端误删敏感角色。
-- 成功操作后将后端 `v.roles` 回填到本地 `roles`，确保后续显示与服务器一致。
-
-#### 员工端
-
-- `/api/v1/modules` 失败时不中断 Shell 渲染，改用本地导航注册表兜底。
-- 管理端切换模块后，Shell 监听 `MODULES_CHANGED_EVENT` 并重新拉取模块清单。
-- 对于按钮级隐藏：前端通常结合“模块是否可用”与“是否有对应操作权限”渲染按钮；由于当前 `permissions` 仍为预留字符串，建议后端先返回足够信息，前端再做隐藏决策。
-
-### 错误映射汇总
-
-| 场景 | HTTP | 错误类别 | 前端表现 |
-|---|---|---|---|
-| 未传 Token | 401 | `Unauthorized` | 引导重新登录 |
-| Token 无效 | 401 | `TokenExpired` | 清除本地态并跳转登录 |
-| 非 admin 调用管理接口 | 403 | `Forbidden` | 显示权限不足 |
-| 刷新令牌访问业务接口 | 401 | `Unauthorized` | 走刷新流程 |
-| 角色不存在 | 404 | `NotFound` | 提示刷新或检查路径 |
-| 多副本写入冲突 | 配置冲突 | `ConfigConflict` | 提示刷新并重试 |
-| 删除内置角色 | 400 | `BadRequest` | 展示中文校验信息 |
-
-```mermaid
-stateDiagram-v2
-    [*] --> 未登录
-    未登录 --> 已认证 : "成功换取 JWT"
-    已认证 --> 已认证 : "刷新令牌"
-    已认证 --> 权限不足 : "缺少 admin 角色"
-    已认证 --> 令牌过期 : "JWT 无效或吊销"
-    权限不足 --> 已认证 : "更换具备 admin 角色的会话"
-    令牌过期 --> 未登录 : "清理状态并跳转登录"
-```
-
-[上图展示抽象状态流转，不绑定特定文件]
-
-**章节来源**
-
-- [admin-service middleware.rs:18-75](file://crates/admin-service/src/middleware.rs#L18-L75)
-- [admin-service routes.rs:555-570](file://crates/admin-service/src/routes.rs#L555-L570)
-- [auth-service routes.rs:170-210](file://crates/auth-service/src/routes.rs#L170-L210)
-- [RolesPage.tsx:71-160](file://clients/admin/src/pages/RolesPage.tsx#L71-L160)
-- [Shell.tsx:156-180](file://clients/web/src/components/Shell.tsx#L156-L180)
-
-## 依赖关系分析
-
-RBAC 相关依赖可分为三层：协议层、存储层和服务层。
-
-```mermaid
-graph LR
-    Protocol["protocol/claims.rs<br/>SessionClaims"] --> Common["common/roles.rs<br/>RoleStore"]
-    Common --> AdminRoutes["admin-service routes.rs"]
-    Common --> AdminMiddleware["admin-service middleware.rs"]
-    DataFile["data/roles.json"] --> Common
-    AdminRoutes --> DataFile
-    AdminRoutes --> ModuleRegistry["modules.json"]
-    AdminRoutes --> Claims
-    WebShell["web Shell.tsx"] --> ModulesApi["web modules.ts"]
-    ModulesApi --> AdminRoutes
-    AdminConsole["admin RolesPage.tsx"] --> AdminApi["admin api.ts"]
-    AdminApi --> AdminRoutes
-```
-
-**图表来源**
-
-- [roles.rs:1-33](file://crates/common/src/roles.rs#L1-L33)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [admin-service routes.rs:24-38](file://crates/admin-service/src/routes.rs#L24-L38)
-- [admin-service routes.rs:555-627](file://crates/admin-service/src/routes.rs#L555-L627)
-- [claims.rs:8-48](file://crates/protocol/src/claims.rs#L8-L48)
-- [modules_api:modules.ts:1-29](file://clients/web/src/api/modules.ts#L1-L29)
-- [RolesPage.tsx:1-20](file://clients/admin/src/pages/RolesPage.tsx#L1-L20)
-
-耦合特征如下：
-
-- `common::roles` 是唯一对 `data/roles.json` 进行读写抽象的地方，降低了业务服务的耦合度。
-- `admin-service` 依赖 `RoleStore`、`ModuleRegistry`、`SessionClaims`，形成“权限数据 + 模块数据 + 身份声明”的三元组合。
-- 管理端 UI 通过 `api.ts` 间接依赖管理路由，而员工端 Shell 只依赖 `/api/v1/modules`，避免了直接感知 RBAC 内部结构。
-- 角色与模块解耦：模块开关不影响角色定义，角色菜单也不影响模块启用状态。
-
-**章节来源**
-
-- [admin-service routes.rs:24-38](file://crates/admin-service/src/routes.rs#L24-L38)
-- [admin-service routes.rs:555-627](file://crates/admin-service/src/routes.rs#L555-L627)
-- [roles.rs:124-260](file://crates/common/src/roles.rs#L124-L260)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
+- [crates/common/src/roles.rs:124-200](file://crates/common/src/roles.rs#L124-L200)
+- [crates/common/src/roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
 
 ## 常见问题排查
 
-| 现象 | 可能原因 | 处理方式 |
-|---|---|---|
-| 无法删除某个角色 | 该角色 `builtin` 为真 | 不要尝试从 JSON 跳过校验；这是预期保护。 |
-| 更新 `admin` 后失去全菜单权限 | `upsert` 会强制 `all_menus = true` | 若显示异常，检查 `data/roles.json` 与实际数据库或运行期存储是否一致。 |
-| 多副本环境保存后立即提示冲突 | 其他副本已修改 `data/roles.json` | 刷新角色列表后重试写入。 |
-| 新员工看不到刚开通的功能模块 | 模块未启用或该用户角色未包含模块 id | 检查模块注册表和角色 `menu_ids`；确认 `/api/v1/modules` 是否返回该模块。 |
-| 管理接口返回 403 | `roles` 不包含 `admin` | 使用具备管理员角色的会话调用，不要在普通员工 token 上调用 `admin` 路径。 |
-| 登录后仍然提示未授权 | 使用了 refresh token，或会话已被吊销 | 走正常刷新流程；检查 `jti` 吊销状态。 |
-| 前端角色列表与服务端不一致 | 未重新拉取完整列表 | 保存/删除后必须使用响应中的 `roles` 替换本地数组。 |
+### 权限冲突
+
+症状：PUT 或删除角色时报“角色库已被其他副本修改”。
+
+原因：多个进程在同一份 `roles.json` 上并发写，底层通过文件修改时间做乐观锁冲突检测。
+
+处理步骤：
+
+1. 检查是否存在多副本管理节点同时调用角色管理 API。
+2. 刷新管理后台，重新加载最新角色列表。
+3. 再次发起更新请求。
+4. 如果长期不稳定，考虑把 `roles.json` 迁移到带有事务与版本号保障的后端存储。
 
 **章节来源**
+- [crates/common/src/roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
 
-- [roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
-- [roles.rs:420-446](file://crates/common/src/roles.rs#L420-L446)
-- [admin-service middleware.rs:40-75](file://crates/admin-service/src/middleware.rs#L40-L75)
-- [RolesPage.tsx:71-160](file://clients/admin/src/pages/RolesPage.tsx#L71-L160)
-- [Shell.tsx:156-180](file://clients/web/src/components/Shell.tsx#L156-L180)
+### 越权访问
+
+症状：员工用户可以看到不应该看到的按钮或调用到管理接口。
+
+排查清单：
+
+1. 确认该用户实际 JWT 中是否有期望的角色；可用 `/api/v1/auth/refresh` 重新换票后再试。
+2. 检查管理端是否正确更新了角色 `menu_ids` 或 `permissions`。
+3. 检查模块注册表中模块是否因 `enabled=true` 而仍然可见。
+4. 检查业务 handler 是否跳过角色检查。
+5. 确认 Gateway 未错误放行该请求；若请求绕过了 `require_auth`，可能是路径匹配进了白名单。
+
+**章节来源**
+- [crates/gateway/src/middleware.rs:45-107](file://crates/gateway/src/middleware.rs#L45-L107)
+- [crates/auth-service/src/routes.rs:120-200](file://crates/auth-service/src/routes.rs#L120-L200)
+
+### role 变更后缓存未刷新
+
+症状：刚修改完角色，前端菜单或后端权限仍未变化。
+
+原因：
+
+- `RoleStore.reload_if_changed` 依赖文件 mtime。如果写入后操作系统延迟刷盘，或其他副本未读到新 mtime，会出现短暂不一致。
+- 用户持有的 JWT 是静态快照，`SessionClaims.roles` 不会自动失效。
+- 前端本地仍可能显示旧菜单。
+
+处理方式：
+
+1. 刷新管理后台页面触发 `listRoles`。
+2. 让受影响用户退出后重新登录，以获得新版本 JWT。
+3. 若使用 Redis 等外部缓存，变更角色时应主动清除用户相关的 session 或模块缓存 key。
+4. 观察日志中的“角色库已热加载”调试信息，确认副本已完成重载。
+
+**章节来源**
+- [crates/common/src/roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
+- [crates/protocol/src/claims.rs:5-25](file://crates/protocol/src/claims.rs#L5-L25)
+
+### 删除内置角色
+
+`admin` 和 `user` 设置了 `builtin=true`。调用 `remove("admin")` 会返回 `RoleError::BuiltinProtected`；同时试图把 `admin` 的 `all_menus` 改为 `false` 也会被服务端强制恢复。
+
+排查步骤：
+
+1. 返回码应指示角色受保护。
+2. 不要直接编辑 `data/roles.json` 删除 `admin`。
+3. 如需降低某个实例的管理范围，应创建新的自定义角色并在登录映射中替换，而不是修改 `id="admin"` 的记录。
+
+**章节来源**
+- [crates/common/src/roles.rs:84-119](file://crates/common/src/roles.rs#L84-L119)
+- [crates/common/src/roles.rs:201-260](file://crates/common/src/roles.rs#L201-L260)
+
+## 结论
+
+本项目在 v1 阶段采用 JSON 文件实现的 RBAC 模型，通过 `Role.id` 串联“用户 → 角色 → 菜单/操作权限”链路。`data/roles.json` 既是角色定义又是关联表；`SessionClaims.roles` 是角色下发的稳定载体；`effective_modules` 把角色与模块注册表结合产出员工端菜单；Gateway 与 Config Service 各自完成鉴权和运行时能力治理。
+
+若要继续扩展，建议优先做四件事：
+
+1. 把 `RoleStore` 迁移到数据库，并为 `role_permission` 和 `user_role` 建立索引与外键。
+2. 引入明确的 `permission_scope`，把全局、租户、部门三个维度统一到配置层。
+3. 完善 `/api/v1/users/{id}/roles` 与 `/api/v1/roles` 的用户-角色绑定接口，并与 JWT 生命周期联动。
+4. 在新增路由守卫时复用统一的 `SessionClaims.roles` 检查，避免分散的权限判断造成越权漏洞。

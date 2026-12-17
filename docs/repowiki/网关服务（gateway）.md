@@ -1,841 +1,561 @@
 # 网关服务（gateway）
 
 <cite>
-**本文档引用的文件**
+**本文引用的文件**
+- [Cargo.toml](file://crates/gateway/Cargo.toml)
 - [main.rs](file://crates/gateway/src/main.rs)
 - [lib.rs](file://crates/gateway/src/lib.rs)
 - [middleware.rs](file://crates/gateway/src/middleware.rs)
 - [proxy.rs](file://crates/gateway/src/proxy.rs)
-- [registry.rs](file://crates/gateway/src/registry.rs)
 - [routes.rs](file://crates/gateway/src/routes.rs)
 - [ws_proxy.rs](file://crates/gateway/src/ws_proxy.rs)
-- [session.rs](file://crates/common/src/session.rs)
-- [config.rs](file://crates/common/src/config.rs)
-- [security.rs](file://crates/common/src/security.rs)
-- [jwt.rs](file://crates/common/src/jwt.rs)
-- [api.rs](file://crates/protocol/src/api.rs)
 - [auth.rs](file://crates/gateway/tests/auth.rs)
+- [file_range.rs](file://crates/gateway/tests/file_range.rs)
+- [ticket_route.rs](file://crates/gateway/tests/ticket_route.rs)
+- [config.rs](file://crates/common/src/config.rs)
+- [registry.rs](file://crates/common/src/runtime_config/registry.rs)
+- [jwt.rs](file://crates/common/src/jwt.rs)
+- [security.rs](file://crates/common/src/security.rs)
+- [session.rs](file://crates/common/src/session.rs)
+- [api.rs](file://crates/protocol/src/api.rs)
 - [gateway.example.toml](file://config/gateway.example.toml)
-- [安全修复方案-S1-S2.md](file://docs/安全修复方案-S1-S2.md)
-- [项目分析报告-20261216.md](file://docs/项目分析报告-20261216.md)
 </cite>
 
 ## 目录
 
 1. [简介](#简介)
-2. [项目结构](#项目结构)
-3. [核心组件](#核心组件)
-4. [架构总览](#架构总览)
-5. [关键组件实现分析](#关键组件实现分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能与可用性问题](#性能与可用性问题)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+2. [项目结构](#project-structure)
+3. [核心组件](#core-components)
+4. [架构总览](#architecture-overview)
+5. [详细组件分析](#detailed-component-analysis)
+6. [依赖关系分析](#dependency-analysis)
+7. [性能与可用性设计](#performance-and-availability-design)
+8. [测试与验证方式](#testing-and-verification-methods)
+9. [常见问题排查](#common-troubleshooting)
+10. [结论](#conclusion)
 
-### 简介
+## 简介
 
-`gateway` 是员工端的统一入口服务，负责静态页面托管、HTTP 反向代理、WebSocket 透传以及运行时的上游实例路由。它把前端的一次性接入收敛到单个地址，再由自身完成 `JWT` 鉴权、真实客户端 IP 注入、上游选择与高可用切换。上游实例优先来自注册表轮询结果；当注册表不可达或为空时回退到 `EIM_GATEWAY_CONFIG` 指定的 TOML 中的 `[upstream]` 静态地址，保证服务不中断。
+`gateway` 是员工端的统一入站流量入口。外部浏览器、桌面端以及内部后台只连接这个端口，由它完成静态页面托管、API 反向代理、WebSocket 透传、JWT 鉴权与动态路由。新增的 im-service、file-service、ai-service 等服务只需进入管理端的注册表，`gateway` 会在约 3 秒内获得可用地址并参与轮询负载均衡。
 
-当前版本在安全加固后具有以下边界特征：
+当前实现中的边界特征如下：
 
-- WS 连接改用 `/api/v1/ws-ticket` 一次性票据，不再接收 URL 查询参数中的 JWT；若注册表无 `im-service`，返回 `503 Service Unavailable`。
-- CSP 不再放行任意 `https:`/`ws:`/`wss:` 目标，且通过 `nosniff` 和静态资源缓存策略收紧响应头。
-- 内部令牌校验采用 fail-closed 语义：未配置 `EIM_INTERNAL_TOKEN` 时，注册表拉取与管理端统计接口直接拒绝。
-- 业务访问令牌统一走 `common::jwt::verify_access`，同时拒绝 refresh token 并检查 jti 吊销状态。
-- 登录后的多设备会话槽位由 `commit_grant` + `session_grant.lua` 一次 CAS 操作复核，后登陆的客户端可替换前一个相同设备的旧凭证。
+| 能力 | 实现位置 | 行为 |
+| --- | --- | --- |
+| 静态资源托管 | [routes.rs](file://crates/gateway/src/routes.rs) | `web_dist` 缺失时返回引导占位页，未匹配路径统一走 `fallback` |
+| API 反向代理 | [proxy.rs](file://crates/gateway/src/proxy.rs)、[routes.rs](file://crates/gateway/src/routes.rs) | JSON 请求按实例列表轮询，失败可切换；大请求流式转发 |
+| WebSocket 透传 | [ws_proxy.rs](file://crates/gateway/src/ws_proxy.rs) | `/ws` 到 `im-service`，不解析消息帧 |
+| JWT 白名单中间件 | [middleware.rs](file://crates/gateway/src/middleware.rs) | `/healthz`、`/api/v1/auth/*` 等放行，其余要求 Bearer |
+| 票据下载特例 | [middleware.rs](file://crates/gateway/src/middleware.rs) | GET/HEAD 单文件 ID + query ticket 直接放行 |
+| 动态注册表 | [main.rs](file://crates/gateway/src/main.rs)、[registry.rs](file://crates/common/src/runtime_config/registry.rs) | 每 3 秒轮询 `admin-service`，保留旧缓存并支持静态兜底 |
+| 健康探针 | [routes.rs](file://crates/gateway/src/routes.rs) | `/healthz` 与 Prometheus `/metrics` |
 
-**本文档未直接分析的章节：**
-
-本节总结面向整体理解，不对具体代码行进行分析。
-
----
-
-### 项目结构
-
-`gateway` crate 采用“一个职责一个文件”的组织方式：`main.rs` 负责启动与环境配置、`lib.rs` 导出模块并提供在线状态追踪、中间件放在 `middleware.rs`、HTTP 代理与流式代理放在 `proxy.rs`、注册表缓存放在 `registry.rs`、业务路由放在 `routes.rs`、WebSocket 透传放在 `ws_proxy.rs`。对外配置的默认值集中在 `common/config.rs`，而生产强校验与内部令牌逻辑集中在 `common/security.rs`。
+## 项目结构
 
 ```mermaid
 graph TB
-    Client["浏览器和桌面客户端"] --> Gateway["gateway HTTP 服务"]
-    Gateway --> AuthProxy["认证接口反代"]
-    Gateway --> ImProxy["IM 接口反代"]
-    Gateway --> FileProxy["文件接口反代"]
-    Gateway --> AiProxy["AI 接口反代"]
-    Gateway --> AdminProxy["管理后台接口反代"]
-    Gateway --> MeetingProxy["会议接口反代"]
-    Gateway --> TaskProxy["任务接口反代"]
-    Gateway --> MailProxy["邮件接口反代"]
-    Gateway --> Spa["静态 SPA 资源"]
-    Gateway --> Registry["服务注册表缓存"]
-    Registry --> AdminService["admin-service /api/v1/internal/registry"]
-    WsPath["/ws → im-service"] --> ImProxy
+    Entry["gateway 进程"] --> Main["main.rs 启动流程"]
+    Entry --> Router["routes.rs 路由装配"]
+    Entry --> State["lib.rs GatewayState 与 PresenceTracker"]
+    Router --> Jwt["middleware.rs require_auth"]
+    Router --> HttpProxy["proxy.rs HTTP 反向代理"]
+    Router --> WsProxy["ws_proxy.rs WS 透传"]
+    Router --> Static["SPA 静态资源"]
+    Router --> Health["/healthz 与 /metrics"]
+    Main --> Registry["注册表轮询协程"]
+    Registry --> AdminRegistry["admin-service /api/v1/internal/registry"]
+    HttpProxy --> RegistryCache["registry.resolve 选择上游"]
+    HttpProxy --> Upstream["各业务服务"]
 ```
 
 **图示来源**
-- [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
+- [main.rs:15-144](file://crates/gateway/src/main.rs#L15-L144)
 - [routes.rs:22-200](file://crates/gateway/src/routes.rs#L22-L200)
-- [proxy.rs:1-200](file://crates/gateway/src/proxy.rs#L1-L200)
-- [registry.rs:1-110](file://crates/gateway/src/registry.rs#L1-L110)
+- [lib.rs:23-100](file://crates/gateway/src/lib.rs#L23-L100)
+- [proxy.rs:200-364](file://crates/gateway/src/proxy.rs#L200-L364)
+- [ws_proxy.rs:30-128](file://crates/gateway/src/ws_proxy.rs#L30-L128)
 
-#### 主要职责拆分
+### 职责拆分
 
 | 文件 | 主要职责 |
 | --- | --- |
-| [main.rs](file://crates/gateway/src/main.rs) | 环境变量读取、TOML 加载、JWT 覆盖、`secure_startup` 安全校验、注册表轮询协程、Axum 监听 |
-| [lib.rs](file://crates/gateway/src/lib.rs) | 导出模块、`GatewayState`、在线用户存在性与心跳 TTL |
-| [middleware.rs](file://crates/gateway/src/middleware.rs) | 真实客户端 IP 注入、公开路径白名单、统一 `verify_access` 鉴权、ticket 下载特例 |
-| [proxy.rs](file://crates/gateway/src/proxy.rs) | 小请求 JSON 转发、流式大请求转发、候选实例、失败冷却与熔断 |
-| [registry.rs](file://crates/gateway/src/registry.rs) | 全量更新、轮询选取、可用判定、连续失败熔断、成功恢复 |
-| [routes.rs](file://crates/gateway/src/routes.rs) | 健康检查、本地用户信息、在线状态、系统统计、SPA 托管、CSP 下发、fallback |
-| [ws_proxy.rs](file://crates/gateway/src/ws_proxy.rs) | `/ws` 与 im-service 的双向帧透传 |
-| [session.rs](file://crates/common/src/session.rs) | 会话槽位 CAS、jti 撤销、refresh 一次性轮换、`commit_grant` |
-| [config.rs](file://crates/common/src/config.rs) | `GatewaySettings`、`UpstreamConfig`、`is_public`、默认端口与默认上游 |
-| [security.rs](file://crates/common/src/security.rs) | 严格模式、弱密钥拒绝、内部令牌、内部端点 fail-closed 守卫 |
-| [jwt.rs](file://crates/common/src/jwt.rs) | access 与 refresh token 签发、过期、iss/aud 与弱 leeway 校验、`verify_access` |
-| [auth.rs](file://crates/gateway/tests/auth.rs) | 公开路由、鉴权拦截、篡改令牌、未知路由与引导页行为 |
+| [main.rs](file://crates/gateway/src/main.rs) | 环境变量读取、配置加载、安全启动检查、注册表轮询、Axum 监听与优雅关闭 |
+| [lib.rs](file://crates/gateway/src/lib.rs) | 模块导出、`GatewayState`、在线用户心跳 TTL 与 Redis 降级 |
+| [middleware.rs](file://crates/gateway/src/middleware.rs) | 真实客户端 IP 注入、公共路径放行、Bearer 校验、票据下载放宽 |
+| [proxy.rs](file://crates/gateway/src/proxy.rs) | 小载荷 JSON 重试、流式请求转发、超时、头透传与响应中继 |
+| [routes.rs](file://crates/gateway/src/routes.rs) | 健康检查、系统统计、服务前缀到 upstream 的映射、SPA fallback |
+| [ws_proxy.rs](file://crates/gateway/src/ws_proxy.rs) | `/ws` 握手、实例选择、文本和二进制帧双向透传 |
+| [registry.rs](file://crates/common/src/runtime_config/registry.rs) | 注册表数据结构、HTTP URL 校验、启用实例排序与管理接口契约 |
 
 **小节来源**
 - [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
-- [lib.rs:1-200](file://crates/gateway/src/lib.rs#L1-L200)
+- [lib.rs:1-100](file://crates/gateway/src/lib.rs#L1-L100)
 - [routes.rs:1-200](file://crates/gateway/src/routes.rs#L1-L200)
-- [config.rs:200-350](file://crates/common/src/config.rs#L200-L350)
 
----
+## 核心组件
 
-### 核心组件
+### 启动状态与会话存在追踪
 
-`gateway` 的核心由以下部分构成：
+`main.rs` 初始化 tracing、从 `EIM_GATEWAY_CONFIG` 或默认 TOML 加载 `GatewaySettings`、用可选的 `EIM_JWT_SECRET` 覆盖密钥、调用 `secure_startup("gateway", ...)` 拒绝弱密钥与不安全模式，然后构建共享状态。
 
-1. **启动器与配置层**
+`GatewayState` 中保存 `GatewaySettings`、Redis 客户端和注册表缓存。在线状态通过 `PresenceTracker` 维护：每次 JWT 校验成功时刷新该用户的最近活跃时间，TTL 超过则视为离线；有 Redis 时使用哈希键加索引，无 Redis 时回落到进程内存表，并在多副本场景打警告。
 
-   [main.rs](file://crates/gateway/src/main.rs) 读取 `EIM_GATEWAY_CONFIG`，调用 `GatewaySettings::load_or_default`，再通过 `common::security::env_nonempty` 读取可选的 `EIM_JWT_SECRET` 覆盖 `jwt.secret`，最后调用 `secure_startup("gateway", ...)` 执行启动期弱密钥与安全模式检查。随后构建 `GatewayState`，并在独立协程中每 3 秒轮询 admin-service 的注册表。应用还挂上 body limit、全局 API 限流、`client_ip` 与 `request_id` 三层中间件。
-
-2. **请求管道**
-
-   Axum 应用先挂载注册表轮询数据源，再依次添加 body 限制、API 限流、`client_ip`、`request_id` 中间件，然后进入业务路由。受保护路由会经过 `require_auth`，使用统一的 `jwt::verify_access`。公共路由、健康检查和系统指标由 `routes.rs` 内单独处理。
-
-3. **注册表缓存层**
-
-   [registry.rs](file://crates/gateway/src/registry.rs) 维护 `service → [url]` 映射。`update` 与 `replace` 是全量原子替换，按 URL 排序保证轮询顺序稳定；`pick` 与 `pick_candidates` 从轮询起点返回可用实例；`resolve` 在无缓存条目时会退化为静态兜底地址；连续失败达到 `FAIL_THRESHOLD` 后该实例进入 10 秒冷却。
-
-4. **HTTP 代理层**
-
-   [proxy.rs](file://crates/gateway/src/proxy.rs) 区分两类转发：
-
-   - 普通 JSON 代理读取请求体，最大 2 MiB，尝试去重后的候选列表，必要时切下一个实例。
-   - 流式代理用于文件上传、SSE 和多部件文档摄取，避免一次性加载超大请求体。
-
-5. **WebSocket 代理层**
-
-   [ws_proxy.rs](file://crates/gateway/src/ws_proxy.rs) 从注册表解析 `im-service`；没有可用地址时返回 `503`；把 `http(s)://` 转换为 `ws(s)://` 后建立连接，并对文本、二进制、关闭帧进行双向透传；控制帧交由两端 WebSocket 栈处理。单帧与消息大小上限为 2 MiB，握手最长等待 5 秒。
-
-6. **鉴权与安全层**
-
-   [middleware.rs](file://crates/gateway/src/middleware.rs) 解析受信代理发来的 `X-Forwarded-For` 写入 `x-eim-client-ip`，再调用 `jwt::verify_access`，统一拒绝 refresh token、吊销的 access token，并刷新用户的 presence 心跳。
+| 配置键 | 作用 | 默认值或约束 |
+| --- | --- | --- |
+| `server.addr` | 监听地址 | 示例为 `0.0.0.0:8080` |
+| `jwt.secret` | access token 签名密钥 | 必须与 auth-service 一致 |
+| `jwt.ttl_secs` | access token 存活时间 | 示例为 `28800` |
+| `jwt.idle_ttl_secs` | 空闲失效阈值 | 示例为 `1800` |
+| `public_paths` | 跳过 JWT 中间件的路径前缀 | 示例包含 `/healthz`、`/api/v1/auth/`、`/api/v1/brand` |
+| `web_dist` | SPA 构建产物目录 | 缺失时返回占位页 |
+| `[upstream]` | 静态兜底地址 | 注册表不可达时生效 |
 
 **小节来源**
-- [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
-- [middleware.rs:1-107](file://crates/gateway/src/middleware.rs#L1-L107)
-- [registry.rs:1-110](file://crates/gateway/src/registry.rs#L1-L110)
-- [proxy.rs:1-200](file://crates/gateway/src/proxy.rs#L1-L200)
-- [ws_proxy.rs:1-128](file://crates/gateway/src/ws_proxy.rs#L1-L128)
+- [main.rs:15-46](file://crates/gateway/src/main.rs#L15-L46)
+- [lib.rs:23-100](file://crates/gateway/src/lib.rs#L23-L100)
+- [gateway.example.toml:1-29](file://config/gateway.example.toml#L1-L29)
 
----
+### 注册表动态路由
 
-### 架构总览
+`main.rs` 在独立 `tokio::spawn` 中创建 `reqwest` 客户端并以 2 秒超时每 3 秒访问管理后台的内部注册表端点。拉取结果先过滤 `enabled`，再按 `(service, url)` 元组更新注册表缓存。首次成功、实例数量变化、空表和连续失败都会分别记录日志。
 
-网关处于外部客户端与后端子服务之间。外部请求携带 `Authorization`，由网关统一校验；业务数据则由 gateway 按前缀转发到不同上游。动态扩容由 admin-service 维护注册表，gateway 定期拉取并缓存。
+| 场景 | 网关行为 |
+| --- | --- |
+| 首次轮询成功 | 记录实例数并发布“动态路由已生效” |
+| 实例增删 | 再次记录实例数，体现扩容或缩容 |
+| 全部停用或种子缺失 | 记录警告并返回 503 |
+| 网络异常或解析失败 | 保留上一次成功条目 |
+| 401/403 | 提示两侧 `EIM_INTERNAL_TOKEN` 不一致 |
+
+**小节来源**
+- [main.rs:47-130](file://crates/gateway/src/main.rs#L47-L130)
+- [registry.rs:100-150](file://crates/common/src/runtime_config/registry.rs#L100-L150)
+
+## 架构总览
 
 ```mermaid
 graph TB
-    subgraph "客户端"
-        Web["Web 应用"]
-        Desktop["桌面终端"]
-    end
-
-    subgraph "gateway"
-        Jwt["统一 verify_access 鉴权"]
-        Proxy["HTTP 反向代理"]
-        WsBridge["/ws WebSocket 桥接"]
-        Registry["服务注册表缓存"]
-        Static["静态 SPA 资源"]
-    end
-
-    subgraph "上游服务"
-        Auth["auth-service"]
-        Im["im-service"]
-        File["file-service"]
-        Ai["ai-service"]
-        Admin["admin-service"]
-        Task["task-service"]
-        Mail["mail-service"]
-        Meet["meet-service"]
-    end
-
-    Web --> Jwt
-    Desktop --> Jwt
-    Jwt --> Proxy
-    Jwt --> WsBridge
-    Jwt --> Static
-    Proxy --> Registry
-    Registry --> Admin
-    Proxy --> Auth
-    Proxy --> Im
-    Proxy --> File
-    Proxy --> Ai
-    Proxy --> Task
-    Proxy --> Mail
-    Proxy --> Meet
-    WsBridge --> Im
+    Client["浏览器和桌面客户端"] --> Gateway["gateway 入口"]
+    Gateway --> Health["/healthz 与健康探针"]
+    Gateway --> Metrics["/metrics 指标"]
+    Gateway --> Assets["静态 SPA 资源"]
+    Gateway --> ApiAuth["/api/v1/* → auth-service"]
+    Gateway --> ApiIm["/api/v1/conversations/* → im-service"]
+    Gateway --> ApiFile["/api/v1/files/* → file-service"]
+    Gateway --> ApiAi["/api/v1/ai/* → ai-service"]
+    Gateway --> ApiAdmin["/api/v1/modules → admin-service"]
+    Gateway --> Ws["/ws → im-service"]
+    Registry["注册表缓存"] --> AdminRegistry["admin-service /api/v1/internal/registry"]
+    ApiFile --> Registry
+    ApiIm --> Registry
+    Ws --> Registry
 ```
 
 **图示来源**
-- [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
+- [main.rs:15-144](file://crates/gateway/src/main.rs#L15-L144)
 - [routes.rs:22-200](file://crates/gateway/src/routes.rs#L22-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
-- [ws_proxy.rs:1-L128](file://crates/gateway/src/ws_proxy.rs#L1-L128)
+- [ws_proxy.rs:30-128](file://crates/gateway/src/ws_proxy.rs#L30-L128)
+- [registry.rs:120-150](file://crates/common/src/runtime_config/registry.rs#L120-L150)
 
----
+## 详细组件分析
 
-### 关键组件实现分析
+### main.rs 启动流程
 
-#### 启动流程与安全校验
-
-`main.rs` 的启动流程如下：
+启动过程分为六步：
 
 1. 初始化 tracing。
-2. 从 `EIM_GATEWAY_CONFIG` 确定 TOML 路径，并注册配置基线。
-3. 使用 `GatewaySettings::load_or_default` 读取配置。
-4. 如果设置了非空的 `EIM_JWT_SECRET`，覆盖配置中的 `jwt.secret`。
-5. 调用 `secure_startup("gateway", &[(\"jwt.secret\", secret)])` 做弱密钥检查。
-6. 构建 `GatewayState`。
-7. 异步启动注册表轮询任务。
-8. 组装带 body limit、API 限流、`client_ip` 与 `request_id` 中间件的 Axum 应用。
-9. 绑定 `settings.server.addr`。
-10. 响应信号优雅退出。
+2. 读取 `EIM_GATEWAY_CONFIG`，载入 `GatewaySettings`。
+3. 可选覆盖 `jwt.secret`，执行启动期安全策略检查。
+4. 构建 `GatewayState`，其中包含设置项、注册表缓存与在线状态追踪器。
+5. 启动注册表轮询协程，每 3 秒刷新可用上游地址。
+6. 组装 Axum 应用、挂 body 限制、全局 API 限流、客户端 IP 注入和 `x-request-id` 中间件，最后绑定监听地址并通过优雅信号关闭。
 
 ```mermaid
 flowchart TD
-    Start(["进程启动"]) --> InitTrace["初始化 tracing"]
-    InitTrace --> ReadEnv["读取 EIM_GATEWAY_CONFIG"]
-    ReadEnv --> LoadCfg["加载 GatewaySettings"]
-    LoadCfg --> CheckJwtSecret{"是否设置 EIM_JWT_SECRET？"}
-    CheckJwtSecret -->|是| Override["覆盖 jwt.secret"]
-    CheckJwtSecret -->|否| KeepCfg["保留 TOML 中 secret"]
-    Override --> Secure["执行 secure_startup"]
-    KeepCfg --> Secure
-    Secure --> BuildState["构建 GatewayState"]
-    BuildState --> SpawnRegistry["启动注册表轮询任务"]
-    SpawnRegistry --> BuildRouter["构建路由与中间件"]
-    BuildRouter --> Bind["绑定监听地址"]
-    Bind --> Serve["开始接受请求"]
+    Start(["进程启动"]) --> Tracing["初始化 tracing"]
+    Tracing --> LoadConfig["读取 EIM_GATEWAY_CONFIG 并装载 TOML"]
+    LoadConfig --> SecurityCheck["EIM_JWT_SECRET 覆盖与安全启动检查"]
+    SecurityCheck --> BuildState["构建 GatewayState"]
+    BuildState --> SpawnPoll["注册表轮询协程"]
+    SpawnPoll --> BuildRouter["装配 Axum 路由与中间件"]
+    BuildRouter --> Bind["绑定 server.addr 并输出就绪日志"]
+    Bind --> Serve["axum::serve 接受请求"]
+    Serve --> Signal{"收到关闭信号？"}
+    Signal -->|"否"| Serve
+    Signal -->|"是"| Graceful["优雅关闭"]
 ```
 
 **图示来源**
-- [main.rs:1-L144](file://crates/gateway/src/main.rs#L1-L144)
-- [config.rs:200-L350](file://crates/common/src/config.rs#L200-L350)
-- [security.rs:34-L141](file://crates/common/src/security.rs#L34-L141)
-
-##### 关键语义
-
-| 配置项 | 作用 | 默认或来源 |
-| --- | --- | --- |
-| `EIM_GATEWAY_CONFIG` | 指定网关 TOML 配置文件路径 | `config/gateway.toml` |
-| `EIM_JWT_SECRET` | 覆盖 `jwt.secret`，优先级高于 TOML | 部署 Secret |
-| `EIM_INTERNAL_TOKEN` | 内部令牌，供注册表拉取与系统指标使用 | 环境变量注入 |
-| `EIM_ENV` | `production` 开启严格安全模式 | 未设置时为开发 |
-| `EIM_STRICT_SECURITY=1` | 等价于生产安全校验 | 环境变量 |
-
-`secure_startup` 在严格模式下遇到空、默认或低熵的 `jwt.secret` 直接返回错误，进程拒绝启动；否则输出警告。未配置 `EIM_CORS_ORIGINS` 时，严格模式也会记录跨域受限告警。由于 S1/S2 的安全加固要求启动守卫在所有服务上一致，gateway 作为唯一对外入口也应始终通过 `secure_startup`，不得因 `EIM_REDIS_URL` 等下游配置跳过检查。
+- [main.rs:15-144](file://crates/gateway/src/main.rs#L15-L144)
 
 **小节来源**
-- [main.rs:1-L144](file://crates/gateway/src/main.rs#L1-L144)
-- [security.rs:34-L141](file://crates/common/src/security.rs#L34-L141)
-- [security.rs:140-L211](file://crates/common/src/security.rs#L140-L211)
-- [config.rs:200-L350](file://crates/common/src/config.rs#L200-L350)
+- [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
 
-#### 中间件：客户端 IP 与统一鉴权
+### middleware.rs 鉴权中间件
 
-`client_ip` 中间件只在 TCP 对端属于受信代理网络时解析 `X-Forwarded-For`，并把结果强制写入 `x-eim-client-ip`。客户端自带的同名头会被覆盖，防止伪造。受信代理网段由 `common::client_ip::trusted_proxies_from_env` 初始化。
+`require_auth` 按以下顺序处理请求：
 
-`request_id` 来自 `common::http`，每个请求生成或透传标识，方便跨日志定位一次请求。
+| 步骤 | 判断逻辑 | 结果 |
+| --- | --- | --- |
+| 公开路径 | `state.settings.is_public(path)` | 直接进入下游 |
+| 授权头 | `Authorization: Bearer <token>` | 否则返回 401 |
+| 票据下载 | GET/HEAD 单文件 UUID 且查询串含非空 ticket | 直接进入下游 |
+| Token 校验 | `common::jwt::verify_access` | 成功则注入 `SessionClaims` |
+| Refresh Token | refresh token 被显式拒绝 | 返回 401 |
+| 无效或吊销 | `Invalid` / `Revoked` | 返回过期错误码 |
+| 活跃心跳 | `claims.user_id()` 有效 | 调用 `presence.touch` |
+
+`client_ip` 中间件会从受信代理对端解析 `X-Forwarded-For`，并将结果写入 `x-eim-client-ip`；客户端自带的同名头部会被覆盖，避免伪造审计来源。票据放行只校验请求方法和 URL 形态，票据有效性交由 `file-service` 复核。
+
+```mermaid
+flowchart TD
+    Enter(["进入 require_auth"]) --> Public{"is_public?"}
+    Public -->|"是"| Next["next.run"]
+    Public -->|"否"| GetToken["读取 Authorization"]
+    GetToken --> HasToken{"有 Bearer?"}
+    HasToken -->|"否"| Ticket{"GET/HEAD<br/>UUID 路径<br/>含 ticket?"}
+    Ticket -->|"是"| Next
+    Ticket -->|"否"| Unauthorized["返回 401"]
+    HasToken -->|"是"| Verify["verify_access"]
+    Verify --> Ok{"校验成功?"}
+    Ok -->|"否"| AuthError["401 或 TokenExpired"]
+    Ok -->|"是"| Touch["refresh presence 心跳"]
+    Touch --> Next
+```
+
+**图示来源**
+- [middleware.rs:24-107](file://crates/gateway/src/middleware.rs#L24-L107)
+
+**小节来源**
+- [middleware.rs:1-107](file://crates/gateway/src/middleware.rs#L1-L107)
+
+### proxy.rs 反向代理与 Range 分块转发
+
+反向代理根据请求体大小和方法决定使用 JSON 通道还是流式通道：
+
+- **JSON 通道**：一次性读取最多 2 MiB 请求体，再按注册表候选依次发送。
+- **流式通道**：适合上传大文件、SSE 和多部件文档摄取，避免整体超时杀死长连接。
+
+请求头按两类集合过滤：主机相关、逐跳连接头、转码头不被转发；Range、If-Range、If-None-Match、ETag、Content-Disposition、CSP、安全类型 sniff 控制头等端到端头保持原样。响应头也排除逐跳头后完整中继，使 Range 断点续传、内容协商和安全头都能穿透网关。
+
+实例选择流程如下：
+
+| 状态 | 处理方式 |
+| --- | --- |
+| 没有可用实例 | 返回 503 |
+| 连接失败 | 标记失败并尝试下一个实例 |
+| 超时 | 仅幂等方法可重试 |
+| 502/503/504 | 仅幂等方法可切实例 |
+| 成功 | 重置失败计数并立即返回 |
+
+**小节来源**
+- [proxy.rs:1-364](file://crates/gateway/src/proxy.rs#L1-L364)
+
+### ws_proxy.rs WebSocket 透传与重连
+
+`ws_proxy` 的流程是：
+
+1. 从注册表取出 `im-service` 地址列表。
+2. 无可用地址时返回 503。
+3. 把第一个 `http(s)://` 转换为对应的 `ws(s)://`。
+4. 用查询串作为下游 WS 路径进行升级。
+5. 握手等待 5 秒，握手成功或失败都有明确告警。
+6. 将客户端与上游拆分为两个流，仅转发 Text、Binary 和 Close 帧。
+7. Ping/Pong 等控制帧交给两端 WebSocket 栈处理。
+8. 任一侧关闭即结束整个桥接，下游随后也会自然退出。
 
 ```mermaid
 sequenceDiagram
-    participant C as "客户端"
-    participant P as "前置代理"
-    participant G as "gateway client_ip 中间件"
-    participant H as "下游 handler"
+    participant Client as "浏览器客户端"
+    participant Gateway as "gateway"
+    participant Registry as "注册表缓存"
+    participant Im as "im-service"
 
-    C->>P: 带 X-Forwarded-For 的请求
-    P->>G: 转发给网关
-    G->>G: 判断对端是否在受信代理网段
-    G->>G: 写入 x-eim-client-ip
-    G->>H: 继续处理
-    H-->>C: 返回响应
+    Client->>Gateway: GET /ws?token=...
+    Gateway->>Registry: resolve("im-service")
+    Registry-->>Gateway: http 或 https 地址
+    Gateway->>Gateway: 转换 ws/s 协议
+    Gateway->>Im: WS 握手
+    Im-->>Gateway: 101 Switching Protocols
+    Note over Gateway: 建立双向透传
+    Client->>Gateway: 文本/二进制/Close
+    Gateway->>Im: 转发对应帧
+    Im->>Gateway: 文本/二进制/Close
+    Gateway->>Client: 转发对应帧
+    Note over Client,Im: Ping/Pong 由各自栈处理
+    Client-->>Gateway: 关闭或连接断开
+    Gateway-->>Im: 触发另一端关闭
 ```
 
 **图示来源**
-- [middleware.rs:21-L39](file://crates/gateway/src/middleware.rs#L21-L39)
-
-`client_ip` 不直接读取数据库，只是对请求头部做一次可信源转换，因此开销很低。受信代理判断失败时不会阻断请求，只放弃覆盖。
-
-鉴权侧已统一改为 `jwt::verify_access`，其分支语义为：
-
-- 验签失败、过期、iss/aud 不符 → 返回 `TokenExpired`。
-- access token 的 jti 已被撤销（登出、禁用、后踢前）→ 返回 `TokenExpired`。
-- refresh token 被用于业务接口 → 返回 `Unauthorized`。
-- 校验成功后刷新用户在 presence 的心跳，再把 claims 注入请求扩展。
-
-```mermaid
-flowchart TD
-    Start(["require_auth"]) --> Public{"是否 public_paths？"}
-    Public -->|是| Next["继续处理"]
-    Public -->|否| HasAuth{"是否有 Bearer？"}
-    HasAuth -->|否| Ticket{"是否 ticket 下载？"}
-    Ticket -->|是| Next
-    Ticket -->|否| Unauthorized["返回 401"]
-    HasAuth -->|是| Verify["jwt::verify_access"]
-    Verify --> Valid{"access token 有效？"}
-    Valid -->|否| Expired["返回 TokenExpired"]
-    Valid -->|是| Refresh{"是否是 refresh token？"}
-    Refresh -->|是| Unauthorized
-    Refresh -->|否| TouchPresence["刷新用户心跳"]
-    TouchPresence --> Inject["注入 SessionClaims"]
-    Inject --> Next
-```
-
-**图示来源**
-- [middleware.rs:41-L107](file://crates/gateway/src/middleware.rs#L41-L107)
-- [jwt.rs:78-L145](file://crates/common/src/jwt.rs#L78-L145)
+- [ws_proxy.rs:30-128](file://crates/gateway/src/ws_proxy.rs#L30-L128)
 
 **小节来源**
-- [middleware.rs:1-L107](file://crates/gateway/src/middleware.rs#L1-L107)
-- [routes.rs:1-L20](file://crates/gateway/src/routes.rs#L1-L20)
+- [ws_proxy.rs:1-128](file://crates/gateway/src/ws_proxy.rs#L1-L128)
 
-#### 静态资源托管与 CSP
+### routes.rs 健康探针与轮询逻辑
 
-[spa_or_placeholder](file://crates/gateway/src/routes.rs) 承担最终 fallback：
+路由层把健康检查和指标放在不带业务 JWT 受保护层的专用子路由器中，再合并受保护代理路由、公开代理路由与 `/ws`：
 
-| 输入路径 | 行为 |
+| 路径 | 说明 |
 | --- | --- |
-| `/api/*` 未匹配其他路由 | 返回 `501 ServiceUnavailable` |
-| 根路径或其他路径 | 在 `web_dist` 下查找资源 |
-| 命中 HTML | 返回 `no-cache` |
-| 命中 `assets/` 下的哈希资源 | 返回长期可缓存策略 |
-| 未命中任何静态文件 | 返回同一目录下的 `index.html` |
-| `web_dist` 不存在或未命中 | 返回引导页，提示如何构建 Web 前端 |
+| `GET /healthz` | 健康探针 |
+| `GET /metrics` | Prometheus 指标快照 |
+| `GET/POST /api/v1/me` | 本地个人信息与登录态 |
+| `GET/POST /api/v1/presence` | 全量在线状态与状态切换 |
+| `/api/v1/ws-ticket` | 一次性票据接口，由 im-service 鉴权 |
+| `/ws` | WebSocket 透传到 im-service |
+| `/api/v1/system/stats` | 节点级系统统计 |
+| 其他未匹配路径 | SPA fallback 或未知 API 占位 |
 
-SPA 响应附带 CSP、`X-Content-Type-Options: nosniff` 和正确的 MIME 类型。`Content-Type` 根据扩展名决定，包括 `html`、`js`、`mjs`、`css`、`json`、图片、字体和 `map`。
-
-审计结论指出，员工端 SPA 的 `connect-src` 曾放行任意 `https:`、`ws:`、`wss:`，因此生产环境应通过配置注入 LiveKit、后端 API 等具体域名，而不是使用通配协议。桌面端 Tauri shell 的 CSP 相对更紧。
-
-```mermaid
-flowchart TD
-    Path["未匹配路由"] --> IsApi{"是否以 /api 开头？"}
-    IsApi -->|是| NotImpl["返回 501 占位"]
-    IsApi -->|否| HasDist{"web_dist 下存在 index.html？"}
-    HasDist -->|否| Landing["返回引导页"]
-    HasDist -->|是| FindFile["拼接目标路径"]
-    FindFile --> Valid{"是否为有效静态文件？"}
-    Valid -->|是| Serve["发送资源并按类型设置 CSP 与缓存"]
-    Valid -->|否| ServeIndex["返回 index.html"]
-```
-
-**图示来源**
-- [routes.rs:220-L360](file://crates/gateway/src/routes.rs#L220-L360)
-
-**小节来源**
-- [routes.rs:220-L390](file://crates/gateway/src/routes.rs#L220-L390)
-- [gateway.example.toml:1-L29](file://config/gateway.example.toml#L1-L29)
-- [项目分析报告-20261216.md:168-L195](file://docs/项目分析报告-20261216.md#L168-L195)
-
-#### `/api/*` 反向代理与路由映射
-
-所有需要业务鉴权的 `/api/*` 都挂载在受保护路由组上，除了 LiveKit Webhook 等免密场景。不同前缀指向不同上游：
-
-| 路由前缀 | 处理方式 | 上游服务名 | 默认静态兜底 |
-| --- | --- | --- | --- |
-| `/healthz`、`/metrics`、`/api/v1/me`、`/api/v1/presence` | 网关本地处理器 | 无 | 无 |
-| `/api/v1/system/stats` | 网关本地处理器，需内部令牌 | 无 | 无 |
-| `/api/v1/auth/*`、`/api/v1/users*` | 鉴权后再转发 | auth-service | `upstream.auth_url` |
-| `/api/v1/departments*` | 鉴权后再转发 | auth-service | `upstream.auth_url` |
-| `/api/v1/contacts*`、`/api/v1/me/preferences` | 鉴权后再转发 | auth-service | `upstream.auth_url` |
-| `/api/v1/modules`、`/api/v1/brand` | 由管理后台模块能力决定转发 | admin-service | `upstream.admin_url` |
-| `/api/v1/ws-ticket` | 鉴权后再转发 | im-service | `upstream.im_url` |
-| `/api/v1/conversations*`、通知中心、设备、公告 | 鉴权后再转发 | im-service | `upstream.im_url` |
-| `/api/v1/files*` | 鉴权后再转发，大文件走流式代理 | file-service | `upstream.file_url` |
-| `/api/v1/tasks*` | 鉴权后再转发 | task-service | `upstream.task_url` |
-| `/api/v1/mail*` | 鉴权后再转发 | mail-service | `upstream.mail_url` |
-| `/api/v1/meetings*` | 鉴权后再转发 | meet-service | `upstream.meet_url` |
-| `/api/v1/meetings/livekit/webhook` | 不经业务 JWT | meet-service | `upstream.meet_url` |
-| `/api/v1/ai/*` | 鉴权后再转发，支持 multipart 与 SSE | ai-service | `upstream.ai_url` |
+`system_stats` 使用内部令牌守卫，返回版本、监听地址与 `web_dist` 等诊断信息。
 
 ```mermaid
 flowchart TD
-    Req["/api/* 请求"] --> MatchRoute{"匹配哪条路由？"}
-    MatchRoute -->|认证相关| AuthProxy["proxy_auth"]
-    MatchRoute -->|IM 相关| ImProxy["proxy_im"]
-    MatchRoute -->|文件相关| FileProxy["proxy_file"]
-    MatchRoute -->|AI 相关| AiProxy["proxy_ai"]
-    MatchRoute -->|管理后台相关| AdminProxy["proxy_admin"]
-    MatchRoute -->|任务相关| TaskProxy["proxy_task"]
-    MatchRoute -->|邮件相关| MailProxy["proxy_mail"]
-    MatchRoute -->|会议相关| MeetProxy["proxy_meet"]
-    MatchRoute -->|未匹配| Fallback["/api → 501"]
+    Incoming(["入站请求"]) --> Match["Axum 路由匹配"]
+    Match --> Health{"/healthz 或 /metrics?"}
+    Health -->|"是"| Public["不需要业务 JWT"]
+    Match --> Protected{"/api/v1 业务路径?"}
+    Protected -->|"是"| Jwt["require_auth 校验"]
+    Jwt --> ProxyMap["按 /api/v1/* 前缀选上游"]
+    Protected -->|"否"| WsOrStatic{"/ws 或静态资源?"}
+    WsOrStatic -->|"是"| Ws["ws_proxy"]
+    WsOrStatic -->|"否"| Fallback["SPA fallback 或 501"]
+    ProxyMap --> Reg["registry.resolve"]
+    Reg --> Fail{"可用实例为空?"}
+    Fail -->|"是"| S503["返回 503"]
+    Fail -->|"否"| Forward["JSON 或流式转发"]
 ```
 
 **图示来源**
-- [routes.rs:22-L200](file://crates/gateway/src/routes.rs#L22-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
-
-`proxy_auth`、`proxy_im`、`proxy_file`、`proxy_ai`、`proxy_admin`、`proxy_task`、`proxy_mail`、`proxy_meet` 最终都会调用 `proxy_http` 或 `proxy_stream`，并传入对应 `service` 名称与静态兜底地址。`/api/v1/system/stats` 由 `system_stats` handler 在顶部调用 `common::security::require_internal(&headers)`，失败即返回 401，体现内部端点 fail-closed。
+- [routes.rs:22-200](file://crates/gateway/src/routes.rs#L22-L200)
+- [main.rs:47-130](file://crates/gateway/src/main.rs#L47-L130)
 
 **小节来源**
-- [routes.rs:22-L200](file://crates/gateway/src/routes.rs#L22-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
+- [routes.rs:1-200](file://crates/gateway/src/routes.rs#L1-L200)
 
-#### `/ws` WebSocket 透传与会话槽位复核
+### 注册表数据模型与扩展登记
 
-WS 入口现在是 `GET /ws?token=<jwt>`，但实际连接建立前先由 im-service 的 WS 路由用 `verify_access` 校验；gateway 仅负责连接选择与纯透传。
+注册表条目至少包含服务名、URL、启用状态，并可带标签、区域、可用区和服务类型。非 HTTP 类型不参与网关 HTTP 轮询。新增服务或扩容时，管理后台写入同一 service 的新 URL 并使 `enabled` 为 true；网关下次轮询后即可参与轮询负载。
 
-`ws_proxy` 的行为如下：
-
-1. 通过 `state.registry.resolve("im-service", upstream.im_url)` 取出可用的 im-service 地址。
-2. 若没有任何地址，立即返回 `503 Service Unavailable`。
-3. 将 `http://`、`https://` 分别替换为 `ws://`、`wss://`。
-4. 把原 URI 的 path 和 query 附加到上游，使 `?token=` 能继续传给 im-service。
-5. 使用 5 秒超时握手；握手失败则断开当前连接。
-6. 建立两条流：客户端到上游、上游到客户端。
-7. 透传 Text、Binary、Close；忽略 Ping/Pong/Frame 这类控制帧。
-8. 任一侧结束即结束整个连接。
-
-| 帧方向 | 转发的帧类型 |
+| 字段 | 语义 |
 | --- | --- |
-| 客户端 → 上游 | Text、Binary、Close |
-| 上游 → 客户端 | Text、Binary、Close |
-| 控制帧 Ping/Pong | 不转发，交由两端 WebSocket 栈处理 |
-| 连接超时 | 最长等待 5 秒，超时报错并退出当前连接 |
-| 单帧/单消息上限 | 2 MiB |
-
-```mermaid
-sequenceDiagram
-    participant Browser as "浏览器 /ws"
-    participant Gateway as "gateway ws_proxy"
-    participant Upstream as "im-service /ws"
-
-    Browser->>Gateway: 发起 /ws 升级
-    Gateway->>Gateway: resolve(im-service, upstream.im_url)
-    alt 无任何可用实例
-        Gateway-->>Browser: 503 Service Unavailable
-    else 有可用实例
-        Gateway->>Upstream: 建立 WebSocket 握手
-        Note over Gateway,Upstream: 握手失败或超时会断开当前连接
-        Browser->>Upstream: 文本、二进制、关闭帧透传
-        Upstream->>Browser: 反向透传文本、二进制、关闭帧
-        Browser->>Gateway: 关闭连接
-        Upstream->>Gateway: 关闭连接
-        Gateway-->>Browser: 释放双通道资源
-    end
-```
-
-**图示来源**
-- [ws_proxy.rs:28-L128](file://crates/gateway/src/ws_proxy.rs#L28-L128)
-
-关于 URL 查询参数中的 JWT 兼容：历史核查（M-02、S4）认为 `?token=` 可能进入代理访问日志和浏览器历史，建议在未来大版本中移除兼容路径，仅保留一次性票据 `/api/v1/ws-ticket`。当前仓库仍提供 `ws?token=` 作为过渡兼容手段，im-service 已将其替换为 `verify_access`。因此文档使用者应以「WS 主链路是 `/api/v1/ws-ticket`」为前提；若必须保留兼容连接，不应在生产日志中暴露完整 JWT。
-
-会话与权限复核不在 gateway 层重复实现，而是由 `common::session::commit_grant` 在 Redis 中以 Lua 脚本做 CAS：
-
-- 旧会话存储格式为 `access_jti|access_exp|refresh_jti`。
-- 新会话使用同一 slot key，只有在预期值匹配时才写入，从而保证后登陆者可以顶掉同一设备的旧会话。
-- refresh 对应独立的 `eim:refresh:{jti}` 键，刷新时用 GET+DEL 轮换，旧 refresh 立刻失效。
-- `EIM_REDIS_URL` 缺失或连接失败时降级为进程内表；此时后踢前只对单副本生效。
-- 会话槽位 TTL 为 30 天，覆盖 refresh 生命周期。
-
-这意味着：**“内部令牌 fail-closed + refresh 一次性 + 访问令牌 jti 撤销 + 多设备槽位 CAS”共同构成网关所依赖的访问与会话边界**。任何绕过 refresh 校验或多处不一致的直连后端，都可能破坏这一边界。
+| `service` | gateway、auth-service、im-service、file-service、ai-service、admin-service 等 |
+| `url` | HTTP 或 Redis 访问地址 |
+| `enabled` | 是否进入路由与监控 |
+| `kind` | 区分 HTTP、Redis、RTMP、SFU、ASR Worker |
+| `region` | 多机房预留字段 |
+| `zone` | 可用区预留字段 |
+| `weight` | 权重预留字段 |
 
 **小节来源**
-- [ws_proxy.rs:1-L128](file://crates/gateway/src/ws_proxy.rs#L1-L128)
-- [routes.rs:195-L200](file://crates/gateway/src/routes.rs#L195-L200)
-- [session.rs:1-L200](file://crates/common/src/session.rs#L1-L200)
-- [安全修复方案-S1-S2.md:1-L200](file://docs/安全修复方案-S1-S2.md#L1-L200)
-- [项目分析报告-20261216.md:168-L195](file://docs/项目分析报告-20261216.md#L168-L195)
+- [registry.rs:1-150](file://crates/common/src/runtime_config/registry.rs#L1-L150)
 
-#### 服务注册表轮询
-
-注册表轮询是一个独立协程：
-
-1. 使用 `reqwest::Client`，单次请求超时为 2 秒。
-2. 拼接 `upstream.admin_url.trim_end_matches('/')` 加上 `/api/v1/internal/registry`。
-3. 调用 `common::security::internal_token()`；若返回 Some，则增加 `x-internal-token` 请求头。
-4. 解析响应为 `common::runtime_config::RegistryPayload`，仅保留 `enabled` 为真的实例。
-5. 调用 `st.registry.replace(entries, payload.managed)`，按 URL 排序后原子替换。
-6. 每 3 秒循环一次。
-
-轮询失败时，**不会清空缓存**。只有第一次成功之前才允许使用静态配置；成功之后若拉取结果为空数组，说明所有实例被停用或缺种子，日志显示“服务注册表为空（无启用实例）：代理将返回 503”，后续 HTTP 代理会在没有实例时使用静态兜底，但 WS 若无 im-service 地址直接返回 `503 Service Unavailable`。
-
-```mermaid
-flowchart TD
-    Tick(["每 3 秒"]) --> BuildUrl["构造 internal/registry URL"]
-    BuildUrl --> MaybeToken{"是否配置内部令牌？"}
-    MaybeToken -->|是| WithToken["附加 x-internal-token"]
-    MaybeToken -->|否| SendRequest["直接发起请求"]
-    WithToken --> SendRequest
-    SendRequest --> Success{"HTTP 成功？"}
-    Success -->|否| RecordErr["记录错误、保留旧缓存"]
-    Success -->|是| Parse["解析 RegistryPayload"]
-    Parse --> Filter["仅保留 enabled 实例"]
-    Filter --> Update["全量排序并 replace 缓存"]
-    Update --> CountCheck{"缓存实例数？"}
-    CountCheck -->|大于 0| LogOk["输出成功日志"]
-    CountCheck -->|等于 0| WarnEmpty["记录一次空表警告：代理将返回 503"]
-    LogOk --> Sleep["等待 3 秒"]
-    WarnEmpty --> Sleep
-    RecordErr --> Sleep
-```
-
-**图示来源**
-- [main.rs:40-L130](file://crates/gateway/src/main.rs#L40-L130)
-- [registry.rs:60-L110](file://crates/gateway/src/registry.rs#L60-L110)
-
-`RegistryCache` 的常用行为如下：
-
-| 方法 | 语义 |
-| --- | --- |
-| `replace(entries, managed)` | 全量替换，按 URL 排序，删除的服务不会因下次刷新重新出现 |
-| `resolve(service, fallback)` | 优先按注册表顺序返回可用实例；首次同步前可回退静态兜底 |
-| `pick(service)` | 从轮询起点取一个可用实例 |
-| `pick_candidates(service)` | 返回全部可用实例，供失败切换 |
-| `available(url)` | 未熔断，或冷却期已过视为可用 |
-| `record_failure(url)` | 累计连续失败计数，达到阈值写熔断日志 |
-| `record_success(url)` | 成功后移除该 URL 的失败条目 |
-| `len()`、`is_empty()` | 供监控与健康检查观察 |
-
-失败常量定义如下：
-
-| 常量 | 值 | 含义 |
-| --- | --- | --- |
-| `FAIL_THRESHOLD` | 3 | 连续失败次数达到此值进入熔断 |
-| `COOLDOWN` | 10 秒 | 冷却期内跳过该实例 |
-
-**小节来源**
-- [main.rs:40-L130](file://crates/gateway/src/main.rs#L40-L130)
-- [registry.rs:1-L110](file://crates/gateway/src/registry.rs#L1-L110)
-
-#### 内部令牌 fail-closed 与 JWT 白名单
-
-内部令牌有两种用途：
-
-| 用途 | 说明 |
-| --- | --- |
-| 注册表拉取 | 网关向 `x-internal-token` 发送 `common::security::internal_token()` 结果 |
-| `/api/v1/system/stats` | handler 顶部调用 `common::security::require_internal(&headers)`，失败返回 401 |
-
-S1/S2 修复方案明确要求内部令牌在严格模式失败-closed。`require_internal` 在 `EIM_INTERNAL_TOKEN` 未配置时直接返回 true，这不符合 fail-closed 预期，因此审计把它列为 S3 风险。当前 `config-service` 的 `/internal/v1/*` 与 `admin-service` 能力端点是真正 fail-closed；gateway 本身只依赖这些服务的内部令牌返回值来推断 admin-service 是否启用了校验。
-
-上线时必须保持两侧 `EIM_INTERNAL_TOKEN` 一致，否则轮询持续返回 `HTTP 401` 或 `HTTP 403`。当前实现已经针对这种情况打出一条明确的警告日志：“服务注册表鉴权失败：网关与 admin-service 的 EIM_INTERNAL_TOKEN 不一致”。
-
-JWT 白名单由 `GatewaySettings::is_public` 与 `public_paths` 共同决定，其中：
-
-- 精确匹配的 `/` 只代表首页，不匹配所有以 `/` 开头的路径。
-- 其余前缀使用 `starts_with` 匹配。
-
-`public_paths` 的典型值包含 `/healthz`、`/api/v1/auth/`、`/api/v1/brand`；login、refresh、brand 等在网关不阻塞业务鉴权。
-
-**小节来源**
-- [middleware.rs:41-L107](file://crates/gateway/src/middleware.rs#L41-L107)
-- [routes.rs:195-L200](file://crates/gateway/src/routes.rs#L195-L200)
-- [security.rs:140-L211](file://crates/common/src/security.rs#L140-L211)
-- [安全修复方案-S1-S2.md:1-L200](file://docs/安全修复方案-S1-S2.md#L1-L200)
-
-#### HTTP 反向代理与高可用策略
-
-`proxy_http` 的流程如下：
-
-1. 拆出方法、URI、请求头与请求体。
-2. 把幂等方法限定为 GET、HEAD、OPTIONS、PUT、DELETE。
-3. 一次性读入请求体，上限 2 MiB。
-4. 通过 `state.registry.resolve(service, fallback)` 得到候选列表。
-5. 候选为空时直接返回 503。
-6. 依次尝试每个上游。
-7. 连接失败：记录失败，继续下一个候选；任何方法都可重试。
-8. 幂等方法收到 502、503、504：记录失败并切下一个候选。
-9. 连接超时：只对幂等方法继续重试。
-10. 任一候选成功即中继上游的状态码、响应头与流式响应体。
-11. 全部失败返回 504 或 502，取决于最后一次错误类型。
-
-流式代理主要用于文件和 AI 的大负载场景。它不会缓存请求体，而是通过 `reqwest::Body::wrap_stream` 把 Axum body 转为上游流；响应同样用 bytes stream 回传，适合 SSE 与 GB 级文件上传。JSON 客户端连接超时 3 秒、总超时 20 秒；流式客户端连接超时 5 秒、读空闲超时 90 秒。
-
-```mermaid
-flowchart TD
-    Start(["proxy_http"]) --> ReadBody["读取请求体，最大 2 MiB"]
-    ReadBody --> Resolve["resolve(service, fallback)"]
-    Resolve --> Empty{"候选列表为空？"}
-    Empty -->|是| Unavail["返回 503 Service Unavailable"]
-    Empty -->|否| Try{"是否还有候选？"}
-    Try -->|是| Send["发送上游请求"]
-    Send --> Resp{"返回成功？"}
-    Resp -->|是| Relay["透传响应头与响应体"]
-    Resp -->|否| Status{"失败状态码？"}
-    Status -->|502/503/504 且幂等| RecordFail["记录失败并切下一个候选"]
-    Status -->|连接错误或超时| Retryable{"是否可重试？"}
-    Retryable -->|是| NextCandidate["尝试下一个候选"]
-    Retryable -->|否| GiveUp["记录错误并返回 502/504"]
-    RecordFail --> NextCandidate
-    NextCandidate --> Try
-    GiveUp --> End(["结束"])
-    Relay --> End
-    Unavail --> End
-```
-
-**图示来源**
-- [proxy.rs:80-L200](file://crates/gateway/src/proxy.rs#L80-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
-
-**小节来源**
-- [proxy.rs:1-L200](file://crates/gateway/src/proxy.rs#L1-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
-
----
-
-### 依赖关系分析
-
-gateway 依赖三层外部能力：
-
-1. **协议层**
-
-   `protocol` 提供统一的 API DTO、错误码和 WS 帧类型。gateway 不修改这些数据结构，只消费它们。
-
-2. **公共库层**
-
-   `common` 提供配置结构、JWT 校验、Redis 在线状态、内部令牌、安全启动、指标快照与 HTTP 工具。`PresenceTracker` 在 `EIM_REDIS_URL` 缺失时降级为本地视图并记录告警。
-
-3. **上游服务层**
-
-   gateway 自身不持有业务数据，所有 `/api/*` 都最终转发给上游服务。
+## 依赖关系分析
 
 ```mermaid
 graph LR
-    Protocol["protocol"] --> Gateway["gateway"]
-    Common["common"] --> Gateway
-    Gateway --> RegistryCache["RegistryCache"]
-    Gateway --> PresenceTracker["PresenceTracker"]
-    Gateway --> Upstreams["多个上游服务"]
+    Gateway["gateway crate"] --> Common["common crate"]
+    Gateway --> Protocol["protocol crate"]
+    Gateway --> Axum["axum"]
+    Gateway --> Tower["tower 与 tower-http"]
+    Gateway --> Reqwest["reqwest 流式 HTTP 客户端"]
+    Gateway --> Tungstenite["tokio-tungstenite"]
+    Gateway --> Tokio["tokio 与 futures-util"]
+
+    Common --> Config["GatewaySettings、UpstreamConfig"]
+    Common --> Jwt["common::jwt"]
+    Common --> Security["common::security"]
+    Common --> RegistryData["runtime_config::registry"]
+
+    Protocol --> Claims["SessionClaims"]
+    Protocol --> Api["HealthResponse、MeResponse"]
 ```
 
 **图示来源**
-- [lib.rs:1-L60](file://crates/gateway/src/lib.rs#L1-L60)
-- [routes.rs:1-L30](file://crates/gateway/src/routes.rs#L1-L30)
-- [config.rs:200-L350](file://crates/common/src/config.rs#L200-L350)
-- [proxy.rs:1-L80](file://crates/gateway/src/proxy.rs#L1-L80)
+- [Cargo.toml:1-26](file://crates/gateway/Cargo.toml#L1-L26)
+- [main.rs:7-12](file://crates/gateway/src/main.rs#L7-L12)
+- [registry.rs:1-30](file://crates/common/src/runtime_config/registry.rs#L1-L30)
 
-**小节来源**
-- [lib.rs:1-L110](file://crates/gateway/src/lib.rs#L1-L110)
-- [config.rs:200-L350](file://crates/common/src/config.rs#L200-L350)
-- [jwt.rs:1-L145](file://crates/common/src/jwt.rs#L1-L145)
+### 关键依赖约束
 
----
-
-### 性能与可用性问题
-
-| 方面 | 设计 | 影响 |
+| 依赖 | 用途 | 注意事项 |
 | --- | --- | --- |
-| 请求体大小 | JSON 代理最多读 2 MiB | 防止超大请求阻塞内存 |
-| 文件与 SSE | 使用流式代理，不落盘 | 支持大文件与逐 token 下发 |
-| 上游连接超时 | JSON 代理连接 3 秒、总超时 20 秒 | 快速失败，不耗尽连接池 |
-| 流式代理超时 | 连接 5 秒、读空闲 90 秒 | 长连接不被误判为超时 |
-| 注册表轮询 | 固定 3 秒 | 扩容 3 秒内生效 |
-| 轮询超时 | 单次请求 2 秒 | 注册表临时不可用时不阻塞主线程 |
-| 失败切换 | 连接失败立即换下一候选 | 提高节点宕机存活率 |
-| 熔断 | 连续 3 次失败后冷却 10 秒 | 减少无效调用 |
-| 缓存 | 轮询失败保留旧缓存 | 注册表抖动或服务短暂不可用时仍可用 |
-| 在线状态节流 | 相同用户写 Redis 最小间隔 30 秒 | 降低 Redis 写放大 |
-| WebSocket 帧限制 | 最大 2 MiB | 防止异常帧撑爆内存 |
-| WebSocket 握手 | 连接超时 5 秒 | 避免挂起连接占用网关 |
-| SPA 缓存 | assets 长期缓存，HTML 每次不缓存 | 发版即时生效 |
-| 登录心跳 | presence touch 按请求触发，写 Redis 仍节流 30 秒 | 高频请求不过度放大线上写压力 |
-
-对于高可用目标，gateway 实现了两级后备：
-
-1. 请求阶段：注册表候选 → 静态上游 → 统一失败响应。
-2. 数据阶段：注册表更新失败保留旧缓存。
-3. 在线状态阶段：Redis 失败降级为本地视图。
-4. 静态资源阶段：缺少 `web_dist` 时返回可操作的引导页，而不是空白页。
-5. WS 阶段：注册表无 im-service 时返回 503，比挂住或盲试更明确。
-
-**本节为通用优化总结，不引用特定代码行。**
-
----
-
-### 故障排查指南
-
-#### 问题一：注册表为空或鉴权失败
-
-现象：
-
-- 日志出现“未配置 EIM_INTERNAL_TOKEN”“服务注册表鉴权失败”“服务注册表为空（无启用实例）：代理将返回 503”。
-- `/api/*` 请求不再走新扩容实例。
-- `/api/v1/system/stats` 直接返回 401。
-- `/ws` 返回 503，因为无 im-service 候选。
-- 网关仍可能通过静态 `upstream.*_url` 转发 JSON 请求。
-
-排查步骤：
-
-1. 确认两个服务实例确实配置了相同的 `EIM_INTERNAL_TOKEN`。
-2. 查看是否存在 `HTTP 401` 或 `HTTP 403` 警告，这说明网关与管理端令牌不一致。
-3. 检查 `upstream.admin_url` 是否指向正在运行的 admin-service。
-4. 检查 admin-service 是否已注册启用实例，以及其内部端点是否启用 fail-closed。
-5. 手动检查 `/api/v1/internal/registry` 实际返回值是否为空数组。
-6. 如果注册表完全不可达，确认静默保留的是旧缓存还是第一次就为空。
-7. 期望立即可用静态兜底时，检查 `[upstream]` 是否配置正确。
-
-关键线索：
-
-- “未配置 EIM_INTERNAL_TOKEN：若 admin-service 已启用内部令牌，注册表轮询将返回 401”
-- “服务注册表拉取失败（保留旧缓存；首次同步成功前可使用静态配置）”
-- “服务注册表为空（无启用实例）：代理将返回 503”
-- 当前实现尚未在 strict 模式下让 `require_internal` 直接 fail-closed（S3），因此运维不能假设未配置令牌即必然拒绝，必须先核对实际响应。
+| `axum` | Web 框架与路由 | `{*rest}` 不匹配空路径，裸路径需单独注册 |
+| `tower-http` | Body 限制、请求 ID | 与 Axum 中间件一起组装 |
+| `reqwest` | 注册表轮询与上游代理 | 流式上传使用独立客户端与更长读超时 |
+| `tokio-tungstenite` | WS 透传 | 最大帧/消息 2 MiB，握手超时 5 秒 |
+| `protocol` | 健康、用户信息与错误格式 | 网关与下游共享类型 |
+| `common` | 配置、JWT、注册表、限流、安全 | 生产环境不允许弱密钥 |
 
 **小节来源**
-- [main.rs:40-L130](file://crates/gateway/src/main.rs#L40-L130)
-- [registry.rs:60-L110](file://crates/gateway/src/registry.rs#L60-L110)
-- [security.rs:140-L211](file://crates/common/src/security.rs#L140-L211)
+- [Cargo.toml:1-26](file://crates/gateway/Cargo.toml#L1-L26)
+- [main.rs:1-144](file://crates/gateway/src/main.rs#L1-L144)
 
-#### 问题二：WebSocket 中断
+## 性能与可用性设计
 
-现象：
-
-- 聊天消息中断。
-- 控制台出现 WS 连接超时或连接失败的警告。
-- 断线后短时间内可能连接到另一个 im-service 实例。
-- `/ws` 直接返回 503。
-
-排查步骤：
-
-1. 确认注册表中存在启用的 `im-service`，或 `upstream.im_url` 可达。
-2. 检查 WS 握手是否超过 5 秒。
-3. 检查是否存在超出 2 MiB 的消息帧。
-4. 检查是否存在客户端侧频繁 Ping/Pong 造成的上层日志干扰；注意网关不会转发这些控制帧。
-5. 多副本场景下，断线重连落到另一副本是正常的；跨节点投递由 im-service 总线保障。
-6. 如果 WS 一直无法建立，检查 `/ws` 路由是否被 WAF 或反向代理拦截。
-7. 若使用兼容的 `?token=`，确认 im-service 的 `verify_access` 没有因 jti 吊销而拒绝。
-8. 如果 WS 一直返回 503，优先怀疑“服务注册表为空”而非上游连通性。
-
-注意：gateway 的 `/ws` 不做 JWT 二次校验，鉴权责任在 im-service。im-service 握手失败时，网关侧只会看到“连接失败”。
+| 关注点 | 设计 | 影响 |
+| --- | --- | --- |
+| 连接池复用 | JSON 与流式上游均使用 `OnceLock` 长期客户端 | 减少重复建连成本 |
+| JSON 超时 | 连接 3 秒，总超时 20 秒 | 上游挂起快速失败 |
+| 流式超时 | 连接 5 秒，读空闲 90 秒 | 大文件或 SSE 不被整体超时杀死 |
+| 请求体上限 | JSON 通道 2 MiB | 过大请求提前拒绝 |
+| WS 帧大小 | 单帧与消息最大 2 MiB | 防异常链接耗尽网关内存 |
+| 认证节流 | 心跳写入 Redis 间隔 30 秒 | 降低认证高峰期的缓存写压力 |
+| 在线状态退化 | Redis 不可用时只保留本副本视图 | 避免每请求阻塞于缓存 |
+| 实例熔断 | 连续失败进入冷却 | 防止热点故障实例被持续重试 |
+| 动态恢复 | 成功请求清除失败计数 | 故障实例上线后可自动回归流量 |
+| 启动安全 | `secure_startup("gateway", ...)` | 拒绝弱密钥与不安全配置 |
 
 **小节来源**
-- [ws_proxy.rs:28-L128](file://crates/gateway/src/ws_proxy.rs#L28-L128)
-- [routes.rs:195-L200](file://crates/gateway/src/routes.rs#L195-L200)
+- [proxy.rs:40-140](file://crates/gateway/src/proxy.rs#L40-L140)
+- [lib.rs:23-100](file://crates/gateway/src/lib.rs#L23-L100)
+- [main.rs:15-46](file://crates/gateway/src/main.rs#L15-L46)
 
-#### 问题三：上游不可达
+## 测试与验证方式
 
-现象：
+### 鉴权链路验证
 
-- 出现“上游实例均不可用”或多次“代理转发失败”。
-- 响应为 `502 Bad Gateway` 或 `504 Gateway Timeout`。
-- 同一实例后续 3 次失败后进入 10 秒熔断。
+[auth.rs](file://crates/gateway/tests/auth.rs) 使用内置 `JwtConfig` 签发测试 token，验证以下场景：
 
-排查步骤：
-
-1. 检查上游服务日志是否返回 502、503、504。
-2. 检查上游是否正在重启或被限流。
-3. 检查防火墙和负载均衡器是否丢弃连接。
-4. 如果是 POST 超时导致 504，不要简单视为重试可恢复，因为非幂等重复提交可能造成副作用。
-5. 检查是否所有候选都已失败，包括静态兜底地址。
-6. 检查 `connect_timeout`、`timeout` 是否与上游处理能力匹配。
-7. 如果只有某个副本失败，观察 10 秒冷却后半开是否能自动恢复。
-
-关键行为提醒：
-
-- 幂等方法在 502/503/504 时可切换到下一个实例。
-- 连接失败时任何方法都可重试。
-- 超时仅在幂等方法上继续重试。
-- 全部失败后返回 `504` 或 `502`，具体取决于最后一次错误类型。
+| 用例 | 期望行为 |
+| --- | --- |
+| `/healthz` | 无需 token 返回 200 |
+| `/api/v1/me` 无 token | 网关层返回 401，错误码 1006 |
+| 文件上传路由无 token | 网关层返回 401，不经过上游 |
+| `/api/v1/me` 带有效 token | 返回用户名与部门信息 |
+| 篡改 token | 返回 401 |
+| 未知 API 路径 | 返回 501 占位 |
+| 裸路由通配匹配 | `/api/v1/conversations` 必须由 JWT 中间件拦截 |
+| 通知、设备、公告新路由 | 同样需要 JWT |
+| 内部端点 | 不应经业务网关暴露 |
 
 **小节来源**
-- [proxy.rs:80-L200](file://crates/gateway/src/proxy.rs#L80-L200)
-- [proxy.rs:200-L364](file://crates/gateway/src/proxy.rs#L200-L364)
+- [auth.rs:1-238](file://crates/gateway/tests/auth.rs#L1-L238)
 
-#### 问题四：登录正常但业务接口返回 401
+### 文件范围传输验证
 
-可能原因：
+[file_range.rs](file://crates/gateway/tests/file_range.rs) 启动一个模拟上游，要求网关完整透传：
 
-1. `Authorization` 头缺失或不是 `Bearer` 格式。
-2. 使用了 refresh token 访问业务接口。
-3. JWT 已被撤销。
-4. `EIM_JWT_SECRET` 与 auth-service 不一致。
-5. JWT 已过期。
-6. iss/aud 配置不一致。
-7. 直连后端服务仍在使用旧版只验签的逻辑（见 S2），造成网关与各服务的鉴权行为不一致。
+| 请求头 | 含义 | 断言 |
+| --- | --- | --- |
+| `Range` | 客户端按字节区间下载 | 到达上游并被回显 |
+| `If-Range` | 条件续传 | 透传给上游 |
+| `X-Chunk-Sha256` | 上传分片指纹 | 透传给上游 |
+| `Content-Range` | 分段响应 | 网关不回写，直接中继 |
+| `Accept-Ranges` | 支持断点续传 | 透传 |
+| `ETag` | 资源强/弱标识 | 透传 |
+| `X-Content-Type-Options: nosniff` | 禁止 MIME 嗅探 | 透传 |
+| `Content-Security-Policy` | 浏览器 CSP | 透传 |
+| `Content-Disposition` | 附件名称 | 透传 |
 
-验证建议：
-
-- 先用 `/api/v1/auth/login` 获取新的 access token。
-- 用同一 token 访问 `/api/v1/me`，确认 JWT 链路通畅。
-- 对比 auth-service 与 gateway 使用的 `jwt.secret` 是否一致。
-- 用 refresh token 调任意业务接口，预期返回 401。
-- 登出后用同一 access token 再调业务接口，预期返回 401（jti 已撤销）。
-- 检查是否存在多副本 Redis 共享，以便 jti 吊销能在各后端一致生效。
+测试结果要求状态码为 206，且响应体与原内容一致。这保证了文件下载的 Range、安全头、缓存头与上传分片头都不会因网关而失效。
 
 **小节来源**
-- [middleware.rs:41-L107](file://crates/gateway/src/middleware.rs#L41-L107)
-- [jwt.rs:78-L145](file://crates/common/src/jwt.rs#L78-L145)
-- [安全修复方案-S1-S2.md:1-L200](file://docs/安全修复方案-S1-S2.md#L1-L200)
-- [项目分析报告-20261216.md:168-L195](file://docs/项目分析报告-20261216.md#L168-L195)
+- [file_range.rs:1-89](file://crates/gateway/tests/file_range.rs#L1-L89)
 
-#### 问题五：静态页面无法加载
+### 票据路由验证
 
-排查清单：
+[ticket_route.rs](file://crates/gateway/tests/ticket_route.rs) 验证票据下载与动态路由组合行为：
 
-1. 确认 `web_dist` 指向真实的构建产物目录。
-2. 确认该目录下存在 `index.html`。
-3. 若只返回引导页，说明静态目录不存在。
-4. 若 HTML 正常但脚本报 CSP 错误，检查 CSP 中 `script-src`、`style-src`、`connect-src` 是否满足前端运行需求，尤其不要为图方便退回任意 `https:`/`ws:` 目标。
-5. 刷新后发现仍是老版本，确认 HTML 是否仍返回 `no-cache`。
-6. 若路径中存在 `..`，静态资源会被拒绝并回退到 `index.html`。
-
-**小节来源**
-- [routes.rs:220-L360](file://crates/gateway/src/routes.rs#L220-L360)
-- [项目分析报告-20261216.md:168-L195](file://docs/项目分析报告-20261216.md#L168-L195)
-
-#### 问题六：登录后多设备被意外顶下线
-
-现象：
-
-- 同一账号的新登录导致旧 PC 或管理员浏览器登出。
-- 某些情况下旧 refresh 不能再续命。
-
-排查要点：
-
-1. 确认前端登录流程最终落库的是新的 `SessionGrant`，且 `expires`、`refresh_ttl`、`refresh` 字段齐全。
-2. 确认所有认证实例使用同一个 `EIM_REDIS_URL`，否则 CAS 只能作用于本地进程，`commit_grant` 可能抛出“缺少会话存储”错误。
-3. 检查 Redis 中 `eim:slot:{user}:{device}` 的值是否与新登录的 access/exp/refresh 一致。
-4. 若旧 refresh 还能刷新，说明槽位未被替换或 Redis 降级到本地实现。
-5. 登录后的 refresh 轮换依赖 GET+DEL 原子性；若刷新期间并发，只应有一个成功，否则会回到“缺少会话存储”或旧会话。
+| 用例 | 期望行为 |
+| --- | --- |
+| 无 ticket | 网关层返回 401 |
+| GET UUID 路径 + `?ticket=deadbeef` | 放行并透传到上游 |
+| 上游失败 | 切换下一实例并继续重试 |
+| 所有实例冷却 | 返回 503 |
+| 注册表被清空 | 仍返回 503 |
+| 文件直链不走静态服务器 | 不落回本地静态文件 |
 
 **小节来源**
-- [session.rs:1-L200](file://crates/common/src/session.rs#L1-L200)
-- [安全修复方案-S1-S2.md:1-L200](file://docs/安全修复方案-S1-S2.md#L1-L200)
+- [ticket_route.rs:1-114](file://crates/gateway/tests/ticket_route.rs#L1-L114)
 
----
+## 常见问题排查
 
-### 结论
+### WebSocket 断开重连
 
-`gateway` 的定位非常清晰：它是唯一的前端入口，集中处理身份认证、上游代理、WebSocket 透传、静态资源托管与运行时实例发现。它在设计上强调安全与韧性——启动时禁止弱密钥，请求中强制鉴权与真实客户端 IP 记录，数据层面用注册表加静态兜底双重后备，运行期用失败冷却与半开恢复提升可用性。
+- **现象**：WS 连接中断，客户端频繁重连。
+- **排查点**：
+  1. 查看 `WS 代理：连接 im-service 超时（5s）` 与 `WS 代理：连接 im-service 失败`。
+  2. 检查 `im-service` 实例是否在注册表中处于 `enabled`。
+  3. 确认 `EIM_GATEWAY_CONFIG` 中的上游地址可被网关解析。
+  4. 确认客户端业务心跳不是 WS 控制帧，而是 JSON 文本 `msg_type`。
+  5. 若多副本部署，跨节点投递依赖 im-service 的消息总线，应在 im-service 侧观察队列与同步日志。
+- **恢复策略**：客户端断开后自行重连；网关不保证会话上下文跨节点保留，但业务会按票据机制重新建立连接。
 
-结合 S1/S2 安全加固后，应重点关注四类安全信号：
+**小节来源**
+- [ws_proxy.rs:30-128](file://crates/gateway/src/ws_proxy.rs#L30-L128)
 
-1. 启动日志中的 `secure_startup` 弱密钥和安全模式告警。
-2. 注册表拉取的成功、失败、401/403 鉴权失败与空表警告。
-3. 上游代理的连接失败、状态码失败和 504。
-4. `/ws` 握手超时、连接失败和 503。
+### 反向代理超时
 
-同时必须把以下三项视为发布门禁：
+- **现象**：API 偶发 504，或大文件上传卡住。
+- **排查点**：
+  1. JSON 请求连接超时 3 秒、总超时 20 秒，上游慢查询优先返回 504。
+  2. 大文件、SSE、multipart 走流式客户端，连接超时 5 秒、读空闲超时 90 秒。
+  3. 超过 2 MiB 的请求体可能被 JSON 通道拒绝；应走流式代理或确认服务是否使用 `proxy_stream`。
+  4. 检查上游是否删除了 Range 相关头，导致前端下载中断。
+- **恢复策略**：对幂等请求，网关会切换到下一实例；对非幂等请求，仅在连接失败时重试，避免重复提交。
 
-- `EIM_JWT_SECRET` 必须由 Secrets 注入，不得留在明文 TOML 中。
-- 若 `admin-service` 启用了内部令牌校验，`EIM_INTERNAL_TOKEN` 必须一致，否则注册表会长期 401。
-- 各后端服务的 `require_auth` 必须复用 `common::jwt::verify_access`，避免 refresh token 或已撤销 access token 在直连后端继续流通；多设备会话也必须共用同一个 Redis。
+**小节来源**
+- [proxy.rs:40-140](file://crates/gateway/src/proxy.rs#L40-L140)
 
-如果必须快速恢复，最稳妥的做法是先确保静态 `[upstream]` 配置正确，再逐步修复 `EIM_INTERNAL_TOKEN`、admin-service 注册表和上游服务本身。这样可以利用 gateway 已有的“保留旧缓存 + 回退静态地址”机制，使服务尽量不停机。未来应优先迁移 WS 主链至 `/api/v1/ws-ticket`，并通过 CI 或部署模板在 production 环境下检测弱密钥与 `EIM_INTERNAL_TOKEN` 缺失。
+### 注册表拉取失败的回退策略
 
-**本节为总结内容，不直接分析具体代码行。**
+- **现象**：扩容后新节点未被识别，或出现大量 `服务注册表拉取失败`。
+- **排查点**：
+  1. 确认 `admin_service.admin_url` 可达。
+  2. 确认两侧 `EIM_INTERNAL_TOKEN` 一致，否则返回 401/403。
+  3. 确认服务类型为 `Http` 且 `enabled` 为 true。
+  4. 确认注册表中 `instances` 非空。
+- **回退策略**：
+  - 轮询失败不替换旧缓存。
+  - 首次同步前可使用 `[upstream]` 静态地址保证基本可用。
+  - 全部实例停用或注册表为空时返回 503。
+  - 新节点在下次 3 秒轮询后加入轮询负载。
+
+```mermaid
+flowchart TD
+    Poll["每 3 秒拉取 /api/v1/internal/registry"] --> Success{"HTTP 成功?"}
+    Success -->|"否"| KeepOld["保留上次成功条目"]
+    KeepOld --> LogFail["首次或错误原因变化时打点"]
+    LogFail --> Sleep["等待 3 秒"]
+    Success -->|"是"| Enabled{"有 enabled 条目?"}
+    Enabled -->|"是"| Replace["更新 registry 缓存"]
+    Enabled -->|"否"| Warn["记录空注册表警告"]
+    Replace --> LogCount["记录实例数或容量变化"]
+    LogCount --> Sleep
+    Warn --> Sleep
+```
+
+**图示来源**
+- [main.rs:47-130](file://crates/gateway/src/main.rs#L47-L130)
+
+**小节来源**
+- [main.rs:47-130](file://crates/gateway/src/main.rs#L47-L130)
+- [registry.rs:100-150](file://crates/common/src/runtime_config/registry.rs#L100-L150)
+
+### 401 与 TokenExpired 区别
+
+- 缺少 `Authorization` 或解析失败时返回通用未授权。
+- refresh token 被拒绝。
+- `Invalid` 或 `Revoked` 返回已过期错误码，便于客户端发起重新登录。
+
+**小节来源**
+- [middleware.rs:41-107](file://crates/gateway/src/middleware.rs#L41-L107)
+
+### 文件下载 401
+
+| 原因 | 处理 |
+| --- | --- |
+| 不是 GET/HEAD | 仍需 Bearer |
+| 路径不是单个 UUID | 仍需 Bearer |
+| 查询串不含 ticket 或值为空 | 仍需 Bearer |
+| URL 中包含额外路径段 | 视为票据直链以外的路径 |
+| 票据有效 | 由 file-service 二次判权 |
+
+**小节来源**
+- [middleware.rs:80-107](file://crates/gateway/src/middleware.rs#L80-L107)
+
+## 结论
+
+`gateway` 用较小代码实现了统一的身份校验、稳定路由与高可用转发。对外只有一个入站端口，对内通过注册表轮询获得服务实例清单，既满足新增节点即时扩容，又通过静态兜底和缓存回退保证主流程不受单次管理面故障影响。静态文件下载依赖 Range 与端到端响应头的精确透传，WS 透传则保持低开销且不解析业务帧。生产排障时应首先区分四层问题：证书与网络连通、JWT 与票据、上游超时与实例选择、以及 `admin-service` 注册表的健康状态。

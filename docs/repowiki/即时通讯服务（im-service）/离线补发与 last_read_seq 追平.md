@@ -1,599 +1,567 @@
 # 离线补发与 last_read_seq 追平
 
 <cite>
-**本文档引用的文件 **
-- [lib.rs](file://crates/im-service/src/lib.rs)
+**本文引用的文件**   
+- [ws.rs](file://crates/im-service/src/ws.rs)
+- [routes.rs](file://crates/im-service/src/routes.rs)
 - [store.rs](file://crates/im-service/src/store.rs)
 - [postgres.rs](file://crates/im-service/src/postgres.rs)
 - [memory.rs](file://crates/im-service/src/memory.rs)
-- [ws.rs](file://crates/im-service/src/ws.rs)
-- [routes.rs](file://crates/im-service/src/routes.rs)
-- [im.ts](file://clients/web/src/api/im.ts)
+- [ws_frame.rs](file://crates/protocol/src/ws.rs)
+- [messageSync.ts](file://clients/web/src/api/messageSync.ts)
+- [imSocket.ts](file://clients/web/src/api/imSocket.ts)
 - [chatStore.ts](file://clients/web/src/api/chatStore.ts)
+- [ws_flow.rs](file://crates/im-service/tests/ws_flow.rs)
 </cite>
 
 ## 目录
 
 1. [引言](#引言)
-2. [项目结构](#项目结构)
-3. [核心概念：last_read_seq](#核心概念last_read_seq)
-4. [整体架构总览](#整体架构总览)
-5. [详细组件分析](#详细组件分析)
-6. [依赖关系分析](#依赖关系分析)
-7. [性能考量](#性能考量)
-8. [故障排查指南](#故障排查指南)
-9. [结论](#结论)
+2. [last_read_seq 的含义与更新时机](#last_read_seq-的含义与更新时机)
+3. [消息恢复整体流程](#消息恢复整体流程)
+4. [历史补齐接口设计说明](#历史补齐接口设计说明)
+5. [WebSocket 断线重连实现分析](#websocket-断线重连实现分析)
+6. [内存实现与 Postgres 实现对比](#内存实现与-postgres-实现对比)
+7. [分页回溯与增量推送的协同关系](#分页回溯与增量推送的协同关系)
+8. [测试断言与消息顺序性保障](#测试断言与消息顺序性保障)
+9. [常见问题与调试手段](#常见问题与调试手段)
+10. [结论](#结论)
 
 ## 引言
 
-本文件聚焦 im-service 中的两个关键机制：**离线补发（catch-up）** 与 **last_read_seq 追平**。它们共同解决一个经典问题——客户端断线期间服务端已写入的消息，在重连后如何被完整、有序、不重复地补齐。
+离线补发与 `last_read_seq` 追平是即时通讯链路中保证“不断联、不丢信、不乱序”的核心机制。客户端与服务器之间通过 WebSocket 维持长连接，但网络中断、应用后台化、设备重启都可能导致中间有一段消息没有收到。此时：
 
-整个机制由三块组成：
+- 服务端必须保存这些离线消息；
+- 客户端重连后必须能拿到从上次已读到当前时间的全部新消息；
+- 前端还需要在“单会话向上翻页”“乐观发送去重”“多通道帧混入”等复杂场景下保持有序和幂等。
 
-- **服务端存储层**：会话内单调递增的 `seq`、每用户每会话的 `last_read_seq`、以及一次查出所有会话中待补发消息的多表联合查询。
-- **WebSocket 连接生命周期**：握手鉴权 → 注册连接 → 合并批次补发 → 读循环处理聊天帧/已读回执/Ping；断开时注销连接，保留离线消息等待下次重连补发。
-- **前端 ChatStore**：以 `lastSeqRef` 和 `afterSeq` 配合 `getHistory(afterSeq=...)` 做增量缺口补齐，并通过 REST 接口 `/api/v1/conversations/{id}/read` 回写 `seq` 推进角标。
+本项目的方案以 **会话内单调序号 `seq`** 和 **每用户每会话的 `last_read_seq`** 为一致性锚点：
 
-> 本节为总体介绍，不直接引用具体代码行，因此不提供“章节来源”。
+- `seq` 负责同一会话内的顺序与缺口检测；
+- `last_read_seq` 负责跨会话、跨终端的最终已读位点；
+- `catch_up_batch` 负责一次性补齐多会话中的离线消息；
+- `GET /api/v1/conversations/{id}/messages` 负责单会话的分页历史查询与缺口补拉；
+- `POST /api/v1/conversations/{id}/read` 与 WS 上的 `ReadReceipt` 负责推进位点。
 
-## 项目结构
+文档接下来分别从语义、流程、接口、实现、性能、测试和故障排查六个角度说明这一闭环。
 
-与 offline catch-up / last_read_seq 相关的源代码集中在 `crates/im-service` 与前端 `clients/web` 两处：
-
-| 模块 | 职责 |
-| --- | --- |
-| `im-service/src/store.rs` | 定义 `ImStore` trait、`Conversation`、`StoredMessage`、`CatchUpCursor`、`StoreError` 等抽象契约 |
-| `im-service/src/postgres.rs` | PostgreSQL 实现，含建表语句、`history`、`catch_up`、`catch_up_batch`、`mark_read` |
-| `im-service/src/memory.rs` | 内存实现，供开发/测试使用，保持语义一致 |
-| `im-service/src/ws.rs` | WebSocket 握手、连接注册、离线补发循环、已读回执处理 |
-| `im-service/src/routes.rs` | REST 路由（会话列表、历史、发送、撤回、退出、已读标记） |
-| `im-service/src/lib.rs` | `AppState`、总线与注册表的装配 |
-| `clients/web/src/api/im.ts` | 前端 HTTP 封装：`getHistory`、`markRead` |
-| `clients/web/src/api/chatStore.ts` | 前端本地消息页数据层：`lastSeqRef`、去重、分页状态 |
-
-```mermaid
-graph TB
-    subgraph "浏览器"
-        FE["聊天前端<br/>ChatPage + ChatStore"]
-        STORE["ChatStore<br/>lastSeqRef / paging"]
-    end
-
-    subgraph "网关 gateway"
-        GW["WS 代理 / 路由转发"]
-    end
-
-    subgraph "im-service"
-        WS["ws::ws_handler<br/>握手 / 注册 / 补发 / 读循环"]
-        ROUTES["routes.rs<br/>history / send / mark_read / recall"]
-        STORE_T["store::ImStore trait"]
-        PG["postgres::PgStore"]
-        MEM["memory::MemoryStore"]
-        DB[("PostgreSQL")]
-    end
-
-    FE -->|"REST: getHistory / markRead"| ROUTES
-    FE -->|"WS: chat / read_receipt / ping"| WS
-    GW --> WS
-    ROUTES --> STORE_T
-    STORE_T --> PG
-    STORE_T --> MEM
-    PG --> DB
-```
-
-**图表来源**
-- [ws.rs:1-20](file://crates/im-service/src/ws.rs#L1-L20)
-- [routes.rs:35-52](file://crates/im-service/src/routes.rs#L35-L52)
+**章节来源**  
 - [store.rs:1-10](file://crates/im-service/src/store.rs#L1-L10)
-- [postgres.rs:1-15](file://crates/im-service/src/postgres.rs#L1-L15)
+- [ws.rs:1-12](file://crates/im-service/src/ws.rs#L1-L12)
 
-**章节来源**
-- [lib.rs:1-51](file://crates/im-service/src/lib.rs#L1-L51)
-- [store.rs:1-170](file://crates/im-service/src/store.rs#L1-L170)
-- [routes.rs:35-52](file://crates/im-service/src/routes.rs#L35-L52)
-
-## 核心概念：last_read_seq
+## last_read_seq 的含义与更新时机
 
 ### 含义
 
-`last_read_seq` 是「某一用户」在「某会话」中已经读过（或已由后端认定为已读）的最高消息序号。它记录在 `read_positions` 表中，字段为 `(conv_id, user_id, last_read_seq)`，主键为 `(conv_id, user_id)`。
+`last_read_seq` 表示某个用户在某个会话中已经确认处理过的最大消息序号。它不是全局唯一值，而是按“会话 + 用户”维度的位置标记，因此同一个用户在不同会话可以有独立的已读进度。
 
-其设计要点：
+其数据结构约束如下：
 
-- **只前进，不后退**：更新时使用 `GREATEST(last_read_seq, 新 seq)`，即传入更小的值不会退位。
-- **幂等**：`ON CONFLICT (conv_id, user_id) DO UPDATE`，并发调用最终结果一致。
-- **会话维度**：每个会话一份，因此未读数可按会话维护，而不需要扫描全量消息。
+| 字段 | 含义 | 一致性作用 |
+| --- | --- | --- |
+| `conv_id` | 会话标识 | 作为主键前半部分，决定补发范围 |
+| `user_id` | 接收用户标识 | 作为主键后半部分，决定只补发给该用户 |
+| `last_read_seq` | 已读最大 `seq` | 用于过滤 `seq > last_read_seq` 的离线消息 |
+
+PostgreSQL 建表时，`read_positions` 的主键为 `(conv_id, user_id)`，并额外维护消息索引 `(conv_id, seq)`，使“按会话向后扫描”成为索引友好路径。
+
+**图表来源**  
+- [postgres.rs:61-95](file://crates/im-service/src/postgres.rs#L61-L95)
+
+### 只前进的设计
+
+更新 `last_read_seq` 时使用取较大值的语义，即重复上报较小值不会退位。这样即便客户端因渲染延迟、页面切换、重连导致上报顺序交错，也不会产生“已读回退”。
+
+同时，`mark_read` 的持久化路径需要满足两个性质：
+
+1. 幂等：相同并发调用写入同一行，最终结果一致；
+2. 安全：非会话成员或非法参数应拒绝，而不是静默成功。
+
+**章节来源**  
+- [postgres.rs:61-95](file://crates/im-service/src/postgres.rs#L61-L95)
+- [store.rs:90-105](file://crates/im-service/src/store.rs#L90-L105)
 
 ### 更新时机
 
-`last_read_seq` 会在以下两处被推进：
+系统中存在两类更新入口：
 
-1. **客户端上报已读（HTTP）**：前端请求 `POST /api/v1/conversations/{id}/read`，携带 `{ seq }`，服务端写入并返回 `204 No Content`。这是角标清除的主要入口。
-2. **WS 已读回执（WebSocket）**：客户端在收到聊天帧后发送 `ReadReceipt` 帧，携带 `conv_id` 与 `conv_seq`；若 `seq > 0`，服务端直接写入 `mark_read`，**不走 HTTP 路径**，避免链路开销。
+| 入口 | 触发方 | 参数形态 | 适用场景 |
+| --- | --- | --- | --- |
+| REST 已读上报 | HTTP 客户端 | `{ seq }` | 列表页滚动、通知中心、批量已读 |
+| WS 已读回执 | WebSocket 长连接 | `conv_id` + `conv_seq` | 聊天帧到达后的低开销角标推进 |
 
-### 读取时机
+WS 路径要求 `seq > 0`，只有有效序号才会写入 `mark_read`，随后广播给会话其他在线成员的已读位点。若写入失败，服务端记录警告日志，但不影响握手和后续补发逻辑。
 
-`last_read_seq` 主要在「离线补发」阶段被读取：`catch_up` 与 `catch_up_batch` 通过 `COALESCE(MAX(last_read_seq), 0)` 拿到当前位点，再拉取 `seq > last_read_seq` 的消息。
+**章节来源**  
+- [routes.rs:410-430](file://crates/im-service/src/routes.rs#L410-L430)
+- [ws.rs:180-230](file://crates/im-service/src/ws.rs#L180-L230)
+
+## 消息恢复整体流程
+
+断线重连的消息恢复可抽象为一个六阶段过程：**断线 → 重连 → 计算缺口 → 拉取历史 → 推送缺失 → 更新 `last_read_seq`**。
 
 ```mermaid
-stateDiagram-v2
-    [*] --> 未读
-    未读 --> 部分已读 : "客户端上报 { conv_id, seq }"
-    部分已读 --> 完全已读 : "seq 覆盖该会话最大序号"
-    部分已读 --> 部分已读 : "上报更大的 seq"
-    完全已读 --> 完全已读 : "上报更大 seq（无效果）"
-    部分已读 --> 部分已读 : "上报更小 seq（被 GREATEST 忽略）"
+flowchart TD
+    Start["业务消息继续生产<br/>服务端追加到 messages"] --> Drop["客户端断线<br/>心跳超时或通道关闭"]
+    Drop --> Detect["客户端检测断开并重试"]
+    Detect --> Ticket["获取 WebSocket 票据"]
+    Ticket --> Connect["建立 ws 连接"]
+    Connect --> Compute["读取用户各会话 last_read_seq"]
+    Compute --> Batch{"是否需要补发"}
+    Batch -->|是| Pull["按 (ts, conv_id, seq) 游标分批拉取"]
+    Batch -->|否| Live["直接进入实时读循环"]
+    Pull --> Push["逐条推送 Chat 帧"]
+    Push --> Limit{"达到批上限"}
+    Limit -->|否| Next["推进游标继续"]
+    Limit -->|是| History["剩余缺口交由 history pull"]
+    Next --> Push
+    Live --> Heartbeat["Ping / Pong"]
+    Push --> Read["客户端上报 ReadReceipt"]
+    Read --> Update["写 last_read_seq 并广播"]
+    History --> Read
+    Update --> End["完成追平"]
 ```
 
-**图表来源**
-- [postgres.rs:610-630](file://crates/im-service/src/postgres.rs#L610-L630)
-- [ws.rs:195-215](file://crates/im-service/src/ws.rs#L195-L215)
+**图表来源**  
+- [ws.rs:60-160](file://crates/im-service/src/ws.rs#L60-L160)
+- [ws.rs:175-235](file://crates/im-service/src/ws.rs#L175-L235)
 
-**章节来源**
-- [postgres.rs:537-630](file://crates/im-service/src/postgres.rs#L537-L630)
-- [routes.rs:412-428](file://crates/im-service/src/routes.rs#L412-L428)
-- [ws.rs:193-215](file://crates/im-service/src/ws.rs#L193-L215)
+### 断线检测
 
-## 整体架构总览
+前端的 `imSocket` 会周期性发送 `ping`，并且在一段时间未收到任何下行帧时主动断开连接。该策略能够覆盖服务端不可达、网关切流、TLS 半存活等多种僵死情形。
 
-从客户端视角看，离线补发走两条互补路径：
+重连采用指数退避加抖动，防止大量客户端瞬间同时涌入；每次重连成功后都会重新建立业务层订阅，并由上层回调触发会话数据刷新与已读回传。
 
-- **批量补发**：WS 重连时，服务端按 `user_id` 跨会话拉出所有 `seq > last_read_seq` 的消息，每次 200 条，最多 2000 条，然后按 `(ts, conv_id, seq)` 升序逐个推送。
-- **增量缺口补齐**：对单个会话的前端展示页面，如果仍发现缺口（例如补发超过 2000 条上限或客户端主动向上翻页），通过 `GET /api/v1/conversations/{id}/messages?after_seq={n}` 按 `seq > after_seq` 逐批补齐。
+**章节来源**  
+- [imSocket.ts:80-145](file://clients/web/src/api/imSocket.ts#L80-L145)
+
+### 计算缺口
+
+服务端的离线补发并不简单比较单一数字，而是基于每个用户的 `last_read_seq` 做“多会话合并查询”，并通过 `(ts, conv_id, seq)` 组成的游标翻页。这样的排序能保证：
+
+- 时间优先；
+- 时间相同则按会话稳定排序；
+- 同会话按 `seq` 严格升序。
+
+这对前端统一合并来自“实时帧”和“历史分页”的消息很重要。如果排序不稳定，不同批次拼接后可能出现局部乱序。
+
+**章节来源**  
+- [store.rs:95-105](file://crates/im-service/src/store.rs#L95-L105)
+- [ws.rs:120-160](file://crates/im-service/src/ws.rs#L120-L160)
+
+### 拉取历史与推送缺失
+
+`catch_up_batch` 是一次性补发入口，每批默认返回固定数量的消息，并在达到上限后停止，把剩余缺口交给前端通过历史接口继续补齐。这样做的原因包括：
+
+1. 避免一次 WebSocket 批量写出过大，拖慢响应；
+2. 避免服务端持有超长消息数组，形成内存峰值；
+3. 让前端有机会用 `createMessageSync` 把增量帧与历史页统一推进连续位点。
+
+当累计补齐数超过内部上限时，服务端会打印警告日志，并明确提示余量由客户端缺口补拉承担。
+
+**章节来源**  
+- [ws.rs:115-160](file://crates/im-service/src/ws.rs#L115-L160)
+
+### 更新 last_read_seq
+
+补发完成后，客户端仍需要主动推进 `last_read_seq`。理想情况下，客户端应在“所有已看到消息的连续位点”到达后再上报，例如前端在 `createMessageSync` 中确认连续序列后再确认最新 `cursor`。
+
+这一点非常重要：如果客户端只在首次渲染时上报一次，而 UI 尚未渲染完后续页，可能造成“表面看起来已读，实际仍有缺口”的情况。测试用例中也通过显式上报再断线重连的方式验证“不应再次补发”。
+
+**章节来源**  
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
+- [ws_flow.rs:235-265](file://crates/im-service/tests/ws_flow.rs#L235-L265)
+
+## 历史补齐接口设计说明
+
+### 目标路径
+
+离线补发的兜底路径是单会话历史接口。其作用是：
+
+- 补全 `catch_up_batch` 未推送完的部分；
+- 支持会话窗口向上翻页；
+- 支撑客户端用 `after_seq` 检测尾部缺口；
+- 配合 `before_seq` 向前分页；
+- 在内容检索场景中配合关键字、时间范围和发送者过滤。
+
+虽然仓库对外路由定义的是 `/api/v1/conversations/{id}/messages`，但它的历史分支承担了“按 `after_seq` 推进”的关键职责，也是前端 `getHistory` 调用的基础路径。
+
+**章节来源**  
+- [routes.rs:35-52](file://crates/im-service/src/routes.rs#L35-L52)
+
+### 入参约定
+
+以下是对历史补齐接口语义的归纳，其中 `after_seq` 对应“最后连续收到的序号”，`limit` 控制单次拉取数量，`before_seq` 支持反向回溯。
+
+| 参数名 | 类型 | 是否必填 | 含义 |
+| --- | --- | --- | --- |
+| `id` | 会话标识 | 必填 | URL 路径中的会话 ID |
+| `after_seq` | 数值 | 通常选填 | 只返回大于此序号的消息 |
+| `before_seq` | 数值 | 可选 | 只返回小于此序号的历史 |
+| `limit` | 数值 | 可选 | 限制返回条数 |
+| `keyword` | 字符串 | 可选 | 内容关键字搜索 |
+| `from_ts` | 毫秒时间戳 | 可选 | 起始时间 |
+| `to_ts` | 毫秒时间戳 | 可选 | 结束时间 |
+| `sender_id` | 用户标识 | 可选 | 限定发送者 |
+
+需要注意的是，项目当前的核心补发契约集中在 WS 连接的 `catch_up_batch`，而 REST 历史查询更偏向“按会话分页”和“内容检索”。因此对“`until_seq` 作为偏移量”的使用应理解为历史分页中的上界或回溯定位点，而不是通用缺口补偿字段。
+
+**章节来源**  
+- [store.rs:106-135](file://crates/im-service/src/store.rs#L106-L135)
+- [routes.rs:45-60](file://crates/im-service/src/routes.rs#L45-L60)
+
+### 返回结构要点
+
+REST 历史返回列表通常包含两条关键信息：
+
+1. `messages`：消息主体数组；
+2. `hasMore` 或等价字段：表示是否还有更早历史可继续翻页。
+
+单条消息至少需要保留以下字段，才能支持去重、排序和会话还原：
+
+| 字段 | 用途 |
+| --- | --- |
+| `msg_id` | 全局唯一消息标识 |
+| `conv_id` | 所属会话 |
+| `seq` | 会话内排序基准 |
+| `sender_id` | 群聊多发送者渲染依据 |
+| `client_msg_id` | 客户端幂等键 |
+| `payload` | 具体文本、文件或系统卡片体 |
+| `ts` | 服务端时间戳 |
+| `created_at` | 落库时间 |
+
+这些字段同时被 WS 帧序列化、REST 返回列表、消息同步合并函数以及前端缓存层共同使用，属于离线补发闭环中的关键公共结构。
+
+**章节来源**  
+- [store.rs:135-155](file://crates/im-service/src/store.rs#L135-L155)
+- [ws_frame.rs:140-205](file://crates/protocol/src/ws.rs#L140-L205)
+
+## WebSocket 断线重连实现分析
+
+### 握手与票据
+
+WS 握手不再接受 URL 中的 JWT，而是要求先调用票据接口换取一次性票，再访问 `/ws?ticket=...`。这种设计降低 token 出现在 WebSocket URL 中的风险。握手阶段校验票据有效性后，才会注册连接并完成协议升级。
 
 ```mermaid
 sequenceDiagram
     participant Client as "客户端"
-    participant GW as "gateway"
-    participant WS as "im-service ws"
-    participant Store as "ImStore"
-    participant DB as "PostgreSQL"
+    participant Gateway as "网关"
+    participant WsHandler as "im-service ws_handler"
+    participant Registry as "连接注册表"
 
-    Client->>GW: "GET /ws?ticket=..."
-    GW->>WS: "握手鉴权"
-    WS->>WS: "注册连接 + 启动 writer"
-    loop "每批 200 条，最多 2000 条"
-        WS->>Store: "catch_up_batch(user, cursor, 200)"
-        Store->>DB: "JOIN conversation_members + LEFT JOIN read_positions"
-        DB-->>Store: "待补发消息"
-        Store-->>WS: "StoredMessage[]"
-        WS->>Client: "推送 WsFrame(Chat)"
-    end
-    Note over WS,DB: "达到 2000 条余量交由客户端缺口补拉"
-    WS->>Client: "进入读循环（聊天 / 已读回执 / Ping）"
+    Client->>Gateway: "POST 请求 WS 票据"
+    Gateway-->>Client: "返回 ticket"
+    Client->>Gateway: "GET /ws?ticket"
+    Gateway->>WsHandler: "校验票据"
+    WsHandler->>Registry: "注册发送通道"
+    WsHandler->>Client: "101 升级 + 开始补发"
 ```
 
-**图表来源**
-- [ws.rs:100-160](file://crates/im-service/src/ws.rs#L100-L160)
-- [postgres.rs:572-610](file://crates/im-service/src/postgres.rs#L572-L610)
+**图表来源**  
+- [ws.rs:30-65](file://crates/im-service/src/ws.rs#L30-L65)
+- [routes.rs:40-60](file://crates/im-service/src/routes.rs#L40-L60)
 
-**章节来源**
-- [ws.rs:1-200](file://crates/im-service/src/ws.rs#L1-L200)
-- [postgres.rs:572-610](file://crates/im-service/src/postgres.rs#L572-L610)
+### 有界出站队列
 
-## 详细组件分析
+连接建立后会立即启动 writer，并将上行任务投递进有界 channel。当消费者过慢时，channel 背压会导致写入失败，服务端据此关闭连接并清理资源。这避免了“一个慢客户端拖垮整个节点”的风险。
 
-### 1. 存储契约与数据结构
+```mermaid
+flowchart LR
+    CatchUp["catch_up_batch"] --> Queue["有界出站队列"]
+    Live["实时 Chat / ReadReceipt / Ping"] --> Queue
+    Queue --> Writer["writer 协程"]
+    Writer --> Socket["WebSocket 出站"]
+    Writer --> SlowCheck{"写入失败?"}
+    SlowCheck -->|是| Close["关闭写半边并释放连接"]
+    SlowCheck -->|否| Continue["继续消费队列"]
+```
 
-`ImStore` trait 定义了离线补发所需的全部能力：`history`（单会话分页/缺口）、`catch_up`（单会话全量）、`catch_up_batch`（多会话合并）、`mark_read`（推进位点）。同时定义了关键数据结构：
+**图表来源**  
+- [ws.rs:60-105](file://crates/im-service/src/ws.rs#L60-L105)
 
-| 名称 | 类型 | 作用 |
+### 补发上限与降级
+
+服务端有两个与补发容量相关的常量：
+
+- 批次大小；
+- 累计上限。
+
+批次大小决定每次数据库查询和推送的消息规模；累计上限决定是否允许一次连接把离线消息全部推送完。当达到累计上限时，服务端明确把剩余缺口交给前端通过 history pull 补齐。
+
+这意味着“补发不等于零差距”，而是“尽快补发可见范围内的离线消息，并把极端情况转为分页任务”。
+
+**章节来源**  
+- [ws.rs:115-160](file://crates/im-service/src/ws.rs#L115-L160)
+
+### 读取循环
+
+补发结束后进入读循环，主要处理三类事件：
+
+| 事件 | 行为 |
+| --- | --- |
+| Chat | 鉴权与会话成员校验后存储并广播 |
+| ReadReceipt | 检查 `seq > 0`，更新 `last_read_seq`，然后广播给会话成员 |
+| Ping | 返回 Pong |
+
+此外，读取循环还会定期检查 access token 是否过期、是否被撤销。若会话失效，会向客户端返回错误帧并关闭连接。
+
+**章节来源**  
+- [ws.rs:160-235](file://crates/im-service/src/ws.rs#L160-L235)
+
+## 内存实现与 Postgres 实现对比
+
+两种存储实现共享同一个 trait 契约，因此业务逻辑对“离线补发”的调用形式一致，区别主要在数据结构和持久化方式。
+
+| 维度 | 内存实现 | Postgres 实现 |
 | --- | --- | --- |
-| `Conversation` | struct | 会话元信息 + `last_seq`（会话内最新序号） |
-| `StoredMessage` | struct | 消息主体：`msg_id, conv_id, seq, sender_id, client_msg_id, payload, ts` |
-| `CatchUpCursor` | struct | 分页游标 `(ts, conv_id, seq)`，用于 `catch_up_batch` 稳定翻页 |
-| `StoreError` | enum | `ConversationNotFound` / `NotMember` / `Backend` |
+| 消息容器 | 按 `conv_id` 聚合的向量 | `messages` 表 |
+| 已读位点 | `(conv_id, user_id) → u64` 哈希表 | `read_positions` 表 |
+| 并发模型 | `RwLock` 保护多个映射 | `sqlx` 事务 + 唯一约束 |
+| 单调 `seq` | 内存中按 `conv_id` 更新最大值 | 由会话 `last_seq` 原子分配 |
+| 幂等 | `(conv_id, client_msg_id)` 哈希去重 | `UNIQUE(conv_id, client_msg_id)` |
+| 补发能力 | `catch_up` 与 `catch_up_batch` | 通过联合查询 + `left join read_positions` 补齐 |
+| 适用场景 | 开发、单元测试、端到端回归 | 生产部署 |
+| 持久性 | 重启丢失，支持导出快照 | 持久存储，随实例迁移演进 |
 
-```mermaid
-classDiagram
-    class ImStore {
-        <<trait>>
-        +open_dm(a, b) Conversation
-        +get_message(conv_id, msg_id) StoredMessage?
-        +create_group(title, creator, member_ids) Conversation
-        +get_conversation(id) Conversation?
-        +list_for_user(user) Conversation[]
-        +members(conv_id) Uuid[]
-        +append(conv_id, sender, client_msg_id, payload) StoredMessage
-        +history(conv_id, user, before_seq, after_seq, limit) StoredMessage[]
-        +catch_up(conv_id, user) StoredMessage[]
-        +catch_up_batch(user, after, limit) StoredMessage[]
-        +mark_read(conv_id, user, seq) void
-        +remove_member(conv_id, user) void
-    }
-    class StoredMessage {
-        +Uuid msg_id
-        +Uuid conv_id
-        +u64 seq
-        +Uuid sender_id
-        +Uuid client_msg_id
-        +payload
-        +i64 ts
-    }
-    class CatchUpCursor {
-        +i64 ts
-        +Uuid conv_id
-        +u64 seq
-    }
-    class Conversation {
-        +Uuid id
-        +ConversationKind kind
-        +title
-        +members
-        +created_at
-        +u64 last_seq
-        +i64 last_msg_ts
-        +u64 unread
-    }
-    PgStore ..|> ImStore
-    MemoryStore ..|> ImStore
-    ImStore --> StoredMessage
-    ImStore --> Conversation
-    ImStore --> CatchUpCursor
-```
+### 查询复杂度差异
 
-**图表来源**
-- [store.rs:100-170](file://crates/im-service/src/store.rs#L100-L170)
-
-**章节来源**
-- [store.rs:1-170](file://crates/im-service/src/store.rs#L1-L170)
-
-### 2. PostgreSQL 存储实现的关键 SQL
-
-#### 建表
-
-建表语句位于 `SCHEMA` 常量，包含 `conversations`、`conversation_members`、`dm_index`、`messages`、`read_positions` 五张表。其中：
-
-- `messages` 以 `(conv_id, seq)` 为主键、`(conv_id, client_msg_id)` 唯一约束，保证幂等与排序。
-- `read_positions` 以 `(conv_id, user_id)` 为主键，保存 `last_read_seq`。
-- `idx_messages_conv_seq` 索引加速 `WHERE conv_id = ... ORDER BY seq` 场景。
-
-#### 离线补发：catch_up_batch
-
-`catch_up_batch` 是离线补发的核心查询，用**一次 JOIN** 覆盖用户所属全部会话：
-
-- `JOIN conversation_members cm ON cm.conv_id = m.conv_id AND cm.user_id = $1`：过滤仅用户可见的消息。
-- `LEFT JOIN read_positions rp ON rp.conv_id = m.conv_id AND rp.user_id = $1`：对齐 `last_read_seq`，不存在则 `COALESCE(rp.last_read_seq, 0)`。
-- `WHERE m.seq > COALESCE(rp.last_read_seq, 0)`：只取待补发区间。
-- `AND ($2 IS NULL OR (m.ts, m.conv_id, m.seq) > ($2, $3, $4))`：游标比较，保证 `(ts, conv_id, seq)` 三元组严格递增，翻页稳定。
-- `ORDER BY m.ts ASC, m.conv_id ASC, m.seq ASC LIMIT $5`。
-
-示例 SQL（按文档目标给出的写法）：
-
-```sql
-SELECT m.conv_id, m.seq, m.msg_id, m.sender_id,
-       m.client_msg_id, m.payload, m.ts
-FROM messages m
-JOIN conversation_members cm ON cm.conv_id = m.conv_id AND cm.user_id = $1
-LEFT JOIN read_positions rp ON rp.conv_id = m.conv_id AND rp.user_id = $1
-WHERE m.seq > COALESCE(rp.last_read_seq, 0)
-  AND ($2::BIGINT IS NULL OR (m.ts, m.conv_id, m.seq) > ($2, $3, $4))
-ORDER BY m.ts ASC, m.conv_id ASC, m.seq ASC
-LIMIT $5;
-```
-
-#### 单机会话 catch_up
-
-单会话全量补发先事务内校验成员身份，再读 `COALESCE(MAX(last_read_seq), 0)`，最后查 `SELECT ... WHERE conv_id = $1 AND seq > $2 ORDER BY seq ASC`。
-
-#### 已读推进：mark_read
-
-```sql
-INSERT INTO read_positions (conv_id, user_id, last_read_seq) VALUES ($1, $2, $3)
-ON CONFLICT (conv_id, user_id)
-DO UPDATE SET last_read_seq = GREATEST(read_positions.last_read_seq, EXCLUDED.last_read_seq);
-```
-
-`GREATEST` 保证「只进不退」。
-
-#### 历史接口：history（before_seq 与 after_seq）
-
-`history` 接受三个参数（均为可选）：
-
-| 参数 | 含义 | SQL 行为 |
+| 查询意图 | 内存实现 | Postgres 实现 |
 | --- | --- | --- |
-| `after_seq` | 缺口补拉 | `seq > after_seq ORDER BY seq ASC LIMIT` |
-| `before_seq` | 向上翻页 | `seq < before_seq ORDER BY seq DESC LIMIT`，结果再反转为升序 |
-| 都不给 | 默认最近 `limit` 条 | `ORDER BY seq DESC LIMIT`，结果反转为升序 |
+| 获取单会话最近消息 | 查找哈希表后切片 | 走 `(conv_id, seq)` 复合索引倒序扫描 |
+| 拉取某用户待补发消息 | 需遍历每个会话的消息并过滤 | 单查询按成员集合展开，按时间 + 会话 + `seq` 排序 |
+| 推进 `last_read_seq` | 哈希写入 | 主键冲突后按较大值更新 |
+| 去重插入 | 哈希查重 + 附加 | 唯一约束判重 |
+| 多会话历史检索 | 全量内存扫描 | 条件过滤 + 索引扫描 + limit/offset 或游标 |
 
-`limit` 在服务端被 `min(limit, 200)` 收敛。
+### 性能建议
 
-```mermaid
-flowchart TD
-    Start(["history(conv_id, user, before_seq, after_seq, limit)"]) --> CheckAfter{"after_seq 给出?"}
-    CheckAfter -->|是| AfterQuery["SELECT ... WHERE conv_id=$1 AND seq>$2 ORDER BY seq ASC LIMIT"]
-    CheckAfter -->|否| CheckBefore{"before_seq 给出?"}
-    CheckBefore -->|是| BeforeQuery["SELECT ... WHERE conv_id=$1 AND seq<$2 ORDER BY seq DESC LIMIT"]
-    CheckBefore -->|否| DefaultQuery["SELECT ... WHERE conv_id=$1 ORDER BY seq DESC LIMIT"]
-    AfterQuery --> ReverseA{"需要反转?"}
-    BeforeQuery --> ReverseB{"需要反转?"}
-    DefaultQuery --> ReverseD{"需要反转?"}
-    ReverseA -->|否| ReturnA["返回升序结果"]
-    ReverseB -->|是| ReturnB["反转为升序后返回"]
-    ReverseD -->|是| ReturnD["反转为升序后返回"]
-```
+由于 `catch_up_batch` 要对“用户成员的所有会话”进行跨会话查询，Postgres 侧最重要的索引方向是 `conversation_id` 与 `seq`。
 
-**图表来源**
-- [postgres.rs:468-530](file://crates/im-service/src/postgres.rs#L468-L530)
+推荐重点：
 
-**章节来源**
-- [postgres.rs:1-200](file://crates/im-service/src/postgres.rs#L1-L200)
-- [postgres.rs:468-680](file://crates/im-service/src/postgres.rs#L468-L680)
+1. `messages` 表上保留 `(conv_id, seq)` 复合主键或复合索引；
+2. `read_positions` 表上保留 `(conv_id, user_id)` 主键；
+3. 若出现跨会话补发慢查询，应在 `(conv_id, ts)` 或 `(conv_id, seq)` 上评估组合索引；
+4. 对通知类的 `user_id, seq DESC` 扫描使用独立索引；
+5. 对成员加入时间判定应使用 `(conv_id, joined_at)` 类索引；
+6. 对异常扩容场景应考虑限制单次补发总量，避免大结果集造成数据库锁竞争和连接池耗尽。
 
-### 3. WebSocket 连接流程与离线补发逻辑
+**章节来源**  
+- [memory.rs:20-60](file://crates/im-service/src/memory.rs#L20-L60)
+- [postgres.rs:61-95](file://crates/im-service/src/postgres.rs#L61-L95)
+- [store.rs:85-155](file://crates/im-service/src/store.rs#L85-L155)
 
-`ws_handler` 处理 `/ws` 升级，优先消费一次性票据 `ticket`，降级兼容查询参数 `token`。认证成功后：
+## 分页回溯与增量推送的协同关系
 
-1. 创建有界 channel（背压）：慢消费者队列满即丢弃，避免内存无限增长。
-2. 注册连接到 `Registry`。
-3. 启动 **writer**：将 `Outbound` 序列化为文本帧写出；序列化失败日志记录并继续，连接关闭时释放 writer。
-4. 执行 **离线补发循环**：
-   - 常量 `CATCHUP_BATCH = 200`、`CATCHUP_MAX = 2000`。
-   - `cursor` 初始为 `None`，每次取完一批后用最后一行的 `(ts, conv_id, seq)` 作为下一页游标。
-   - 当 `batch.len() < CATCHUP_BATCH` 说明已到末尾，跳出；当 `caught_up >= CATCHUP_MAX` 时告警并停止，剩余交给客户端按 `after_seq` 缺口补拉。
-5. 进入 **读循环**：周期校验 token 是否过期/吊销；收到 Chat 帧则存储并广播；收到 ReadReceipt 则调用 `mark_read`；收到 Ping 则回 Pong；收到 Close 或错误则 break。
-6. 退出循环后中止 writer、从 registry 移除连接、打印断开日志。
+分页回溯与增量推送并不是两条竞争链路，而是一个“总包 + 细包”的组合。
 
 ```mermaid
 flowchart TD
-    Enter(["handle_socket(socket, state, claims)"]) --> AuthOK{"认证通过?"}
-    AuthOK -->|否| Reject["拒绝握手"]
-    AuthOK -->|是| Register["注册连接 + 启动 writer"]
-    Register --> BatchLoop["catch_up_batch 批次循环"]
-    BatchLoop --> MoreBatch{"batch 满批?"}
-    MoreBatch -->|是且未达上限| SendBatch["逐条推送 Outbound.Chat"]
-    SendBatch --> UpdateCursor["cursor = 最后一条的 (ts, conv_id, seq)"]
-    UpdateCursor --> BatchLoop
-    MoreBatch -->|否| ReadLoop["进入读循环"]
-    更多上限{"caught_up >= 2000?"} -->|是| Stop["告警并停止补发，留给客户端缺口补拉"]
-    更多上限 -->|否| SendBatch
-    Stop --> ReadLoop
-    ReadLoop --> FrameType{"帧类型?"}
-    FrameType -->|Chat| DoAppend["store.append + bus.publish"]
-    FrameType -->|ReadReceipt| DoMark{"seq > 0 ?"}
-    DoMark -->|是| Mark["mark_read(conv, user, seq)"]
-    DoMark -->|否| Ignore["忽略"]
-    FrameType -->|Ping| Pong["回复 pong()"]
-    FrameType -->|Close| Exit["break 读循环"]
-    DoAppend --> ReadLoop
-    Mark --> ReadLoop
-    Ignore --> ReadLoop
-    Pong --> ReadLoop
-    Exit --> Cleanup["中止 writer + 移除连接"]
+    CatchUp["WS catch_up_batch<br/>跨会话 + 升序"] --> RealTime["WS 实时 Chat 帧"]
+    CatchUp --> Mixed["前端缓冲区"]
+    RealTime --> Mixed
+    Mixed --> Cursor["维护连续 cursor"]
+    Cursor --> Sync["createMessageSync.confirm"]
+    Sync --> Gap{"target 仍超前?"}
+    Gap -->|是| History["GET 历史 after_seq"]
+    History --> Merge["mergeMessages"]
+    Merge --> Cursor
+    Gap -->|否| Done["已追上 latest"]
 ```
 
-**图表来源**
-- [ws.rs:40-280](file://crates/im-service/src/ws.rs#L40-L280)
+**图表来源**  
+- [ws.rs:105-165](file://crates/im-service/src/ws.rs#L105-L165)
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
 
-**章节来源**
-- [ws.rs:1-280](file://crates/im-service/src/ws.rs#L1-L280)
+### createMessageSync 的职责
 
-### 4. 已读上报接口 `/api/v1/conversations/{id}/read`
+前端同步器维护三个关键状态：
 
-该端点在 `routes.rs` 中注册为：
+1. `cursor`：当前已连续收到的最小空位；
+2. `buffered`：收到但尚未填满的空洞序号；
+3. `target`：目标已追到的最新序号。
 
-```
-POST /api/v1/conversations/{id}/read -> mark_read
-```
+它的特点是：
 
-- **请求体 DTO**：`MarkReadRequest { seq: u64 }`。
-- **前置校验**：由中间件 `require_auth` 解析 `Authorization: Bearer <jwt>`，失败返回 `401 Unauthorized` / `TokenExpired`。`PUBLIC_PATHS` 不包含此路径，因此必须鉴权。
-- **副作用**：调用 `state.store.mark_read(conv_id, me, req.seq)`，失败则转 `ApiError::from_store`；成功返回 `StatusCode::NO_CONTENT`（204）。
-- **角标清除**：由于 `mark_read` 使用 `GREATEST` 推进 `last_read_seq`，后续 `list_for_user` 或 `catch_up` 基于该位点筛选，从而不再把该会话视为「有待读消息」。此外前端侧通过 `unread` 快照与重置逻辑同步角标显示。
+- 只推进连续编号，不跳洞；
+- 历史页和实时帧都可以调用 `remember` 或 `confirm`；
+- `target` 可以来自任意来源，包括服务端最新序号或历史页最终项；
+- 拉取失败后保留上一次连续位点，并用指数退避继续尝试；
+- 不会用空洞代替真实消息，也不能靠重试跳过缺口。
 
-```mermaid
-sequenceDiagram
-    participant FE as "前端"
-    participant Routes as "routes::mark_read"
-    participant Store as "store::mark_read"
-    participant DB as "read_positions"
+### mergeMessages 的去重逻辑
 
-    FE->>Routes: "POST /api/v1/conversations/{id}/read { seq }"
-    Routes->>Routes: "require_auth 校验 JWT"
-    Routes->>Store: "mark_read(conv_id, user_id, seq)"
-    Store->>DB: "INSERT ... ON CONFLICT DO UPDATE SET last_read_seq = GREATEST(...)"
-    DB-->>Store: "受影响的行"
-    Store-->>Routes: "Ok(())"
-    Routes-->>FE: "204 No Content"
-```
+历史合并需要解决一个问题：客户端可能已经发出过消息，UI 显示的是乐观条目；后端返回的历史中包含带 `msg_id` 的真实消息。合并函数应先剔除自己尚未确认的乐观消息，再用服务端真实消息覆盖，最终按 `seq` 排序。
 
-**图表来源**
-- [routes.rs:412-428](file://crates/im-service/src/routes.rs#L412-L428)
-- [postgres.rs:610-630](file://crates/im-service/src/postgres.rs#L610-L630)
+这保证了：
 
-**章节来源**
-- [routes.rs:35-52](file://crates/im-service/src/routes.rs#L35-L52)
-- [routes.rs:412-428](file://crates/im-service/src/routes.rs#L412-L428)
+- 同一客户端 ID 的重复提交不重复展示；
+- 本地 pending 消息在服务端确认后消失；
+- 不同发送者的消息始终按 `seq` 排列。
 
-### 5. 与前端的配合：chatStore.ts 与 im.ts
-
-前端侧有两份 API 与一个数据存储层协作完成闭环：
-
-**（1）im.ts 的 REST 封装**
-
-- `getHistory(convId, opts?)`：拼装 `before_seq` / `after_seq` / `limit`（默认 50）查询参数，请求 `/api/v1/conversations/${convId}/messages`。注释明确：`after_seq` 为缺口补拉，取 `seq > after_seq` 的最早 `limit` 条，与 `before_seq` 互斥。
-- `markRead(convId, seq)`：调用 `/api/v1/conversations/${convId}/read`，body 为 `{ seq }`，并使用 `keepalive: true` 避免刷新/关闭页面时被浏览器中断。
-
-**（2）chatStore.ts 的数据层**
-
-- `lastSeqRef.current` 记录各会话在本轮运行内收到的最大 `seq`，作为比对「是否有缺口」的依据。
-- `seenRef.current` 作为全局去重集合，`trim()` 时在超上限后从最早记入者开始删除，避免内存膨胀。
-- `setMessages(convId, msgs)` 最多保留 `MAX_MSGS_PER_CONV = 200` 条（不足则整体替换），并按「最近使用」淘汰超出 `MAX_MSG_CONVS = 30` 的历史会话。
-- `snapshot(maxPerConv = 50)` 生成加密落盘快照，只保存非 pending 消息，每会话最多 50 条。
-- `paging` 保存每个会话的分页状态 `{ hasMore, oldestSeq }`，供向上翻页时使用。
-
-**（3）断线重连 + 增量补齐 + 角标刷新的典型流程**
-
-1. WS 断开后，客户端重连，服务端的 `catch_up_batch` 自动推回 `last_read_seq` 之后的所有消息。
-2. 若本次补发达到 2000 条上限，剩余未收到的消息会留在 `last_read_seq` 之后；前端根据 `lastSeqRef[convId]` 与收到消息的最大 `seq` 对比，若存在缺口，就调用 `getHistory(afterSeq=n)` 拉取缺口。
-3. 消息到达后更新 `lastSeqRef`、追加到 `messages` Map，并触发角标清零逻辑。
-4. 页面离开/刷新时，前端调用 `markRead(convId, maxSeq)` 回写位点，保证下次重连不会重复补发同一批消息。
-
-```mermaid
-flowchart TD
-    R1["WS 重连"] --> R2["catch_up_batch 批量推回"]
-    R2 --> CheckGap{"lastSeqRef[convId] 与最大 seq 是否仍有缺口?"}
-    CheckGap -->|否| UpdateUI["更新 UI 角标为零"]
-    CheckGap -->|是| FetchMore["getHistory(afterSeq=n) 拉缺口"]
-    FetchMore --> Merge["按 bySeq 归并到本地消息数组"]
-    Merge --> UpdateUI
-    UpdateUI --> Report["markRead(convId, maxSeq) 回写位点"]
-    Report --> R1
-```
-
-**图表来源**
-- [im.ts:32-52](file://clients/web/src/api/im.ts#L32-L52)
-- [im.ts:61-70](file://clients/web/src/api/im.ts#L61-L70)
-- [chatStore.ts:40-130](file://clients/web/src/api/chatStore.ts#L40-L130)
-
-**章节来源**
-- [im.ts:1-70](file://clients/web/src/api/im.ts#L1-L70)
+**章节来源**  
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
 - [chatStore.ts:1-152](file://clients/web/src/api/chatStore.ts#L1-L152)
 
-## 依赖关系分析
+## 测试断言与消息顺序性保障
 
-各组件之间的耦合关系如下：
+测试用例覆盖了本机制最关键的三条验收点：
 
-- `ws.rs` 依赖 `store::{ImStore, CatchUpCursor, StoredMessage}`、`registry::Outbound`、`protocol::claims::SessionClaims`、`protocol::ws::{WsFrame, WsMessageType}`。
-- `routes.rs` 依赖 `store::{Conversation, ConversationKind, StoredMessage}`。
-- `postgres.rs` 依赖 `store::*` 与 `sqlx`、uuid。
-- `memory.rs` 依赖 `store::*`。
-- `store.rs` 是纯粹接口，不反向依赖任何实现。
-- 前端 `im.ts` 依赖 `client.ts` 发起请求；`chatStore.ts` 管理内存态。
+| 用例编号 | 目标 | 断言要点 |
+| --- | --- | --- |
+| TC-IM-01 | 基本收发 | 发送者收到带 `seq` 的回显；对端收到 `Chat` 帧 |
+| TC-IM-02 | 离线补发 | 掉线期间的新消息在重连后按 `seq` 补齐 |
+| TC-IM-03 | 幂等去重 | 相同 `client_msg_id` 只产生一条消息 |
+
+端到端测试还会验证：
+
+- 上线后立即能收到未读补发；
+- 报出 `ReadReceipt` 后重连不应再次补发；
+- 非法 WebSocket token 拒绝握手；
+- 不带 Bearer 的 REST 请求返回 401；
+- 非成员访问历史返回 403；
+- 群聊中在线成员收到新会话系统通知；
+- 群聊离线补发携带正确的 `sender_id`；
+- `Ping` 返回 `Pong`；
+- 非法 WS 帧返回 `Error`。
+
+### 顺序性断言
+
+测试中最直接体现顺序性的断言是补发后收到的第一条消息必须具有正确且递增的 `conv_seq`。例如单聊场景中，第二条消息应为 `conv_seq = 2`，第三条消息应为 `conv_seq = 3`。群聊场景进一步断言每条历史消息的 `sender_id`，确保多发送者场景下不会错乱。
 
 ```mermaid
-graph LR
-    IMTS["clients/web/src/api/im.ts"] --> ROUTES["routes.rs"]
-    CHATSTORE["clients/web/src/api/chatStore.ts"] --> IMTS
-    WS["ws.rs"] --> STORE["store.rs"]
-    WS --> REGISTRY["registry"]
-    WS --> PROTOCOL["protocol::ws"]
-    ROUTES --> STORE
-    POSTGRES["postgres.rs"] --> STORE
-    MEMORY["memory.rs"] --> STORE
-    STORE --> PROTOCOL
-    POSTGRES --> DB[("PostgreSQL")]
+stateDiagram-v2
+    [*] --> Connected
+    Connected --> CatchingUp : "首次补发"
+    CatchingUp --> Reading : "补发完成"
+    CatchingUp --> Reading : "无离线消息"
+    Reading --> CatchingUp : "断线重连"
+    CatchingUp --> Reading : "达到上限交由历史补齐"
+    Reading --> [*] : "登出或握手失败"
 ```
 
-**图表来源**
-- [ws.rs:1-30](file://crates/im-service/src/ws.rs#L1-L30)
-- [routes.rs:1-12](file://crates/im-service/src/routes.rs#L1-L12)
-- [postgres.rs:1-20](file://crates/im-service/src/postgres.rs#L1-L20)
-- [memory.rs:1-15](file://crates/im-service/src/memory.rs#L1-L15)
-- [im.ts:1-10](file://clients/web/src/api/im.ts#L1-L10)
-- [chatStore.ts:1-10](file://clients/web/src/api/chatStore.ts#L1-L10)
+**图表来源**  
+- [ws.rs:100-165](file://crates/im-service/src/ws.rs#L100-L165)
+- [ws_flow.rs:120-200](file://crates/im-service/tests/ws_flow.rs#L120-L200)
+- [ws_flow.rs:260-340](file://crates/im-service/tests/ws_flow.rs#L260-L340)
 
-**章节来源**
-- [lib.rs:1-51](file://crates/im-service/src/lib.rs#L1-L51)
-- [store.rs:1-170](file://crates/im-service/src/store.rs#L1-L170)
+### 不重复断言
 
-## 性能考量
+不重复由两个层面共同保证：
 
-1. **批量限制保护内存与带宽**
-   - `catch_up_batch` 每批 200 条，单次连接最多补发 2000 条；超出的部分由客户端按 `after_seq` 增量补齐，避免单条长连接长时间占用大量内存与吞吐。
-   - `max_frame_bytes()` 对 WS 文本帧做大小上限检查，超限直接断开；`rate.allow()` 对高频连接做每分钟速率限制，超时仅丢包不中断连接，降低误伤。
+1. 服务端以 `client_msg_id` 作为幂等键；
+2. 前端在合并历史时对已确认消息做去重。
 
-2. **一次 JOIN 减少 N+1 查询**
-   - `catch_up_batch` 用一个带 `JOIN conversation_members` 与 `LEFT JOIN read_positions` 的语句覆盖用户全部会话，避免逐会话查库带来的 N+1 放大。
+端到端测试通过重发消息后读取历史列表长度来断言“没有因为重试新增消息”。这也提醒运维人员：如果历史条数比预期多，往往应怀疑幂等键是否变化，而非仅仅怀疑数据库。
 
-3. **索引与主键**
-   - `messages PRIMARY KEY (conv_id, seq)` 与 `UNIQUE (conv_id, client_msg_id)` 保证了排序与幂等。
-   - `idx_messages_conv_seq ON messages (conv_id, seq)` 加速历史/补发查询。
-   - `idx_members_user ON conversation_members (user_id)` 加速按 `user_id` JOIN 的成员过滤。
+**章节来源**  
+- [ws_flow.rs:205-265](file://crates/im-service/tests/ws_flow.rs#L205-L265)
+- [store.rs:135-155](file://crates/im-service/src/store.rs#L135-L155)
 
-4. **`limit` 收敛**
-   - `history` 的 `limit` 被限制为 `min(limit, 200)`，防止任意大查询拖垮数据库。
-   - 前端 `chatStore` 设 `MAX_MSGS_PER_CONV = 200`、`MAX_MSG_CONVS = 30`、`MAX_SEEN = 5000`，从应用侧抑制内存增长。
+## 常见问题与调试手段
 
-5. **Backpressure 与超时保护**
-   - WS 输出通道为有界 channel，慢消费者会被断开；writer 退出时显式关闭写半边，让客户端尽快感知。
-   - 读循环定期校验 token 过期与 session 吊销，避免无效长连接长期持有资源。
+### last_read_seq 漂移导致消息遗漏
 
-**章节来源**
-- [ws.rs:70-160](file://crates/im-service/src/ws.rs#L70-L160)
-- [routes.rs:315-330](file://crates/im-service/src/routes.rs#L315-L330)
-- [postgres.rs:572-610](file://crates/im-service/src/postgres.rs#L572-L610)
-- [chatStore.ts:25-55](file://clients/web/src/api/chatStore.ts#L25-L55)
+**症状**：客户端重连后仍能收到之前应该已经读完的消息；或者某条历史在“已读”状态下仍存在。
 
-## 故障排查指南
+**原因**：
 
-### 问题一：补发顺序错乱
+- 客户端在消息真正连续到达前就上报了更大的 `seq`；
+- 多端各自上报自己的窗口，导致较晚的一端被误判为“已完成”；
+- `catch_up_batch` 达到上限后被降级为 history pull，但客户端未继续推进 `after_seq`；
+- 服务端只更新了一处，另一处未同步。
 
-**现象**：重连后消息在列表中显示顺序不正确，或不同会话的消息穿插混乱。
+**调试方法**：
 
-**排查思路**：
+1. 在补发前后记录用户在各会话的 `last_read_seq`；
+2. 查看补发批次最后一条 `seq`；
+3. 对比历史接口最后一次返回的最大 `seq`；
+4. 核对前端 `createMessageSync` 的 `confirm` 是否在真正连续后调用；
+5. 若使用了多端，检查多端上报的顺序是否受网络抖动影响；
+6. 对于旧端版本，确认 `ReadReceipt` 与 REST 已读路径是否一致。
 
-1. 确认底层排序是否为 `(ts, conv_id, seq) ASC`。`catch_up_batch` 的 `ORDER BY` 必须是 `m.ts ASC, m.conv_id ASC, m.seq ASC`；若顺序变化会导致不同会话之间相对时序错位。
-2. 检查 `catch_up_batch` 游标取值位置：必须在 `for` 循环**推送完之后**才更新 `cursor = Some(CatchUpCursor { ts, conv_id, seq })`；若在 push 之前取到下一批末尾的 cursor，可能遗漏一批。
-3. 若使用 `catch_up` 而非 `catch_up_batch`（单会话场景），需确认 `ORDER BY seq ASC` 没有被改写成其他方向。
-4. 前端侧核对 `bySeq(a,b)` 排序：`bySeq` 按 `a.seq - b.seq` 排序，未设置 `seq` 的 fallback 为 `Number.MAX_SAFE_INTEGER`。
+**章节来源**  
+- [ws.rs:175-235](file://crates/im-service/src/ws.rs#L175-L235)
+- [messageSync.ts:20-70](file://clients/web/src/api/messageSync.ts#L20-L70)
 
-**相关代码位置**
-- [postgres.rs:572-610](file://crates/im-service/src/postgres.rs#L572-L610)
-- [chatStore.ts:25-30](file://clients/web/src/api/chatStore.ts#L25-L30)
+### 补发超时
 
-### 问题二：部分历史丢失
+**症状**：断线重连后长时间收不到任何历史消息，连接仍处于 `connecting` 或 `reconnecting`。
 
-**现象**：断线时间较长时，仍有少数消息没有出现在客户端。
+**可能原因**：
 
-**排查思路**：
+1. WS 票据获取失败；
+2. 数据库慢查询阻塞补发；
+3. 离线消息过多，达到 `catch_up_batch` 上限；
+4. 出站队列满，连接被关闭；
+5. 客户端心跳超时触发重连，但没有等待补发完成。
 
-1. 观察是否触发了 `catch_up >= CATCHUP_MAX` 分支：一旦达到 2000 条，服务端会打印告警并停止补发，剩余交由客户端缺口补拉。
-2. 确认客户端是否正确实现了 `after_seq` 增量拉取：只有当 `lastSeqRef[convId]` 与收到的最大 `seq` 之间存在差距时才应触发 `getHistory({ afterSeq })`，并且要用 `hasMore` 判断是否需要继续向后翻页。
-3. 核对 `after_seq` 语义是否与服务器端一致：服务器要求 `seq > after_seq` 取最早 limit 条；若前端传了 `before_seq` 而不是 `after_seq`，会得到向前翻页的结果而不是缺口补齐。
-4. 检查 `read_positions` 的 `last_read_seq` 是否异常前进：如果业务侧曾上报过很大的 `seq`，`GREATEST` 会把位点推到很大，导致这些消息永远不会再被补发——此时需人工修正对应行记录。
-5. 核对 `history` 的 `limit` 上限：服务端强制 `min(limit, 200)`，前端不应依赖任意大的 limit 来“一次拉完”，应使用分页循环。
+**调试方法**：
 
-**相关代码位置**
+1. 检查 WS 票据接口返回状态；
+2. 观察 `catch_up_batch` 返回批次是否为空；
+3. 查看日志中是否出现“离线补发失败”或“达到上限”；
+4. 检查是否有慢消费导致的写入错误；
+5. 对 Postgres 执行补发相关 SQL 的 EXPLAIN，验证是否命中 `(conv_id, seq)` 复合索引；
+6. 临时降低单次补发上限或 `limit`，定位是数据量大还是索引问题。
+
+**章节来源**  
 - [ws.rs:100-160](file://crates/im-service/src/ws.rs#L100-L160)
-- [postgres.rs:468-530](file://crates/im-service/src/postgres.rs#L468-L530)
-- [routes.rs:315-330](file://crates/im-service/src/routes.rs#L315-L330)
+- [imSocket.ts:80-145](file://clients/web/src/api/imSocket.ts#L80-L145)
 
-### 问题三：角标不消失
+### 分页游标错乱
 
-**现象**：对话已经读完，但会话列表上的数字角标仍存在。
+**症状**：向上翻页卡住、重复加载、历史消息交叉闪烁、界面既有本地消息又有服务端消息。
 
-**排查思路**：
+**可能原因**：
 
-1. 确认 `markRead(convId, seq)` 是否真的被调用，以及携带的 `seq` 是否是该会话实际收到的最大序号。如果 `seq` 偏小，`GREATEST` 不会改变 `last_read_seq`，下一次 `catch_up` 仍会补发同批消息，`unread` 也可能不为 0。
-2. 确认 `keepalive: true` 没有被移除——刷新或关闭页面时会因请求被中断而无法到达服务端。
-3. 核查 `mark_read` 的权限链路：缺少 `Authorization: Bearer` 会走到 `require_auth` 的 `unauthorized`，返回 `401`，调用方不应静默忽略。
-4. 检查 `list_for_user` 返回的 `unread` 字段：它只在会话列表接口填充，其他场景为 0；如果前端依赖它渲染角标，需要确认接口确实在有效范围内返回了正确值。
-5. 关注 WS 已读回执分支：`ReadReceipt` 只有在 `frame.conv_id` 与 `frame.conv_seq` 均非空且 `seq > 0` 时才会调用 `mark_read`；缺少任一字段时不会被推进位点。
+1. `after_seq` 没有按真实连续位点递增；
+2. 历史页与实时帧混入顺序不一致；
+3. `before_seq` 与 `after_seq` 同时使用但边界判断不一致；
+4. 历史分页缺少 `hasMore` 标志；
+5. 前端在异步失败后没有保留 `cursor`；
+6. 多次初始化 `createMessageSync` 覆盖已有游标。
 
-**相关代码位置**
-- [routes.rs:412-428](file://crates/im-service/src/routes.rs#L412-L428)
-- [postgres.rs:610-630](file://crates/im-service/src/postgres.rs#L610-L630)
-- [ws.rs:195-215](file://crates/im-service/src/ws.rs#L195-L215)
-- [im.ts:61-70](file://clients/web/src/api/im.ts#L61-L70)
+**调试方法**：
 
-### 快速自检清单
+1. 输出 `cursor`、`target`、`before` 三者；
+2. 打印每一页的最小 `seq` 和最大 `seq`；
+3. 验证下一页 `before` 等于上一页最大 `seq + 1`；
+4. 检查 `mergeMessages` 是否保留了本地待确认的正确消息；
+5. 对空页和失败重试路径添加断言；
+6. 对历史合并结果排序后再渲染，避免仅依赖接口顺序。
 
-| 检查项 | 期望状态 |
-| --- | --- |
-| `catch_up_batch` 的 `ORDER BY` | `(ts ASC, conv_id ASC, seq ASC)` |
-| 游标更新位置 | `batch` 推送完成后才设置 `cursor` |
-| 补发上限 | 200 条/批，最多 2000 条，超过走客户端缺口补拉 |
-| `history.limit` | 服务端收敛到 200 |
-| `mark_read` 更新语句 | `GREATEST(last_read_seq, EXCLUDED.last_read_seq)` |
-| `readPositions` 主键 | `(conv_id, user_id)` |
-| WS 已读回执条件 | `conv_id` 与 `conv_seq` 非空且 `seq > 0` |
-| 前端 `markRead` | body 为 `{ seq }`，带 `keepalive: true` |
-| 前端缺口补齐 | 使用 `after_seq` 而非 `before_seq` |
+**章节来源**  
+- [messageSync.ts:1-98](file://clients/web/src/api/messageSync.ts#L1-L98)
+- [chatStore.ts:40-120](file://clients/web/src/api/chatStore.ts#L40-L120)
 
-**章节来源**
-- [ws.rs:90-220](file://crates/im-service/src/ws.rs#L90-L220)
-- [postgres.rs:537-630](file://crates/im-service/src/postgres.rs#L537-L630)
-- [routes.rs:315-428](file://crates/im-service/src/routes.rs#L315-L428)
-- [im.ts:32-70](file://clients/web/src/api/im.ts#L32-L70)
+### 登录态异常造成的误判
+
+当 access token 过期或被撤销时，连接会被主动关闭，这可能表现为“重连后永远收不到消息”。这类问题容易被误判为离线补发故障。
+
+**调试方法**：
+
+1. 检查 WS 错误帧是否包含登录过期或令牌吊销提示；
+2. 区分“补发为空”和“连接被拒”；
+3. 验证票据接口是否正常；
+4. 确认 `catch_up_batch` 是否真的被调用；
+5. 不要仅依赖日志中无报错，要捕获握手阶段返回码。
+
+**章节来源**  
+- [ws.rs:60-100](file://crates/im-service/src/ws.rs#L60-L100)
+- [ws_flow.rs:570-640](file://crates/im-service/tests/ws_flow.rs#L570-L640)
 
 ## 结论
 
-im-service 的离线补发与 last_read_seq 追平机制以**「服务端驱动批量补发 + 客户端按需缺口补齐」**的双轨模式工作：
+离线补发与 `last_read_seq` 追平是一套围绕“单调序号 + 已读位点 + 游标翻页”的一致性工程。它的设计要点可以总结为：
 
-- 服务端在 WS 重连时用一次 JOIN 查询跨会话取出 `seq > last_read_seq` 的全部消息，分批推送到客户端，并以 2000 条为上限，超出部分交由客户端用 `after_seq` 拉取。
-- `last_read_seq` 通过 `INSERT ... ON CONFLICT DO UPDATE SET last_read_seq = GREATEST(...)` 实现幂等、只进不退，既被 WS 已读回执实时更新，也被前端 `markRead` 在离开/刷新时回写固化。
-- 前端通过 `chatStore.ts` 维护 `lastSeqRef`、`seenRef` 与 `paging` 三元组合力实现内存级消息去重与分页，配合 `im.ts` 提供的 `getHistory`/`markRead` 形成完整的断线恢复闭环。
+1. 用会话内 `seq` 提供稳定的顺序基线；
+2. 用每用户每会话的 `last_read_seq` 提供幂等的最终已读边界；
+3. 用 `catch_up_batch` 快速补齐跨会话离线消息；
+4. 用 `limit` 和累计上限保护后端稳定性；
+5. 用 `after_seq` 的 history pull 兜底极端离线窗口；
+6. 用前端 `createMessageSync` 把实时帧和历史页统一到连续位点；
+7. 用 `client_msg_id` 保证重复提交不重复；
+8. 用 `(conv_id, seq)` 等复合索引支撑多会话补发与历史分页。
 
-只要保证排序一致性、游标更新时机、`after_seq` 语义与 `markRead` 必达这三点，就能稳定消除重连后的消息丢失与角标残留问题。
-
-[本节为总结性内容，不直接分析具体代码文件，故不提供“章节来源”]
+从运维角度看，最需要关注的不是“补发有没有走通”，而是三件事：`last_read_seq` 是否可靠推进、补发是否命中索引、以及历史分页是否以连续位点稳定推进。只要这三点清晰，线上最常见的消息遗漏、重复、乱序问题都能追溯到明确的代码路径或配置边界。

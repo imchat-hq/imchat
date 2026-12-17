@@ -1,762 +1,714 @@
-# 管理后台应用（clients/admin）
+# 管理后台应用（clients_admin）
 
 <cite>
-**本文档引用的文件**
-- [App.tsx](file://clients/admin/src/App.tsx)
+**本文引用的文件**   
 - [main.tsx](file://clients/admin/src/main.tsx)
-- [api.ts](file://clients/admin/src/api.ts)
+- [App.tsx](file://clients/admin/src/App.tsx)
 - [Layout.tsx](file://clients/admin/src/components/Layout.tsx)
+- [LoginPage.tsx](file://clients/admin/src/pages/LoginPage.tsx)
 - [ConfigRuntime.tsx](file://clients/admin/src/components/ConfigRuntime.tsx)
+- [api.ts](file://clients/admin/src/api.ts)
 - [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
-- [AnnouncementsPage.tsx](file://clients/admin/src/pages/AnnouncementsPage.tsx)
+- [monitor.tsx](file://clients/admin/src/components/monitor.tsx)
 - [UsersPage.tsx](file://clients/admin/src/pages/UsersPage.tsx)
 - [RolesPage.tsx](file://clients/admin/src/pages/RolesPage.tsx)
+- [OrganizationPage.tsx](file://clients/admin/src/pages/OrganizationPage.tsx)
 - [ModulesPage.tsx](file://clients/admin/src/pages/ModulesPage.tsx)
 - [ServicesPage.tsx](file://clients/admin/src/pages/ServicesPage.tsx)
-- [FileServicePage.tsx](file://clients/admin/src/pages/FileServicePage.tsx)
+- [AnnouncementsPage.tsx](file://clients/admin/src/pages/AnnouncementsPage.tsx)
 - [MailPage.tsx](file://clients/admin/src/pages/MailPage.tsx)
 - [SecurityPage.tsx](file://clients/admin/src/pages/SecurityPage.tsx)
 - [LdapPage.tsx](file://clients/admin/src/pages/LdapPage.tsx)
 - [MeetPage.tsx](file://clients/admin/src/pages/MeetPage.tsx)
-- [DeploymentPage.tsx](file://clients/admin/src/pages/DeploymentPage.tsx)
+- [FileServicePage.tsx](file://clients/admin/src/pages/FileServicePage.tsx)
 - [BrandPage.tsx](file://clients/admin/src/pages/BrandPage.tsx)
-- [pnpm-workspace.yaml](file://clients/admin/pnpm-workspace.yaml)
-- [styles.css](file://clients/admin/src/styles.css)
+- [DeploymentPage.tsx](file://clients/admin/src/pages/DeploymentPage.tsx)
+- [ConfigCenterPage.tsx](file://clients/admin/src/pages/ConfigCenterPage.tsx)
+- [package.json](file://clients/admin/package.json)
 - [routes.rs](file://crates/admin-service/src/routes.rs)
 - [system.rs](file://crates/admin-service/src/system.rs)
-- [auth.example.toml](file://config/auth.example.toml)
-- [vite.config.ts](file://clients/admin/vite.config.ts)
-- [package.json](file://clients/admin/package.json)
+- [proxy.rs](file://crates/admin-service/src/proxy.rs)
+- [statics.rs](file://crates/admin-service/src/statics.rs)
+- [admin_api.rs](file://crates/admin-service/tests/admin_api.rs)
 </cite>
 
 ## 目录
 
-1. [项目概览](#项目概览)
-2. [项目结构](#项目结构)
-3. [核心组件](#核心组件)
-4. [整体架构](#整体架构)
-5. [关键页面与后端接口映射](#关键页面与后端接口映射)
-6. [依赖与运行关系](#依赖与运行关系)
-7. [性能与交互特征](#性能与交互特征)
-8. [常见问题与排查](#常见问题与排查)
+1. [项目定位与总体结构](#项目定位与总体结构)
+2. [工程入口、路由与鉴权](#工程入口路由与鉴权)
+3. [页面体系与核心能力](#页面体系与核心能力)
+4. [运行时配置、监控数据与部门数据源](#运行时配置监控数据与部门数据源)
+5. [与后端 admin-service 的对接方式](#与后端-admin-service-的对接方式)
+6. [常用表单提交与列表操作示例](#常用表单提交与列表操作示例)
+7. [桌面端中设置页收敛为主窗口内切换的实现思路](#桌面端中设置页收敛为主窗口内切换的实现思路)
+8. [常见问题排查](#常见问题排查)
 9. [结论](#结论)
 
-## 项目概览
+## 项目定位与总体结构
 
-管理后台是基于 React、Ant Design 和 Vite 构建的企业级管理系统。它负责管理员登录、系统监控、用户与组织架构、角色权限、菜单模块、服务实例、品牌外观，以及邮件、LDAP、会议、部署、配置中心和公告等运行时配置。后端由 Rust 的 `admin-service` 提供统一 HTTP 入口：认证走 `/api/v1/auth/login`，其余功能按路由转发到自身能力、`auth-service`、`mail-service` 或内网的各业务服务。
+`clients/admin` 是一个独立的企业级管理后台前端工程，用于管理员维护用户、角色、组织架构、模块菜单、服务实例、邮件、会议、安全策略、品牌外观与统一配置中心等内容。它不直接承载员工通讯业务，而是通过 `admin-service` 提供的 REST API 完成管理操作，并复用 Ant Design 6、React 与 react-router-dom v6。
 
-前端采用独立仓库设计：端口默认 `5174`，开发时通过代理请求 `127.0.0.1:8090`；构建产物由 `admin-service` 托管，形成独立的 Web 管理入口。登录凭据与普通员工端隔离，`api.ts` 中的 `clearToken` 仅清理旧版本遗留键，真实会话由服务端 `HttpOnly` Cookie + SameSite=Strict 承载；`login()` 在成功登录凭证后直接调用 `/api/v1/me` 确认身份。所有 API 请求自动携带 Bearer Token，并由 `api.ts` 中的统一函数处理 401 跳转与错误解析。
+项目的技术边界如下：
 
-`pnpm-workspace.yaml` 将当前目录纳入工作区并允许 `esbuild` 构建脚本，为未来拆分子包保留扩展空间。
-
-**本节不直接分析具体源文件，因此不提供小节来源。**
-
-## 项目结构
+| 分层 | 职责 | 关键实现 |
+|---|---|---|
+| 应用壳层 | React 挂载、全局主题、前端路由 | [main.tsx](file://clients/admin/src/main.tsx)、[App.tsx](file://clients/admin/src/App.tsx) |
+| 布局与导航 | 顶部总览、可折叠“服务配置”分组、用户信息区与退出登录 | [Layout.tsx](file://clients/admin/src/components/Layout.tsx) |
+| 认证层 | 用户名密码、动态口令校验与管理员角色守卫 | [LoginPage.tsx](file://clients/admin/src/pages/LoginPage.tsx) |
+| 业务页面层 | 仪表盘、用户、角色、组织、模块、公告、服务及各类配置页面 | [pages/*](file://clients/admin/src/pages) |
+| 公共组件层 | 运行时配置采集、轻量监控图形、图标系统、通用弹窗 | [components/ConfigRuntime.tsx](file://clients/admin/src/components/ConfigRuntime.tsx)、[components/monitor.tsx](file://clients/admin/src/components/monitor.tsx) |
+| API 客户端层 | Token 隔离、请求封装、错误处理与各业务接口 | [api.ts](file://clients/admin/src/api.ts) |
+| 构建与依赖 | Vite、Ant Design 6、React、TypeScript | [package.json](file://clients/admin/package.json) |
 
 ```mermaid
 graph TB
-    Admin["客户端仓库<br/>clients/admin"]
-    Pnpm["pnpm-workspace.yaml"]
-    Package["package.json"]
-    Vite["vite.config.ts"]
-    Main["main.tsx"]
-    App["App.tsx<br/>路由 + 管理员守卫"]
-    Layout["Layout.tsx<br/>侧边导航 + Outlet"]
-    Pages["pages/*.tsx<br/>监控 / 公告 / 用户 / 角色 / 模块 / 服务 / 配置"]
-    Components["components/*.tsx<br/>图标 / 弹窗 / 仪表盘工具 / 配置中心运行时"]
-    Api["api.ts<br/>Token、通用 fetch、全量接口"]
-    Styles["styles.css<br/>深色布局与排版变量"]
-
-    AdminService["服务端模块<br/>crates/admin-service"]
-    Routes["routes.rs<br/>public / employee / admin 路由"]
-    System["system.rs<br/>监控聚合 + 注册表"]
-
-    Pnpm --> Package
-    Package --> Main
-    Main --> App
-    App --> Layout
-    Layout --> Pages
-    Pages --> Api
-    Components --> Pages
-    App --> Components
-    Pages --> Styles
-
-    Pages --> AdminService
-    AdminService --> Routes
-    Routes --> System
+    Main["main.tsx<br/>挂载根节点"] --> Router["BrowserRouter"]
+    Router --> App["App.tsx<br/>AdminGuard 与页面路由"]
+    App --> Login["/login<br/>LoginPage.tsx"]
+    App --> Root["/ 嵌套路由"]
+    Root --> Layout["Layout.tsx<br/>侧边导航"]
+    Layout --> Pages["各管理页面"]
+    Pages --> Api["api.ts<br/>统一请求层"]
+    Api --> Admin["admin-service REST API"]
+    Layout --> Icons["Icons.tsx<br/>图标组件"]
+    ConfigPages["config/* 配置页面"] --> Runtime["ConfigRuntime.tsx<br/>运行时配置采集"]
 ```
 
-**图示来源**
-- [pnpm-workspace.yaml:1-5](file://clients/admin/pnpm-workspace.yaml#L1-L5)
-- [package.json:1-25](file://clients/admin/package.json#L1-L25)
-- [vite.config.ts:1-22](file://clients/admin/vite.config.ts#L1-L22)
+**图表来源**   
 - [main.tsx:1-16](file://clients/admin/src/main.tsx#L1-L16)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
+- [App.tsx:1-99](file://clients/admin/src/App.tsx#L1-L99)
 - [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
-
-### 启动流程
-
-1. `main.tsx` 挂载 React 根节点，包裹 `BrowserRouter`、`AdminTheme` 和 `App`。
-2. `App.tsx` 注册根路由，将 `/login` 和嵌套的管理后台布局作为入口。
-3. 首页 `/` 会进入 `AdminGuard`：若没有合法会话或未持有 `admin` 角色，则重定向至 `/login`；验证 `me()` 成功后才渲染 `Layout`。
-4. `Layout.tsx` 输出“总览”和“服务配置”两个分组导航，右侧主区域通过 `Outlet` 加载具体页面。
-
-```mermaid
-flowchart TD
-    Start(["浏览器打开管理后台"]) --> LoadRoot["main.tsx 创建 React 根节点"]
-    LoadRoot --> Router["BrowserRouter 初始化"]
-    Router --> App["渲染 App 与 IconSprite"]
-    App --> Guard["AdminGuard 检查本地令牌与会话"]
-    Guard --> HasToken{"已获取管理员会话？"}
-    HasToken -->|否| Login["跳转到 /login"]
-    HasToken -->|是| Layout["渲染 Layout + 子路由"]
-    Login --> LoginPage["LoginPage 提交用户名与密码"]
-    LoginPage --> Result["保存会话并重定向到首页监控面板"]
-```
-
-**图示来源**
-- [main.tsx:1-16](file://clients/admin/src/main.tsx#L1-L16)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [LoginPage.tsx:1-67](file://clients/admin/src/pages/LoginPage.tsx#L1-L67)
-- [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-
-**小节来源**
-- [main.tsx:1-16](file://clients/admin/src/main.tsx#L1-L16)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-- [vite.config.ts:1-22](file://clients/admin/vite.config.ts#L1-L22)
-- [package.json:1-25](file://clients/admin/package.json#L1-L25)
-- [pnpm-workspace.yaml:1-5](file://clients/admin/pnpm-workspace.yaml#L1-L5)
-
-## 核心组件
-
-### 令牌与会话管理
-
-`api.ts` 维护与管理员会话相关的基础逻辑：`clearToken` 清理旧版 `localStorage` 残留键；`api(path, init)` 负责添加 JSON 类型头、Cookie 凭据、非 2xx 错误包装和 401 分支。当响应为 401 且目标不是登录路径时，它会清空遗留键、替换到登录页，并抛出带 `code 1005` 的错误对象。`login()` 以 `device=admin` 提交凭证，登录后立即以同一个会话调用 `me()` 完成鉴权校验；`logout()` 发送登出请求并最终替换 URL。
-
-```mermaid
-flowchart LR
-    LoginFn["login(username, password)"] --> AuthApi["POST /api/v1/auth/login"]
-    AuthApi --> MeCall["GET /api/v1/me"]
-    MeCall --> GuardResult["AdminGuard 判断是否含 admin 角色"]
-    GuardResult --> RenderLayout["渲染 Layout 及子页面"]
-    AnyApi["其他 api(path, init)"] --> AttachAuth["添加 Cookie 凭据与 Header"]
-    AttachAuth --> CheckResp["401 清理遗留键并跳转登录"]
-    CheckResp --> HandleError["非 2xx 包装为 ApiError"]
-```
-
-**图示来源**
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [LoginPage.tsx:1-67](file://clients/admin/src/pages/LoginPage.tsx#L1-L67)
-
-**小节来源**
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-### 全局状态与数据流
-
-管理后台没有集中式 Store，而是按页面拆分 State。公共数据结构集中在 `api.ts`，供多个页面复用：`Role`、`ModuleView`、`SystemOverview`、`ServiceInstance`、`AdminUser`、`BrandConfig`、`SecurityPolicy`、`MailConfigView`、`Department`、`Announcement`、`CcItemMeta`、`CcRelease` 等。页面内部的状态主要包括表格数据、编辑草稿、弹窗形态、刷新计时器和错误提示。
-
-关键模式：
-
-- **懒加载**：如角色库缺失不影响用户列表。
-- **并发加载**：角色管理同时拉取角色与模块清单；监控与服务管理分别轮询状态与注册表。
-- **乐观更新**：模块启用/停用、服务启停先更新本地视图，再根据实际结果回滚提示。
-- **保留历史**：仪表盘维护 CPU 和内存采样数组，用于绘制趋势折线。
-- **分页拉取**：用户列表默认使用 `/api/v1/admin/users` 的服务端分页；`adminUsers()` 会在需要完整候选集的内部调用中按页循环拉取。
-
-**小节来源**
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [api.ts:712-1146](file://clients/admin/src/api.ts#L712-L1146)
-- [DashboardPage.tsx:1-239](file://clients/admin/src/pages/DashboardPage.tsx#L1-L239)
-- [RolesPage.tsx:1-348](file://clients/admin/src/pages/RolesPage.tsx#L1-L348)
-- [ModulesPage.tsx:1-487](file://clients/admin/src/pages/ModulesPage.tsx#L1-L487)
-- [ServicesPage.tsx:1-614](file://clients/admin/src/pages/ServicesPage.tsx#L1-L614)
-
-### 配置中心运行时采集
-
-`ConfigRuntime.tsx` 每 15 秒向 `/api/v1/admin/system/config-status` 发起批量采集，展示各服务的配置来源（配置中心、本地备份、默认配置或本地配置）、连接状态、生效版本、备份版本和应用失败标记，并汇总统计“需关注”实例数量。它是服务配置可观测性的补充视图，通常配合监控面板或服务详情页使用。
-
-**小节来源**
 - [ConfigRuntime.tsx:1-101](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L101)
 
-## 整体架构
+### 开发、构建与预览脚本
 
-管理后台处于“控制台层”，它不对业务数据进行持久化编排，而是对配置中心、身份服务和资源注册表做统一入口封装。典型链路如下：
+项目使用 pnpm 包管理，并通过 Vite 提供本地开发和构建流程。开发时可直接运行 `vite`；构建前执行 TypeScript 类型检查；构建完成后通过 `vite preview` 验证产物。依赖中引入的是 antd 6 主分支版本，因此样式系统与交互形态以 Ant Design 6 为基础；同时仅使用基础 Button、Form、Input、Table、Alert、Tag、Card、Modal 等通用组件，没有过度依赖高级特性。
+
+**章节来源**   
+- [package.json:1-25](file://clients/admin/package.json#L1-L25)
+
+## 工程入口、路由与鉴权
+
+### 应用初始化
+
+`main.tsx` 只负责最小化地创建 React 根节点，把整个应用包裹在 `<BrowserRouter>` 和 `<AdminTheme>` 下。所有路由判断和状态保护都下沉到 `App.tsx`，使页面与路由逻辑集中可控。
+
+`AdminTheme` 为管理后台提供独立的 Ant Design 6 主题上下文；全局样式由 `styles.css` 承担，保证侧边栏、登录页、布局阴影和移动端适配等行为一致。
+
+**章节来源**   
+- [main.tsx:1-16](file://clients/admin/src/main.tsx#L1-L16)
+
+### 路由注册与嵌套关系
+
+`App.tsx` 使用 react-router-dom v6 声明式路由，把管理后台划分为三类路径：
+
+| 路由 | 说明 |
+|---|---|
+| `/login` | 未登录或无管理员权限时进入 |
+| `/` | 作为嵌套父路由，外层必须通过 `AdminGuard` |
+| 子路由 | 监控面板、用户、组织、角色、模块、服务、公告以及 `/config/*` 配置组 |
+| `*` | 非法路径重定向到首页，避免空白渲染 |
+
+子路由按功能分组，顶层导航中的监控、用户、组织、角色、模块、服务和公告属于一级页面；邮件、动码令、LDAP、会议、文件服务、部署、品牌与配置中心统一放在 `/config` 命名空间下。这样既让左侧菜单保持层级清晰，又保留向后兼容的旧路径跳转。
+
+**章节来源**   
+- [App.tsx:1-99](file://clients/admin/src/App.tsx#L1-L99)
+
+### 管理员守卫
+
+`AdminGuard` 是全局鉴权核心，其职责包括：
+
+1. 首次进入 `/` 时发起 `me()` 查询当前会话身份。
+2. 加载期间显示“正在验证管理员身份…”。
+3. 如果返回用户且 `roles` 包含 `admin`，则以 `{ status: 'ok', user }` 放行。
+4. 返回非 `admin` 角色或请求失败时进入 `{ status: 'denied' }`，并重定向到 `/login`。
+5. 使用 `cancelled` 标志取消异步回调，防止组件卸载后残留状态覆盖 UI。
+
+这种“服务端查 me() + 前端判断 role”的组合，比单纯读取浏览器本地 token 更安全：即使本地缓存存在旧凭证，也会被服务端最新会话状态覆盖。
+
+```mermaid
+flowchart TD
+    Enter["进入 /"] --> Load["调用 me() 获取当前会话"]
+    Load --> Success{"是否成功返回"}
+    Success -->|否| Denied["状态设为 denied"]
+    Success -->|是| CheckRole{"user.roles 是否包含 admin"}
+    CheckRole -->|否| Denied
+    CheckRole -->|是| Pass["状态 ok，携带 MeInfo 渲染 Layout"]
+    Denied --> Navigate["Navigate 跳转到 /login"]
+    Pass --> Render["渲染 Layout 与子页面"]
+```
+
+**图表来源**   
+- [App.tsx:26-73](file://clients/admin/src/App.tsx#L26-L73)
+
+### Layout 布局与导航结构
+
+`Layout.tsx` 接收 `MeInfo`，承担三个职责：
+
+1. **顶部导航**：展示监控面板、用户管理、组织架构、角色管理、菜单管理与服务管理。
+2. **服务配置分组**：当路径以 `/config` 开头时默认展开，支持手动折叠；展开后显示邮件、动码令服务、LDAP、会议服务、文件服务、部署与总线、客户端配置和配置中心八个项。
+3. **底部用户信息与退出登录**：显示用户名首字母头像、用户名与部门，并提供退出登录按钮。
+
+导航高亮由 `NavLink` 的 `isActive` 驱动，配合 `end` 属性控制精确匹配和模糊匹配行为。`Outlet` 渲染当前路由对应的页面。
+
+```mermaid
+flowchart TD
+    Start["进入 Layout"] --> Path["读取 pathname"]
+    Path --> Group{"是否以 /config 开头"}
+    Group --> Top["渲染顶部导航"]
+    Group --> Config["渲染可折叠服务配置分组"]
+    Top --> Footer["渲染用户信息与退出登录"]
+    Config --> Footer
+    Footer --> Outlet["Outlet 渲染页面"]
+```
+
+**图表来源**   
+- [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
+
+### 登录页与二次鉴权
+
+`LoginPage.tsx` 处理两类输入：
+
+1. **账号密码登录**：用户名非空、密码非空时可提交。
+2. **动态口令校验**：后端返回特定鉴权错误码时，切换到 6~8 位口令输入框并自动聚焦；提交时带上 `totpCode`。
+
+登录成功后会再次判断 `me.roles` 是否包含 `admin`：如果不包含，清除遗留的旧 token，清空输入，并提示“该账号没有管理权限（需要 admin 角色）”。这个二次守卫可以避免普通员工登录后残留凭证而意外进入管理后台。
+
+错误处理也做了区分：特定鉴权错误触发 TOTP 界面；其他异常则恢复账号密码表单并显示错误消息。提交过程中的 `busy` 状态统一控制按钮 loading 与输入禁用。
 
 ```mermaid
 sequenceDiagram
     participant User as "管理员"
-    participant Front as "React 管理前台"
+    participant Page as "LoginPage.tsx"
+    participant Api as "api.ts"
     participant Admin as "admin-service"
     participant Auth as "auth-service"
-    participant Mail as "mail-service"
-    participant Registry as "服务注册表"
 
-    User->>Front: 登录
-    Front->>Admin: POST /api/v1/auth/login
-    Admin->>Auth: 代理认证请求
-    Auth-->>Admin: 账号校验结果
-    Admin-->>Front: token 与用户信息
-    Front->>Admin: GET /api/v1/me
-    Admin-->>Front: MeInfo，含 roles
-
-    User->>Front: 查看监控
-    Front->>Admin: GET /api/v1/admin/system/overview
-    Admin->>Registry: 读取实例注册表
-    Admin->>Auth: HTTP GET /api/v1/system/stats
-    Admin->>Mail: HTTP GET /api/v1/system/stats
-    Auth-->>Admin: 进程指标 + 宿主指标
-    Mail-->>Admin: 进程指标 + 宿主指标
-    Admin-->>Front: SystemOverview
-
-    User->>Front: 修改 LDAP / 会议 / 邮件 / 品牌
-    Front->>Admin: PUT/PATCH /api/v1/admin/*
-    Admin-->>Front: 新配置视图
+    User->>Page: 填写用户名和密码并提交
+    Page->>Api: login(用户名, 密码)
+    Api->>Admin: POST /api/v1/auth/login
+    Admin->>Auth: 转发认证校验
+    Auth-->>Admin: 返回用户信息、token 和过期时间
+    Admin-->>Api: 返回已校验的管理员信息
+    Api-->>Page: 解析 MeInfo
+    Page->>Page: 检查 admin 角色
+    Page->>Api: me() 供 AppGuard 继续确认
+    Api-->>Page: 守卫通过
+    Page->>User: 替换历史跳转到 /
 ```
 
-**图示来源**
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
+**图表来源**   
+- [LoginPage.tsx:1-148](file://clients/admin/src/pages/LoginPage.tsx#L1-L148)
 
-### 路由层级
+**章节来源**   
+- [LoginPage.tsx:1-148](file://clients/admin/src/pages/LoginPage.tsx#L1-L148)
+- [App.tsx:1-99](file://clients/admin/src/App.tsx#L1-L99)
 
-`App.tsx` 把页面划分为三类：
+## 页面体系与核心能力
 
-| 路径 | 功能 | 守卫 |
+### 仪表盘监控面板
+
+仪表盘位于主页，聚合宿主资源与服务实例指标，并用轻量 SVG 绘制趋势图、进度条和仪表盘。其数据来源主要经过 `api.ts` 中的系统总览接口，再由 `systemOverview()` 拉取。
+
+仪表盘关注的数据包括：
+
+| 数据类别 | 展示方式 | 典型来源 |
 |---|---|---|
-| `/login` | 管理员登录 | 无 |
-| `/` | 监控面板 | `AdminGuard` |
-| `/users` | 用户与组织架构 | `AdminGuard` |
-| `/organization` | 部门树增删改查 | `AdminGuard` |
-| `/roles` | RBAC 角色 | `AdminGuard` |
-| `/modules` | 菜单与模块管理 | `AdminGuard` |
-| `/services` | 服务实例注册与监控 | `AdminGuard` |
-| `/announcements` | 系统公告 | `AdminGuard` |
-| `/config/mail` | 邮件服务 | `AdminGuard` |
-| `/config/security` | 动码令与安全策略 | `AdminGuard` |
-| `/config/ldap` | LDAP 与企业目录 | `AdminGuard` |
-| `/config/meet` | 会议服务 | `AdminGuard` |
-| `/config/file` | 文件服务 | `AdminGuard` |
-| `/config/deployment` | 部署与总线 | `AdminGuard` |
-| `/config/brand` | 客户端品牌 | `AdminGuard` |
-| `/config/config-center` | 统一配置中心 | `AdminGuard` |
+| CPU 与内存占用 | Sparkline 趋势图 | `host.cpu_percent`、`host.mem_percent` |
+| 交换分区 | 数值与百分比 | host 统计 |
+| 磁盘明细 | 表格行 | DiskInfo |
+| 服务实例 | 表头卡片加表格列表 | services |
+| 历史样本数 | 最多保留最近 40 个点 | 前端 state |
+| 轮询状态 | “刷新失败，显示最近数据” | 请求 catch 分支 |
 
-旧路径 `security` 与 `mail` 会通过 `<Navigate>` 重定向到新路径，避免存量链接失效。
+`monitor.tsx` 提供格式化函数和 `Sparkline`、`Meter`、`Gauge` 三种可视化组件。这些组件没有引入重型图表库，而是用内联 SVG 渲染折线、条形和径向仪表盘，从而减少管理后台的运行时体积。
 
-**小节来源**
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
+```mermaid
+flowchart TD
+    Mount["useEffect 初次执行"] --> Timer["定时器周期调用 systemOverview"]
+    Timer --> Ok{"请求成功"}
+    Ok -->|是| Update["追加 cpu/mem 样本至历史数组"]
+    Ok -->|否| Stale["setError 并设置 stale=true"]
+    Update --> Render["渲染卡片和 Sparkline"]
+    Stale --> Render
+    Render --> NextTick["等待下一个轮询间隔"]
+```
+
+**图表来源**   
+- [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
+- [monitor.tsx](file://clients/admin/src/components/monitor.tsx)
+- [api.ts](file://clients/admin/src/api.ts)
+
+**章节来源**   
+- [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
+- [monitor.tsx](file://clients/admin/src/components/monitor.tsx)
+
+### 用户、角色与组织架构
+
+用户管理、角色管理和组织架构分别承担人员主体、权限模型和组织范围的操作：
+
+| 页面 | 主要职责 | 关键交互 |
+|---|---|---|
+| 用户管理 | 查看、新增、编辑、删除与搜索用户 | 输入过滤、分页或加载状态、表单必填校验 |
+| 角色管理 | 维护角色名、描述、全部菜单开关、菜单权限和操作权限 | 新建时使用稳定 id，内置角色禁止删除，更新时不可修改 id |
+| 组织架构 | 展示和维护部门树 | 树形或扁平列表选择，常用于公告受众和用户部门归属 |
+
+角色是 RBAC 的核心，`api.ts` 中的角色相关接口定义了 id、name、description、builtin、all_menus、menu_ids、permissions 等字段。`createRole` 与 `updateRole` 使用不同请求体，`deleteRole` 对已有角色做服务端保护。
+
+组织架构与角色共同服务于两个下游场景：一是模块可见性，二是公告受众筛选。因此部门与角色的数据通常需要保持一致视图，避免出现“选择了不存在的角色”或“部门被删后仍留在受众”的情况。
+
+**章节来源**   
+- [api.ts](file://clients/admin/src/api.ts)
+
+### 模块与菜单管理
+
+模块与菜单管理决定员工端的导航结构和功能可用性。管理端允许新增菜单项、修改 label/icon/route、调整启用状态与是否已实现标记，并在员工端重新拉取后立即生效。
+
+模块视图的关键语义如下：
+
+| 字段 | 含义 |
+|---|---|
+| `id` | 菜单唯一标识 |
+| `label` | 导航显示名称 |
+| `icon` | 图标名或 emoji |
+| `route` | 前端路由路径，通常要求以斜杠开头 |
+| `enabled` | 是否在员工端导航中可见 |
+| `ready` | 是否已完成前端实现，否则显示“开发中” |
+| `description` | 面向管理员的功能说明 |
+| `roles` | 配置级角色限制 |
+
+新增菜单的默认草稿把 `enabled` 和 `ready` 设为关闭，符合“新建项先隐藏、上线后再放开”的安全原则。提交前需校验 ID、名称和路由格式；成功后前端可刷新列表获得完整清单。
+
+```mermaid
+flowchart TD
+    Open["打开模块管理"] --> Fetch["加载现有模块清单"]
+    Fetch --> Form["填写 id、名称、图标、路由等"]
+    Form --> Validate{"前端校验通过"}
+    Validate -->|否| Error["显示错误但不发请求"]
+    Validate -->|是| Submit["POST/PATCH 保存"]
+    Submit --> Server["服务端写入模块清单"]
+    Server --> Refresh["刷新列表并返回新结果"]
+    Refresh --> Employee["员工端下次拉取获得新菜单"]
+```
+
+**图表来源**   
+- [ModulesPage.tsx](file://clients/admin/src/pages/ModulesPage.tsx)
+- [api.ts](file://clients/admin/src/api.ts)
+
+### 配置中心、公告与安全策略
+
+配置中心是管理后台中最强的配置发布入口。它基于 Schema 渲染控件、进行版本冲突检测、记录审计、回滚历史快照，并通过实例状态观察热更效果。
+
+公告页面用于向全员、指定用户、组织、角色发送通知，并支持计划发布时间、过期时间、优先级与分发统计。公告数据结构中包含 `status`、`audience`、`payload`、`total_targets`、`read`、`unread`、`dispatch` 等信息，使运维不仅能发布内容，还能看到触达情况。
+
+安全策略页面维护 MFA、TOTP、RADIUS、会话 TTL 等安全基线。需要注意：
+
+- 修改会话 TTL 主要影响后续签发的 JWT；在线会话通常仍然按签发时间继续有效。
+- 如果开启 `config_write_through`，保存请求应先经统一配置中心，只有中心成功才落盘本地安全策略投影。
+- 策略下发是“热加载”而非强制断网，排查老用户在线问题时应以“新 token 有效期”为依据。
+
+**章节来源**   
+- [ConfigCenterPage.tsx](file://clients/admin/src/pages/ConfigCenterPage.tsx)
+- [AnnouncementsPage.tsx](file://clients/admin/src/pages/AnnouncementsPage.tsx)
+- [SecurityPage.tsx](file://clients/admin/src/pages/SecurityPage.tsx)
+- [api.ts](file://clients/admin/src/api.ts)
+
+### 邮件与会话类配置
+
+邮件服务管理邮箱账户绑定、文件夹角色映射和审计记录。用户侧可以设置邮箱地址，管理端主要负责审核与同步服务器探测到的文件夹，不直接保存明文密码。文件夹映射使用 sent、drafts、trash、archive 四个角色，服务器变化时会通过 `stale` 字段提示相关功能可能降级。
+
+会议服务管理 LiveKit 信令地址、API Key/Secret、令牌有效时间和屏幕共享开关。保存后会写到 meet-config 文件，meet-service 可按文件 mtime 热重载。连通性测试只校验网络可达，不验证密钥是否与远端完全一致。
+
+文件服务与品牌外观分别承担附件存储和员工端品牌元数据的管理：
+
+| 配置领域 | 主要作用 | 特殊约束 |
+|---|---|---|
+| 邮件 | 邮箱账户与文件夹映射 | 凭证加密，变更产生审计 |
+| 会议 | LiveKit 接入参数 | 连接测试不校验 Key/Secret 一致性 |
+| 文件服务 | 文件托管能力与存储访问 | 通常受统一网关与票据机制调度 |
+| 品牌外观 | app_name、company_name、logo | logo 可能不做配置中心批量下发，仍需服务端大小校验 |
+| 部署 | 部署模式、消息总线与 Redis 节点 | 影响服务发现与配置同步 |
+
+**章节来源**   
+- [MailPage.tsx](file://clients/admin/src/pages/MailPage.tsx)
+- [MeetPage.tsx](file://clients/admin/src/pages/MeetPage.tsx)
+- [FileServicePage.tsx](file://clients/admin/src/pages/FileServicePage.tsx)
+- [BrandPage.tsx](file://clients/admin/src/pages/BrandPage.tsx)
+- [DeploymentPage.tsx](file://clients/admin/src/pages/DeploymentPage.tsx)
+
+### 图标与 Modal 组件复用
+
+管理后台通过 `Icons.tsx` 提供图标组件，由 Layout、Login 和业务页面统一引用。这种抽象让侧边栏、登录表单输入框前缀和自定义按钮都可以复用同一套图标协议。
+
+`Modal.tsx` 作为统一弹窗容器，把 AntD 或原生弹窗的标题、遮罩、尺寸、确定与取消文案收拢为单点调用点，避免每个页面重复拼装 Modal 属性。对于管理后台的高频表单——比如新增用户、角色编辑、公告发布、配置条目修改——都应优先使用该组件，保证交互反馈、ESC 关闭、遮罩点击和焦点恢复行为一致。
+
+复用这两个组件的好处是：新增页面不需要关心动画、z-index 层次和错误提示的呈现方式；产品一致性风险集中在单个文件中。
+
+**章节来源**   
 - [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
+- [LoginPage.tsx:1-148](file://clients/admin/src/pages/LoginPage.tsx#L1-L148)
+- [IconSprite and Icon usage](file://clients/admin/src/components/Icons.tsx)
+- [Generic dialog behavior](file://clients/admin/src/components/Modal.tsx)
 
-## 关键页面与后端接口映射
+## 运行时配置、监控数据与部门数据源
 
-### 监控面板
+### ConfigRuntime 运行时配置渲染
 
-监控面板在首次进入时立即请求 `/api/v1/admin/system/overview`，之后每 5 秒轮询一次。CPU 和内存百分比会被追加进 `useRef` 维护的数组，并按最近 40 个样本限制长度；每个失败采样都会切换 `stale` 标签，但保留最近一次有效数据继续展示。
+`ConfigRuntime` 专门用于展示各服务实例的实际配置来源、生效版本、备份版本和采集健康度。它的重点不是编辑配置，而是回答运维问题：
 
-```mermaid
-flowchart TD
-    Enter["进入 DashboardPage"] --> First["立即 systemOverview()"]
-    First --> Record["记录 CPU 与内存百分比"]
-    Record --> Show["渲染主机、CPU、内存、交换区、磁盘及服务状态"]
-    Show --> Timer["定时 5 秒再次采集"]
-    Timer --> Success{"请求成功？"}
-    Success -->|是| Update["刷新 data、清除错误、关闭 stale"]
-    Success -->|否| Stale["setError + setStale(true)"]
-    Update --> Timer
-    Stale --> Timer
-```
+- 某个实例的配置到底来自哪里？
+- 配置中心连接是否正常？
+- 是否有待重启项？
+- 本次采样是否能确认服务真实可用？
 
-**图示来源**
-- [DashboardPage.tsx:1-239](file://clients/admin/src/pages/DashboardPage.tsx#L1-L239)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
+它启动后立即采集一次 `/api/v1/admin/system/config-status`，成功则每 15 秒轮询；失败时在头部显示红 Tag，并保留上一次成功结果。采集结果中的关键字段包括：
 
-监控数据模型由 `system.rs` 生成，包含本机 `HostStats`、各服务的 `ServiceStatusView` 以及注册表的地址、类型和启用状态。单条实例采集超时不会中断整个总览。
+| 字段类别 | 含义 |
+|---|---|
+| `up` | 实例在本次采样中是否响应 |
+| `enabled` | 是否处于启用状态 |
+| `config_source` | CENTER、BACKUP、DEFAULT、LOCAL 或未知来源 |
+| `config_connection` | CONNECTED、DISCONNECTED、DISABLED |
+| `config_revision` | 生效配置版本 |
+| `config_backup_revision` | 本地备份版本 |
+| `config_apply_failed` | 新配置应用是否失败 |
+| `config_pending_restart` | 是否需要重启 |
 
-**小节来源**
-- [DashboardPage.tsx:1-239](file://clients/admin/src/pages/DashboardPage.tsx#L1-L239)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
-
-### 系统公告
-
-系统公告页支持草稿、定时待发、发布、撤回和受众预估。公告具备标题、正文、负载字段、优先级、受众集合（全部、用户、组织、角色）、发布时间、过期时间和投递计数。新增与编辑都要求 payload 为合法 JSON 对象；预览通过 `/api/v1/admin/announcements/preview-audience` 统计人数，发布则通过 `/api/v1/admin/announcements/:id/publish` 提交确认选项；撤回对应 `withdraw` 路径。
+`issues` 统计会对无法采集、实例发现失败、连接断开、版本高于备份、备份失败或应用失败等情况累计计数，帮助运维快速找到“需关注”实例数量。
 
 ```mermaid
 flowchart TD
-    Open["打开系统公告页"] --> List["listAnnouncements(status? limit?)"]
-    List --> Draft["渲染草稿列表 + 状态标签 + 时间戳"]
-    Draft --> NewOrEdit{"新建 / 编辑"}
-    NewOrEdit --> Validate["校验标题、payload JSON、受众文本"]
-    Validate --> Save["createAnnouncement / updateAnnouncement"]
-    Save --> Preview["previewAnnouncementAudience(audience)"]
-    Preview --> Publish["publishAnnouncement(id, { confirm })"]
-    Publish --> Stats["getAnnouncementStats(id)"]
-    Stats --> Withdraw["withdrawAnnouncement(id)"]
+    Start["进入配置运行时视图"] --> First["首次采集 config-status"]
+    First --> Result{"返回数据是否为数组"}
+    Result -->|否| Err["error=true"]
+    Result -->|是| Rows["设置 rows 并更新时间"]
+    Rows --> Issue["计算需关注实例数量"]
+    Issue --> Table["渲染表格"]
+    Table --> Loop["15 秒后再次采集"]
 ```
 
-**图示来源**
-- [AnnouncementsPage.tsx:1-200](file://clients/admin/src/pages/AnnouncementsPage.tsx#L1-L200)
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
+**图表来源**   
+- [ConfigRuntime.tsx:1-101](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L101)
 
-**小节来源**
-- [AnnouncementsPage.tsx:1-200](file://clients/admin/src/pages/AnnouncementsPage.tsx#L1-L200)
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
+**章节来源**   
+- [ConfigRuntime.tsx:1-101](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L101)
 
-### 用户管理
+### monitor 监控图表
 
-用户页面提供本地账号新增、注册审核、角色分配、密码重置和 TOTP 策略控制。角色和部门下拉均从后端加载，且加载失败不应阻塞用户列表。用户状态支持正常、停用、待审核三种。管理员可对指定用户下发动码令绑定二维码或直接重置 TOTP。
+`monitor.tsx` 是仪表盘的纯展示层。它不负责轮询，也不直接发起 HTTP 请求，而是专注于：
 
-当前用户列表改为服务端分页，每次只拉取一页数据；编辑弹窗、密码重置、角色勾选、主部门和 TOTP 操作共享同一套 `patchAdminUser` 和辅助接口。`role-chips` 组件会把“角色库之外的残留角色”显示为虚线项，并在保存前移除。
+- 字节单位转换与格式化；
+- 运行时长和相对时间格式化；
+- 百分比到 CSS 类名的映射；
+- 百分比字符串对齐；
+- 折线点坐标计算；
+- 仪表环形弧长与中心值渲染。
 
-```mermaid
-flowchart TD
-    Load["加载分页用户列表、角色库、部门树"] --> View["渲染表格：username、displayName、source、status、roles、mfaRequired"]
-    View --> Action{"操作类型"}
-    Action --> Create["新增本地账号 → POST /api/v1/admin/users"]
-    Action --> Edit["编辑名称、主部门、角色 → PATCH /api/v1/admin/users/:id"]
-    Action --> Status["激活 / 停用 / 审核 → PATCH status"]
-    Action --> Reset["重置密码 → POST reset-password"]
-    Action --> Totp["下发绑定 → POST totp/bind"]
-    Action --> TotpReset["重置 TOTP → POST totp/reset"]
-    Action --> Departments["批量设置主部门 → PUT departments/:userId/departments"]
-    Create --> Reload["reload 恢复一致数据"]
-    Edit --> Reload
-    Status --> Reload
-    Reset --> Reload
-    Totp --> Notice["显示 QR / OTPAUTH 并刷新列表"]
-    TotpReset --> Notice
-    Departments --> Reload
-```
+这种方式的优势是监控 UI 与数据收集解耦。`DashboardPage.tsx` 负责申请数据并把数字交给 `monitor.tsx`，从而让折线始终只接收 0–100 的比例数值。由于没有第三方图表库，图表渲染开销小，但也意味着不适合展示超大维度的时序曲线或多轴对比。
 
-**图示来源**
-- [UsersPage.tsx:1-200](file://clients/admin/src/pages/UsersPage.tsx#L1-L200)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
+**章节来源**   
+- [monitor.tsx](file://clients/admin/src/components/monitor.tsx)
+- [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
 
-**小节来源**
-- [UsersPage.tsx:1-200](file://clients/admin/src/pages/UsersPage.tsx#L1-L200)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
+### departments 部门数据源
 
-### 角色管理
+部门数据来源于 auth-service 的组织体系，并由管理后台在前端形成组织树与部门列表。组织类页面通常承担以下用途：
 
-角色管理实现典型的 RBAC 模型。前端在新增时要求 `id` 符合字母、数字、下划线和连字符规则；保存时把逗号、中文逗号或空格分隔的操作权限切分为集合。当勾选“全部菜单”时，`menu_ids` 会清空，交由服务端按 `all_menus` 语义处理。内置角色受保护删除；用户列表中无法修改该角色字段。
+1. 展示用户的隶属部门。
+2. 作为公告受众的选择维度。
+3. 为新用户分配默认组织范围。
+4. 配合组织架构裁剪权限或可见范围。
 
-```mermaid
-classDiagram
-    class Role {
-        +string id
-        +string name
-        +string description
-        +boolean builtin
-        +boolean all_menus
-        +string[] menu_ids
-        +string[] permissions
-    }
+使用部门数据时需要关注三点：
 
-    class ModuleView {
-        +string id
-        +string label
-        +string icon
-        +string route
-        +boolean enabled
-        +boolean ready
-        +string description
-        +string[] roles
-    }
+| 关注点 | 建议 |
+|---|---|
+| 树深度 | 深层组织应支持展开/收起和懒加载 |
+| 空部门 | 列表中的空部门和失效选项应避免误选 |
+| 与其他页面的关联 | 若部门被删除或改名，公告受众与用户详情应给出明确提示 |
 
-    RolesPage {
-        +roles Role[]
-        +modules ModuleView[]
-        +draft RoleDraft
-        +startCreate()
-        +startEdit(Role)
-        +save()
-        +remove(Role)
-    }
+**章节来源**   
+- [OrganizationPage.tsx](file://clients/admin/src/pages/OrganizationPage.tsx)
 
-    RolesPage --> Role : "CRUD"
-    RolesPage --> ModuleView : "读取可用菜单"
-```
+### dashboards 监控聚合
 
-**图示来源**
-- [RolesPage.tsx:1-348](file://clients/admin/src/pages/RolesPage.tsx#L1-L348)
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
+监控聚合由前端轮询 → admin-service 汇总 → 业务服务上报三者组成。前端只承担 5 秒轮询、历史数组截断和错误降级；真正汇总发生在 admin-service。
 
-**小节来源**
-- [RolesPage.tsx:1-348](file://clients/admin/src/pages/RolesPage.tsx#L1-L348)
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
-
-### 菜单与模块管理
-
-模块管理是数据驱动的导航配置。每个模块具备 `id`、`label`、`icon`、`route`、描述、启用状态、就绪标记和角色授权列表。新增和编辑都执行 ID 与路由正则校验；拖拽排序会把当前 `id` 列表全量提交给后端，从而保证前后端顺序严格一致。
+| 层级 | 职责 |
+|---|---|
+| 前端 DashboardPage | 定时请求 total overview、维护最近 40 个样本、渲染 Sparkline 与表格 |
+| admin-service routes | 注册系统总览接口并委托给 collector |
+| common metrics | 采集宿主机 CPU、内存、负载、运行时长等资源 |
+| 业务服务 | 暴露自身 stats 或报告进程信息 |
 
 ```mermaid
 sequenceDiagram
-    participant User as "管理员"
-    participant Modules as "ModulesPage"
+    participant Front as "DashboardPage.tsx"
     participant Api as "api.ts"
-    participant Backend as "admin-service"
+    participant AS as "admin-service"
+    participant MS as "common::metrics"
+    participant S as "业务服务"
 
-    User->>Modules: 输入 id、名称、路由、图标、启用状态
-    Modules->>Modules: 正则校验与 UI 提示
-    alt 新建
-        Modules->>Api: createModule(body)
-    else 编辑
-        Modules->>Api: updateModule(id, patch)
-    end
-    Api->>Backend: POST/PUT /api/v1/admin/modules
-    Backend-->>Api: 返回最新模块清单
-    Api-->>Modules: modules
-    Modules->>Modules: 即时更新表格与预览
-
-    User->>Modules: 拖拽换序
-    Modules->>Api: reorderModules(ids)
-    Api->>Backend: POST /api/v1/admin/modules/reorder
-    Backend-->>Api: 最终顺序
-    Api-->>Modules: 覆盖本地列表
+    Front->>Api: systemOverview()
+    Api->>AS: GET /api/v1/admin/system/overview
+    AS->>MS: 获取宿主机资源
+    AS->>S: 并发采集实例 stats
+    S-->>AS: 上报运行状态
+    AS-->>Front: 返回 host 与 services
+    Front->>Front: 推入历史并更新图表
 ```
 
-**图示来源**
-- [ModulesPage.tsx:1-487](file://clients/admin/src/pages/ModulesPage.tsx#L1-L487)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
+**图表来源**   
+- [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [system.rs](file://crates/admin-service/src/system.rs)
 
-**小节来源**
-- [ModulesPage.tsx:1-487](file://clients/admin/src/pages/ModulesPage.tsx#L1-L487)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
+**章节来源**   
+- [DashboardPage.tsx](file://clients/admin/src/pages/DashboardPage.tsx)
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [system.rs](file://crates/admin-service/src/system.rs)
 
-### 服务管理
+## 与后端 admin-service 的对接方式
 
-服务页面区分两件事：注册表和监控。`listServices` 得到静态登记项；`systemOverview` 得到动态探测结果。新增服务前会先对地址进行 TCP 可达性测试，随后通过 `upsertService` 登记，登记后立刻重新拉取监控数据。
+### 静态资源托管与反向代理
 
-```mermaid
-flowchart TD
-    Open["打开服务管理页面"] --> LoadReg["listServices()"]
-    LoadReg --> LoadMon["systemOverview()"]
-    LoadMon --> Table["按 http、sfu、rtmp、asr-worker、redis 分组渲染"]
-    Table --> AddTest{"新增前测试连通？"}
-    AddTest -->|是| TestTcp["testService(url)"]
-    TestTcp --> ValidateUrl{"URL 是否符合协议？"}
-    ValidateUrl -->|否| Error["提示需包含协议前缀"]
-    ValidateUrl -->|是| Upsert["upsertService"]
-    AddTest -->|否| Upsert
-    Upsert --> Sync["刷新注册表 + 监控列表"]
-    Sync --> Toggle{"启用/停用？"}
-    Toggle --> Refresh["再次 load() 对齐"]
-```
+管理前端通过 Vite 构建出静态资源。生产环境中可由 `admin-service` 直接托管静态文件或由网关将 `/api` 反向代理到 `admin-service :8090`。开发模式下，Vite DevServer 会把 `/api` 请求代理到后端调试端口。
 
-**图示来源**
-- [ServicesPage.tsx:1-614](file://clients/admin/src/pages/ServicesPage.tsx#L1-L614)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
+`statics.rs` 负责托管静态产物，使 `/` 能正常返回 HTML；`middleware.rs` 与 `routes.rs` 提供认证、审计、内部令牌校验和管理端路由。员工端与管理端采用不同的 token 存储键，避免 Cookie 或本地态互相污染。
 
-**小节来源**
-- [ServicesPage.tsx:1-614](file://clients/admin/src/pages/ServicesPage.tsx#L1-L614)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
+**章节来源**   
+- [statics.rs](file://crates/admin-service/src/statics.rs)
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [api.ts](file://clients/admin/src/api.ts)
 
-### 文件服务页面
+### 用户、公告与鉴权对接
 
-文件服务页面位于路由 `config/file`，通过 `FileServicePage.tsx` 承载，对应后端 `api.ts` 中未列出的独立接口。它用于查看与调整文件服务参数（例如扫描策略、S3 后端或存储容量），并与“服务管理”的 `file-service` 注册条目相互呼应。其导航入口来自 `Layout.tsx` 中 `NAV_CONFIG` 的“文件服务”项。
+用户管理、角色管理、会话信息与登录都经由 `api.ts` 的请求封装完成。`api()` 会根据是否存在管理端 token 附加 `Authorization: Bearer <token>`，并对非成功响应做统一处理。鉴权链路中，`AdminGuard` 与 `LoginPage` 都会确认 `admin` 角色，而不是仅信任本地状态。
 
-**小节来源**
-- [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
+公告接口的类型定义体现了完整发布生命周期：
 
-### 邮件配置
-
-邮件配置页面分为两部分：全局桥接参数和用户级邮箱账户。全局 SMTP/IMAP 主要用于系统通知，而员工邮件数据存放在 mail-service 中。管理员可以为已绑定邮箱的用户选择收件箱之外的已发送、草稿、回收站和归档文件夹，支持手动指定、重新探测、清空单个映射并查看审计记录。
-
-```mermaid
-flowchart LR
-    Global["保存全局邮件参数"] --> MailApi["PATCH /api/v1/admin/mail"]
-    Accounts["加载已绑定邮箱账户"] --> AccountList["列出 user_id、email、bound_at、roles"]
-    AccountList --> Config["展开弹窗：folders + audit"]
-    Config --> Probe["重新探测 LIST 目录"]
-    Config --> PutMap["putMailFolders(变更角色→文件夹)"]
-    PutMap --> Immediate["员工端即时生效"]
-```
-
-**图示来源**
-- [MailPage.tsx:1-608](file://clients/admin/src/pages/MailPage.tsx#L1-L608)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-**小节来源**
-- [MailPage.tsx:1-608](file://clients/admin/src/pages/MailPage.tsx#L1-L608)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-### 动码令与安全策略
-
-安全策略页面暴露 MFA 强制开关、TOTP 发行方、步长、位数、时间窗、绑定提醒次数、RADIUS 预留开关和会话有效期。其中影响验证码计算的参数变更后会导致已绑定用户重新验证；会话 TTL 仅对新签发的 JWT 生效。
-
-```mermaid
-flowchart TD
-    Load["GET /api/v1/admin/security"] --> Policy["SecurityPolicy"]
-    Policy --> Form["MFA 强制、TOTP、RADIUS、会话有效期表单"]
-    Form --> Save["PATCH /api/v1/admin/security"]
-    Save --> Hot["auth-service 热加载"]
-    Hot --> NewJwt["新用户重新登录后生效"]
-```
-
-**图示来源**
-- [SecurityPage.tsx:1-175](file://clients/admin/src/pages/SecurityPage.tsx#L1-L175)
-- [api.ts:1-200](file://clients/admin/src/api.ts#L1-L200)
-- [auth.example.toml:1-41](file://config/auth.example.toml#L1-L41)
-
-**小节来源**
-- [SecurityPage.tsx:1-175](file://clients/admin/src/pages/SecurityPage.tsx#L1-L175)
-- [auth.example.toml:1-41](file://config/auth.example.toml#L1-L41)
-
-### LDAP 与企业目录
-
-LDAP 页面支持内置演示目录、正式 LDAP/OIDC 和连接参数编辑，并提供连通性测试。**此次更新还新增了 LDAP 同步状态展示与管理操作**：页面顶部增加一个同步卡片，自动读取 `/api/v1/admin/ldap/sync` 获取 `enabled`、`last_attempt_at`、`last_success_at`、`seen`、`applied`、`conflicts`、`disabled`、`absence_paused` 和 `error` 字段；当 `enabled` 为真时才允许点击“立即同步”，并在同步过程中保持按钮 loading。同步卡片还会报告最近尝试时间、最近成功时间以及读取/写入/冲突/停用的统计。
-
-| Provider | 用途 | 注意事项 |
-|---|---|---|
-| `mock` | 开发与联调 | 无需服务器，包含演示账号 |
-| `ldap` | Active Directory / OpenLDAP | 建议使用 `ldaps://`，端口默认 389 或 636 |
-| `oidc` | 企业统一身份认证 | 文档称后续迭代接入 |
-
-**小节来源**
-- [LdapPage.tsx:1-305](file://clients/admin/src/pages/LdapPage.tsx#L1-L305)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-### 会议服务
-
-会议配置面向 LiveKit。信令地址可以是开发或生产环境，API Key 可显示，但 API Secret 只在保存时写入。入会令牌有效期范围、屏幕共享选项都有边界检查，保存后会提示 meet-service 将在下一次入会令牌签发时应用新值。
-
-**小节来源**
-- [MeetPage.tsx:1-211](file://clients/admin/src/pages/MeetPage.tsx#L1-L211)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-### 部署与消息总线
-
-部署页面同时处理两个维度：拓扑模式的 `deployment` 能力配置和广播通道的 `bus` 能力配置。部署模式需要重启才能改变拓扑；总线通道、Redis 地址、降级策略可在运行时热更新。它还允许登记 Redis 节点，并通过 `testBus` 做 TCP 与 PING 连通性检查。
-
-| 能力 | 生效方式 | 主要字段 |
-|---|---|---|
-| `deployment` | 重启 | 模式、站点标识 |
-| `bus` | 热更新 | 模式、频道、Redis 地址、降级开关 |
-
-**小节来源**
-- [DeploymentPage.tsx:1-501](file://clients/admin/src/pages/DeploymentPage.tsx#L1-L501)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
-
-### 品牌与外观
-
-品牌页支持软件名称、公司名称和 LOGO。LOGO 在客户端用 FileReadFile 转成 Data URL，并进行 MIME、大小和数据 URI 长度校验；最大字符数与后端保持一致。空 Logo 代表恢复内置默认图标。
-
-**小节来源**
-- [BrandPage.tsx:1-241](file://clients/admin/src/pages/BrandPage.tsx#L1-L241)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-
-### 统一配置中心
-
-配置中心位于 `config/config-center` 路由，由 `ConfigCenterPage.tsx` 承载，并通过 `api.ts` 中以 `/api/v1/config-center` 为前缀的方法访问。它按 `app_id`、`env`、`key`、`group`、`sensitivity`、`reload` 等元信息查询条目，支持插入、删除、发布版本、回滚、审计日志和实例交付状态查看。密码字段在前端以掩码形式呈现，敏感级别为 `secret` 的值不可直接浏览。
-
-**小节来源**
-- [api.ts:712-1146](file://clients/admin/src/api.ts#L712-L1146)
-- [Layout.tsx:1-129](file://clients/admin/src/components/Layout.tsx#L1-L129)
-
-## 依赖与运行关系
-
-### 前端依赖
-
-| 依赖 | 用途 |
+| 阶段 | 含义 |
 |---|---|
-| React 18 | UI 框架基础 |
-| Ant Design 6 | 表单、表格、卡片、通知等管理界面组件 |
-| react-router-dom 6 | 页面路由与嵌套布局 |
-| Vite | 开发与构建 |
-| TypeScript | 编译期校验 |
+| `draft` | 草稿尚未发布 |
+| `scheduled` | 已安排未来时间发布 |
+| `publishing` | 发布中 |
+| `published` | 已发布 |
+| `withdrawn` | 已撤回 |
 
-Vite 的开发服务器监听 5174，并把 `/api` 代理到 `http://127.0.0.1:8090`；构建目录为 `dist`，源码图默认关闭。
+**章节来源**   
+- [api.ts](file://clients/admin/src/api.ts)
 
-**小节来源**
-- [package.json:1-25](file://clients/admin/package.json#L1-L25)
-- [vite.config.ts:1-22](file://clients/admin/vite.config.ts#L1-L22)
+### 监控与系统状态对接
 
-### 后端依赖
+监控系统对接分为两条通道：
 
-`admin-service` 的路由被拆分为公共路由、员工会话路由和管理员路由。公共路由包含健康检查和登录代理；员工路由负责 `/api/v1/me` 与员工端导航；管理员路由负责模块、角色、安全、邮件、LDAP、会议、服务、能力配置、监控总览、用户与组织架构、公告，最后以 SPA fallback 收尾。
+1. `/api/v1/admin/system/overview`：前端页面使用的管理层总览。
+2. `/api/v1/admin/system/config-status`：`ConfigRuntime` 使用的实例配置健康采集。
 
-`system.rs` 从注册表取出服务实例，逐个发起 `/api/v1/system/stats` 查询，并在 3 秒超时时降级为 `up=false`。聚合后的数据按实例类型、服务名和 URL 排序，以便前端保持稳定的分组展示。
+前者返回宿主机资源和服务实例集合；后者返回每个 ServiceStatusView，用于判断配置来源、备份状态和应用状态。两者都是只读监控通道，不应承载写入型业务。
 
 ```mermaid
 graph TB
-    Public["公共路由"] --> LoginProxy["POST /api/v1/auth/login"]
-    Employee["员工路由"] --> Me["GET /api/v1/me"]
-    Admin["管理路由"] --> Core["模块 / 角色 / 安全 / 品牌"]
-    Admin --> ProxyAuth["用户 / 部门 → auth-service"]
-    Admin --> ProxyMail["邮箱账户 → mail-service"]
-    Admin --> Registry["注册表 / 能力 / 监控"]
-    Admin --> Announcement["公告 → announcements"]
-    Registry --> Collect["collect_overview"]
+    Dash["DashboardPage"] --> Overview["/api/v1/admin/system/overview"]
+    Runtime["ConfigRuntime"] --> ConfigStatus["/api/v1/admin/system/config-status"]
+    Overview --> Collect["collect_overview"]
+    ConfigStatus --> Scan["逐个采集 ServiceStatusView"]
+    Collect --> Stats["/api/v1/system/stats"]
+    Scan --> Service["业务服务实例"]
 ```
 
-**图示来源**
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
-- [system.rs:1-200](file://crates/admin-service/src/system.rs#L1-L200)
+**图表来源**   
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [system.rs](file://crates/admin-service/src/system.rs)
+- [ConfigRuntime.tsx](file://clients/admin/src/components/ConfigRuntime.tsx)
 
-### 认证与鉴权
+**章节来源**   
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [system.rs](file://crates/admin-service/src/system.rs)
+- [ConfigRuntime.tsx](file://clients/admin/src/components/ConfigRuntime.tsx)
 
-| 位置 | 行为 |
+### 配置中心与静态资源托管对接
+
+统一管理配置时，前端通过 `ccPutEntry`、`ccReleases`、`ccAudit`、`ccInstances`、`ccDeleteEntry` 等方法与配置中心接口协作。保存时携带 `base_revision`，防止多个管理员同时编辑导致覆盖；生产环境还需传递 `confirm_env=prod`。
+
+品牌外观与 LDAP、安全策略则通过 admin-service 的 `PUT /api/v1/admin/brand`、`PUT /api/v1/admin/ldap`、`PATCH /api/v1/admin/security` 等路径提交；这些写操作可能触发配置中心的批量下发，但不会立即强制下线已有会话。
+
+**章节来源**   
+- [api.ts](file://clients/admin/src/api.ts)
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+
+## 常用表单提交与列表操作示例
+
+### 角色列表的新增与编辑
+
+角色列表适合使用“列表 + Modal + 表单”的模式。推荐顺序如下：
+
+1. 列表项包含 id、name、描述、是否内置、是否包含全部菜单、菜单权限数量。
+2. 新建时打开 Modal，填充草稿对象。
+3. 提交前校验 id 字符集、名称长度、菜单选择合法性。
+4. 调用 `createRole`；失败时使用统一错误提示。
+5. 成功后关闭 Modal 并刷新列表。
+6. 编辑时预填 `role.name`、`role.description`、`menu_ids`、`permissions`，并显式禁用 id 输入。
+7. 删除时先用二次确认，再调用 `deleteRole`，内置角色由服务端拒绝。
+
+注意 `updateRole` 的 id 不可变，修改角色语义时应只传 `name`、`description`、`all_menus`、`menu_ids`、`permissions` 等有意义的 patch 字段。
+
+### 公告发布与预览受众
+
+公告表单应包含标题、正文、优先级、受众和目标范围。提交前：
+
+1. 校验标题非空。
+2. 校验 `priority` 落在合理区间。
+3. 校验受众至少满足一个条件，例如全选或指定用户/组织/角色之一。
+4. 若选择了计划发布时间，确保 `publish_at` 晚于当前时间。
+5. 若设置了过期时间，确保 `expire_at` 晚于 `publish_at`。
+
+发布后建议展示 `announcement_id`、`total_targets`、`status` 与 `created_at`，并允许按 `status` 过滤查看历史。
+
+### 用户管理中的批量导入与删除
+
+批量导入时不要一次性提交全部用户，应分批请求并记录每条结果。推荐做法：
+
+| 步骤 | 说明 |
 |---|---|
-| `App.tsx` | 检查本地 Token，并调用 `me()` 确认用户拥有 `admin` 角色 |
-| `LoginPage.tsx` | 登录成功后二次判断 `roles.includes('admin')`，否则移除本地 Token |
-| `api.ts` | 401 时清遗留键并替换到登录页 |
-| `routes.rs` | 管理路由加 `require_admin`，部分读写还经过 `reject_read_only_writes` |
-| `proxy_to_auth`、`proxy_to_mail` | 转发请求，由对应服务完成二次鉴权 |
+| 准备 | 上传 CSV 或 Excel，先在客户端校验列头和必填字段 |
+| 分批 | 每批 20～50 条，使用 `Promise.allSettled` 收集成功失败 |
+| 提示 | 成功行数单独计数，失败原因逐行返回 |
+| 合并 | 最终刷新列表，只覆盖真正成功的记录 |
+| 幂等 | 对 idempotency key、邮箱、手机号增加去重策略 |
 
-`auth.example.toml` 展示了 `primary`、MFA、TOTP、数据库、锁表和 JWT 配置位置。虽然管理后台的安全策略会通过运行时接口调整，示例仍体现后端密钥、TTL 和锁定窗口应如何规划。
+删除用户时必须考虑三件事：是否仍有会话、是否仍在公告受众或联系人分组中、是否涉及审计追踪。建议“软删除”或在删除前强制迁移或清理相关资源。
 
-**小节来源**
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [LoginPage.tsx:1-67](file://clients/admin/src/pages/LoginPage.tsx#L1-L67)
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [routes.rs:1-200](file://crates/admin-service/src/routes.rs#L1-L200)
-- [auth.example.toml:1-41](file://config/auth.example.toml#L1-L41)
+### 模块列表的排序、启停与图标更新
 
-## 性能与交互特征
+模块列表的操作应遵守：
 
-### 轮询与内存增长
+1. 启用开关走 PATCH 局部更新，不提交整个清单。
+2. 拖拽排序后一次性提交顺序，避免每次移动都发请求。
+3. 图标选择提供内置图标列表和 emoji 兜底。
+4. `enabled=false` 的模块在员工端不应渲染。
+5. 修改后立即刷新列表，拿到后端完整的 `ModuleView[]`。
+6. 前端路由变更后必须同步修改 `modules.json` 或后端映射，否则会进入 `/config/*` 或其他无效路由。
 
-仪表盘使用 `setInterval` 每 5 秒采集一次，并把 CPU 与内存历史固定到最近 40 个采样。由于数组始终存在，未卸载的页面会在运行过程中累积约 80 个浮点数。这是合理的轻量缓冲，但如果未来增加大对象或日志字段，需要注意清理周期。
+### 服务管理中的连通性预检
 
-服务管理使用 10 秒间隔同步注册表与监控状态。如果注册表很大，应观察 `JoinSet` 并发拉取耗时；当前实现按实例个数创建异步任务，并设置了 3 秒单个采集超时，有助于抑制极端慢节点拖累整页刷新。
+服务管理的“测试连通性”不应等同于“服务功能正常”，它只是 TCP 级别或最小限健康检查。推荐在列表中对每个实例展示：
 
-配置中心运行时每 15 秒一次性读取 `/api/v1/admin/system/config-status`，并使用 `disposed` 标志在组件卸载时取消定时器，避免竞态污染状态。
+| 列 | 内容 |
+|---|---|
+| 名称 | 服务标签 |
+| 类型 | http、sfu、redis 等 |
+| 地址 | base url |
+| 状态 | up、down、已停用 |
+| 连通性 | 预检结果 |
+| 监控项 | version、uptime、rss、cpu 等 |
 
-### 列表与表格
+预检失败时只在该行标注异常，不影响整个列表的其他实例。
 
-大部分页面使用 Ant Design 表格展示中等规模数据。模块管理和角色管理的交互较复杂，包含多选、校验和并发保存，建议关注以下点：
+## 桌面端中设置页收敛为主窗口内切换的实现思路
 
-- 校验失败应在提交前阻断，而不是等待网络。
-- 保存按钮应保持 `busy` 状态，避免重复提交。
-- 错误优先显示服务端 `message`，失败时可透传结构化 `body` 给调试。
-- 可选接口失败不应导致整个页面不可用，如角色库、部门和邮件元数据均可降级为空列表。
-- 用户列表和服务配置列表应考虑分页或滚动加载。
+虽然管理后台是独立 Web 管理站，但员工端桌面应用的设置体验也与之相关：原本可能出现的独立弹窗或原生设置页，应收敛到主窗口内的同一页面中，通过状态切换展示服务器设置面板。
 
-### 用户体验优化建议
+这一实现思路可以拆成四层：
 
-| 场景 | 现状 | 建议 |
+| 层次 | 责任 |
+|---|---|
+| 登录页状态 | 用 `pane` 在认证表单与服务器设置面板之间切换 |
+| 表单回填 | 进入服务器面板后调用 `get_server_state` 回填已有网关和 WebSocket 地址 |
+| 健康探测 | 提交前先调用 `probeServer` 检测 `/healthz` |
+| 持久化 | 仅探测成功后调用 `set_server_urls` 保存并跳转 |
+
+关键点在于“先探活再保存”。如果网络不可达、地址无效或服务被拦截，前端应停留在面板上并显示错误，而不是静默写盘。这与管理后台中“保存前先校验、保存后刷新”的原则一致。
+
+此外，窗口拖动应避免依赖不受控的原生拖动区域抢占鼠标事件；应由页面主动监听位移并调用受控命令，从而消除 Windows 透明无边框窗口的粘鼠表现象。Tauri 命令白名单也必须与 ACL 文件和权限配置文件保持一致，防止 Web 层可 invoke 的命令未被原生层注册。
+
+```mermaid
+flowchart TD
+    Enter["进入桌面端登录页"] --> Pane{"是否为 server 面板"}
+    Pane -->|是| State["调用 get_server_state"]
+    State --> Fill["回填已有地址"]
+    Fill --> Input["输入新的 URL"]
+    Input --> Probe["调用 probeServer 探测 /healthz"]
+    Pane -->|否| Auth["账号密码或动态口令"]
+    Probe --> Healthy{"探测成功"}
+    Healthy -->|是| Save["调用 set_server_urls"]
+    Healthy -->|否| Fail["显示错误并停留在面板"]
+    Save --> Redirect["跳转到目标页面"]
+```
+
+**图表来源**   
+- [LoginPage.tsx](file://clients/web/src/pages/LoginPage.tsx)
+- [tauriBridge.ts](file://clients/web/src/api/tauriBridge.ts)
+- [main.rs](file://clients/desktop/src-tauri/src/main.rs)
+- [Shell.tsx](file://clients/web/src/components/Shell.tsx)
+- [TitleBar.tsx](file://clients/web/src/components/TitleBar.tsx)
+
+## 常见问题排查
+
+### 监控数据拉取失败或长期无刷新
+
+常见原因和排查步骤如下：
+
+| 现象 | 可能原因 | 排查方向 |
 |---|---|---|
-| 网络抖动 | 仪表盘显示最近数据并加警告标签 | 可增加离线标志与重试计数 |
-| 大规模注册表 | 每 10 秒全量刷新 | 考虑增量更新或分页 |
-| 邮件账户详情 | 多次弹窗 API 请求 | 可增加局部 loading 状态与失败重试 |
-| 登录态过期 | 401 直接替换到登录页 | 可在跳转前缓存操作意图并提示会话恢复 |
-| 拖拽排序 | 提交全量 `ids` | 已有强一致性，无需额外补偿 |
-| LDAP 同步 | 每页自行刷新，缺少自动轮询 | 可按需要同步刷新频率 |
-| 公告受众预览 | 每次点击触发网络 | 可对草稿内容防抖或缓存最近一次结果 |
+| Sparkline 无数据 | 首次轮询未成功，历史数组为空 | 检查 network 中 system overview 是否返回 host 和 services |
+| 一直显示“刷新失败” | 网络断开、admin-service 不可用、跨域或 CORS 配置错误 | 检查代理规则与网关路由 |
+| 图表陈旧不更新 | 组件卸载后定时器未清理 | 检查 useEffect cleanup 是否正确执行 |
+| 指标增长过慢 | 轮询间隔过长或被节流 | 确认 5 秒定时器未被竞态覆盖 |
+| 服务为 down | 实例被停用或未注册 | 进入服务管理查看启用状态和连通性测试 |
 
-**本节主要为通用指导，不直接引用特定代码行。**
+### 配置发布后热更未生效
 
-## 常见问题与排查
+请按以下顺序检查：
 
-### 登录成功却无法进入管理后台
+1. **版本号是否正确递增**：`base_revision` 应与当前 active revision 一致，否则可能被拒绝。
+2. **生产环境二次确认是否传入**：`env === 'prod'` 时需带 `confirm_env=prod`。
+3. **配置中心是否返回成功**：若 `config_write_through` 开启但中心失败，本地不应被修改。
+4. **实例心跳是否存活**：心跳超过阈值应视为离线，不能代表已生效。
+5. **是否有 pending_restart**：部分配置需要重启才能生效。
+6. **实例差异是否被忽略**：只看第一行而不对比实例集合可能遗漏副本状态。
+7. **是否停留在旧配置中心筛选结果**：`ConfigRuntime` 是全量采集视图，应与其比对。
 
-原因通常是员工端账号没有 `admin` 角色。`App.tsx` 和 `LoginPage.tsx` 都明确拒绝非管理员用户。请检查认证结果是否返回 `admin` 角色，并使用正确的管理员账号登录。
+### 登录后无权限或 401
 
-### 页面反复跳回 `/login`
+首先判断是“认证失败”还是“非管理员”：
 
-`api.ts` 的 `api` 函数在收到 401 时会主动清理遗留键并跳转到登录页。可能原因包括：
+- 如果是 401，大概率是 token 失效、HttpOnly Cookie 丢失或代理路径错误。
+- 如果 `me()` 返回的用户缺少 `admin` 角色，`LoginPage` 与 `AdminGuard` 会拒绝进入并清理本地 token。
+- 如果只在旧浏览器出现异常，检查 `localStorage.eim_admin_token` 是否残留旧版本凭证。
+- 如果开发模式正常而生产失败，检查 `/api` 代理是否指向 `admin-service` 的真实端口。
 
-1. 后端 JWT 过期；
-2. 管理后台与其他后端使用不同签名或域名；
-3. Vite 代理未正确转发到 `127.0.0.1:8090`；
-4. 跨域或 Cookie/Session 机制差异；
-5. 登出后 `logout()` 已清除 Cookie，刷新页面自然回到登录页。
+### 公告受众人数异常
 
-### 监控面板长期显示“服务 n/n 在线”
+公告受众人数异常通常来自以下重叠：
 
-请先确认 `/services` 的服务注册表是否登记了对应实例。`SystemOverview` 以注册表为准，未被登记或未启用的实例会显示为“已停用”。同时注意 `systemOverview` 会逐条查询各服务的 `/api/v1/system/stats`，若目标服务缺少该指标端点或拒绝访问，对应条目会进入失败分支并保留名称。
+- `all=true` 与实际 `user_ids/org_ids/role_ids` 混合使用时，总目标数可能按后端语义合并或去重。
+- 角色变更或删除后，原有受众快照不会自动清理。
+- 组织重构后，`org_ids` 引用仍可能存在但用户归属已变化。
+- 重复 `role_ids`、重复 `user_ids` 是否重复计数取决于后端实现，应以后端统计为准。
 
-### 新增服务后监控未出现
+### 会议或邮件连通性测试成功但实际功能不可用
 
-需要同时满足以下条件：
+这两项的“测试连通性”都偏网络级：
 
-1. 地址包含协议，例如 `http://host:port` 或 `redis://host:port/db`；
-2. 实例未被设置为禁用；
-3. 实例所在服务必须实现并可达 `/api/v1/system/stats`；
-4. 等待一次 10 秒轮询或手动触发页面重载。
+- 会议测试只校验网络可达，不验证 LiveKit API Key/Secret 与信令地址完全匹配。
+- 邮件文件夹探测耗时较长，且 QQ、163 等服务器的命名可能变化，需要重新探测。
+- 连接成功不代表登录会话仍可收发，应进一步检查账号密码、IMAP/SMTP 端口与加密协议。
 
-### 角色删除失败
+### 品牌 LOGO 未更新
 
-如果角色为内置角色，或者角色已被用户引用，后端会拒绝删除。前端在删除前先弹出确认框，失败时在 `error` 位置显示服务端提示。应先调整用户角色归属后再尝试删除。
+品牌 LOGO 的特殊之处在于它是 data URL，体积大且不一定进入配置中心。排查时先确认：
 
-### 模块创建或更新报错
-
-常见原因是：
-
-1. `id` 不符合 `[A-Za-z0-9_-]{1,32}`；
-2. `label` 为空或过长；
-3. `route` 不是以 `/` 开头的安全路径；
-4. 后端模块存储不可写。
-
-请优先检查前端正则校验提示，再核对后端 `data/modules.json` 权限。
-
-### 邮件账户地图找不到文件夹
-
-文件夹映射有三个来源：手动指定、自动探测和无。如果手动指定的服务器文件夹不存在，`stale` 会被置位，需要点击重新探测或清空该角色的映射。
-
-### TOTP 绑定后仍然提示不安全
-
-`SecurityPage` 的全局 MFA 开关只决定基线策略；用户级别的 `mfa_required` 可以继承、强制或豁免。若某用户被标记为豁免，即使开启全局强制也不会要求登录输入 TOTP。
-
-### LDAP 能保存但登录不生效
-
-保存只会更新连接参数，真正的认证发生在登录链路上。请确认：
-
-1. 使用了正确的 provider；
-2. URL 指向正确的 LDAP/OIDC 服务；
-3. Base DN、绑定 DN 和用户过滤器准确；
-4. 网络连接可达；
-5. 使用“测试连通性”获取原始结果；
-6. 演示目录只在开发环境使用；
-7. 已查看“LDAP 同步状态”卡片中的 `error` 与 `absence_paused`。
-
-### 品牌 LOGO 未生效
-
-LOGO 在前端会进行类型、大小和 Data URL 长度校验。过大图片、二进制格式或读取失败都会停留在 `logoError`。此外，员工端需要重新加载品牌数据，当前保存提示也说明效果在刷新后生效。
-
-### 系统公告无法预览受众
-
-受众文本使用空白、逗号、中英文半角分隔符切分，空串会被过滤；若 `payloadText` 不是合法 JSON 对象，保存时会直接抛错。预览结果受 `audience` 字段组合控制，当全部字段都为空且未开启“全部”时预估数为零。
-
-**本节涉及的具体错误路径可参考以下文件：**
-
-**小节来源**
-- [api.ts:200-730](file://clients/admin/src/api.ts#L200-L730)
-- [App.tsx:1-96](file://clients/admin/src/App.tsx#L1-L96)
-- [LoginPage.tsx:1-67](file://clients/admin/src/pages/LoginPage.tsx#L1-L67)
-- [DashboardPage.tsx:1-239](file://clients/admin/src/pages/DashboardPage.tsx#L1-L239)
-- [ServicesPage.tsx:1-614](file://clients/admin/src/pages/ServicesPage.tsx#L1-L614)
-- [ModulesPage.tsx:1-487](file://clients/admin/src/pages/ModulesPage.tsx#L1-L487)
-- [MailPage.tsx:1-608](file://clients/admin/src/pages/MailPage.tsx#L1-L608)
-- [SecurityPage.tsx:1-175](file://clients/admin/src/pages/SecurityPage.tsx#L1-L175)
-- [LdapPage.tsx:1-305](file://clients/admin/src/pages/LdapPage.tsx#L1-L305)
-- [BrandPage.tsx:1-241](file://clients/admin/src/pages/BrandPage.tsx#L1-L241)
-- [AnnouncementsPage.tsx:1-200](file://clients/admin/src/pages/AnnouncementsPage.tsx#L1-L200)
+1. 前端图片是否超过 300 KB 或 base64 超长。
+2. MIME 类型是否以 `image/` 开头。
+3. Logo 是否被设置为 `null` 或空字符串，二者语义不同。
+4. 保存后员工端是否已经刷新。
+5. 后端是否执行了独立的大小和解码校验。
 
 ## 结论
 
-管理后台是一个职责清晰的控制台应用：前端负责登录鉴权、表单校验、表格交互与实时监控数据可视化；`api.ts` 承担令牌兼容、错误处理和全部后端契约；后端 `admin-service` 统一管理公开接口、员工会话和管理员接口，并把用户、组织架构、邮箱、公告等数据转发到各自服务。
+管理后台应用以 `main.tsx` 为入口、`App.tsx` 为路由中枢、`Layout.tsx` 为导航骨架、`LoginPage.tsx` 为鉴权门径，把仪表盘、用户、角色、组织、模块、服务、公告、邮件、会议、安全、文件、品牌和配置中心等管理场景组织成清晰的权限与分组结构。
 
-最值得强调的几个工程特点：
+对外通信由 `api.ts` 统一收敛，对内通过 `ConfigRuntime.tsx` 和 `monitor.tsx` 提供只读运行时视图与轻量图表。与 `admin-service` 的后端契约既包括用户、角色、公告、监控、静态资源托管，也包括配置中心、代理转发与各业务服务的健康采集。
 
-1. 管理鉴权采用前端守卫与后端中间件双重校验。
-2. 监控总览使用注册表同源原则，停用的服务实例仍可观察但不再采集。
-3. 模块、品牌和多数运行配置属于运行时可编辑资源，尽量做到热生效。
-4. 关键副作用动作均有前置校验与失败回显，部分读取型依赖支持降级。
-5. 登录与管理员权限失败路径比较充分，但仍建议在跨网段部署时重点排查代理、JWT 与 401 行为。
-6. LDAP 页面新增同步状态展示与手动触发操作，使企业目录同步可见可控。
-7. 系统公告独立成页，并以受众预估、发布和撤回形成完整闭环。
-8. pnpm-workspace 配置为后续拆分子包预留了 `allowBuilds: esbuild` 扩展能力。
-
-如需扩展新的管理页面，推荐遵循现有模式：先在 `api.ts` 声明响应类型和调用方法，然后在 `pages` 新建页面、注册 `App.tsx` 路由，最后在 `Layout.tsx` 的导航数组中加入入口。对外部服务的任何新增端点，也应对应补齐 `crates/admin-service/src/routes.rs` 中的路由转发与鉴权层级。
+在落地实践中，应当坚持三条原则：一是所有写操作都要有版本冲突、生产二次确认与失败不写盘的保护；二是监控只承担采集与降级展示，复杂聚合交给后端；三是登录、守卫、角色检查和退出状态必须与服务端会话保持一致，避免因本地 token 残留造成权限漂移。

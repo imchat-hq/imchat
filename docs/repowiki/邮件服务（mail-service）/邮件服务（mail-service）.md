@@ -1,977 +1,772 @@
 # 邮件服务（mail-service）
 
 <cite>
-**本文引用的文件**
+**本文引用的文件**   
+- [mail-service/Cargo.toml](file://crates/mail-service/Cargo.toml)
 - [lib.rs](file://crates/mail-service/src/lib.rs)
 - [main.rs](file://crates/mail-service/src/main.rs)
-- [routes.rs](file://crates/mail-service/src/routes.rs)
 - [account.rs](file://crates/mail-service/src/account.rs)
+- [crypto.rs](file://crates/mail-service/src/crypto.rs)
+- [folders.rs](file://crates/mail-service/src/folders.rs)
 - [imap_smtp.rs](file://crates/mail-service/src/imap_smtp.rs)
 - [compose.rs](file://crates/mail-service/src/imap_smtp/compose.rs)
 - [parser.rs](file://crates/mail-service/src/imap_smtp/parser.rs)
 - [uid.rs](file://crates/mail-service/src/imap_smtp/uid.rs)
-- [folders.rs](file://crates/mail-service/src/folders.rs)
-- [encoding_fix.rs](file://crates/mail-service/src/encoding_fix.rs)
-- [crypto.rs](file://crates/mail-service/src/crypto.rs)
 - [watcher.rs](file://crates/mail-service/src/watcher.rs)
 - [demo.rs](file://crates/mail-service/src/demo.rs)
+- [routes.rs](file://crates/mail-service/src/routes.rs)
 - [store.rs](file://crates/mail-service/src/store.rs)
-- [api.rs](file://crates/mail-service/tests/api.rs)
-- [自动化用例明细.csv](file://docs/完整验收报告-20261215/自动化用例明细.csv)
-- [性能实测明细.csv](file://docs/完整验收报告-20261215/性能实测明细.csv)
-- [可配置架构实施计划.md](file://docs/07-可配置架构实施计划.md)
-- [mail.example.toml](file://config/mail.example.toml)
-- [MailPage.tsx](file://clients/web/src/pages/MailPage.tsx)
-- [MailComposer.tsx](file://clients/web/src/pages/MailComposer.tsx)
-- [mail.ts](file://clients/web/src/api/mail.ts)
-- [mailWatch.ts](file://clients/web/src/alerts/mailWatch.ts)
+- [encoding_fix.rs](file://crates/mail-service/src/encoding_fix.rs)
+- [tests/api.rs](file://crates/mail-service/tests/api.rs)
 </cite>
 
 ## 目录
-1. [项目概述](#项目概述)
+
+1. [简介](#简介)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
-5. [关键流程时序图](#关键流程时序图)
-6. [详细组件分析](#详细组件分析)
-7. [依赖关系分析](#依赖关系分析)
-8. [性能与连接池考虑](#性能与连接池考虑)
-9. [账号配置项](#账号配置项)
-10. [常见问题排查](#常见问题排查)
-11. [前端联用说明](#前端联用说明)
-12. [结论](#结论)
+5. [关键组件深度分析](#关键组件深度分析)
+6. [依赖关系分析](#依赖关系分析)
+7. [性能与资源设计](#性能与资源设计)
+8. [API 示例](#api-示例)
+9. [测试要点](#测试要点)
+10. [故障排查指引](#故障排查指引)
+11. [总结](#总结)
 
-## 项目概述
+## 简介
 
-`mail-service` 是 IMChat 的企业邮件桥接模块。它不直接充当企业邮箱服务器，而是让每个登录用户绑定自己的上游邮箱；服务端保存加密后的 IMAP/SMTP 凭据，再作为代理执行收信、写信、移动、星标、标签和草稿等操作。
+`mail-service` 是 IMChat 中的邮件桥接服务。它的职责是把员工端“收件箱、已发送、草稿、归档、回收站”以及收信、已读上报等操作，翻译为对上游企业邮箱的真实 IMAP / SMTP 调用。
 
-代码注释明确说明浏览器不会直连用户邮箱：凭据只保存在服务端数据库，正文与附件也不落库。当前存在两种实现：生产路径使用 `ImapSmtpProvider` 走真实 IMAP/SMTP；开发路径使用 `DemoProvider` 提供内存种子邮件。归档、回收站、标签等能力由文件夹探测结果决定，缺少相应文件夹时按数据库标记或本地标记降级。
+服务不存储邮件正文和附件：正文只进入进程内短期内存缓存；附件以 `file_id` 引用形式通过 `file-service` 按需下载后再随信发送或按需回传客户端。真正的账户配置、凭证、文件夹角色与标签都落在 PostgreSQL。
 
-该模块对外暴露 REST API，由网关转发到 `mail-service`，所有业务接口默认要求 JWT；健康检查、指标与公开系统接口可免认证。
+服务提供两种实现：
+
+| 模式 | 数据位置 | 适用场景 |
+|---|---|---|
+| 演示邮箱 | 每用户一份内存数据，懒加载种子邮件 | 未配置数据库时的本地联调与 UI 演示 |
+| IMAP/SMTP 桥接 | 每人绑定一个上游邮箱，凭据 AES 加密存储在 `mail_accounts` | 生产环境 |
 
 ## 项目结构
 
+模块组织围绕“抽象 — 演示 — 真实 — 持久化 — 协议路由”展开。
+
 ```mermaid
 graph TB
-    subgraph "前端 Web 应用"
-        MailPage["MailPage<br/>收件箱、阅读、操作入口"]
-        MailComposer["MailComposer<br/>写信、草稿、附件上传"]
-        ApiClient["api/mail.ts<br/>REST 请求封装"]
-        Watcher["alerts/mailWatch.ts<br/>新邮件轮询"]
-    end
+    Main["main.rs<br/>启动、密钥校验、轮询任务"]
+    Lib["lib.rs<br/>AppState 与模块声明"]
+    Store["store.rs<br/>MailProvider 抽象、消息键、枚举"]
+    Demo["demo.rs<br/>内存种子邮箱"]
+    ImapSmtp["imap_smtp.rs<br/>IMAP 收信、SMTP 发信、能力探测"]
+    Compose["compose.rs<br/>草稿原始报文、待发邮件体"]
+    Parser["parser.rs<br→ 解析、乱码修复、HTML 消毒"]
+    Uid["uid.rs<br/>UID → UUID 编码解码"]
+    Account["account.rs<br/>多账号、凭据加解密、连接测试"]
+    Crypto["crypto.rs<br/>AES-256-GCM 凭据加密"]
+    Folders["folders.rs<br/>文件夹角色、标签、归档标记"]
+    Watcher["watcher.rs<br/>新邮件增量轮询"]
+    Routes["routes.rs<br/>REST 路由与鉴权"]
+    Tests["tests/api.rs<br/>路由集成测试"]
+    Cargo["Cargo.toml<br/>依赖与说明"]
 
-    subgraph "mail-service"
-        Routes["routes.rs<br/>路由与 JWT 中间件"]
-        Account["account.rs<br/>IMAP/SMTP 账号存储"]
-        Bridge["imap_smtp.rs<br/>IMAP 收信 / SMTP 发信"]
-        Compose["imap_smtp/compose.rs<br/>MIME 构造与草稿报文"]
-        Parser["imap_smtp/parser.rs<br/>解析、乱码修复、HTML 消毒"]
-        Uid["imap_smtp/uid.rs<br/>UUID 编码与校验"]
-        Folders["folders.rs<br/>文件夹角色与标签"]
-        Demo["demo.rs<br/>演示邮箱"]
-        Cipher["crypto.rs<br/>凭据加密"]
-        Store["store.rs<br/>数据模型与提供者抽象"]
-        Watcher["watcher.rs<br/>定时轮询活跃用户"]
-        Encoding["encoding_fix.rs<br/>中文乱码修复"]
-    end
-
-    subgraph "外部依赖"
-        Pg["PostgreSQL<br/>账号、文件夹、标签"]
-        Upstream["上游 IMAP/SMTP 邮箱服务器"]
-        FileSvc["file-service<br/>附件下载"]
-    end
-
-    MailPage --> ApiClient
-    MailComposer --> ApiClient
-    Watcher --> ApiClient
-    ApiClient --> Routes
-    Routes --> Account
-    Routes --> Bridge
-    Routes --> Folders
+    Main --> Lib
+    Main --> Account
+    Main --> Crypto
+    Main --> Folders
+    Main --> ImapSmtp
+    Main --> Routes
+    Main --> Watcher
+    Lib --> Store
+    Routes --> Store
     Routes --> Demo
-    Bridge --> Account
-    Bridge --> Folders
-    Bridge --> Compose
-    Bridge --> Parser
-    Bridge --> Uid
-    Bridge --> Encoding
-    Account --> Cipher
-    Folders --> Pg
-    Account --> Pg
-    Bridge --> Upstream
-    Demo --> Pg
-    Watcher --> Bridge
+    Routes --> ImapSmtp
+    Routes --> Account
+    Routes --> Folders
+    ImapSmtp --> Store
+    ImapSmtp --> Account
+    ImapSmtp --> Folders
+    ImapSmtp --> Parser
+    ImapSmtp --> Compose
+    ImapSmtp --> Uid
+    Routes --> Tests
 ```
 
-**图表来源**
+**图源**
+
 - [lib.rs:1-37](file://crates/mail-service/src/lib.rs#L1-L37)
 - [main.rs:1-132](file://crates/mail-service/src/main.rs#L1-L132)
-- [routes.rs:1-120](file://crates/mail-service/src/routes.rs#L1-L120)
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [folders.rs:1-40](file://crates/mail-service/src/folders.rs#L1-L40)
-- [encoding_fix.rs:1-20](file://crates/mail-service/src/encoding_fix.rs#L1-L20)
-- [crypto.rs:1-106](file://crates/mail-service/src/crypto.rs#L1-L106)
-- [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
-- [demo.rs:1-120](file://crates/mail-service/src/demo.rs#L1-L120)
-- [compose.rs:1-30](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L30)
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [uid.rs:1-10](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L10)
+- [store.rs:1-200](file://crates/mail-service/src/store.rs#L1-L200)
+- [routes.rs:1-200](file://crates/mail-service/src/routes.rs#L1-L200)
 
 **章节来源**
+
 - [lib.rs:1-37](file://crates/mail-service/src/lib.rs#L1-L37)
 - [main.rs:1-132](file://crates/mail-service/src/main.rs#L1-L132)
+- [Cargo.toml:1-43](file://crates/mail-service/Cargo.toml#L1-L43)
 
 ## 核心组件
 
-| 组件 | 职责 | 关键状态或约束 |
-|---|---|---|
-| `AppState` | 注入邮件提供者、全局设置、可选账号库、文件夹库、文件服务地址与 JWT | 演示模式时 `accounts` 与 `folders` 为 `None` |
-| `MailAccountService` | 用户级 IMAP/SMTP 账号 CRUD、凭据解密、连接测试 | 密码不进入视图；首次保存必须提供密码或授权码 |
-| `ImapSmtpProvider` | 真实 IMAP/SMTP 桥接、列表、详情、发送、移动、未读计数、收件箱轮询 | 每次调用读取并解密当前用户凭据；正文带大小上限的短期缓存 |
-| `compose::build_message` | 构造纯文本、`multipart/alternative`、`multipart/mixed` 三种 MIME 结构 | 仅合法地址才生成 `Mailbox` |
-| `compose::build_draft_raw` | 拼接 RFC 5322 草稿原始报文，避免 `Envelope` 校验拒绝空收件人 | 主题用 base64、正文按行长度拆分 |
-| `parser::parse_message` | 解析 IMAP 原始报文，含替换字符检测、字段回填与 HTML 消毒 | 解析失败仍返回稳定 `id` 与兜底标题 |
-| `Uid 编解码` | 把 `[folder][uidvalidity][uid]` 压成 UUID，反解时校验尾部 8 字节 | v1 旧 id 尾部全 0；v2 通过尾段存在性区分 |
-| `FolderRoleStore` | 持久化“手动 > 自动”的文件夹映射、能力探测、标签与归档标记 | 有审计表与失效标记；管理端与员工端共享同一份映射 |
-| `DemoProvider` | 每用户内存信箱 + 三封种子邮件 | 不连接外部邮箱，附件下载返回空 |
-| `MailCipher` | AES-256-GCM 加密凭据 | 生产缺失 `EIM_MAIL_KEY` 拒绝启动 |
-| `watcher` | 仅对近 30 分钟访问过邮箱的用户轮询收件箱 | 并发固定，失败不阻断其他用户 |
-| `encoding_fix` | 出现替换字符时回退 GB18030/GBK 重解析，拼接被拆分的编码词 | 正常 UTF-8 邮件不修改原文 |
-| `routes` | REST 路由、JWT 中间件、错误码分类、容量校验 | 演示模式禁止管理员写入文件夹映射 |
+### 抽象层 MailProvider
+
+`store.rs` 定义了服务的统一契约：
+
+| 方法 | 语义 |
+|---|---|
+| `ensure_mailbox` | 确保目标用户的邮箱会话可用 |
+| `discover_folders` | 只读探测收件箱外的文件夹与 MOVE、UIDPLUS 能力 |
+| `list` | 分页列出某个文件夹的摘要 |
+| `get` | 按 id 取完整邮件并标记已读 |
+| `send` | 通过 SMTP 发信，返回已落箱的消息 |
+| `save_draft` | 保存或覆盖服务器草稿 |
+| `attachment` | 按序号从原信中取出附件字节 |
+| `unread_count` | 读取某个文件夹未读数 |
+| `poll_inbox` | 对活跃用户执行一次新邮件检测 |
+| `active_users` | 返回最近访问过邮箱的用户集合 |
+| `inbox_state` / `inbox_fresh` | 供 `/inbox/state` 做轻量增量通知 |
+| `redetect_folders` | 管理端强制重探 |
+
+稳定消息键 `message_key` 优先使用规范化后的 `Message-ID`，否则用“邮箱地址 + 时间 + 主题哈希”兜底。这使“归档标记”“标签”不受 IMAP UID 失效影响。
 
 **章节来源**
-- [lib.rs:20-37](file://crates/mail-service/src/lib.rs#L20-L37)
-- [account.rs:1-120](file://crates/mail-service/src/account.rs#L1-L120)
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [compose.rs:1-30](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L30)
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [uid.rs:1-10](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L10)
-- [folders.rs:1-120](file://crates/mail-service/src/folders.rs#L1-L120)
+
+- [store.rs:1-200](file://crates/mail-service/src/store.rs#L1-L200)
+
+### 账户模型与凭证加密
+
+`account.rs` 维护 `mail_accounts`，每个用户一行的上游 IMAP / SMTP 地址、端口、登录账号与密码密文；`password_set` 字段控制前端是否提示重新输入密码。它对外只提供视图接口，明文从不返回。
+
+实际连接需要的 `MailCredentials` 只在进程内使用，且没有 `Debug` / `Serialize`，避免被日志或 API 输出泄露。
+
+| 行为 | 规则 |
+|---|---|
+| 首次保存 | `email` 必须含 `@` 与 `.`；空密码直接报错 |
+| 更新保存 | 留空密码时沿用旧密文 |
+| 查询 | 未绑定返回未配置视图 |
+| 测试 | 按请求覆盖部分字段后真正连 IMAP 与 SMTP |
+| 解绑 | 删除账号并同时作废本机缓存密钥 |
+| 端口 | 默认 IMAP 993、SMTP 465；0 视为非法 |
+
+**章节来源**
+
+- [account.rs:1-200](file://crates/mail-service/src/account.rs#L1-L200)
+- [account.rs:201-382](file://crates/mail-service/src/account.rs#L201-L382)
+
+`crypto.rs` 使用 AES-256-GCM，存储格式为 base64(12 字节随机 nonce + 密文 + 16 字节 tag)。密钥来自环境变量，经 SHA-256 派生为 32 字节；严格模式下缺少密钥会拒绝启动，开发模式使用固定密钥便于联调。
+
+**章节来源**
+
 - [crypto.rs:1-106](file://crates/mail-service/src/crypto.rs#L1-L106)
+
+### 文件夹角色映射
+
+`folders.rs` 把四个角色——“已发送、草稿、回收站、归档”——落到用户级 PostgreSQL。自动探测结果不会覆盖管理员手动指定记录，因此管理端能最终覆盖第三方服务器的命名差异。
+
+| 优先级 | 结果 |
+|---|---|
+| 最高 | 管理端手工指定的 `manual` 记录 |
+| 中间 | 自动探测落库的 `auto` 记录 |
+| 最低 | 服务器上不存在该文件夹，对应功能降级到数据库 |
+
+归档在无法通过服务器文件夹落盘时，改由 `mail_archive_marks` 记录 `message_key`，并由 `list_folder` 在收件箱结果里合成归档视图。
+
+同时维护：
+
+- `mail_capabilities`：MOVE、UIDPLUS、上次探测时间与可选文件夹列表。
+- `mail_labels` 与 `mail_label_links`：仅本应用可见的标签。
+- `mail_folder_role_audit`：手工变更审计。
+- `MAIL_NOT_CONFIGURED_CODE`、`MAIL_STALE_ID_CODE`、`MAIL_STORE_UNAVAILABLE_CODE` 等错误码常量。
+
+**章节来源**
+
+- [folders.rs:1-200](file://crates/mail-service/src/folders.rs#L1-L200)
+- [folders.rs:201-626](file://crates/mail-service/src/folders.rs#L201-L626)
+
+### IMAP/SMTP 桥接
+
+`imap_smtp.rs` 是单用户到其自身上游邮箱的连接中枢。主要设计要点如下：
+
+- 每次调用按 `user_id` 拉取并解密凭据。
+- 列表、未读数、DISCOVERY 有内存 TTL，避免页面刷新反复连接 IMAP。
+- 正文缓存限制总体大小、单用户大小，并按 LRU 淘汰；超过阈值的大邮件不进缓存。
+- 特殊文件夹先匹配 IMAP 特殊属性，再匹配常见英文与中文命名，最后逐个 SELECT 探测。
+- 没有回收站时，退化为 INBOX 上的 `\Deleted` 视图。
+- 发送成功后尝试 APPEND 到 Sent 文件夹。
+
+```mermaid
+flowchart TD
+    Start(["调用桥接方法"]) --> Creds["按 user_id 解密凭据"]
+    Creds --> Connect["建立 IMAP 或 SMTP 连接"]
+    Connect --> Cap{"是否可探测能力"}
+    Cap -->|是| Caps["CAPABILITY、LIST、SELECT"]
+    Cap -->|否| Conservative["保守降级：不用 MOVE、UID EXPUNGE"]
+    Caps --> Folder{"目标文件夹是否存在"}
+    Folder -->|存在| Action["列表、获取、移动、标记已读、附件"]
+    Folder -->|不存在| Fallback["Sent/Drafts 返回空列表<br/>Trash 退化 Deleted 视图"]
+    Action --> Cache["写入摘要与正文缓存"]
+    Fallback --> Cache
+    Cache --> Done(["返回或降级结果"])
+```
+
+**图源**
+
+- [imap_smtp.rs:201-616](file://crates/mail-service/src/imap_smtp.rs#L201-L616)
+
+**章节来源**
+
+- [imap_smtp.rs:1-200](file://crates/mail-service/src/imap_smtp.rs#L1-L200)
+- [imap_smtp.rs:201-616](file://crates/mail-service/src/imap_smtp.rs#L201-L616)
+
+### compose、parser 与 uid 解析链路
+
+```mermaid
+graph LR
+    Route["routes.rs<br/>发送/草稿请求"] --> Compose["compose.rs<br/>build_message"]
+    Route --> Compose
+    Compose --> Smtp["SMTP 异步传输"]
+    Route --> Draft["build_draft_raw<br/>RFC 5322 原始报文"]
+    Imap["imap_smtp.rs<br/>BODY.PEEK[]"] --> Parse["parser.rs<br/>parse_message"]
+    Parse --> Fix["encoding_fix.rs<br/>GBK/GB18030 乱码修复"]
+    Fix --> Html["sanitize_html<br/>白名单消毒"]
+    Parse --> Uid["uid.rs<br/>encode_uid"]
+    Uid --> Body["Cache.bodies"]
+```
+
+**图源**
+
+- [compose.rs:1-130](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L130)
+- [parser.rs:1-200](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L200)
+- [parser.rs:201-299](file://crates/mail-service/src/imap_smtp/parser.rs#L201-L299)
+- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
+
+`compose.rs` 有两个分工：
+
+- `build_message` 用于正式发送：纯文本单独发送；有 HTML 时用 `multipart/alternative`；有附件时外层再用 `multipart/mixed` 包装。
+- `build_draft_raw` 手工拼 RFC 5322 草稿，因为草稿可能没有收件人，不能走常规的 Envelope 校验。主题按 UTF-8 Base64 编码，正文按 Base64 分 76 字符换行。
+
+`parser.rs` 负责：
+
+- 首字段取 `from` 列表第一项；`to` 保留完整列表。
+- 纯文本为空时回退为清理后的 HTML 文本。
+- HTML 正文交给 `ammonia` 白名单消毒。
+- 只有出现替换字符时才触发 GBK/GB18030 修复。
+- 附件元信息按原始顺序暴露 index，供下载接口定位。
+
+`uid.rs` 把 IMAP 的 folder、`UIDVALIDITY`、uid 编码进 16 字节的 UUID：
+
+- v2：首字节表示文件夹，[1..5] 是 `UIDVALIDITY`，[5..9] 是 uid，[9..16] 恒为 0。
+- v1 兼容：尾部全 0 且 [1..5] 非零，把 [1..5] 当作 uid。
+- `norm_uidvalidity` 把 0 归一为 1，避免历史数据与布局冲突。
+
+**章节来源**
+
+- [compose.rs:1-130](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L130)
+- [parser.rs:1-299](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L299)
+- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
+
+### 中文 GBK/GB18030 乱码修复
+
+`encoding_fix.rs` 的定位是“安全修补器”，不是首选解码方式。
+
+处理流程：
+
+1. 先用 mail-parser 正常解析。
+2. 检查主题、正文、发件人名、收件人名是否含 U+FFFD 替换字符。
+3. 若主题是拆段编码词，先按 RFC 2047 合并相同字符集、相同编码的相邻编码词重新解码。
+4. 仍有替换字符时，使用 `encoding_rs` 按 GB18030 修正原始字节后二次解析。
+5. 逐个字段只采用修好的值；仍失败时记录带主题的警告日志。
+6. 正常邮件不做任何修改，保证最小干扰。
+
+**章节来源**
+
+- [encoding_fix.rs:1-200](file://crates/mail-service/src/encoding_fix.rs#L1-L200)
+
+### 浏览器 HTML 正文消毒
+
+`sanitize_html` 使用氨水式白名单机制，允许表格、标题、链接、图片、粗斜体、引用块等，并保留内联样式和 class。额外做了三项防护：
+
+- 禁止脚本与事件处理属性。
+- `<img>` 追加 `rel="noopener noreferrer"`。
+- 远程图片注入无引用头与 `loading="lazy"`，降低来源泄露风险。
+
+`strip_html` 只负责纯文本回退：剥离标签，再把常用实体转回字符。
+
+**章节来源**
+
+- [parser.rs:201-299](file://crates/mail-service/src/imap_smtp/parser.rs#L201-L299)
+
+### Watcher 订阅与增量同步
+
+`watcher.rs` 是一个常驻协程：
+
+- 通过 `EIM_MAIL_POLL_SECS` 控制间隔；`0` 关闭，小于 10 秒按 10 秒处理。
+- 每轮最多并发 `CONCURRENCY = 4` 个用户轮询。
+- 仅对活跃用户的收件箱发起一条轻量 STATUS 请求。
+- 有新邮件才拉最新邮件并入列表缓存。
+- 30 分钟内未访问邮箱的用户不再轮询。
+- 用户轮询失败只记 debug 日志，不影响其他用户与整体循环。
+
+```mermaid
+sequenceDiagram
+    participant Cron as "定时轮询"
+    participant Provider as "MailProvider"
+    participant Cache as "内存缓存"
+    participant Client as "客户端 inbox/state"
+
+    Cron->>Provider: 拉取活跃用户
+    loop 每个用户
+        Provider->>Provider: poll_inbox(user)
+        Provider-->>Cache: 刷新 UIDNEXT、未读与摘要
+    end
+    Client->>Provider: GET /inbox/state?after=uid_next
+    Provider-->>Client: uid_validity、uid_next、unread、fresh
+```
+
+**图源**
+
 - [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
-- [encoding_fix.rs:1-60](file://crates/mail-service/src/encoding_fix.rs#L1-L60)
-- [demo.rs:1-120](file://crates/mail-service/src/demo.rs#L1-L120)
+
+**章节来源**
+
+- [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
+- [main.rs:100-132](file://crates/mail-service/src/main.rs#L100-L132)
+
+### demo.rs 演示数据
+
+演示提供者每用户一个 `RwLock<HashMap>` 邮箱；首次访问 `list` 或 `get` 时懒加载三封种子邮件：
+
+- IT 服务部账号安全提醒，未读。
+- 人力资源部考勤与团建通知，未读。
+- EIM 系统上线公告，已读且加星。
+
+演示模式的 `FolderDiscovery` 固定返回标准五类文件夹，并把 `can_move`、`can_uidplus` 设为 true，以便本地验证服务器路径与数据库降级路径。
+
+**章节来源**
+
+- [demo.rs:1-200](file://crates/mail-service/src/demo.rs#L1-L200)
+
+### routes.rs 暴露的 API
+
+路由分为公共端点和受保护的 `/api/v1` 端点。公共端点包括健康检查和系统指标。其余接口需要 `Authorization: Bearer <JWT>`，并使用 `common::jwt::verify_access` 校验；未绑定邮箱、权限不足、附件不可用等情况都会返回明确的业务错误码。
+
+| 方法 | 路径 | 职责 |
+|---|---|---|
+| GET | `/healthz` | 服务存活 |
+| GET | `/metrics` | Prometheus 指标 |
+| GET | `/api/v1/system/stats` | 内部采集 mode=demo/bridge |
+| GET | `/api/v1/mail/folders` | 五个文件夹及其未读数 |
+| GET | `/api/v1/mail/capabilities` | 回收站、归档、标签的落盘位置 |
+| GET | `/api/v1/mail/inbox/state` | 无连接的新邮件增量状态 |
+| GET | `/api/v1/mail/cache-key` | 本机缓存加密根密钥 |
+| GET | `/api/v1/mail/messages` | 分页列表，支持 `folder` 与 `q` |
+| POST | `/api/v1/mail/messages` | 发送邮件 |
+| GET | `/api/v1/mail/messages/{id}` | 查看并标记已读 |
+| DELETE | `/api/v1/mail/messages/{id}` | 删除邮件 |
+| POST | `/api/v1/mail/messages/{id}/flag` | 星标开关 |
+| GET | `/api/v1/mail/messages/{id}/attachments/{index}` | 下载原信中的附件 |
+| POST | `/api/v1/mail/messages/{id}/labels` | 打标签或取消 |
+| GET | `/api/v1/mail/labels` | 列表 |
+| POST | `/api/v1/mail/labels` | 新建 |
+| DELETE | `/api/v1/mail/labels/{name}` | 删除 |
+| POST | `/api/v1/mail/messages/{id}/move` | 移入回收站或归档 |
+| GET | `/api/v1/mail/account` | 当前用户绑定视图 |
+| PUT | `/api/v1/mail/account` | 新增或更新绑定 |
+| DELETE | `/api/v1/mail/account` | 解绑 |
+| POST | `/api/v1/mail/account/test` | 按请求或已存配置测试连接 |
+| POST | `/api/v1/mail/drafts` | 保存草稿 |
+| GET | `/api/v1/admin/mail/accounts` | 管理端账号清单 |
+| GET | `/api/v1/admin/mail/accounts/{user_id}/folders` | 角色映射与可选项 |
+| PUT | `/api/v1/admin/mail/accounts/{user_id}/folders` | 手工覆盖 |
+| POST | `/api/v1/admin/mail/accounts/{user_id}/folders/probe` | 强制重探 |
+| DELETE | `/api/v1/admin/mail/accounts/{user_id}/folders/{role}` | 恢复自动 |
+| GET | `/api/v1/admin/mail/accounts/{user_id}/audit` | 变更审计 |
+
+所有业务请求均先执行 `ensure_mailbox`，然后按 `AppState.provider` 派发。管理端路由额外要求 `admin` 角色，并在演示模式下返回不可用错误码。
+
+**章节来源**
+
+- [routes.rs:1-200](file://crates/mail-service/src/routes.rs#L1-L200)
+- [routes.rs:201-719](file://crates/mail-service/src/routes.rs#L201-L719)
+- [routes.rs:750-1221](file://crates/mail-service/src/routes.rs#L750-L1221)
 
 ## 架构总览
 
 ```mermaid
-sequenceDiagram
-    participant 前端 as "MailPage / MailComposer"
-    participant 网关 as "HTTP 网关"
-    participant 路由 as "routes.rs"
-    participant 账号 as "MailAccountService"
-    participant 桥接 as "ImapSmtpProvider"
-    participant 解析 as "parser::parse_message"
-    participant ID as "encode_uid/decode_uid"
-    participant 数据库 as "PostgreSQL"
-    participant 邮箱 as "上游 IMAP/SMTP"
+graph TB
+    Web["Web 客户端"]
+    Admin["管理后台"]
+    Jwt["JWT 鉴权"]
+    Router["routes.rs"]
+    Provider["MailProvider"]
+    Demo["DemoProvider"]
+    Bridge["ImapSmtpProvider"]
+    Pg["PostgreSQL"]
+    Imap["IMAP 服务器"]
+    Smtp["SMTP 服务器"]
+    File["file-service"]
 
-    前端->>网关: POST /api/v1/mail/messages
-    网关->>路由: 转发邮件 API
-    路由->>路由: 校验 JWT 与参数
-    路由->>账号: 读取并解密当前用户凭据
-    账号->>数据库: SELECT mail_accounts
-    账号-->>路由: MailCredentials
-    路由->>桥接: send(user, to, subject, body, body_html, attachments)
-    桥接->>邮箱: SMTP 发送
-    桥接->>解析: parse_message 解析已发送邮件副本
-    解析->>ID: encode_uid(folder, uidvalidity, uid)
-    ID-->>解析: MailMessage.id
-    解析-->>桥接: MailMessage（HTML 已消毒）
-    桥接-->>路由: 已发送摘要
-    路由-->>前端: HTTP 响应
-
-    Note over 桥接,数据库: 正文、附件字节不落入 mail-service 数据库
+    Web --> Jwt
+    Admin --> Jwt
+    Jwt --> Router
+    Router --> Provider
+    Provider --> Demo
+    Provider --> Bridge
+    Bridge --> Imap
+    Bridge --> Smtp
+    Bridge --> Pg
+    Demo --> Pg
+    Bridge --> File
+    Router --> File
 ```
 
-**图表来源**
-- [main.rs:40-112](file://crates/mail-service/src/main.rs#L40-L112)
-- [routes.rs:1-120](file://crates/mail-service/src/routes.rs#L1-L120)
-- [account.rs:100-160](file://crates/mail-service/src/account.rs#L100-L160)
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
+**图源**
 
-服务启动阶段完成密钥与安全校验，并根据是否配置 PostgreSQL 选择 `DemoProvider` 或 `ImapSmtpProvider`；随后拉起收件箱轮询任务并与 Axum 监听端口。演示模式仅记录警告日志，生产严格拒绝在未配置账号库的情况下启动。
+- [main.rs:36-100](file://crates/mail-service/src/main.rs#L36-L100)
+- [lib.rs:25-37](file://crates/mail-service/src/lib.rs#L25-L37)
+- [routes.rs:140-200](file://crates/mail-service/src/routes.rs#L140-L200)
+
+启动时根据 `EIM_DATABASE_URL` 与 `EIM_MAIL_DEMO` 选择：
+
+1. 未配置数据库且处于严格模式：直接拒绝启动。
+2. 未配置数据库或显式演示模式：用 `DemoProvider`。
+3. 配置了数据库：初始化 `MailCipher`、`MailAccountService`、`FolderRoleStore`，构造 `ImapSmtpProvider`。
+
+随后挂载限流、请求 ID、CORS 与认证中间件，并以 `watcher::run` 拉起后台轮询。
 
 **章节来源**
+
 - [main.rs:1-132](file://crates/mail-service/src/main.rs#L1-L132)
+- [lib.rs:20-37](file://crates/mail-service/src/lib.rs#L20-L37)
 
-## 关键流程时序图
+## 关键组件深度分析
 
-### 收信时序
+### account.rs 账户模型
 
-```mermaid
-sequenceDiagram
-    participant 前端 as "MailPage"
-    participant 路由 as "routes.rs"
-    participant 桥接 as "ImapSmtpProvider"
-    participant 账号 as "MailAccountService"
-    participant 解析 as "parser::parse_message"
-    participant ID as "encode_uid"
-    participant IMAP as "上游 IMAP 服务器"
-    participant 缓存 as "进程内 Cache"
+`MailAccountView` 永远不含密码，`password_set` 由 `password_enc` 是否为空推断。`MailCredentials` 只供连接器与测试使用，没有序列化能力。
 
-    前端->>路由: GET /api/v1/mail/messages
-    路由->>账号: credentials(user)
-    账号-->>路由: 加密凭据解出的连接信息
-    路由->>桥接: list(user, folder, query, limit, offset)
-    桥接->>缓存: 命中列表缓存或过期 TTL
-    alt 缓存有效
-        缓存-->>桥接: MailSummary 列表
-    else 需要连接邮箱
-        桥接->>IMAP: SEARCH ALL 取最近 50 封
-        IMAP-->>桥接: UID 列表
-        桥接->>IMAP: FETCH (FLAGS BODY.PEEK[])
-        IMAP-->>桥接: 原始报文
-        桥接->>解析: parse_message(raw, folder, uidvalidity, uid)
-        解析->>ID: encode_uid(folder, uidvalidity, uid)
-        ID-->>解析: MailMessage.id
-        解析->>桥接: MailMessage（HTML 已消毒）
-        桥接->>缓存: put_body 写入短期正文缓存
-    end
-    桥接-->>路由: (摘要列表, total)
-    路由-->>前端: JSON
-```
+`save` 使用 UPSERT，按 `user_id` 主键幂等覆盖；`delete` 同时删账号和本机缓存密钥，使其它设备上的缓存再次不可用。`cache_key` 首次生成 32 字节密钥，并用 `ON CONFLICT ... DO NOTHING` 避免并发重复覆盖。`test` 复用已有配置做真实连通性检查，错误类型可区分 auth、dns、port、tls 等。
 
-**图表来源**
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [parser.rs:120-160](file://crates/mail-service/src/imap_smtp/parser.rs#L120-L160)
-- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
-- [routes.rs:560-700](file://crates/mail-service/src/routes.rs#L560-L700)
-
-### 写信时序
-
-```mermaid
-flowchart TD
-    Start(["开始"]) --> ValidateTo["校验收件人与主题"]
-    ValidateTo --> HasAttachments{"是否有附件"}
-    HasAttachments -->|是| CheckUploaded["校验每个附件已生成 file_id"]
-    CheckUploaded --> SizeCheck{"单个文件不超过 10 MB<br/>合计不超过 20 MB"}
-    SizeCheck -->|超限| ShowError["提示无法发送"]
-    SizeCheck -->|符合| BuildMsg["compose::build_message"]
-    HasAttachments -->|否| BuildMsg
-    BuildMsg --> PlainOnly{"只有纯文本？"}
-    PlainOnly -->|是| BodyOnly["message.body(body)"]
-    PlainOnly -->|否| Alternative["multipart/alternative"]
-    BodyOnly --> MixedCheck{"有附件？"}
-    Alternative --> MixedCheck
-    MixedCheck -->|是| MixedWrap["再包 multipart/mixed<br/>正文放第一部分"]
-    MixedCheck -->|否| Send["发送"]
-    MixedWrap --> Send
-    Send --> MoveSent["尝试把已发送副本加入已发送文件夹"]
-    MoveSent --> Success(["返回已发送摘要"])
-    ShowError --> End(["结束"])
-    Success --> End
-```
-
-**图表来源**
-- [MailComposer.tsx:100-210](file://clients/web/src/pages/MailComposer.tsx#L100-L210)
-- [routes.rs:180-240](file://crates/mail-service/src/routes.rs#L180-L240)
-- [compose.rs:70-130](file://crates/mail-service/src/imap_smtp/compose.rs#L70-L130)
-- [store.rs:280-360](file://crates/mail-service/src/store.rs#L280-L360)
-
-前端先把附件上传到文件服务，只向邮件服务传递 `file_id`；后端按引用去取字节，因此邮件服务本身不承载大文件主体。
-
-## 详细组件分析
-
-### 账户与连接管理
-
-账户表按 `user_id` 主键保存 `email`、`imap_host`、`imap_port`、`smtp_host`、`smtp_port`、`username` 和 `password_enc`。API 只暴露 `MailAccountView`，其中不含明文或密文密码，只有 `password_set` 布尔。
-
-`save` 先做邮箱格式、IMAP/SMTP 地址必填、端口范围、用户名回退逻辑，再用 `MailCipher` 加密后通过 `INSERT ... ON CONFLICT DO UPDATE` 幂等保存。`delete` 同时删除账号与本机缓存密钥；解绑会让以前在设备上缓存的邮件无法再解密。
-
-连接测试会合并“本次输入”与“已有账号”，字段留空表示沿用已有值；最终拼装 `MailCredentials` 交给底层探测函数。
-
-```mermaid
-classDiagram
-    class MailAccountService {
-        -pool PgPool
-        -cipher MailCipher
-        +connect(url, max_connections, cipher) MailAccountService
-        +view(user) MailAccountView
-        +credentials(user) MailCredentials
-        +save(user, input) MailAccountView
-        +delete(user) MailResult
-        +cache_key(user) MailResult
-        +test(user, input) MailTestResult
-    }
-
-    class MailCredentials {
-        +email String
-        +imap_host String
-        +imap_port u16
-        +smtp_host String
-        +smtp_port u16
-        +username String
-        +password String
-    }
-
-    class MailTestResult {
-        +ok bool
-        +error Option~String~
-        +kind Option~String~
-    }
-
-    MailAccountService --> MailCredentials : "返回进程内凭据"
-    MailAccountService --> MailTestResult : "测试 IMAP/SMTP 连通性"
-```
-
-**图表来源**
-- [account.rs:80-160](file://crates/mail-service/src/account.rs#L80-L160)
-- [account.rs:200-300](file://crates/mail-service/src/account.rs#L200-L300)
-- [account.rs:300-382](file://crates/mail-service/src/account.rs#L300-L382)
+| 输入 | 默认 |
+|---|---|
+| `username` 为空 | 回退到 `email` |
+| `imap_port` / `smtp_port` 为空 | 993 / 465 |
+| `password` 为空 | 更新时沿用旧密文，保存时必须提供 |
 
 **章节来源**
-- [account.rs:1-120](file://crates/mail-service/src/account.rs#L1-L120)
-- [account.rs:200-382](file://crates/mail-service/src/account.rs#L200-L382)
 
-### IMAP 与 SMTP 桥接
+- [account.rs:1-200](file://crates/mail-service/src/account.rs#L1-L200)
+- [account.rs:201-382](file://crates/mail-service/src/account.rs#L201-L382)
 
-`ImapSmtpProvider` 的职责可以概括为：
+### imap_smtp.rs 的连接、解析与缓存
 
-1. 每次调用从 `MailAccountService` 取出并解密当前用户凭据。
-2. 通过 `async_imap` 连接目标 `imap_host`，按 `user_id` 隔离会话。
-3. 列表优先读取进程内缓存，过期后再拉最新 50 封并解析。
-4. 附件与 HTML 正文都只在请求链路中持有，不走本模块存储层。
-5. 特殊文件夹采用“IMAP 属性 → 常见名 → 逐个 SELECT 探测”。
+连接超时、列表上限、正文缓存上限都是硬约束，防止一个大用户拖慢整个服务。
 
-内部 `Cache` 维护以下条目：
+| 常量 | 作用 |
+|---|---|
+| `RECENT_LIMIT = 50` | 单次列表最多拉取的邮件数 |
+| `CACHE_TTL = 30 秒` | 列表与未读数缓存有效期 |
+| `DISCOVERY_TTL = 600 秒` | 文件夹能力缓存 |
+| `BODY_TTL = 600 秒` | 正文缓存过期 |
+| `ACTIVE_WINDOW = 1800 秒` | 停止轮询阈值 |
+| `IMAP_CONNECT_TIMEOUT = 15 秒` | IMAP 连接超时 |
+| `BODY_CACHE_MAX_BYTES ≈ 128MB` | 全局正文缓存上限 |
+| `BODY_CACHE_USER_MAX_BYTES = 4MB` | 单用户正文上限 |
+| `BODY_CACHE_MAX_ENTRY_BYTES = 1MB` | 大于此值不缓存正文 |
 
-| 缓存类型 | 生命周期 | 淘汰规则 |
-|---|---|---|
-| 文件夹列表 | 约 30 秒 | 按键 `(user_id, folder)` 过期 |
-| 未读数 | 约 30 秒 | 同上 |
-| 邮件正文 | 最长 600 秒 | 单用户最大 4 MB，整体最大 128 MB；超过条目限制的不进缓存 |
-| 文件夹能力探测 | 最长 600 秒 | 按 `user_id` |
-| 活跃用户时间戳 | 最长 1800 秒 | 超过窗口不再参与轮询 |
-
-`BODY_CACHE_MAX_ENTRY_BYTES` 把超大正文排除出内存缓存，避免单封邮件挤掉整个用户的缓存空间。正文缓存每次写都会给逻辑时钟加 1，淘汰策略先清单用户、再清全局，并且周期清理到期条目。
-
-```mermaid
-flowchart TD
-    BodyIn(["MailMessage 正文入库"]) --> TooBig{"字节数超过单条上限"}
-    TooBig -->|是| SkipCache["不入缓存"]
-    TooBig -->|否| AddUsed["used = 逻辑时钟 + 1"]
-    AddUsed --> UserLimit{"单用户字节超过上限"}
-    UserLimit -->|是| EvictUser["淘汰该用户最久未使用的正文"]
-    UserLimit -->|否| GlobalLimit{"全局字节超过上限"}
-    GlobalLimit -->|是| EvictGlobal["淘汰全局最久未使用的正文"]
-    GlobalLimit -->|否| Done["保存成功"]
-    EvictUser --> GlobalLimit
-    EvictGlobal --> Done
-```
-
-**图表来源**
-- [imap_smtp.rs:140-260](file://crates/mail-service/src/imap_smtp.rs#L140-L260)
+`Cache` 用逻辑时钟排序淘汰，每 64 次操作做一次过期清理，避免单独定时器增加开销。
 
 **章节来源**
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [imap_smtp.rs:200-500](file://crates/mail-service/src/imap_smtp.rs#L200-L500)
 
-### MIME 消息构造（imap_smtp/compose）
+- [imap_smtp.rs:1-200](file://crates/mail-service/src/imap_smtp.rs#L1-L200)
+- [imap_smtp.rs:201-616](file://crates/mail-service/src/imap_smtp.rs#L201-L616)
 
-`compose` 模块把“写信”拆成两个独立、可单测的目标：
+### folders.rs 的角色合并策略
 
-- `build_message` 根据 `body_html` 是否为空、是否有附件，生成三种结构之一：只有 `text/plain`；`multipart/alternative`（纯文本在前、HTML 在后）；以及最外层 `multipart/mixed` 包裹上述正文再加附件。每个附件名称来自前端上传时的文件名，MIME 类型从请求头解析，不合法时回退为 `application/octet-stream`。
-- `build_draft_raw` 直接拼接 RFC 5322 原始报文。草稿可能没有收件人，因此不走 `lettre::Envelope` 校验；主题为 `=?UTF-8?B?...?=` 形式的 base64，正文也按 base64 分段，保证中文主题与正文能安全落到服务器草稿箱。
+`config_view` 先把数据库中全部 role 行读出，再对 `ROLES` 的四种角色依次补齐。`manual` 通过 `apply_manual` 覆盖 `FolderDiscovery`。当某手工映射 SELECT 失败时，`stale` 被置位，管理端抽屉可以提示“需要重新探测”。
 
-两者共用 `mailbox_of`，对 ASCII 姓名不做 RFC 2047 转义，非 ASCII 姓名用 base64 包裹，非法邮箱地址则回退为 `Invalid` 错误而不是静默丢弃。
+归档相关有三条表协作：
 
-**章节来源**
-- [compose.rs:1-30](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L30)
-- [compose.rs:70-130](file://crates/mail-service/src/imap_smtp/compose.rs#L70-L130)
-
-### 解析、乱码修复与 HTML 消毒（imap_smtp/parser）
-
-`parser::parse_message` 是当前 IMAP 收信的主入口，负责把 IMAP 返回的原始字节转为应用内的 `MailMessage`：
-
-1. 先按原样解析；若整封邮件都无法解析，仍返回稳定 `id`、兜底标题与空附件元数据，避免上层因单封异常而丢帧。
-2. 依次抽取 message-id、主题、首个 From、全部 To、日期、纯文本正文、HTML 正文。
-3. 用 `has_replacement` 判断主题、正文、From 和任一 To 是否含替换字符；只有确有问题时才触发修复，正常邮件零开销通过。
-4. 主题乱码尝试用 `fix_encoded_words` 合并同字符集、同编码方式的相邻 RFC 2047 词；正文与地址乱码通过 `repair_raw` 修正字符集声明后重新解析。
-5. 每次替换都以“修好后不再含替换字符”为条件，最终仍有乱码时记录 warning 并保留原始字段，不把半成品写入缓存。
-6. `body_html` 经过 `sanitize_html` 后再进入正文缓存。
-
-`sanitize_html` 基于 `ammonia` 白名单放行表格体系、段落、链接、图片与常见排版标签，放行通用样式类属性，并为链接追加 `rel="noopener noreferrer"`，为图片追加 `referrerpolicy=no-referrer loading=lazy`。`strip_html` 是纯文本兜底用的极简去标签器，还会还原 `&nbsp;`、`&amp;`、`&lt;`、`&gt;`、`&quot;` 与 `&#39;`，避免签名里的占位实体变成乱字。
-
-```mermaid
-flowchart TD
-    Raw(["IMAP 原始字节"]) --> TryParse["mail-parser 解析"]
-    TryParse --> ParseOk{"能解析出一部分？"}
-    ParseOk -->|否| Fallback["返回稳定 id、兜底标题、空正文"]
-    ParseOk -->|是| Extract["抽取 message_id、subject、from、to、date、text/html"]
-    Extract --> HasGarbled{"主题/正文/from/to 含替换字符？"}
-    HasGarbled -->|否| Sanitize["HTML 走 sanitize_html 后入缓存"]
-    HasGarbled -->|是| FixSubject["fix_encoded_words 拼合同词"]
-    FixSubject --> StillBad{"仍存在替换字符？"}
-    StillBad -->|否| Sanitize
-    StillBad -->|是| Repair["repair_raw 修正字符集并重解析"]
-    Repair --> FieldByField["按字段逐一采纳无替换字符的版本"]
-    FieldByField --> Warn{"仍有乱码？"}
-    Warn -->|是| LogWarn["记录 warning 并回退原字段"]
-    Warn -->|否| LogInfo["记录已自动修复"]
-    LogInfo --> Sanitize
-    LogWarn --> Sanitize
-    Sanitize --> Done(["返回 MailMessage"])
-    Fallback --> Done
-```
-
-**图表来源**
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [parser.rs:60-160](file://crates/mail-service/src/imap_smtp/parser.rs#L60-L160)
-- [parser.rs:200-299](file://crates/mail-service/src/imap_smtp/parser.rs#L200-L299)
-- [encoding_fix.rs:20-20](file://crates/mail-service/src/encoding_fix.rs#L20-L20)
+1. `mail_folder_roles` 决定 archive 目标。
+2. `mail_capabilities` 记录是否已探测。
+3. `mail_archive_marks` 在没有服务器文件夹时记录归属。
 
 **章节来源**
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [parser.rs:60-160](file://crates/mail-service/src/imap_smtp/parser.rs#L60-L160)
-- [parser.rs:200-299](file://crates/mail-service/src/imap_smtp/parser.rs#L200-L299)
 
-### 邮件 ID 与 UID 校验（imap_smtp/uid）
-
-`MailMessage.id` 是对外契约里的 `Uuid`，但 IMAP 只能用 UID 定位邮件，因此需要在两者之间做一次稳定的双向映射：
-
-| 内容 | v1（历史数据） | v2（当前实现） |
-|---|---|---|
-| 首字节 | 文件夹序号 | 文件夹序号 |
-| 第 2-5 字节 | uid | uidvalidity |
-| 第 6-9 字节 | 未使用 | uid |
-| 第 10-16 字节 | 全 0 | 全 0 |
-
-`encode_uid` 按这个布局填充 16 字节，并统一把 0 型 `uidvalidity` 归一化为 1，因为 0 会与 v1 的“全 0 尾部”撞车。`decode_uid` 必须检查第 10-16 字节是否全 0，不能只看第 6-9 字节：若只比对第 6-9 位，v2 里恰好为 0 的 uidvalidity 会被误判成 v1，导致把 uidvalidity 当成 uid，进而打开另一封邮件。尾部全 0 还能顺便过滤掉前端或第三方传入的随机 UUID——仅凭首字节偶有约 2% 的概率误判，加上尾部校验后才安全。
-
-`norm_uidvalidity` 只在 `decode_uid` 比较链路上使用，不参与编码，所以 `uidvalidity=0` 的会话仍能匹配自身生成的旧 id。
-
-```mermaid
-flowchart LR
-    Encode["encode_uid(folder, uidvalidity, uid)"] --> Bytes["16 字节：folder | uidvalidity | uid | 0×8"]
-    Bytes --> V2["uuid::from_bytes()"]
-    Decode["decode_uid(Uuid)"] --> TailCheck["校验 [9..16] 全 0"]
-    TailCheck --> AllZero{"[5..16] 全 0？"}
-    AllZero -->|是| V1["视作 v1：uid = [1..5]", "uidvalidity = None"]
-    AllZero -->|否| V2Dec["视作 v2：uidvalidity=[1..5], uid=[5..9]"]
-    V1 --> Return["返回 (Folder, Option<u32>, u32)"]
-    V2Dec --> Return
-    TailCheck -->|非 0| Reject["返回 None"]
-```
-
-**图表来源**
-- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
-
-**章节来源**
-- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
-
-### 文件夹与标签
-
-`FolderRoleStore` 维护三类数据：
-
-| 存储对象 | 作用 | 特点 |
-|---|---|---|
-| `mail_folder_roles` | 角色到 IMAP 文件夹名的映射 | `manual` 优先级高于 `auto` |
-| `mail_capabilities` | 记录 `can_move`、`can_uidplus`、`listed`、`probed_at` | 避免重复探测 |
-| `mail_labels` 与 `mail_label_links` | 应用内可见的标签与邮件关联 | 重名返回冲突 |
-| `mail_archive_marks` | 归档标记 | 服务器没有 Archive 时的主要事实源 |
-| `mail_folder_role_audit` | 文件夹映射变更历史 | 保留最多 50 条 |
-
-`save_discovery` 会把自动探测结果写入且不清理 `manual` 行；若服务器上确实没有某个文件夹，则删除对应的 `auto` 行。`set_manual` 会记录审计日志，`clear_manual` 会回到自动探测。管理端清空自动映射后，实现会立即重新探测并把结果写回，减少用户看到“没有回收站”的短暂窗口。
-
-标签配色使用白名单，不能接受任意字符串。删除标签仅删标签和关联，不会删除邮件。
-
-```mermaid
-flowchart TD
-    Probe(["探测 CAPABILITY / LIST / SPECIAL-USE"]) --> SpecialFound{"找到 Sent / Drafts / Trash / Archive？"}
-    SpecialFound -->|否| MarkMissing["对应角色列为 None"]
-    SpecialFound -->|是| SaveAuto["写入 auto 记录"]
-    SaveAuto --> ManualCheck{"存在 manual 覆盖？"}
-    ManualCheck -->|是| UseManual["返回 manual 文件夹名"]
-    ManualCheck -->|否| UseAuto["返回 auto 文件夹名"]
-    MarkMissing --> Degrade["功能降级到 flag 或 database"]
-```
-
-**图表来源**
-- [folders.rs:1-40](file://crates/mail-service/src/folders.rs#L1-L40)
-- [folders.rs:200-420](file://crates/mail-service/src/folders.rs#L200-L420)
-- [imap_smtp.rs:400-500](file://crates/mail-service/src/imap_smtp.rs#L400-L500)
-
-**章节来源**
 - [folders.rs:1-200](file://crates/mail-service/src/folders.rs#L1-L200)
-- [folders.rs:200-774](file://crates/mail-service/src/folders.rs#L200-L774)
+- [folders.rs:201-626](file://crates/mail-service/src/folders.rs#L201-L626)
 
-### 中文乱码自动修复
+### watcher.rs 的节流语义
 
-当解析结果包含替换字符时，`encoding_fix` 采取最小干预策略：
-
-1. 检测文本是否含 U+FFFD。
-2. 主题、From、To、Cc、Reply-To 这类头中出现非 UTF-8 原始字节时，按 GB18030 解码并重写头。
-3. 对 `text/*` 正文块，若按声明字符集解码会得到非法字节，则把 `charset` 改为 `gb18030`。
-4. 遇到 `=?charset?B?...?= =?charset?Q?...?=` 形式的多段编码词时，先拼接同字符集、同编码方式的相邻段，再统一解码。
-5. 正常 UTF-8 邮件不会被修改，测试覆盖了原始 GBK 头和声明为 UTF-8 但实际为 GBK 正文两种情况。
-
-```mermaid
-flowchart TD
-    Start(["收到原始 MIME 字节"]) --> Parse["按原样解析出主题、地址、正文"]
-    Parse --> HasReplacement{"是否出现替换字符？"}
-    HasReplacement -->|否| KeepRaw["保持原始内容"]
-    HasReplacement -->|是| FixHeader["修复非 UTF-8 主题与地址头"]
-    FixHeader --> FixCharset{"text 正文是否真的不是 UTF-8？"}
-    FixCharset -->|是| ForceGb["把 charset 强制改为 gb18030"]
-    FixCharset -->|否| KeepType["保留原字符集"]
-    ForceGb --> JoinWords["拼接被拆开的 RFC 2047 编码词"]
-    JoinWords --> Reresolve["按修正后的原文再次解析"]
-    KeepType --> Reresolve
-    Reresolve --> Apply["只采纳修好的字段"]
-    Apply --> End(["返回可用标题和正文"])
-```
-
-**图表来源**
-- [encoding_fix.rs:1-120](file://crates/mail-service/src/encoding_fix.rs#L1-L120)
-- [encoding_fix.rs:250-540](file://crates/mail-service/src/encoding_fix.rs#L250-L540)
+定时轮询的关键不在“更快”，而在“只碰必要的用户、只做必要指令”。它依赖 `provider.active_users()` 与 `provider.poll_inbox(user)` 完成收敛；这两个方法位于 `MailProvider` 抽象之下，因此在演示模式和桥接模式下都可工作。
 
 **章节来源**
-- [encoding_fix.rs:1-200](file://crates/mail-service/src/encoding_fix.rs#L1-L200)
-- [encoding_fix.rs:200-540](file://crates/mail-service/src/encoding_fix.rs#L200-L540)
 
-### 凭证加密
-
-`MailCipher` 使用 SHA-256 把环境变量密钥压缩成 32 字节 AES-256-GCM 密钥。存储格式为 base64 随机 nonce + 密文 + tag。加密过程引入随机 nonce，因此相同明文每次输出不同；解密失败会返回错误而非静默降级。
-
-生产安全策略下缺失 `EIM_MAIL_KEY` 会主动报错并阻止服务启动；开发环境使用固定派生密钥并打印告警，保证本地开箱即用。单元测试覆盖了往返、篡改密文和不同 nonce。
-
-```mermaid
-flowchart LR
-    EnvKey["EIM_MAIL_KEY"] --> Hash["SHA-256"]
-    Hash --> Key["32 字节 AES-256 密钥"]
-    Key --> Encrypt["AES-256-GCM 加密"]
-    Nonce["随机 12 字节 nonce"] --> Encrypt
-    Encrypt --> Base64["base64(nonce || ciphertext || tag)"]
-    Base64 --> Database["存入 password_enc"]
-    Database --> Decrypt["运行时解密用于连接 IMAP/SMTP"]
-```
-
-**图表来源**
-- [crypto.rs:1-106](file://crates/mail-service/src/crypto.rs#L1-L106)
-
-**章节来源**
-- [crypto.rs:1-106](file://crates/mail-service/src/crypto.rs#L1-L106)
-
-### 变更监听与演示数据
-
-#### 新邮件检测
-
-`watcher::run` 从 `EIM_MAIL_POLL_SECS` 读取间隔，允许设为 `0` 关闭检测，下限为 10 秒。定时器采用 `MissedTickBehavior::Delay`，一轮处理过长不会积压补发。
-
-对活跃用户集合，使用固定并发上限轮询收件箱状态；单用户失败只打 debug 日志，不会中断对其他用户的轮询。只有在 `poll_inbox` 返回新的 `uid_next` 或 `unread` 变化时，才更新 `InboxState`，供 `/api/v1/mail/inbox/state` 以零网络开销的方式向前端广播。
-
-#### 演示数据
-
-`DemoProvider` 每用户首次访问时懒加载三封确定性种子邮件：IT 安全提醒、人力资源部考勤通知和 EIM 上线公告。演示模式提供 `inbox/sent/drafts/archive/trash` 五个文件夹，移动一律返回 `server`，不支持附件下载，`poll_inbox` 默认返回 `None`。
-
-前端 `MailPage` 会根据 `listFolders` 返回的 `mode` 切换到演示或桥接模式，并在演示模式下使用 `eim.demo` 域名构造地址。
-
-**章节来源**
 - [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
-- [demo.rs:1-200](file://crates/mail-service/src/demo.rs#L1-L200)
-- [demo.rs:200-390](file://crates/mail-service/src/demo.rs#L200-L390)
-
-### 数据模型
-
-```mermaid
-classDiagram
-    class MailProvider {
-        <<trait>>
-        +list(user, folder, query, limit, offset)
-        +get(user, id)
-        +send(user, from, to, subject, body, body_html, attachments)
-        +attachment(user, id, index)
-        +save_draft(user, draft_id, from, to, subject, body)
-        +delete(user, id)
-        +unread_count(user, folder)
-        +ensure_mailbox(user, username)
-        +discover_folders(user)
-        +mark_flagged(user, id, flagged)
-        +move_message(user, id, to)
-        +poll_inbox(user)
-        +active_users()
-        +inbox_state(user)
-        +inbox_fresh(user, after)
-    }
-
-    class ImapSmtpProvider {
-        -accounts MailAccountService
-        -roles FolderRoleStore
-        -cache Cache
-    }
-
-    class DemoProvider {
-        -mailboxes HashMap
-    }
-
-    class MailMessage {
-        +id Uuid
-        +folder Folder
-        +from MailAddr
-        +to Vec~MailAddr~
-        +subject String
-        +body String
-        +body_html Option~String~
-        +ts i64
-        +read bool
-        +flagged bool
-        +message_id Option~String~
-        +archived bool
-        +labels Vec~String~
-        +attachments Vec~MailAttachment~
-    }
-
-    MailProvider <|.. ImapSmtpProvider
-    MailProvider <|.. DemoProvider
-    ImapSmtpProvider --> MailMessage : "读写与缓存"
-    DemoProvider --> MailMessage : "内存序列"
-```
-
-**图表来源**
-- [store.rs:1-200](file://crates/mail-service/src/store.rs#L1-L200)
-- [store.rs:200-456](file://crates/mail-service/src/store.rs#L200-L456)
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [demo.rs:1-200](file://crates/mail-service/src/demo.rs#L1-L200)
-
-**章节来源**
-- [store.rs:1-200](file://crates/mail-service/src/store.rs#L1-L200)
-- [store.rs:200-456](file://crates/mail-service/src/store.rs#L200-L456)
 
 ## 依赖关系分析
 
 ```mermaid
-graph TB
-    Lib["lib.rs"] --> Main["main.rs"]
-    Main --> Routes["routes.rs"]
-    Main --> Watcher["watcher.rs"]
-    Routes --> Account["account.rs"]
-    Routes --> Bridge["imap_smtp.rs"]
-    Routes --> Folders["folders.rs"]
-    Routes --> Demo["demo.rs"]
-    Bridge --> Account
-    Bridge --> Folders
-    Bridge --> Compose["imap_smtp/compose.rs"]
-    Bridge --> Parser["imap_smtp/parser.rs"]
-    Bridge --> Uid["imap_smtp/uid.rs"]
-    Bridge --> Encoding["encoding_fix.rs"]
-    Account --> Crypto["crypto.rs"]
-    Bridge --> Store["store.rs"]
-    Demo --> Store
-    Folders --> Store
-
-    Routes --> Gateway["网关与 JWT 中间件"]
-    Bridge --> External["上游邮箱服务器"]
-    Account --> Database["PostgreSQL"]
-    Folders --> Database
-    Demo --> Memory["进程内存"]
+graph LR
+    A["mail-service"] --> B["protocol"]
+    A --> C["common"]
+    A --> D["axum"]
+    A --> E["tokio"]
+    A --> F["sqlx"]
+    A --> G["async-imap"]
+    A --> H["lettre"]
+    A --> I["mail-parser"]
+    A --> J["aes-gcm"]
+    A --> K["encoding_rs"]
+    A --> L["ammonia"]
+    A --> M["reqwest"]
 ```
 
-**图表来源**
-- [lib.rs:1-37](file://crates/mail-service/src/lib.rs#L1-L37)
-- [main.rs:1-132](file://crates/mail-service/src/main.rs#L1-L132)
-- [routes.rs:1-120](file://crates/mail-service/src/routes.rs#L1-L120)
+**图源**
 
-依赖方向清晰：`routes` 是 HTTP 层唯一入口；`ImapSmtpProvider` 依赖账号服务与文件夹服务；`compose`、`parser`、`uid` 三个子模块分别承担 MIME 构造、协议解析和 ID 编解码，`encoding_fix` 作为纯转换工具被桥接层调用；演示模式不依赖 `account` 之外的用户级业务数据库。
+- [Cargo.toml:1-43](file://crates/mail-service/Cargo.toml#L1-L43)
 
-**章节来源**
-- [routes.rs:1-120](file://crates/mail-service/src/routes.rs#L1-L120)
-- [imap_smtp.rs:1-45](file://crates/mail-service/src/imap_smtp.rs#L1-L45)
-- [folders.rs:1-120](file://crates/mail-service/src/folders.rs#L1-L120)
-- [compose.rs:1-30](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L30)
-- [parser.rs:1-20](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L20)
-- [uid.rs:1-10](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L10)
+重要依赖职责如下：
 
-## 性能与连接池考虑
-
-### 内存缓存
-
-| 指标 | 值 | 设计意图 |
-|---|---:|---|
-| 收件箱列表缓存有效期 | 约 30 秒 | 减少一次页面加载中的重复 IMAP 登录 |
-| 文件夹能力探测有效期 | 约 600 秒 | 探测要连接 IMAP 并扫描文件夹，代价较高 |
-| 正文缓存有效期 | 最长 600 秒 | 同页重复打开不必反复 FETCH |
-| 全局正文缓存上限 | 128 MB | 控制整进程常驻内存 |
-| 单用户正文缓存上限 | 4 MB | 防止一个用户独占缓存 |
-| 单条正文不进缓存阈值 | 约 1 MB | 大正文按需拉取 |
-| 最近轮询列表条目 | 50 封 | MVP 阶段限制单次协议交互 |
-| 活跃用户无访问时间 | 1800 秒 | 超过后停止为其消耗外部连接 |
-
-### 新邮件轮询
-
-`CONCURRENCY` 固定了单轮最大并发用户轮询数，避免批量唤醒时集中建立大量 IMAP/SMTP 连接。定时器采用延迟丢弃策略，避免高负载时产生堆积式重试风暴。单用户失败只打 debug 日志，具备较好的容错性。
-
-### 连接池
-
-PostgreSQL 连接池来自公共 PG 池构建器，并通过 `[database].max_connections` 控制。`MailAccountService::connect`、`FolderRoleStore::connect` 各持一个连接池。需要注意：
-
-1. `max_connections` 是 PostgreSQL 总连接上限相关参数，应大于等于各模块池之和，否则数据库可能拒绝连接。
-2. 每次 IMAP/SMTP 调用会从 `MailAccountService` 取出凭据并创建协议会话；邮件服务并不对 IMAP/SMTP 长连接做长期复用，真正影响的是数据库连接池。
-3. 如果观察到的问题是“新连接被拒绝”或“查询等待变长”，应优先查看 `EIM_DATABASE_URL` 和 `max_connections`，而不是只调大前端请求并发。
+| 包 | 用途 |
+|---|---|
+| async-imap | 收件列表、FETCH FLAGS、STORE Seen、CAPABILITY、LIST |
+| lettre | 异步 SMTP 连接与 MIME 构建 |
+| mail-parser | RFC 邮件解析与头部/正文提取 |
+| aes-gcm | 凭据加密 |
+| encoding_rs | GBK/GB2312/GB18030 解码 |
+| ammonia | HTML 正文消毒 |
+| sqlx | 账号、角色、标签、归档标记 |
+| reqwest | 以当前用户身份向 file-service 拉取附件字节 |
 
 **章节来源**
-- [imap_smtp.rs:120-200](file://crates/mail-service/src/imap_smtp.rs#L120-L200)
-- [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
-- [account.rs:150-170](file://crates/mail-service/src/account.rs#L150-L170)
-- [folders.rs:160-185](file://crates/mail-service/src/folders.rs#L160-L185)
 
-## 账号配置项
+- [Cargo.toml:1-43](file://crates/mail-service/Cargo.toml#L1-L43)
 
-### 服务级配置
+## 性能与资源设计
 
-| 配置项 | 位置 | 作用 | 注意事项 |
-|---|---|---|---|
-| `server.addr` | `[server]` | 监听地址 | 示例为 `0.0.0.0:8086` |
-| `jwt.secret` | `[jwt]` | JWT 签名密钥 | 可用 `EIM_JWT_SECRET` 覆盖 |
-| `jwt.ttl_secs` | `[jwt]` | 令牌有效期 | 示例为 28800 |
-| `jwt.idle_ttl_secs` | `[jwt]` | 空闲超时 | 示例为 1800 |
-| `database.url` | `[database]` | PostgreSQL 账号库 | 为空则启用演示模式 |
-| `database.max_connections` | `[database]` | 数据库连接上限 | 需满足多个业务库总和 |
-| `mail.*` | `[mail]` | 旧版全局企业邮箱 | 已废弃，仅兼容旧配置文件 |
-| `EIM_MAIL_CONFIG` | 环境变量 | TOML 配置路径 | 默认为 `config/mail.toml` |
-| `EIM_MAIL_KEY` | 环境变量 | 邮箱凭据加密密钥 | 生产必填 |
-| `EIM_DATABASE_URL` | 环境变量 | 覆盖数据库 URL | 空字符串等同未配置 |
-| `EIM_MAIL_DEMO` | 环境变量 | 显式启用演示模式 | 值包含 `1`/`true`/`yes` |
-| `EIM_MAIL_POLL_SECS` | 环境变量 | 新邮件轮询间隔 | `0` 关闭，最小 10 |
-| `EIM_FILE_URL` | 环境变量 | 附件文件服务地址 | 为空时使用默认地址 |
-| `EIM_ENV`、`EIM_STRICT_SECURITY` | 环境变量 | 严格安全模式 | 决定缺失密钥是否拒绝启动 |
+### 正文缓存
 
-### 用户级账号字段
+`put_body` 按“单用户上限 → 全局上限”的顺序淘汰最久未使用的条目。超过 1MB 的邮件只按需去服务器取，不占进程内存。
 
-| 字段 | 是否必填 | 说明 |
-|---|---:|---|
-| `email` | 是 | 需含 `@` 与 `.` |
-| `imap_host` | 是 | IMAP 服务器主机 |
-| `imap_port` | 否 | 默认 993 |
-| `smtp_host` | 是 | SMTP 服务器主机 |
-| `smtp_port` | 否 | 默认 465 |
-| `username` | 否 | 为空时默认等于 email |
-| `password` | 首次保存必填 | 留空表示沿用已存密码 |
+### 连接收敛
 
-前端对 QQ、163、126、Gmail、Outlook/Hotmail 提供了默认 IMAP/SMTP 服务器提示，但授权码类场景仍由用户在界面填写。
+- 列表/未读 30 秒 TTL。
+- 文件夹能力 600 秒 TTL，且只在 `capabilities`、归档判定或管理端探针时更新。
+- 轮询仅为 30 分钟内的活跃用户。
+- 列表异常时返回空列表而不阻断其它文件夹。
+
+### 请求体保护
+
+路由层对收件人数、主题长度、纯文本正文、HTML 长度、附件数量和总量都做了前置校验。附件由前端上传至 `file-service`，后端只带 `file_id`，避免请求体因 base64 膨胀约三分之一。
+
+### 存储隔离
+
+`message_key` 优先 `Message-ID`，否则哈希。这样归档与标签不会因为 IMAP UID 变化而错位。
 
 **章节来源**
-- [mail.example.toml:1-29](file://config/mail.example.toml#L1-L29)
-- [main.rs:1-60](file://crates/mail-service/src/main.rs#L1-L60)
-- [account.rs:90-140](file://crates/mail-service/src/account.rs#L90-L140)
-- [account.rs:200-240](file://crates/mail-service/src/account.rs#L200-L240)
-- [MailPage.tsx:80-130](file://clients/web/src/pages/MailPage.tsx#L80-L130)
 
-## 常见问题排查
+- [imap_smtp.rs:1-200](file://crates/mail-service/src/imap_smtp.rs#L1-L200)
+- [routes.rs:1-200](file://crates/mail-service/src/routes.rs#L1-L200)
+- [routes.rs:750-1221](file://crates/mail-service/src/routes.rs#L750-L1221)
+- [store.rs:1-200](file://crates/mail-service/src/store.rs#L1-L200)
 
-### 中文主题或正文显示乱码
+## API 示例
 
-症状：主题、发件人或正文出现方框、问号、替换字符或形如 `=XX` 的代码点。
+以下示例只描述交互形态，不展示完整请求体内容。
+
+### 收发信
+
+客户端先调用文件夹接口确认运行模式：
+
+```text
+GET /api/v1/mail/folders
+Authorization: Bearer <token>
+```
+
+响应包含 `mode`、`demo_domain` 与五个文件夹及未读数。
+
+发送邮件：
+
+```text
+POST /api/v1/mail/messages
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+服务端会校验收件人数、地址格式、主题、正文与 HTML 长度；附件通过 `file_id` 由服务端临时签发 JWT 向 `file-service` 下载；成功时桥接实现尝试落入已发送文件夹。
+
+发件者按 `MailSettings.mail.smtp_user` 决定：配置有效时使用配置的发送地址，否则演示模式返回 `{username}@eim.demo`。
+
+**章节来源**
+
+- [routes.rs:750-1000](file://crates/mail-service/src/routes.rs#L750-L1000)
+- [routes.rs:1000-1200](file://crates/mail-service/src/routes.rs#L1000-L1200)
+
+### 草稿保存
+
+```text
+POST /api/v1/mail/drafts
+Authorization: Bearer <token>
+```
+
+若请求带 `id`，服务端会按桥接语义覆盖原有草稿。提交前同样校验收件人、主题、正文与显示名长度。演示实现会在内存发件箱记录消息；桥接实现把 RFC 5322 草稿写入对方草稿箱。
+
+**章节来源**
+
+- [routes.rs:1200-1221](file://crates/mail-service/src/routes.rs#L1200-L1221)
+- [compose.rs:1-60](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L60)
+
+### 已读上报
+
+读取详情：
+
+```text
+GET /api/v1/mail/messages/{id}
+Authorization: Bearer <token>
+```
+
+桥接实现会把 IMAP `\Seen` 标记、正文缓存中的 `read` 字段以及列表缓存中的状态同步更新；演示实现直接在内存消息上置已读。列表接口不触发已读。
+
+如果归档是“数据库归档”，服务端还会从 `mail_archive_marks` 回填 `archived` 字段。
+
+**章节来源**
+
+- [routes.rs:750-900](file://crates/mail-service/src/routes.rs#L750-L900)
+- [imap_smtp.rs:201-616](file://crates/mail-service/src/imap_smtp.rs#L201-L616)
+
+### 附件下载
+
+```text
+GET /api/v1/mail/messages/{id}/attachments/{index}
+Authorization: Bearer <token>
+```
+
+下载不是静态文件：桥接实现会回到原信执行附件 FETCH，再以 HTTP 附件响应返回字节。文件名按 RFC 5987 的 `filename*=UTF-8''...` 编码，MIME 类型取原信头。
+
+**章节来源**
+
+- [routes.rs:1000-1221](file://crates/mail-service/src/routes.rs#L1000-L1221)
+
+## 测试要点
+
+`tests/api.rs` 用 `tower::ServiceExt::oneshot` 构造路由，并使用演示提供者。它重点验证：
+
+| 用例 | 断言要点 |
+|---|---|
+| 未认证 | 请求 `GET /api/v1/mail/folders` 返回 401 与 `code=1006` |
+| 文件夹与种子收件箱 | `mode=demo`，收件箱未读数为 2，total 为 3 |
+| 读取已读 | 查看消息后 `read=true`，未读数下降 |
+| 搜索 | 按 `q=考勤` 命中 1 条 |
+| 无效文件夹 | `folder=nope` 返回 400 |
+| 发送校验 | 缺收件人、非法邮箱、空主题返回 400 |
+| 发送落箱 | 主题 trim，`from.addr` 为演示域名 |
+| 用户隔离 | 不同 token 各见 3 封种子邮件 |
+
+这些用例适合作为 API 基线：在接入 `ImapSmtpProvider` 前，应保证演示路径不回归。
+
+**章节来源**
+
+- [tests/api.rs:1-200](file://crates/mail-service/tests/api.rs#L1-L200)
+
+## 故障排查指引
+
+### 中文乱码
+
+症状是主题、发件人或正文出现 `U+FFFD` 或问号框。
 
 排查步骤：
 
-1. 确认消息已经过 `has_replacement` 判断，只有确实出现替换字符时才触发修复。
-2. 检查主题、From、To、Cc、Reply-To 是否为非 UTF-8 原始字节；若是，修复后会按 GB18030 解码。
-3. 检查正文 `Content-Type` 是否声明了字符集却与实际不符。例如正文是 GBK/GB18030 但声明为 UTF-8，修复会强制改为 `gb18030`；正文本身就是 UTF-8 则完全保留。
-4. 检查主题是否被拆成多个 `=?charset?B?...?= =?charset?Q?...?=` 词。拼接后会按字符集合并后解码。
-5. 如果问题只出现在特定企业邮箱，重点核对 `Content-Transfer-Encoding`：Base64 或 quoted-printable 会被分别还原后再做判定。
-
-建议在服务端日志中确认是否存在 `邮件乱码已自动修复`，或更严重的 `邮件解析后仍有乱码，未能自动修复`；前者说明 `repair_raw` 与 `fix_encoded_words` 已成功接管，后者意味着客户端仍需手工确认字符集。
+1. 检查服务日志是否有“邮件解析后仍有乱码，未能自动修复”。
+2. 这类问题通常发生在正文字符集声明与实际不符、头部未写字符集、或 GBK 主题被拆成多个编码词。
+3. 代码优先用 mail-parser 原解析结果；只有检测到替换字符后才进入 `fix_encoded_words` 与 `repair_raw` 分支。
+4. 若修复失败，说明原文既无正确 charset，也不满足 GB18030 拼接假设，需联系上游邮件网关修正编码头。
 
 **章节来源**
-- [encoding_fix.rs:1-120](file://crates/mail-service/src/encoding_fix.rs#L1-L120)
-- [encoding_fix.rs:250-540](file://crates/mail-service/src/encoding_fix.rs#L250-L540)
-- [parser.rs:100-160](file://crates/mail-service/src/imap_smtp/parser.rs#L100-L160)
 
-### SSL 或 TLS 握手失败
+- [parser.rs:1-200](file://crates/mail-service/src/imap_smtp/parser.rs#L1-L200)
+- [encoding_fix.rs:1-200](file://crates/mail-service/src/encoding_fix.rs#L1-L200)
 
-症状：连接测试返回 `tls`，客户端显示“TLS/SSL 握手失败（端口与加密方式不匹配）”。
+### IMAP 连接失败
 
-原因通常是 IMAP/SMTP 服务器的端口和加密方式不一致：
+分类思路应先看日志里的错误阶段：
 
-| 组合 | 风险 |
+| 现象 | 优先排查 |
 |---|---|
-| IMAP 993 隐式 TLS | 正常；不应再开启 STARTTLS |
-| SMTP 465 隐式 TLS | 正常；不应再开启 STARTTLS |
-| SMTP 587 STARTTLS | 应先明文连接再升级 |
-| 明文 143 或 25 | 多数企业邮箱已拒绝，且不推荐 |
+| DNS 无法解析主机 | `imap_host` / `smtp_host`、网络策略、代理 |
+| TLS 握手失败 | 端口、证书链、端口是否隐式 TLS 或 STARTTLS |
+| 认证失败 | 授权码而非登录密码、账户是否开启三方客户端协议 |
+| 超时 | 邮件服务器带宽、防火墙延迟、`IMAP_CONNECT_TIMEOUT` 与 `EIM_MAIL_POLL_SECS` 组合 |
+| CAPABILITY 失败 | 降级为保守能力：不用 MOVE、不用 UIDEXPUNGE |
+| LIST 返回空 | 服务已改用 SELECT 探测补充 `INBOX` |
+| 选择文件夹失败 | 检查 `folders` 是否被手动映射到错名，或是否需要恢复自动 |
 
-处理方法：
-
-1. 用 `account.test` 先看返回的 `kind`。
-2. 如果是 `port`，可能是主机或端口填错。
-3. 如果是 `dns`，检查域名能否解析，特别注意授权码域和邮箱域名不一致的情况。
-4. 如果是 `timeout`，检查出站防火墙、云主机安全组、邮箱服务器限流。
-5. 如果是 `auth`，确认邮箱开启了对应的第三方客户端接入开关，并填入服务商要求的授权码。
-6. 如果是 `tls`，调整端口与加密方式，确保 IMAP 与 SMTP 各自遵循服务商说明。
+建议用 `POST /api/v1/mail/account/test` 传入与保存相同的配置，观察 `kind` 是 `auth`、`dns`、`port`、`tls`、`timeout` 还是 `other`。
 
 **章节来源**
-- [account.rs:300-382](file://crates/mail-service/src/account.rs#L300-L382)
-- [imap_smtp.rs:1-60](file://crates/mail-service/src/imap_smtp.rs#L1-L60)
 
-### 连接池耗尽
+- [account.rs:290-382](file://crates/mail-service/src/account.rs#L290-L382)
+- [imap_smtp.rs:350-616](file://crates/mail-service/src/imap_smtp.rs#L350-L616)
+- [main.rs:1-50](file://crates/mail-service/src/main.rs#L1-L50)
 
-症状：日志出现 PostgreSQL 连接错误、查询超时、后台轮询频繁失败，或业务 API 出现数据库后端错误。
+### 草稿同步冲突
 
-判断顺序：
+草稿本身是“覆盖式保存”，但上层仍需注意：
 
-1. 看 `database.url` 是否为空。为空时实际走 `DemoProvider`，不会产生企业邮箱外部连接，也不会使用 `accounts`/`folders` 数据库。
-2. 查看 `max_connections`。它应当大于等于 `MailAccountService` 和 `FolderRoleStore` 的连接需求之和。
-3. 观察是否存在大量未关闭的长期会话。`ImapSmtpProvider` 的缓存不持有长连接；真正需要关注的是 PostgreSQL 客户端池配置。
-4. 检查后台轮询是否被关闭。`EIM_MAIL_POLL_SECS=0` 会关闭轮询，避免无意义的连接；而值过小会加大数据库与上游邮件服务器压力。
-5. 如果连接池占用在业务流量下降后仍不回落，应检查上层是否有慢查询、死事务或未正确释放连接的资源。
-
-注意：`MaxConnectionsExhausted` 类错误通常指向 `max_connections` 偏小、数据库连接泄漏，或 PostgreSQL 自身连接数低于客户端池设定。不能靠盲目提高前端并发来解决。
+- 同一用户多页编辑器并发提交会互相覆盖，应以最后一次成功为准。
+- 服务端不会比较草稿内容与版本号，也没有分布式锁。
+- 若草稿箱是用户自定义文件夹，应先调用 `/api/v1/mail/capabilities` 或管理端探针，确认 `sent/drafts/trash/archive` 均已成功探测。
+- 若 `stale=true`，说明上次手工映射已不可选中，应让管理员重新探测或手工修正。
+- 草稿 ID 是上层返回的 id，再次保存时必须回传，才能覆盖；省略 id 会形成新的草稿条目。
 
 **章节来源**
-- [main.rs:40-100](file://crates/mail-service/src/main.rs#L40-L100)
-- [account.rs:150-170](file://crates/mail-service/src/account.rs#L150-L170)
-- [folders.rs:160-185](file://crates/mail-service/src/folders.rs#L160-L185)
-- [watcher.rs:1-65](file://crates/mail-service/src/watcher.rs#L1-L65)
 
-### 邮件 ID 解析错误或 UIDVALIDITY 冲突
+- [routes.rs:1200-1221](file://crates/mail-service/src/routes.rs#L1200-L1221)
+- [folders.rs:250-380](file://crates/mail-service/src/folders.rs#L250-L380)
+- [compose.rs:1-60](file://crates/mail-service/src/imap_smtp/compose.rs#L1-L60)
 
-症状：某封邮件能列出，但点开报 `MAIL_STALE_ID_CODE`，或打开到了不属于当前会话的另一封邮件。
+### 列表显示“没有文件夹”
 
-根因通常是 `uidvalidity` 变了：邮箱服务器重建、邮箱迁移或 IMAP 会话重置都会让同样的 UID 指向不同的消息。`ImapSmtpProvider` 在 `get` 时对比 `decode_uid` 导出的 uidvalidity 与服务端 `uid_validity`，不一致就返回“ID 已过期”而不是盲目按 UID 拉数据。
+可能原因：
 
-进一步排查时应注意：
-
-1. 旧邮件使用 v1 布局，第 2-5 字节原本就是 uid，因此 `decode_uid` 会通过“第 5-16 字节全 0”来识别；新邮件使用 v2，第 6-9 字节才是 uid。
-2. 不要只看首字节或第 6-9 字节来判断版本；`uidvalidity` 恰好为 0 时必须依赖尾部全 0 这个判别条件，否则会混用 v1 与 v2 布局。
-3. 前端拿到 `5006` 后应刷新对应文件夹列表，而不是拿旧 `id` 再请求一次详情。
+1. 服务处于演示模式，`mode=demo`，无 PG。
+2. IMAP LIST 返回空，此时服务会把 `INBOX` 补入选顶，但某些服务器可能需要管理员手工选定。
+3. 角色被清空后尚未完成自动探测。
+4. 管理端恢复了自动映射，但下一次探测尚未写回 auto 行。
 
 **章节来源**
-- [uid.rs:1-62](file://crates/mail-service/src/imap_smtp/uid.rs#L1-L62)
-- [imap_smtp.rs:800-1000](file://crates/mail-service/src/imap_smtp.rs#L800-L1000)
-- [routes.rs:30-45](file://crates/mail-service/src/routes.rs#L30-L45)
 
-### 归档或回收站不可用
+- [imap_smtp.rs:350-616](file://crates/mail-service/src/imap_smtp.rs#L350-L616)
+- [folders.rs:201-380](file://crates/mail-service/src/folders.rs#L201-L380)
+- [routes.rs:600-750](file://crates/mail-service/src/routes.rs#L600-L750)
 
-如果邮箱服务商没有对应文件夹，`capabilities` 会返回：
+### 归档行为异常
 
-- `trash`：`server` 表示真回收站，`flag` 表示只打 `\Deleted`。
-- `archive`：`server` 表示真归档，`database` 表示只在本应用可见。
-- `folders.sent`、`folders.trash`、`folders.archive`：可为 `null`。
+归档分两个事实源：
 
-解决方式：
+- 服务器文件夹：`trash`、`archive` 返回 `server`。
+- 应用数据库：返回 `database` 或 `flag`。
 
-1. 先在管理端查看“文件夹能力探测结果”。
-2. 如需指定自定义文件夹，使用 `sent/drafts/trash/archive` 之一进行手动覆盖，此时 `source` 为 `manual`。
-3. 如果人工指定失效，后端会置 `stale`，管理端应重新探测或点击恢复自动。
-4. 删除手动映射后，会自动重新探测并把结果写回。
-5. 测试覆盖验证：归档后收件箱总数减 1、归档视图出现且携带 `archived=true` 和稳定 `key`；还原到 `inbox` 后收件箱恢复、归档视图清零。
+若始终看到“数据库归档”，应确认：
+
+1. 管理端是否已手工指定 archive 文件夹。
+2. 是否已经过自动探测，并且 `mail_capabilities.probed_at` 已生效。
+3. 是否属于首次探测失败，此时代码会保守降级，并在日志里记录警告。
 
 **章节来源**
-- [folders.rs:180-420](file://crates/mail-service/src/folders.rs#L180-L420)
-- [routes.rs:640-760](file://crates/mail-service/src/routes.rs#L640-L760)
-- [api.rs:300-470](file://crates/mail-service/tests/api.rs#L300-L470)
 
-## 前端联用说明
+- [routes.rs:750-900](file://crates/mail-service/src/routes.rs#L750-L900)
+- [folders.rs:400-626](file://crates/mail-service/src/folders.rs#L400-L626)
 
-### MailPage
+### 演示模式误入生产
 
-`MailPage` 是整个邮件页面的容器：
-
-- 根据 `/api/v1/mail/folders` 的 `mode` 决定是否拉取已绑定账号。
-- 当返回尚未绑定邮箱的业务码时，转为桥接模式并展示引导。
-- 首次渲染时会并行拉取收件箱、已发送、草稿、归档、回收站，然后合并去重并按时间倒序排列。
-- 列表打开阅读器时，优先取本机加密缓存；网络成功后再覆盖。
-- 新邮件通过 `MAIL_NEW_EVENT` 直接插入列表顶部，不重新请求全部文件夹。
-- 搜索支持主题、预览、发件人、收件人和收件人地址。
-- 星标操作先乐观更新，失败后立即回滚。
-- 标签创建、打标、取消打标、删除标签均先改本地 UI，再调 API 失败回滚。
-- 移动邮件会主动移除当前列表项并刷新，因为 IMAP 移动后邮件 ID 会变化。
-- 归档按钮文案区分“可在服务器归档”与“仅应用内可见”。
-
-```mermaid
-stateDiagram-v2
-    [*] --> Loading
-    Loading --> Unconfigured : "返回列表失败且提示未绑定邮箱"
-    Loading --> BridgeReady : "已绑定邮箱"
-    Loading --> DemoReady : "演示模式"
-    Unconfigured --> BridgeReady : "保存并测试账号成功"
-    BridgeReady --> InboxList : "拉取文件夹列表"
-    DemoReady --> InboxList
-    InboxList --> Reading : "点击某封邮件"
-    Reading --> InboxList : "关闭阅读器或选中新邮件"
-    InboxList --> Compose : "新建/回复/转发"
-    Compose --> InboxList : "保存草稿或发送成功"
-```
-
-**图表来源**
-- [MailPage.tsx:200-330](file://clients/web/src/pages/MailPage.tsx#L200-L330)
-- [MailPage.tsx:330-567](file://clients/web/src/pages/MailPage.tsx#L330-L567)
+`main.rs` 在严格安全模式下未配置 `EIM_DATABASE_URL` 时会拒绝启动。开发联调可设置 `EIM_MAIL_DEMO=1`；`system_stats` 也会返回 `mode=demo` 或 `bridge`，方便快速确认实际运行方式。
 
 **章节来源**
-- [MailPage.tsx:1-200](file://clients/web/src/pages/MailPage.tsx#L1-L200)
-- [MailPage.tsx:200-567](file://clients/web/src/pages/MailPage.tsx#L200-L567)
-- [mail.ts:1-200](file://clients/web/src/api/mail.ts#L1-L200)
 
-### MailComposer
+- [main.rs:36-100](file://crates/mail-service/src/main.rs#L36-L100)
+- [routes.rs:350-420](file://crates/mail-service/src/routes.rs#L350-L420)
 
-`MailComposer` 负责写信对话框：
+## 总结
 
-- 自动加载通讯录，支持按姓名或用户名搜索联系人。
-- 收件人、抄送人最多各 10 位。
-- 附件最多 5 个；单个不超过 10 MB，合计不超过 20 MB。
-- 选完附件立刻上传到文件服务，拿到 `file_id` 后才允许发送。
-- 发送前检查附件是否全部上传成功，防止只传了一部分就发出。
-- 发送时把签名追加到正文末尾，避免重复添加。
-- 富文本编辑器的 HTML 正文会和纯文本正文一起随信发送。
+`mail-service` 的桥接思想很清晰：**协议细节放在 `imap_smtp.rs`，演示放在 `demo.rs`，外部契约放在 `store.rs`，路由放在 `routes.rs`**。它用稳定的 `message_key` 解决 IMAP UID 漂移问题，用 AES-256-GCM 保护邮箱凭据，用角色映射缓解第三方服务器命名差异，并通过替换字符探测式的 GBK 修复尽量减小对正常邮件的影响。
 
-后端接收 `SendRequest` 后，始终发送 `body`；当 `body_html` 非空时通过 `compose::build_message` 组成 `multipart/alternative`，再在最外层加 `multipart/mixed` 挂载附件，让只解析纯文本的客户端仍有可读内容。
-
-**章节来源**
-- [MailComposer.tsx:1-210](file://clients/web/src/pages/MailComposer.tsx#L1-L210)
-- [routes.rs:180-240](file://crates/mail-service/src/routes.rs#L180-L240)
-- [compose.rs:70-130](file://crates/mail-service/src/imap_smtp/compose.rs#L70-L130)
-
-### Alerts 与通知
-
-`mailWatch.ts` 承担浏览器或桌面端的新邮件检查：
-
-| 行为 | 实现 |
-|---|---|
-| 检查频率 | “不自动检查”为 `null`；“自动”按桌面端 30 秒、浏览器端 60 秒；也可指定具体秒数 |
-| 隐藏页面行为 | 浏览器隐藏标签页时暂停检查，桌面端不停止 |
-| 失败策略 | 失败次数翻倍递增，最长 5 分钟；成功后恢复基础间隔 |
-| 停止条件 | 登录失效、未绑定邮箱、演示邮箱 `uid_next` 为 0 |
-| 新邮件事件 | 派发 `MAIL_NEW_EVENT`，detail 含 `fresh` 与 `unread` |
-| 基线保护 | 首次调用只建立 `uid_next` 和 `uid_validity`，不会把已有未读当新邮件 |
-| 防抖 | 同一时刻只允许一次请求在执行 |
-
-`MailPage` 监听从 `mailWatch` 派发的事件，把新邮件插到列表首屏，并显示“收到 N 封新邮件”。若新邮件的 ID 已在列表中，不会重复插入。
-
-**章节来源**
-- [mailWatch.ts:1-115](file://clients/web/src/alerts/mailWatch.ts#L1-L115)
-- [MailPage.tsx:380-430](file://clients/web/src/pages/MailPage.tsx#L380-L430)
-- [mail.ts:300-385](file://clients/web/src/api/mail.ts#L300-L385)
-
-### 正文消毒与渲染
-
-后端在数据模型中对 `body_html` 做了明确语义注释：这是消毒后的 HTML 正文。当邮件自带 HTML 版本时提供，前端优先渲染它；纯文本正文 `body` 始终提供，供不支持 HTML 的客户端显示。
-
-这种分离带来两个好处：
-
-1. 列表和预览只使用轻量摘要，不包含正文字节。
-2. 附件通过 `/messages/{id}/attachments/{index}` 单独下载，不内联进正文。
-
-`sanitize_html` 只放行白名单标签与属性，移除远程图片的referrer、附加 `lazy` 加载，并保证链接带 `noopener noreferrer`。前端渲染时应尽量使用可信富文本编辑器，不要直接插入未经消毒的原始 HTML 字符串。
-
-**章节来源**
-- [store.rs:150-220](file://crates/mail-service/src/store.rs#L150-L220)
-- [mail.ts:30-70](file://clients/web/src/api/mail.ts#L30-L70)
-- [routes.rs:40-90](file://crates/mail-service/src/routes.rs#L40-L90)
-- [parser.rs:200-299](file://crates/mail-service/src/imap_smtp/parser.rs#L200-L299)
-
-## 结论
-
-`mail-service` 的核心价值是把“每个用户绑定自有上游邮箱”的安全边界放在服务端：凭据由 AES-256-GCM 加密落库，协议会话按用户隔离，正文和附件不落服务数据库。`ImapSmtpProvider` 承担了 IMAP 收信、SMTP 发信、目录探测、正文缓存、未读计数和收件箱轮询；`compose`、`parser`、`uid` 三个子模块把 MIME 构造、解析流程和 ID 编解码拆成了独立可单测的部分；`FolderRoleStore` 让“手动 > 自动”的角色映射可审计、可恢复；`encoding_fix` 以最小改动修复常见的 GBK/GB18030 乱码；`DemoProvider` 降低开发联调门槛。
-
-对外部依赖的主要约束是 PostgreSQL 连接池、IMAP/SMTP 端口与 TLS 配置，以及上游邮箱的第三方客户端权限。排查时应先判断故障发生在 DNS、端口、TLS、认证、超时还是解析阶段，再结合新邮件轮询并发、正文缓存上限和数据库连接上限做资源层面诊断。UID 层面的问题尤其需要区分 v1 与 v2 布局：只有检查尾部 8 字节、并用 `norm_uidvalidity` 对齐 0 值时，才能保证 `decode_uid` 不会打开错误的邮件。
-
-前端三方组件的配合方式如下：
-
-- `MailPage` 负责模式切换、列表、阅读器、星标、标签、移动、草稿和新邮件插入。
-- `MailComposer` 负责联系人搜索、表单校验、附件上传、签名与发送准备。
-- `mailWatch` 负责轮询收件箱状态、退避、隐藏暂停、停止条件和 `MAIL_NEW_EVENT` 广播。
-
-三者共同实现了“后台服务拉取、前端轻量轮询、用户无感收到新邮件”的体验，同时保持凭据和大文件都不经过 `mail-service` 的长期存储层。
+运维侧最重要的是三个常量维度：轮询周期、正文缓存上限、活动用户窗口；开发侧重点是 `capabilities`、`account/test`、演示路由测试与手工文件夹映射审计。未来扩展现应优先扩展 `MailProvider` 抽象与 `FolderDiscovery`，而不是新增全局状态。

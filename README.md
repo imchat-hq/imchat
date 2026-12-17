@@ -175,7 +175,7 @@ AI       内置哈希向量（开发）/ OpenAI 兼容 embedding 服务（生产
 
 ## 项目架构
 
-> 更细的逐模块拆解见 [Repo Wiki 架构总览](docs/repowiki/架构总览.md)（自动生成，含时序图与源码引用）。
+> 更细的逐模块拆解见 [Repo Wiki 架构总览](docs/repowiki/架构设计与目录约定/架构总览.md)（自动生成，含时序图与源码引用）。
 
 ### 整体拓扑
 
@@ -682,7 +682,7 @@ cargo build --release
 - config-service 生产必须配置 `EIM_CONFIG_MASTER_KEY` 与 `EIM_INTERNAL_TOKEN`，并接 PG（禁用文件存储）
 - 生产必须设置 `EIM_ENV=production`，弱密钥会被拒绝启动
 
-详细部署见 [Repo Wiki 部署与运维](docs/repowiki/部署与运维.md) 与 [快速开始](#快速开始)。
+详细部署见 [Repo Wiki 部署与运维](docs/repowiki/部署与运维/部署与运维.md) 与 [快速开始](#快速开始)。
 
 ---
 
@@ -726,9 +726,9 @@ clients/desktop/
 
 | 文档 | 说明 |
 | --- | --- |
-| [Repo Wiki 文档](docs/repowiki/README.md) | 基于源码自动生成的完整技术文档（106 篇）：[项目总览与快速开始](docs/repowiki/项目总览与快速开始.md)、[架构总览](docs/repowiki/架构总览.md)、各服务模块、数据模型、API 参考手册、部署与运维等 |
-| [目录结构与开发约定](docs/repowiki/目录结构与开发约定.md) | crate 职责、关键链路、编码约定 |
-| [部署与运维](docs/repowiki/部署与运维.md) | 部署形态、配置、监控与常见运维操作 |
+| [Repo Wiki 文档](docs/repowiki/README.md) | 基于源码自动生成的完整技术文档（106 篇）：[项目总览与快速开始](docs/repowiki/项目总览与快速开始.md)、[架构总览](docs/repowiki/架构设计与目录约定/架构总览.md)、各服务模块、数据模型、API 参考手册、部署与运维等 |
+| [目录结构与开发约定](docs/repowiki/架构设计与目录约定/目录结构与开发约定.md) | crate 职责、关键链路、编码约定 |
+| [部署与运维](docs/repowiki/部署与运维/部署与运维.md) | 部署形态、配置、监控与常见运维操作 |
 | [安全与合规](docs/repowiki/安全与合规.md) | 认证、会话、密钥与安全策略 |
 | [架构与原型图](prototype/architecture-and-prototype.html) | 整体架构 + 高保真原型（浏览器打开） |
 | [变更记录](CHANGELOG.md) | 版本变更历史 |

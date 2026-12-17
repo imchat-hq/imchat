@@ -2,866 +2,802 @@
 
 <cite>
 **本文档引用的文件**
+- [middleware.rs](file://crates/config-service/src/middleware.rs)
+- [main.rs](file://crates/config-service/src/main.rs)
 - [routes.rs](file://crates/config-service/src/routes.rs)
+- [store.rs](file://crates/config-service/src/store.rs)
 - [domain.rs](file://crates/config-service/src/domain.rs)
 - [schema.rs](file://crates/config-service/src/schema.rs)
-- [lib.rs](file://crates/config-service/src/lib.rs)
-- [store.rs](file://crates/config-service/src/store.rs)
-- [store_pg.rs](file://crates/config-service/src/store_pg.rs)
-- [middleware.rs](file://crates/config-service/src/middleware.rs)
-- [api.ts](file://clients/admin/src/api.ts)
-- [ConfigRuntime.tsx](file://clients/admin/src/components/ConfigRuntime.tsx)
+- [api.rs](file://crates/config-service/tests/api.rs)
+- [instance_pg.rs](file://crates/config-service/tests/instance_pg.rs)
+- [rate_limit.rs](file://crates/common/src/rate_limit.rs)
 </cite>
 
 ## 目录
+1. [简介](#简介)
+2. [项目结构](#项目结构)
+3. [核心组件](#核心组件)
+4. [架构总览](#架构总览)
+5. [接口详解](#接口详解)
+6. [依赖关系分析](#依赖关系分析)
+7. [性能与限流](#性能与限流)
+8. [错误码与错误响应格式](#错误码与错误响应格式)
+9. [幂等性与并发注意事项](#幂等性与并发注意事项)
+10. [curl 调用示例](#curl-调用示例)
+11. [测试覆盖的典型场景](#测试覆盖的典型场景)
+12. [故障排查指南](#故障排查指南)
+13. [结论](#结论)
 
-1. [概述](#概述)
-2. [认证与访问控制](#认证与访问控制)
-3. [通用错误与一致性约定](#通用错误与一致性约定)
-4. [环境、应用与键名规则](#环境应用与键名规则)
-5. [/api/v1 管理端接口](#apiv1-管理端接口)
-6. [/internal/v1 内部接口](#internalv1-内部接口)
-7. [/healthz 与 /metrics](#healthz-与-metrics)
-8. [数据模型字段说明](#数据模型字段说明)
-9. [生产环境操作注意事项](#生产环境操作注意事项)
-10. [常见问题排查](#常见问题排查)
+## 简介
 
----
+config-service 是企业级 IM 系统「统一配置中心」的核心服务，对外暴露 REST 接口用于管理跨应用、跨环境的配置项。其关键设计目标包括：
 
-## 概述
+- **草稿 + 发布分离**：编辑台（Entry）可无限修改但不生效；只有通过 `publish` / `rollback` 后才会生成不可变的 Release 快照，SDK 只读取 `active=true` 的版本。
+- **版本单调递增**：每次发布都会产生新的 `revision`，历史版本永久保留，支持回滚到任意旧版。
+- **敏感字段加密**：标记为 `secret` 的配置会在入库前用主密钥信封加密，在管理端 GET、审计、日志三处自动掩码。
+- **严格的安全边界**：公共端点无鉴权；内部 SDK 端点使用固定 token 校验；管理类端点需要 JWT + `admin` 角色。
+- **乐观锁与生产确认**：写操作通过 `base_revision` 防止并发冲突；写 prod 必须显式携带 `confirm_env=prod`。
+- **多存储后端**：PostgreSQL 为事实源，URL 留空则回退到内存 + 落盘单文件（仅限开发）。
 
-统一配置中心是独立部署的 Rust 服务，负责维护应用维度的运行配置。核心设计要点如下：
+本手册基于源码逐字段记录所有 HTTP 接口，包括鉴权方式、请求体/响应体 JSON Schema、错误码、幂等性约定及典型 curl 用法。
 
-| 目标 | 行为 |
-|---|---|
-| 编辑态与发布态分离 | `Entry` 是编辑台草稿；`Release` 是不可变发布快照 |
-| 版本化 | 每次成功写入都会以 `revision` 递增形成新快照 |
-| 并发安全 | `base_revision` 不匹配时返回冲突错误 |
-| 敏感字段保护 | `Secret` 级别值加密落库，并在管理页面、审计记录中掩码显示 |
-| 生产防误写 | `prod` 环境必须携带 `confirm_env=prod` |
-| 实例同步 | SDK 通过内部接口上报已应用版本，供管理端观察状态 |
+**章节来源**
+- [main.rs:1-103](file://crates/config-service/src/main.rs#L1-L103)
+- [routes.rs:1-14](file://crates/config-service/src/routes.rs#L1-L14)
+- [domain.rs:1-20](file://crates/config-service/src/domain.rs#L1-L20)
 
-配置中心的服务入口由路由构建器注册三类端点：健康检查端点、内部端点和需管理员权限的管理端点。内部端点由网关或上游服务通过固定令牌访问；管理端点由管理后台通过含 `admin` 角色的 JWT 访问；SDK 快照下发走内网可信通道，并支持 ETag 缓存。
+## 项目结构
+
+config-service 采用 Rust Axum 框架，按职责拆分为多个模块。路由在入口注册时分成三段独立 Router：公共路由、内部路由和管理路由，最后合并并挂载全局中间件链（限流、请求 ID、状态注入）。
 
 ```mermaid
 graph TB
-    Admin["管理后台前端"]
-    Gateway["API 网关"]
-    Internal["配置中心服务"]
-    StorePg["PostgreSQL 存储"]
-    MemStore["内存 + 本地 JSON 存储"]
-
-    Admin -->|"Bearer Token"| Internal
-    Internal --> StorePg
-    Internal --> MemStore
-    Gateway -->|"x-internal-token"| Internal
-    Admin -->|"读取 app/items/entries/audit"| Internal
-    Internal -->|"下载 Active 快照"| StorePg
+    subgraph "进程启动与中间件链"
+        MAIN["main.rs<br/>加载配置/密钥/存储"] --> ROUTER["routes.rs<br/>router() 三段路由"]
+        ROUTER --> PUBLIC["公共路由<br/>healthz / metrics / system/stats"]
+        ROUTER --> INTERNAL["内部路由<br/>internal/v1/*"]
+        ROUTER --> ADMIN["管理路由<br/>api/v1/*"]
+        PUBLIC --> LIMIT["common::rate_limit<br/>ApiRateLimit"]
+        INTERNAL --> LIMIT
+        ADMIN --> LIMIT
+        LIMIT --> REQID["request_id 中间件"]
+    end
+    subgraph "鉴权中间件"
+        M_WANTADMIN["require_admin<br/>JWT + admin 角色"] -.-> ADMIN
+        M_INTERNAL["require_internal<br/>x-internal-token"] -.-> INTERNAL
+    end
+    subgraph "数据层"
+        STORE["ConfigStore 抽象"] --> PG["PgStore"]
+        STORE --> MEM["MemStore"]
+    end
+    ADMIN --> STORE
+    INTERNAL --> STORE
 ```
 
 **图表来源**
-- [routes.rs:33-65](file://crates/config-service/src/routes.rs#L33-L65)
-- [store.rs:17-52](file://crates/config-service/src/store.rs#L17-L52)
+- [main.rs:45-101](file://crates/config-service/src/main.rs#L45-L101)
+- [routes.rs:23-50](file://crates/config-service/src/routes.rs#L23-L50)
+- [middleware.rs:11-74](file://crates/config-service/src/middleware.rs#L11-L74)
 
 **章节来源**
-- [routes.rs:1-65](file://crates/config-service/src/routes.rs#L1-L65)
-- [lib.rs:1-29](file://crates/config-service/src/lib.rs#L1-L29)
+- [main.rs:1-103](file://crates/config-service/src/main.rs#L1-L103)
+- [routes.rs:23-50](file://crates/config-service/src/routes.rs#L23-L50)
 
----
+## 核心组件
 
-## 认证与访问控制
+| 组件 | 职责 | 关键实现 |
+| --- | --- | --- |
+| `ConfigState` | 服务运行期全局状态：设置、存储指针、加密器、内置 schema 注册表、版本号 | [main.rs:80-89](file://crates/config-service/src/main.rs#L80-L89) |
+| `ConfigStore` | 持久化抽象，定义 seed/list/upsert/publish/audit/实例上报等契约 | [store.rs:19-52](file://crates/config-service/src/store.rs#L19-L52) |
+| `domain` 模型 | Entry、Release、AuditRec、InstanceState、PublishReq 等业务对象 | [domain.rs:60-190](file://crates/config-service/src/domain.rs#L60-L190) |
+| `schema` 注册表 | 内置配置项元数据（key、类型、默认值、敏感度、reload 策略），供校验与面板渲染 | [schema.rs:15-19](file://crates/config-service/src/schema.rs#L15-L19) |
+| `crypto` | Base64 主密钥构造的加解密器，AES-GCM 对 secret 值进行 AAD 绑定加密 | [main.rs:55-71](file://crates/config-service/src/main.rs#L55-L71) |
+| 鉴权中间件 | `require_admin` 解析 Bearer JWT 并校验 admin 角色；`require_internal` 比较 x-internal-token | [middleware.rs:11-74](file://crates/config-service/src/middleware.rs#L11-L74) |
+| 路由处理器 | 每个 handler 负责参数解析、领域校验、存储调用与响应拼装 | [routes.rs:52-1067](file://crates/config-service/src/routes.rs#L52-L1067) |
 
-### 接口分组与中间件
+**章节来源**
+- [main.rs:1-103](file://crates/config-service/src/main.rs#L1-L103)
+- [store.rs:1-53](file://crates/config-service/src/store.rs#L1-L53)
+- [domain.rs:1-220](file://crates/config-service/src/domain.rs#L1-L220)
+- [middleware.rs:1-83](file://crates/config-service/src/middleware.rs#L1-L83)
 
-| 路径前缀 | 认证方式 | 失败状态 | 适用请求方 |
-|---|---|---|---|
-| `/healthz` | 无 | 无 | 任意方 |
-| `/metrics` | 无 | 无 | 任意方 |
-| `/internal/v1/snapshot` | 头部 `x-internal-token` | `401 Unauthorized` | SDK 与应用服务 |
-| `/internal/v1/import` | 头部 `x-internal-token` | `401 Unauthorized` | 迁移脚本或 CI |
-| `/internal/v1/instances/applied` | 头部 `x-internal-token` | `401 Unauthorized` | SDK 与应用服务 |
-| `/api/v1/*` | `Authorization: Bearer <JWT>`，且角色包含 `admin` | `401` 或 `403 Forbidden` | 管理后台 |
+## 架构总览
 
-内部令牌的校验使用常量时间比较，避免时序侧信道问题。若未配置 `internal_token`，所有内部端点均拒绝请求。
-
-管理端中间件会先解析 `Authorization` 头中的 `Bearer` 令牌，随后调用共享的 JWT 解码逻辑。解码失败返回令牌过期相关错误；存在合法令牌但缺少 `admin` 角色时返回 `403 Forbidden`。鉴权通过后，当前用户声明会被注入请求扩展，供后续 handler 使用用户名和角色信息。
+下图展示了三类客户端及其访问路径、鉴权要求与服务内部处理链路。注意实际 URL 前缀是 `/api/v1/*`（管理）和 `/internal/v1/*`（SDK 内部），而非文档摘要中提到的 `/api/v1/config/*` 形式。
 
 ```mermaid
 sequenceDiagram
-    participant Admin as "管理端"
-    participant MW as "require_admin 中间件"
-    participant Handler as "配置端点处理器"
-    participant Store as "ConfigStore"
+    participant Admin as "管理后台"
+    participant GW as "网关(可选)"
+    participant CS as "config-service"
+    participant Store as "PgStore/MemStore"
 
-    Admin->>MW: "GET /api/v1/entries?app=auth&env=dev"
-    MW->>MW: "解析 Authorization"
-    MW->>MW: "验证 JWT"
-    MW-->>Admin: "401 或 403"
-    MW->>Handler: "转发声明"
-    Handler->>Store: "list_entries(app, env)"
-    Store-->>Handler: "条目列表"
-    Handler-->>Admin: "entries + active_revision"
+    Admin->>GW: Bearer JWT (admin 角色)
+    GW->>CS: POST /api/v1/entries/batch
+    CS->>CS: normalize_env + check_prod_confirm
+    CS->>CS: validate_key + prepare_value
+    CS->>Store: upsert_entry(app,env,key,value)×N
+    CS->>Store: publish(PublishReq)
+    Store-->>CS: Release(revision+1)
+    Store-->>CS: append_audit(...)
+    CS-->>Admin: {entries[], release}
+    Note over CS,Store: base_revision 不匹配 → 409 Conflict
 ```
 
 **图表来源**
-- [middleware.rs:14-53](file://crates/config-service/src/middleware.rs#L14-L53)
-- [routes.rs:484-506](file://crates/config-service/src/routes.rs#L484-L506)
+- [routes.rs:643-760](file://crates/config-service/src/routes.rs#L643-L760)
+- [middleware.rs:11-74](file://crates/config-service/src/middleware.rs#L11-L74)
 
-**章节来源**
-- [routes.rs:33-65](file://crates/config-service/src/routes.rs#L33-L65)
-- [middleware.rs:1-80](file://crates/config-service/src/middleware.rs#L1-L80)
+## 接口详解
 
----
+### 鉴权与安全
 
-## 通用错误与一致性约定
+#### 鉴权方式对照
 
-### HTTP 响应结构
+| 路由前缀 | 鉴权机制 | Header | 失败响应 |
+| --- | --- | --- | --- |
+| `/healthz`、`/metrics`、`/api/v1/system/stats` | 无 | 无 | 200（公开） |
+| `/internal/v1/snapshot`、`/internal/v1/import`、`/internal/v1/instances/applied` | 内部令牌 | `x-internal-token` | 401 Unauthorized |
+| `/api/v1/apps`、`/api/v1/items`、`/api/v1/entries*`、`/api/v1/releases`、`/api/v1/publish`、`/api/v1/rollback`、`/api/v1/audit`、`/api/v1/instances` | JWT + admin 角色 | `Authorization: Bearer <token>` | 401 Unauthorized 或 403 Forbidden |
 
-业务错误返回统一的 `ApiErrorBody`，其中包含错误码和可读消息。常见错误映射如下：
+#### `x-internal-token` 校验实现要点
 
-| 场景 | HTTP 状态码 | 业务含义 |
-|---|---:|---|
-| 参数非法、环境未知、key 格式错误 | `400 Bad Request` | 请求参数不符合校验规则 |
-| 未携带有效凭据 | `401 Unauthorized` | JWT 缺失、失效或内部令牌不一致 |
-| 缺少 `admin` 角色 | `403 Forbidden` | 需要管理员权限 |
-| 资源不存在 | `404 Not Found` | app+env 尚无活跃发布或条目被删除 |
-| `base_revision` 不匹配 | `409 Conflict` | 配置冲突；错误码为 `5004` |
-| 数据库或存储服务异常 | `500 Internal Server Error` | 错误码为 `Internal` |
+1. 从请求头读取 `x-internal-token` 并 `trim()` 后取字符串；
+2. 与运行时 `state.internal_token` 做常量时间比较（防时序侧信道）；
+3. 若未配置 `EIM_INTERNAL_TOKEN` 且配置文件也未提供，服务启动会打印警告，并且所有内部端点一律返回 401。
 
-### 生产确认策略
+常量时间比较的实现细节见 `constant_time_eq`：长度不等直接返回 false，随后用异或累积判断是否全部字节一致。
 
-除公开监控端点外，以下写入类端点都受 `check_prod_confirm` 约束：
+#### JWT + admin 角色校验
 
-| 端点 | 生效条件 |
-|---|---|
-| `PUT /api/v1/entries` | `env=prod` 时必须传入 `confirm_env=prod` |
-| `PUT /api/v1/entries/batch` | `env=prod` 时必须传入 `confirm_env=prod` |
-| `DELETE /api/v1/entries?key=...` | `env=prod` 时必须传入 `confirm_env=prod` |
-| `POST /api/v1/publish` | `env=prod` 时必须传入 `confirm_env=prod` |
-| `POST /api/v1/rollback` | `env=prod` 时必须传入 `confirm_env=prod` |
-
-非 `prod` 环境的 `uat` 与 `dev` 不需要确认参数。注意：确认字段的实际判断条件是“环境等于 `prod` 且确认字符串不是 `"prod"`”，因此空值、其他字符串及 `null` 都视为未确认。
-
-### 乐观锁冲突
-
-写操作中的 `base_revision` 用于防止覆盖他人修改：
-
-| 阶段 | 实现位置 | 冲突表现 |
-|---|---|---|
-| `PUT /api/v1/entries` | 进入写入前主动查询活跃版本 | `409 Conflict` |
-| `PUT /api/v1/entries/batch` | 批量写入前主动查询活跃版本 | `409 Conflict` |
-| `POST /api/v1/rollback` | 事务内 `publish` 再次校验 | `409 Conflict` |
-| `POST /api/v1/publish` | 事务内 `publish` 再次校验 | `409 Conflict` |
-| PostgreSQL 发布流程 | 咨询锁加活跃版本行检查 | 单份 `app+env` 下发布串行执行 |
-
-当提供 `base_revision` 而当前活跃版本的 `revision` 与其不一致时，管理端提前返回冲突，而不是先落草稿再返回失败。这样可避免产生“半成品”草稿；批处理则在整个批次预检全部通过后才进行任何 upsert。
-
-**章节来源**
-- [routes.rs:58-86](file://crates/config-service/src/routes.rs#L58-L86)
-- [routes.rs:508-600](file://crates/config-service/src/routes.rs#L508-L600)
-- [routes.rs:602-790](file://crates/config-service/src/routes.rs#L602-L790)
-- [routes.rs:935-1004](file://crates/config-service/src/routes.rs#L935-L1004)
-- [store_pg.rs:280-343](file://crates/config-service/src/store_pg.rs#L280-L343)
-
----
-
-## 环境、应用与键名规则
-
-### 环境白名单
-
-`env` 经过标准化后只允许三个值：
-
-| 输入语义 | 服务端输出 |
-|---|---|
-| `dev` | `dev` |
-| `uat` | `uat` |
-| `prod` 或 `production` | `prod` |
-| 其他值 | `400 Bad Request` |
-
-规范化发生在每个接收 `env` 参数的 handler 入口。
-
-### 应用清单
-
-应用不是自助创建的数据表，而是从种子配置或内置默认清单加载：
-
-| 数据来源 | 优先级 |
-|---|---|
-| `config/apps.toml` 或 `ConfigSettings.apps_config` 指定文件 | 高 |
-| 内置 `default_apps()` | 低 |
-
-当前内置应用包括 `gateway`、`auth`、`im`、`file`、`ai`、`task`、`mail`、`meet`、`admin`、`config-service` 和 `platform`。`/api/v1/apps` 返回持久化清单；`/api/v1/items` 返回元数据，并按 `app_id` 过滤。
-
-### 键名校验
-
-`validate_key` 要求键形如小写点路径，至少包含两段：
-
-| 校验项 | 规则 |
-|---|---|
-| 长度 | 非空且不大于 128 |
-| 首字符 | 小写字母 |
-| 允许字符 | 小写字母、数字、`.`、`_`、`-` |
-| 段数 | `.` 分段数量不小于 2 |
-| 不允许 | 空段、大写字母、越界长度 |
-
-示例：`security.mfa_force` 合法，`a.b-c_d` 合法，`nosegment`、`Upper.case`、`a..b`、`a.` 均非法。
-
-**章节来源**
-- [domain.rs:12-45](file://crates/config-service/src/domain.rs#L12-L45)
-- [domain.rs:47-65](file://crates/config-service/src/domain.rs#L47-L65)
-- [routes.rs:69-86](file://crates/config-service/src/routes.rs#L69-L86)
-
----
-
-## /api/v1 管理端接口
-
-### GET /api/v1/apps
-
-- 认证：JWT，需要 `admin` 角色。
-- 请求体：无。
-- 查询参数：无。
-- 响应：应用清单数组。
-- 典型用途：列出可用应用，供管理界面选择上下文。
-
-**章节来源**
-- [routes.rs:463-471](file://crates/config-service/src/routes.rs#L463-L471)
-
-### GET /api/v1/items
-
-- 认证：JWT，需要 `admin` 角色。
-- 查询参数：
-
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 可选 | 按 `app_id` 过滤；省略时返回全部 |
-
-- 响应：`ItemMeta[]`，每项包含 `type`、`min`、`max`、`options`、`reload`、`sensitivity`、`visible` 等。
-- 典型用途：动态渲染表单控件。`auth/security.session_ttl_hours` 是带区间 `[1,720]` 的整数示例。
-
-`ItemMeta.reload` 决定客户端在运行时刷新配置的方式，取值为 `hot`（热更新，不影响已有连接）、`restart`（触发进程级重启）或 `snapshot`（重新拉取完整快照）。`sensitivity` 取值包括 `internal`（仅内部服务可见）、`public`（允许经网关下发到前端）和 `secret`（加密落库且三处掩码）。这两个字段共同决定值是否需要加密、是否能在 SDK 快照中明文下发，以及能否在浏览器环境中使用。
-
-**章节来源**
-- [schema.rs:9-47](file://crates/config-service/src/schema.rs#L9-L47)
-- [routes.rs:473-482](file://crates/config-service/src/routes.rs#L473-L482)
-- [domain.rs:47-65](file://crates/config-service/src/domain.rs#L47-L65)
-
-### GET /api/v1/entries
-
-- 认证：JWT，需要 `admin` 角色。
-- 查询参数：
-
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 是 | 应用标识 |
-| `env` | 字符串 | 是 | 环境，经标准化后取 `dev`/`uat`/`prod` |
-| `active_only` | 布尔 | 可选 | 仅返回活跃快照，不展开草稿 |
-
-- 响应：
-
-```json
-{
-  "entries": [Entry 视图],
-  "active_revision": number
-}
-```
-
-- 敏感值处理：`sensitivity == secret` 时，`value` 字段返回 `******`。
-- 注意：响应中的 `Entry` 不暴露底层完整 release 历史；版本信息由 `active_revision` 给出。
-
-**章节来源**
-- [routes.rs:484-506](file://crates/config-service/src/routes.rs#L484-L506)
-- [routes.rs:113-134](file://crates/config-service/src/routes.rs#L113-L134)
-
-### PUT /api/v1/entries
-
-该接口采用“保存即发布”语义，整体顺序为：
-
-1. 校验环境。
-2. 校验 key 格式。
-3. 若 `env=prod`，强制校验 `confirm_env=prod`。
-4. 若提供了 `base_revision`，预先读取当前活跃版本并做乐观锁检查。
-5. 对值做 schema 校验、组名判定、重新加载策略判定和敏感值加密。
-6. 根据现有条目决定审计 action 为 `create` 或 `update`。
-7. upsert 编辑台条目。
-8. 生成草稿快照并调用 `publish`。
-9. 写入脱敏后的审计记录。
-10. 返回本次条目的视图与新发布的 Release。
-
-| 请求字段 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
-| `app_id` | 字符串 | — | 目标应用 |
-| `env` | 字符串 | — | 环境 |
-| `key` | 字符串 | — | 点路径键 |
-| `value` | JSON | — | 待写入值 |
-| `reload` | 枚举 | `hot` | 覆盖编辑台或 schema 中的策略 |
-| `sensitivity` | 枚举 | 来自 schema | 可降级但不能在 schema 缺失时随意提升 |
-| `base_revision` | 整数 | 可选 | 发布乐观锁 |
-| `confirm_env` | 字符串 | 可选 | `prod` 写入显式确认 |
-| `note` | 字符串 | 空串 | 发布备注 |
-
-返回值包含两个关键对象：
-
-| 字段 | 含义 |
-|---|---|
-| `entry.value` | 敏感值始终为 `******` |
-| `release.snapshot.key` | 敏感值同样掩码 |
-| `release.revision` | 新版本号 |
-| `release.source` | `ui` |
-
-敏感值为 `secret` 时的加密附加前缀为 `enc:v1:`；SDK 下载快照时会依据此前缀或 schema 中的 `Secret` 标记解密。
+`require_admin` 从 `Authorization` 头剥离 `Bearer ` 前缀，调用 `jwt::verify_access` 校验 accessToken，再遍历 claims.roles 检查是否存在 `admin`。校验失败时的分支逻辑为：刷新不允许返回 401；无效或已吊销返回 TokenExpired（仍映射到 401）；缺少 Bearer 同样返回 401；有合法 JWT 但无 admin 角色则返回 403 与 `Forbidden`。校验成功后会把 claims 注入 request extensions，后续 handler 可通过 `Extension<SessionClaims>` 取出 `username`。
 
 ```mermaid
 flowchart TD
-    Start["收到 PUT /api/v1/entries"] --> Env["校验 env"]
-    Env --> Key{"key 合法?"}
-    Key -->|"否"| ErrKey["400 非法键名"]
-    Key -->|"是"| Prod{"env 是 prod?"}
-    Prod -->|"是且 confirm_env 不等于 prod"| ErrProd["400 需 confirm_env"]
-    Prod -->|"允许"| Lock{"base_revision 一致?"}
-    Lock -->|"否"| ErrConflict["409 配置冲突"]
-    Lock -->|"是或省略"| Prepare["schema 校验与加密"]
-    Prepare --> Upsert["upsert 编辑台"]
-    Upsert --> Snapshot["生成草稿快照"]
-    Snapshot --> Publish["publish 发布"]
-    Publish --> Audit["写入脱敏审计"]
-    Audit --> Ok["返回 entry 与 release"]
-    ErrKey --> End(["结束"])
-    ErrProd --> End
-    ErrConflict --> End
-    Ok --> End
+    Start(["require_internal 进入"]) --> ReadHeader["读取 x-internal-token"]
+    ReadHeader --> Trim["trim 去空白"]
+    Trim --> Compare{"与 state.internal_token 常量时间相等?"}
+    Compare -->|是| Next["放行 next.run(req)"]
+    Compare -->|否| Unauthorized["返回 401 Unauthorized"]
+    Start2(["require_admin 进入"]) --> ExtractBearer["从 Authorization 剥离 Bearer"]
+    ExtractBearer --> Verify["jwt::verify_access 校验"]
+    Verify --> OK{"校验成功?"}
+    OK -->|否| AuthErr["401 Unauthorized / TokenExpired"]
+    OK -->|是| CheckRole{"claims.roles 含 admin ?"}
+    CheckRole -->|否| Forbidden["403 Forbidden"]
+    CheckRole -->|是| Inject["注入 SessionClaims 并放行"]
 ```
 
 **图表来源**
-- [routes.rs:508-600](file://crates/config-service/src/routes.rs#L508-L600)
-- [routes.rs:119-134](file://crates/config-service/src/routes.rs#L119-L134)
-- [routes.rs:135-177](file://crates/config-service/src/routes.rs#L135-L177)
+- [middleware.rs:11-74](file://crates/config-service/src/middleware.rs#L11-L74)
 
 **章节来源**
-- [routes.rs:508-600](file://crates/config-service/src/routes.rs#L508-L600)
+- [middleware.rs:1-83](file://crates/config-service/src/middleware.rs#L1-L83)
+- [main.rs:74-89](file://crates/config-service/src/main.rs#L74-L89)
 
-### DELETE /api/v1/entries
+### 公共端点
 
-- 认证：JWT，需要 `admin` 角色。
+#### `GET /healthz`
+
+- 鉴权：无。
+- 成功响应 JSON：包含 `status`（固定 `ok`）、`service`（`config-service`）、`version`（构建时 CARGO_PKG_VERSION）。
+
+#### `GET /metrics`
+
+- 鉴权：无。
+- `Content-Type`：`text/plain; version=0.0.4`。
+- 文本内容以 `config_service_up 1` 开头，其后拼接 `common::metrics::prometheus_text()` 的输出。
+
+#### `GET /api/v1/system/stats`
+
+- 鉴权：无（与其他服务保持一致，供 admin-service 监控采集拉取）。
+- 响应类型：`common::metrics::SystemStatsResponse`，包含服务名、版本、监听地址等。
+
+**章节来源**
+- [routes.rs:53-90](file://crates/config-service/src/routes.rs#L53-L90)
+
+### 内部 SDK 端点
+
+#### `GET /internal/v1/snapshot?app=<app>&env=<env>`
+
+- 鉴权：`x-internal-token` 必须与服务器端一致，否则 401。
 - 查询参数：
 
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 是 | 应用标识 |
-| `env` | 字符串 | 是 | 环境 |
-| `key` | 字符串 | 是 | 要删除的键 |
-| `base_revision` | 整数 | 可选 | 发布乐观锁 |
-| `confirm_env` | 字符串 | 可选 | `prod` 写入显式确认 |
+| 参数 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app` | string | 是 | 应用标识，如 `auth` | `auth` |
+| `env` | string | 是 | 环境，仅允许 `dev`/`uat`/`prod` | `dev` |
 
-删除成功后：
+- 成功响应 JSON：
 
-1. 读取删除前的条目以便审计记录中的 before 值。
-2. 删除条目；不存在返回 `404`。
-3. 基于剩余草稿生成新快照并发布。
-4. 审计 action 为 `delete`，after 值为 `null`。
+| 字段 | 类型 | 说明 | 示例 |
+| --- | --- | --- | --- |
+| `app_id` | string | 应用标识 | `"auth"` |
+| `env` | string | 标准化后的环境 | `"dev"` |
+| `revision` | integer | 活跃版本号 | `1` |
+| `values` | object | key→value 映射；secret 字段经内网可信通道解密下发 | `{"security.mfa_force":false}` |
+| `reload` | object | key→reload 策略，取值 `hot`/`restart`/`snapshot` | `{"security.mfa_force":"hot"}` |
 
-返回值：
+- 缓存：响应附带 `ETag`（格式 `<app>-<env>-<revision>`）。客户端携带 `If-None-Match` 相同值时返回 `304 Not Modified` 且不带 body。
+- 错误：
+  - 未找到活跃发布 → 404 `NotFound`，message 为 `该 app+env 尚无发布版本`；
+  - 未知 env → 400 `BadRequest`。
 
-```json
-{
-  "deleted": "键",
-  "release": { ... }
-}
-```
+#### `POST /internal/v1/import`
 
-**章节来源**
-- [routes.rs:825-933](file://crates/config-service/src/routes.rs#L825-L933)
+- 鉴权：`x-internal-token`。
+- 请求体 JSON：
 
-### PUT /api/v1/entries/batch
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app_id` | string | 是 | 归属应用 | `"auth"` |
+| `env` | string | 是 | 目标环境（dev/uat/prod） | `"dev"` |
+| `values` | object | 是 | key→value 映射，不能为空 | `{"security.mfa_force":false}` |
+| `note` | string | 否 | 导入说明 | `"基线导入"` |
+| `commit_sha` | string | 否 | 关联 Git commit | `"a1b2c3"` |
+| `base_revision` | integer | 否 | 乐观锁基线 | `1` |
 
-批处理更适合整表或分组提交，其核心特征是“一次性多键、一次发布”：
+- 行为：逐项 `validate_key` + `prepare_value`，逐个 upsert entry，然后汇总草稿为 snapshot 执行一次 `publish`（source=`import`），最后逐条写审计记录并返回 release。
+- 成功响应：`release_json(&rel, &state)`，即标准 Release 结构。
 
-| 步骤 | 特点 |
-|---|---|
-| 参数校验 | 遍历所有 key 前先检查 env 与 prod 确认 |
-| 乐观锁 | 若有 `base_revision`，先查当前活跃版本 |
-| 整体预检 | 任一 key 的 schema 或类型校验失败时，不会写出任何草稿 |
-| 落库 | 逐个 upsert 编辑台条目 |
-| 发布 | 将全量草稿快照合并为一次新版本发布 |
-| 审计 | 为每个写入 key 单独生成审计记录 |
-| 返回 | `entries` 数组和单个 `release` |
+#### `POST /internal/v1/instances/applied`
 
-| 请求字段 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app_id` | 字符串 | 是 | 目标应用 |
-| `env` | 字符串 | 是 | 环境 |
-| `values` | 对象 | 是 | 键值对，不能为空 |
-| `base_revision` | 整数 | 可选 | 发布乐观锁 |
-| `confirm_env` | 字符串 | 可选 | `prod` 写入显式确认 |
-| `note` | 字符串 | 可选 | 发布备注 |
+- 鉴权：`x-internal-token`。
+- 请求体 JSON：
 
-返回：
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `instance_id` | string | 是 | 实例标识（如 pod 名） | `"pod-a"` |
+| `app_id` | string | 是 | 归属应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `revision` | string | 是 | 期望应用的版本号 | `"1"` |
+| `applied_ok` | boolean | 否 | 是否应用成功，默认 true | `true` |
+| `delivery` | object | 否 | 分发详情，含 `received`、`pending_restart` 等 | `{"received":"2","pending_restart":["server.addr"]}` |
+| `last_error` | string | 否 | 上次错误信息 | `"apply failed"` |
 
-```json
-{
-  "entries": [Entry 视图],
-  "release": { ... }
-}
-```
-
-批处理的幂等副作用边界值得注意：即使前置 `base_revision` 通过，单个 `upsert_entry` 仍可能在事务外失败。此时不应假设后续 `publish` 一定成功；客户端应结合 `/api/v1/releases` 最终核对版本号。
+- 成功响应：`{"ok": true}`。
 
 **章节来源**
-- [routes.rs:602-790](file://crates/config-service/src/routes.rs#L602-L790)
+- [routes.rs:91-398](file://crates/config-service/src/routes.rs#L91-L398)
+- [domain.rs:150-190](file://crates/config-service/src/domain.rs#L150-L190)
 
-### POST /api/v1/releases
+### 管理端点
 
-- 认证：JWT，需要 `admin` 角色。
+#### `GET /api/v1/apps`
+
+- 鉴权：JWT + admin。
+- 响应：`AppDef` 数组，包含 `app_id`、`name`、`description`、`enabled`。
+
+#### `GET /api/v1/items?app=<app>`
+
+- 鉴权：JWT + admin。
 - 查询参数：
 
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 是 | 应用标识 |
-| `env` | 字符串 | 是 | 环境 |
-| `active_only` | 布尔 | 可选 | 仅返回活跃快照 |
+| 参数 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app` | string | 否 | 按应用过滤 schema | `auth` |
 
-- 响应：按 `revision DESC` 排序的 Release 数组。
-- 敏感值处理：snapshot 中 `sensitivity==secret` 的值返回 `******`。
-- 用途：查看历史发布、确认回滚目标。
+- 响应：`ItemMeta` 数组，字段包括 `app_id`、`key`、`title`、`description`、`domain`、`type`、`default`、`options`、`min`、`max`、`reload`、`sensitivity`、`visible`。
 
-**章节来源**
-- [routes.rs:935-947](file://crates/config-service/src/routes.rs#L935-L947)
-- [routes.rs:113-133](file://crates/config-service/src/routes.rs#L113-L133)
+#### `GET /api/v1/entries?app=<app>&env=<env>&active_only=<bool>`
 
-### POST /api/v1/publish
-
-- 认证：JWT，需要 `admin` 角色。
-- 请求体：
-
-```json
-{
-  "app_id": "string",
-  "env": "string",
-  "note": "string",
-  "base_revision": "number",
-  "confirm_env": "string"
-}
-```
-
-- 若编辑台为空，返回 `400 Bad Request`，提示无可发布内容。
-- 成功后返回单个 Release。
-
-它不会单独改变编辑台，只是把当前草稿打包为新的不可变快照。因此通常与 `PUT /api/v1/entries` 或 `PUT /api/v1/entries/batch` 配合使用；也可由 Git 导入流程复用发布通道。
-
-**章节来源**
-- [routes.rs:949-1004](file://crates/config-service/src/routes.rs#L949-L1004)
-
-### POST /api/v1/rollback
-
-- 认证：JWT，需要 `admin` 角色。
-- 请求体：
-
-```json
-{
-  "app_id": "string",
-  "env": "string",
-  "revision": "number",
-  "base_revision": "number",
-  "confirm_env": "string"
-}
-```
-
-- 若目标 `revision` 不存在，返回 `404 Not Found`。
-- 回滚行为：
-  1. 按旧有编辑台条目的 `group`、`reload`、`sensitivity` 回填回滚键。
-  2. 若 schema 中存在对应项则补全默认策略。
-  3. 删除回滚快照之后的新增键，保证编辑台内容与回滚目标一致。
-  4. 以 `source=rollback` 生成新版本。
-  5. 审计记录中的 before 使用 `{ revision: base_revision }` 形式记录。
-  6. 返回的新 Release 版本为原活跃版本号加一。
-- 历史保留：回滚是新版本，不会删除旧快照。
-
-需要注意：测试断言确认回滚后 snapshot 中键值跟随目标版本，例如 `security.mfa_force` 回到期望值，且总版本数递增。
-
-**章节来源**
-- [routes.rs:1006-1035](file://crates/config-service/src/routes.rs#L1006-L1035)
-
-### GET /api/v1/instances
-
-- 认证：JWT，需要 `admin` 角色。
+- 鉴权：JWT + admin。
 - 查询参数：
 
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 可选 | 按应用过滤 |
-| `env` | 字符串 | 可选 | 按环境过滤 |
+| 参数 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app` | string | 是 | 应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `active_only` | boolean | 否 | 只查活跃项 | `true` |
 
-- 响应：`InstanceState[]`，按 `app_id`、`instance_id` 排序。
-- 更新来源：仅由 `/internal/v1/instances/applied` 写入；本查询接口不提供修改能力。
+- 响应 JSON：
 
-**章节来源**
-- [routes.rs:447-461](file://crates/config-service/src/routes.rs#L447-L461)
-- [store_pg.rs:356-387](file://crates/config-service/src/store_pg.rs#L356-L387)
+| 字段 | 类型 | 说明 | 示例 |
+| --- | --- | --- | --- |
+| `entries` | array | 编辑台条目列表；secret 值显示为 `******` | `[...]` |
+| `active_revision` | integer | 当前活跃版本号，无则为 null | `1` |
 
-### POST /api/v1/audit
+每个 entry 字段：`app_id`、`env`、`key`、`value`、`group`、`reload`、`sensitivity`、`updated_by`、`updated_at`。
 
-当前路由表中未注册 `POST /api/v1/audit`。审计数据仅支持查询。
+#### `PUT /api/v1/entries`（保存即发布）
 
-**章节来源**
-- [routes.rs:44-64](file://crates/config-service/src/routes.rs#L44-L64)
+- 鉴权：JWT + admin。
+- 请求体 JSON：
 
-### GET /api/v1/audit
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app_id` | string | 是 | 应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `key` | string | 是 | 小写点路径，至少两段 | `"security.mfa_force"` |
+| `value` | any | 是 | 待写入值 | `true` |
+| `reload` | string | 否 | `hot`/`restart`/`snapshot`，默认为 schema 默认值 | `"hot"` |
+| `sensitivity` | string | 否 | `internal`/`public`/`secret` | `"internal"` |
+| `base_revision` | integer | 否 | 乐观锁基线，不匹配则 409 | `1` |
+| `confirm_env` | string | 否 | 写 prod 时必填 `"prod"` | `"prod"` |
+| `note` | string | 否 | 备注 | `"启用 MFA"` |
 
-- 认证：JWT，需要 `admin` 角色。
+- 行为：`validate_key` + `check_prod_confirm` + 乐观锁预检 → `prepare_value`（含 schema 校验与 secret 加密）→ upsert_entry → 重新起草快照 → 一次 `publish` → 审计（create/update）。
+- 成功响应 JSON：
+
+| 字段 | 类型 | 说明 | 示例 |
+| --- | --- | --- | --- |
+| `entry` | object | 刚写入的条目（value 已掩码） | `{...}` |
+| `release` | object | 新发布的 Release | `{revision:2,...}` |
+
+> 注意：文档目标中提到的 `POST/PUT/DELETE /api/v1/config/items/{id}` 并非真实路由；实际单键更新走 `PUT /api/v1/entries`，删除走 `DELETE /api/v1/entries?app=...&env=...&key=...`。
+
+#### `PUT /api/v1/entries/batch`（批量提交并提交新版本）
+
+- 鉴权：JWT + admin。
+- 请求体 JSON：
+
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app_id` | string | 是 | 应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `values` | object | 是 | key→value 映射，不能为空 | `{"a":"1","b":"2"}` |
+| `base_revision` | integer | 否 | 乐观锁基线 | `1` |
+| `confirm_env` | string | 否 | 写 prod 时必填 `"prod"` | `"prod"` |
+| `note` | string | 否 | 备注 | `"整表提交"` |
+
+- 原子性与幂等性：先整体 `validate_key` + `prepare_value`，任一 key 失败都不落任何草稿（全部拒绝）；全部通过后一次性批量 `upsert_entry`，再单次 `publish`，最后逐条写审计。
+- 成功响应 JSON：
+
+| 字段 | 类型 | 说明 | 示例 |
+| --- | --- | --- | --- |
+| `entries` | array | 本次写入的条目列表（value 已掩码） | `[...]` |
+| `release` | object | 新发布 Release | `{revision:2,...}` |
+
+#### `DELETE /api/v1/entries?app=<app>&env=<env>&key=<key>&base_revision=<n>&confirm_env=<str>`
+
+- 鉴权：JWT + admin。
+- 查询参数同上表。
+- 行为：normalize_env + check_prod_confirm → 查询 before → delete_entry → draft_snapshot → publish(source=`ui`) → 审计 action=`delete`。
+- 成功响应 JSON：
+
+| 字段 | 类型 | 说明 | 示例 |
+| --- | --- | --- | --- |
+| `deleted` | string | 被删除的 key | `"security.mfa_force"` |
+| `release` | object | 新发布 Release | `{revision:2,...}` |
+
+#### `GET /api/v1/releases?app=<app>&env=<env>&active_only=<bool>`
+
+- 鉴权：JWT + admin。
+- 查询参数：`app`（必填）、`env`（必填）、`active_only`（可选）。
+- `active_only=true`：返回 active 版本集合；否则返回该 app/env 下全部 Release。
+- 响应：Release 数组，每个元素包含 `id`、`app_id`、`env`、`revision`、`snapshot`（secret 掩码）、`source`、`commit_sha`、`note`、`created_by`、`created_at`、`active`、`targets`。
+
+#### `POST /api/v1/publish`
+
+- 鉴权：JWT + admin。
+- 请求体 JSON：
+
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app_id` | string | 是 | 应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `note` | string | 否 | 发布说明 | `"手工发布"` |
+| `base_revision` | integer | 否 | 乐观锁基线 | `1` |
+| `confirm_env` | string | 否 | 写 prod 时必填 `"prod"` | `"prod"` |
+
+- 行为：收集当前草稿 snapshot，为空时返回 400；随后调用 store.publish。
+- 成功响应：Release 对象。
+
+#### `POST /api/v1/rollback`
+
+- 鉴权：JWT + admin。
+- 请求体 JSON：
+
+| 字段 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app_id` | string | 是 | 应用 | `"auth"` |
+| `env` | string | 是 | 环境 | `"dev"` |
+| `revision` | integer | 是 | 要回滚的目标版本 | `1` |
+| `base_revision` | integer | 否 | 乐观锁基线 | `1` |
+| `confirm_env` | string | 否 | 写 prod 时必填 `"prod"` | `"prod"` |
+
+- 行为：查找 target Release → 把其 snapshot 逐条回写到编辑台（保留已有 reload/sensitivity，缺失按 schema）→ 删除 target 之后新增的 key → publish(source=`rollback`) → 审计 action=`rollback`。
+- 成功响应：新 Release（source=`rollback`，note 形如 `回滚到 r<revision>`）。
+
+#### `GET /api/v1/audit?app=<app>&env=<env>&limit=<n>`
+
+- 鉴权：JWT + admin。
 - 查询参数：
 
-| 参数 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `app` | 字符串 | 可选 | 按应用过滤 |
-| `env` | 字符串 | 可选 | 按环境过滤 |
-| `limit` | 整数 | 由后端查询层限制 | 最近记录上限，范围 1–500 |
+| 参数 | 类型 | 必填 | 说明 | 示例 |
+| --- | --- | --- | --- | --- |
+| `app` | string | 否 | 按应用过滤 | `auth` |
+| `env` | string | 否 | 按环境过滤 | `dev` |
+| `limit` | integer | 否 | 最大条数，限制 1~500，默认 100 | `100` |
 
-- 响应：`AuditRec[]`，按记录 id 倒序。
-- 值脱敏：before/after 已在 `write_audit` 中经过 `masked_value` 处理；`Secret` 值不会以明文出现在审计结果中。
-- action 取值包括 `create`、`update`、`delete`、`publish`、`rollback`、`import`、`reset`。
+- 响应：`AuditRec` 数组，包含 `id`、`app_id`、`env`、`key`、`action`（`create/update/delete/publish/rollback/import/reset`）、`before`、`after`、`source`、`actor`、`at`。
 
-**章节来源**
-- [routes.rs:179-211](file://crates/config-service/src/routes.rs#L179-L211)
-- [routes.rs:935-947](file://crates/config-service/src/routes.rs#L935-L947)
+#### `GET /api/v1/instances?app=<app>&env=<env>`
 
-### GET /api/v1/admin/system/config-status
-
-- 认证：JWT，需要 `admin` 角色。
-- 请求体：无。
-- 查询参数：无。
-- 响应：`ServiceStatusView[]`，每项代表一个下游服务的采集快照。
-
-这是由管理端侧向各已上报服务的运行时状态发起的一次性采集聚合接口。管理后台每 15 秒轮询一次，用于展示“服务实际配置”面板，比 `GET /api/v1/instances` 更能体现每个服务实例真实运行的配置来源与生效版本。
-
-| 顶层字段 | 类型 | 说明 |
-|---|---|---|
-| `name` | 字符串 | 服务实例名称 |
-| `url` | 字符串 | 实例地址 |
-| `label` | 字符串 | 可读标签，可能为空 |
-| `enabled` | 布尔 | 是否存在 |
-| `up` | 布尔 | 本次采集是否可达 |
-| `details` | 对象 | 见下表；未达标的服务该项可能为空 |
-
-`details` 字段解释当前实例的配置来源链与恢复情况：
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `config_source` | 字符串 | `CENTER` 表示直接从配置中心获得最新配置，`BACKUP` 表示回退到本地备份，`DEFAULT` 表示使用内置默认值，`LOCAL` 表示使用本地配置；缺省时管理界面显示“未上报”。 |
-| `config_base` | 字符串 | 本地基线来源，`TOML` 表示来自 TOML 基线，其它值表示来自内置默认值。 |
-| `config_connection` | 字符串 | `CONNECTED`、`DISCONNECTED`、`DISABLED`，分别表示已连通、连接失败或未接入。 |
-| `config_revision` | 字符串 | 当前应用生效的版本号；`Number(v) > 0` 时显示为 `V{version}`，否则显示“—”。 |
-| `config_backup_at` | 字符串 | 上次成功备份的 Unix 秒；`Number === 0` 时表示无有效备份。 |
-| `config_backup_failed` | 字符串 | 值为 `"true"` 时提示“写入失败 · 重试中”。 |
-| `config_apply_failed` | 字符串 | 值为 `"true"` 时提示“新配置应用失败”。 |
-| `config_pending_restart` | 字符串 | 值为数字时，数值大于 0 表示部分配置待重启。 |
-
-管理界面的关注阈值是：实例处于 `enabled !== false` 时，只要出现无法采集、未上报、中心连接断开、回退到本地备份、备份或应用写入失败、有待重启等任一情况，就计入“需关注”计数。
-
-**章节来源**
-- [ConfigRuntime.tsx:1-100](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L100)
-
----
-
-## /internal/v1 内部接口
-
-### GET /internal/v1/snapshot
-
-该接口是 SDK 主要的数据源，具备严格的环境校验、ETag 缓存与敏感字段解密流程。
-
-| 请求部分 | 要求 |
-|---|---|
-| 认证 | 头部 `x-internal-token`，须与服务端配置的 `internal_token` 完全相等 |
-| 查询参数 | `app`、`env` |
-| 可选请求头 | `If-None-Match` |
-
-行为说明：
-
-1. `env` 经 `normalize_env` 标准化，非法返回 `400`。
-2. 读当前 `active_release`；不存在返回 `404`。
-3. ETag 由 `app`、`env` 与 `revision` 组成；若命中 `If-None-Match`，返回 `304 Not Modified` 和对应 ETag。
-4. 对 snapshot 中的键逐条判断是否为 secret。
-5. 若未配置主密钥，跳过 secret 项并记录警告日志。
-6. 使用 AAD 为 `app|env|key` 组合解密，失败返回 `500`。
-7. 同时读取编辑台条目，计算每条 key 的 `reload` 策略。
-8. 返回 `app_id`、`env`、`revision`、`values` 和 `reload`。
+- 鉴权：JWT + admin。
+- 查询参数：`app`（可选）、`env`（可选）。
+- 响应：`InstanceState` 数组，包含 `instance_id`、`app_id`、`env`、`revision`、`applied_ok`、`last_error`、`delivery`、`heartbeat_at`。
+- `confirmed_revision()`：当 `applied_ok=true`、无 last_error、`delivery.received==revision`、`delivery.pending_restart` 为空且未触发运行时应用失败时，才视为已确认。
 
 ```mermaid
-sequenceDiagram
-    participant SDK as "应用 SDK"
-    participant Internal as "internal/snapshot"
-    participant Store as "ConfigStore"
-    participant Cipher as "SecretCipher"
-
-    SDK->>Internal: "x-internal-token + app + env"
-    Internal->>Store: "active_release(app, env)"
-    Store-->>Internal: "active Release"
-    Internal->>Internal: "构造 ETag 并比较 If-None-Match"
-    alt "命中 304"
-        Internal-->>SDK: "304 Not Modified"
-    else "正常加载"
-        Internal->>Cipher: "按需解密 Secret 值"
-        Cipher-->>Internal: "明文值"
-        Internal->>Store: "list_entries(app, env)"
-        Store-->>Internal: "编辑台条目"
-        Internal-->>SDK: "200 values + reload"
-    end
+flowchart TD
+    Start(["PUT /api/v1/entries/batch"]) --> Parse["解析 app_id/env/values/base_revision"]
+    Parse --> Normalize["normalize_env(env)"]
+    Normalize --> Empty{"values 是否为空?"}
+    Empty -->|是| Bad0["400 BadRequest"]
+    Empty -->|否| Prod{"env==prod 且 confirm_env!=prod ?"}
+    Prod -->|是| Bad1["400 需携带 confirm_env=\"prod\""]
+    Prod -->|否| BaseCheck{"存在 base_revision ?"}
+    BaseCheck -->|是| ActiveRev["读取活跃版本 revision"]
+    ActiveRev --> Match{"等于 base_revision ?"}
+    Match -->|否| Conflict["409 ConfigConflict"]
+    Match -->|否| OtherErr["409"]
+    Match -->|是| ValidateLoop["逐 key validate_key + prepare_value"]
+    BaseCheck -->|否| ValidateLoop
+    ValidateLoop --> AnyFail{"任一 key 校验失败?"}
+    AnyFail -->|是| BadVal["400 具体 key 错误"]
+    AnyFail -->|否| UpsertAll["批量 upsert_entry"]
+    UpsertAll --> Snapshot["draft_snapshot 汇总"]
+    Snapshot --> Publish["store.publish"]
+    Publish --> Audit["逐条 write_audit"]
+    Audit --> Resp["返回 {entries, release}"]
 ```
 
 **图表来源**
-- [routes.rs:221-283](file://crates/config-service/src/routes.rs#L221-L283)
-- [routes.rs:407-461](file://crates/config-service/src/routes.rs#L407-L461)
+- [routes.rs:643-760](file://crates/config-service/src/routes.rs#L643-L760)
 
 **章节来源**
-- [routes.rs:221-283](file://crates/config-service/src/routes.rs#L221-L283)
+- [routes.rs:398-1067](file://crates/config-service/src/routes.rs#L398-L1067)
+- [domain.rs:60-190](file://crates/config-service/src/domain.rs#L60-L190)
 
-### POST /internal/v1/import
+### URL 与方法清单总表
 
-内部批量导入，常用于初始基线导入或 Git 同步。语义等价于“先落草稿，再立即发布”。
+| 方法 | URL | 鉴权 | 用途 |
+| --- | --- | --- | --- |
+| GET | `/healthz` | 无 | 健康检查 |
+| GET | `/metrics` | 无 | Prometheus 指标 |
+| GET | `/api/v1/system/stats` | 无 | 系统统计 |
+| GET | `/internal/v1/snapshot` | `x-internal-token` | SDK 拉取活跃快照 |
+| POST | `/internal/v1/import` | `x-internal-token` | 批量导入并发布 |
+| POST | `/internal/v1/instances/applied` | `x-internal-token` | 实例应用结果上报 |
+| GET | `/api/v1/apps` | JWT + admin | 列出应用 |
+| GET | `/api/v1/items` | JWT + admin | 列出 schema 元数据 |
+| GET | `/api/v1/entries` | JWT + admin | 查看草稿条目 |
+| PUT | `/api/v1/entries` | JWT + admin | 单键保存即发布 |
+| PUT | `/api/v1/entries/batch` | JWT + admin | 批量保存即发布 |
+| DELETE | `/api/v1/entries` | JWT + admin | 删除草稿并发布 |
+| GET | `/api/v1/releases` | JWT + admin | 发布历史/活跃版本 |
+| POST | `/api/v1/publish` | JWT + admin | 主动发布草稿 |
+| POST | `/api/v1/rollback` | JWT + admin | 回滚到指定版本 |
+| GET | `/api/v1/audit` | JWT + admin | 审计流水 |
+| GET | `/api/v1/instances` | JWT + admin | 实例注册表查询 |
 
-| 请求字段 | 类型 | 说明 |
-|---|---|---|
-| `app_id` | 字符串 | 目标应用 |
-| `env` | 字符串 | 环境 |
-| `values` | 对象 | 键值对，不得为空 |
-| `note` | 字符串 | 导入备注 |
-| `commit_sha` | 字符串 | 可选来源标识 |
-| `base_revision` | 整数 | 发布乐观锁 |
+## 依赖关系分析
 
-内部流程：
+```mermaid
+graph LR
+    Routes["routes.rs"] --> Domain["domain.rs"]
+    Routes --> Schema["schema.rs"]
+    Routes --> Middleware["middleware.rs"]
+    Routes --> Store["store.rs"]
+    Main["main.rs"] --> Routes
+    Main --> Crypto["crypto.rs"]
+    Main --> CommonHTTP["common::http"]
+    Main --> RateLimit["common::rate_limit"]
+    Store --> Domain
+    Domain --> ProtocolError["protocol::error.ApiErrorBody/ErrorCode"]
+    Middleware --> CommonJWT["common::jwt"]
+    Middleware --> ProtocolError
+```
 
-1. 标准化 `env`。
-2. 校验 values 非空。
-3. 逐个校验 key。
-4. 逐个调用 `prepare_value`，得到存储值和策略。
-5. 写入编辑台。
-6. 用草稿快照构造 `PublishReq`。
-7. 调用 `publish`，可能因 `base_revision` 冲突返回 `409`。
-8. 对每个导入键写入审计。
-9. 返回新发布的 Release。
+**图表来源**
+- [main.rs:1-20](file://crates/config-service/src/main.rs#L1-L20)
+- [routes.rs:1-30](file://crates/config-service/src/routes.rs#L1-L30)
+- [middleware.rs:1-10](file://crates/config-service/src/middleware.rs#L1-L10)
 
-导入返回的 Release 的 `source` 为 `import`。
-
-**章节来源**
-- [routes.rs:285-351](file://crates/config-service/src/routes.rs#L285-351)
-- [routes.rs:353-360](file://crates/config-service/src/routes.rs#L353-360)
-
-### POST /internal/v1/instances/applied
-
-实例上报当前已成功应用的配置版本，供配置中心维护实例漂移视图。
-
-| 请求字段 | 类型 | 是否必需 | 说明 |
-|---|---|---|---|
-| `instance_id` | 字符串 | 是 | 应用实例标识 |
-| `app_id` | 字符串 | 是 | 所属应用 |
-| `env` | 字符串 | 是 | 环境 |
-| `revision` | 字符串 | 是 | 已应用版本，保持原始字符串表示 |
-| `applied_ok` | 布尔 | 可选 | 默认 `true` |
-| `last_error` | 字符串 | 可选 | 最后错误信息 |
-| `delivery` | JSON | 可选 | 上层编排交付详情，例如 `received`、`pending_restart` 等信息 |
-
-响应：`{ ok: true }` 或底层存储错误。实例记录通过 `(instance_id, app_id)` 作为主键去重更新，心跳时间始终更新为当前秒级时间戳。
-
-**章节来源**
-- [routes.rs:353-461](file://crates/config-service/src/routes.rs#L353-461)
-- [domain.rs:150-172](file://crates/config-service/src/domain.rs#L150-L172)
-- [store_pg.rs:345-355](file://crates/config-service/src/store_pg.rs#L345-L355)
-
----
-
-## /healthz 与 /metrics
-
-### GET /healthz
-
-| 项目 | 说明 |
-|---|---|
-| 认证 | 无 |
-| 状态码 | 成功为 `200` |
-| 响应体 | `{ status: "ok", service: "config-service", version }` |
-| 典型用途 | 容器探针、负载均衡存活检测 |
-
-### GET /metrics
-
-| 项目 | 说明 |
-|---|---|
-| 认证 | 无 |
-| 响应类型 | `text/plain; version=0.0.4` |
-| 当前指标 | 仅返回服务存活标志，不包含详细指标计数 |
-| 典型用途 | Prometheus 抓取或快速可用性检查 |
+config-service 对 protocol/error 的 ErrorCode 复用集中：`BadRequest`、`Unauthorized`、`TokenExpired`、`Forbidden`、`NotFound`、`Internal`、`ConfigConflict`、`RateLimited`。`StoreError` 仅三个变体：`Conflict`（并发基线不匹配）、`NotFound`、`Other`，由 `store_err` 统一转换为相应 HTTP 状态码与 `ApiErrorBody`。
 
 **章节来源**
-- [routes.rs:213-219](file://crates/config-service/src/routes.rs#L213-L219)
+- [store.rs:1-53](file://crates/config-service/src/store.rs#L1-L53)
+- [routes.rs:53-90](file://crates/config-service/src/routes.rs#L53-L90)
 
----
+## 性能与限流
 
-## 数据模型字段说明
+#### 限流策略
 
-### Entry 视图
+config-service 在全局中间件链中挂载了 `common::rate_limit::api_rate_limit`，作用域为整个 app（公共 + 内部 + 管理三路均受保护），并通过 `common::http::body_limit()` 限制请求体大小。
 
-管理端 GET 和写入响应中的条目视图不含底层的释放 id，便于面板直接展示。
+限流实现的关键特性：
 
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `app_id` | 字符串 | 应用标识 |
-| `env` | 字符串 | `dev`、`uat`、`prod` |
-| `key` | 字符串 | 点路径键 |
-| `value` | JSON | 普通值明文；`secret` 为 `******` |
-| `group` | 字符串 | 取自 schema 的 group，或 key 第一段 |
-| `reload` | 字符串 | `hot`、`restart`、`snapshot` |
-| `sensitivity` | 字符串 | `internal`、`public`、`secret` |
-| `updated_by` | 字符串 | 最近更新者用户名 |
-| `updated_at` | 整数 | Unix 秒 |
+| 特性 | 说明 |
+| --- | --- |
+| 维度 | 服务名 + 来源 IP，固定 60 秒窗口 |
+| 默认上限 | 600 次/分钟/IP，可用环境变量 `EIM_API_RATE_LIMIT` 覆盖；输入 ≤0 会被规范为 1 |
+| 分布式计数 | 配置 `EIM_REDIS_URL` 时在 Redis 按 `eim:api-rate:{service}:{ip}:{bucket}` 键递增；Redis 异常降级为进程内 Mutex map 计数 |
+| 内存表裁剪 | map 项超过 4096 时只保留最近 60 秒内的条目，避免内存膨胀 |
+| 无法获取 IP 时 | 直接放行，转由网关层拦截（适用于测试直接 oneshot 无连接信息的场景） |
+| 超限时响应 | 429 `TooManyRequests`，错误码 `RateLimited`，并带 `Retry-After` 响应头，值为剩余秒数（至少 1） |
 
-### Reload 与 Sensitivity 语义
+```mermaid
+flowchart TD
+    Req(["到达请求"]) --> IP["提取来源 IP"]
+    IP --> HasIP{"能否解析 IP?"}
+    HasIP -->|否| Pass["直接放行"]
+    HasIP -->|是| Check["按 60s 窗口计数"]
+    Check --> Over{"超出 EIM_API_RATE_LIMIT ?"}
+    Over -->|否| Pass
+    Over -->|是| R429["429 RateLimited + Retry-After"]
+```
 
-`Reload` 描述配置变更后客户端的处理方式：
+**图表来源**
+- [rate_limit.rs:20-142](file://crates/common/src/rate_limit.rs#L20-L142)
 
-| 取值 | 效果 |
-|---|---|
-| `hot` | 无需中断或重启，客户端重新拉取即用（默认值） |
-| `restart` | 需要触发服务端进程重启才能生效 |
-| `snapshot` | 需要重新获取完整快照，而非增量 |
+#### 其他性能关注点
 
-`sensitivity` 描述值的可见性与存储策略：
-
-| 取值 | 存储行为 | 管理端显示 | 能否经内部快照下发给前端 |
-|---|---|---|---|
-| `internal` | 明文存储 | 明文 | 是 |
-| `public` | 明文存储 | 明文 | 是 |
-| `secret` | 以 `enc:v1:` 前缀加密存储 | 掩码 `******` | 否，仅在解密通道返回 |
-
-### Release 视图
-
-| 字段 | 类型 | 是否总是出现 | 说明 |
-|---|---|---|---|
-| `id` | 整数 | 是 | 序列主键 |
-| `app_id` | 字符串 | 是 | 应用标识 |
-| `env` | 字符串 | 是 | 环境 |
-| `revision` | 整数 | 是 | 发布序号 |
-| `snapshot` | 对象 | 是 | 键到值的映射 |
-| `source` | 字符串 | 是 | `ui`、`git`、`import`、`rollback` |
-| `commit_sha` | 字符串 | 条件 | 可选，为空时省略 |
-| `note` | 字符串 | 是 | 发布备注 |
-| `created_by` | 字符串 | 是 | 操作人 |
-| `created_at` | 整数 | 是 | Unix 秒 |
-| `active` | 布尔 | 是 | 是否线上 |
-
-snapshot 中的 `secret` 值一律返回 `******`。因此仅内部快照解密接口和数据库/调试工具才能看到真实明文。
-
-### AuditRec
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `id` | 整数 | 记录序号 |
-| `app_id` | 字符串 | 应用 |
-| `env` | 字符串 | 环境 |
-| `key` | 字符串 | 键；回滚可为 `*` |
-| `action` | 字符串 | `create`、`update`、`delete`、`publish`、`rollback`、`import`、`reset` |
-| `before` | JSON | 变更前的脱敏值 |
-| `after` | JSON | 变更后的脱敏值 |
-| `source` | 字符串 | 变更来源 |
-| `actor` | 字符串 | 操作人 |
-| `at` | 整数 | Unix 秒 |
-
-### InstanceState
-
-| 字段 | 类型 | 说明 |
-|---|---|---|
-| `instance_id` | 字符串 | 实例标识 |
-| `app_id` | 字符串 | 所属应用 |
-| `env` | 字符串 | 环境 |
-| `revision` | 字符串 | 已应用版本 |
-| `applied_ok` | 布尔 | 默认 `true` |
-| `last_error` | 字符串 | 可选错误 |
-| `delivery` | JSON | 可选，携带上层编排交付详情 |
-| `heartbeat_at` | 整数 | 心跳秒 |
-
-### ServiceStatusView
-
-`GET /api/v1/admin/system/config-status` 返回的每个元素由管理端采集下游服务后组装而成，关键字段已在上文“接口定义”一节说明。管理端组件将其中的 `name`、`url`、`label` 与 `details.*` 一起构成“来源”“中心连接”“生效版本”“备份版本”四列展示，并以 15 秒为间隔自动刷新。
+- 请求体限制由 `common::http::body_limit()` 应用，避免超大 payload 打满内存。
+- `list_instances`、`list_audit` 等扫描类接口带有分页/上限参数（audit 限 500）；`list_release` 返回全量，适合管理端按需筛选。
+- 快照接口返回 ETag 配合 `If-None-Match` 可减少网络传输。
+- 批量接口一次性完成 upsert + publish，减少数据库往返次数。
 
 **章节来源**
-- [domain.rs:47-65](file://crates/config-service/src/domain.rs#L47-L65)
-- [domain.rs:56-172](file://crates/config-service/src/domain.rs#L56-L172)
-- [routes.rs:113-134](file://crates/config-service/src/routes.rs#L113-L134)
-- [routes.rs:179-211](file://crates/config-service/src/routes.rs#L179-L211)
-- [ConfigRuntime.tsx:1-100](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L100)
+- [rate_limit.rs:1-142](file://crates/common/src/rate_limit.rs#L1-L142)
+- [main.rs:92-101](file://crates/config-service/src/main.rs#L92-L101)
 
----
+## 错误码与错误响应格式
 
-## 生产环境操作注意事项
+所有错误响应均为 JSON，形如：
 
-### confirm_env 行为总结
+```json
+{
+  "error": "...描述信息",
+  "code": 数字错误码
+}
+```
 
-| 场景 | 是否需要 confirm_env | 结果 |
-|---|---:|---|
-| 修改 dev 中的键 | 否 | 直接校验、写入并发布 |
-| 修改 uat 中的键 | 否 | 直接校验、写入并发布 |
-| 修改 prod 中的键 | 是，且值必须等于 `prod` | 否则返回 `400` |
-| 批量提交 prod | 是，且值必须等于 `prod` | 否则返回 `400` |
-| 删除 prod 条目 | 是，且值必须等于 `prod` | 否则返回 `400` |
-| 发布 prod 草稿 | 是，且值必须等于 `prod` | 否则返回 `400` |
-| 回滚 prod | 是，且值必须等于 `prod` | 否则返回 `400` |
+错误码与含义：
 
-### base_revision 与 409 冲突
+| 错误码 | HTTP 状态码 | 含义 | 触发位置 |
+| --- | --- | --- | --- |
+| `BadRequest`（1000） | 400 | 参数非法、值非法、key 非法、prod 未确认、env 非法、values 为空等 | `bad(...)` |
+| `Unauthorized`（1001） | 401 | 缺 Bearer、x-internal-token 不匹配 | `unauthorized(...)` |
+| `TokenExpired`（1001 语义） | 401 | access token 无效或已吊销 | `require_admin` |
+| `Forbidden`（1002） | 403 | 有合法 JWT 但无 admin 角色 | `require_admin` |
+| `NotFound`（1004） | 404 | 无活跃发布、键不存在 | `snapshot`、`delete_entry` |
+| `ConfigConflict`（5004） | 409 | `base_revision` 与活跃版本不一致 | `store_err(Conflict)` |
+| `Internal`（5000） | 500 | 存储层异常、secret 解密失败 | `store_err(Other)` |
+| `RateLimited`（5003） | 429 | 超过限流阈值 | `api_rate_limit` |
 
-| 调用点 | 冲突来源 | 推荐修复方式 |
-|---|---|---|
-| 单项保存 | 前端持有的 `base_revision` 落后 | 重新获取 `/api/v1/releases` 与 `/api/v1/entries` |
-| 批处理保存 | 前端持有旧 `base_revision` | 清空草稿，重新拉取最新快照 |
-| 回滚 | 目标快照之后已有新版本 | 使用最新活跃版本号 |
-| 显式发布 | 同一 app+env 上并发发布 | 让客户端重试并取最新版本 |
+常见业务错误消息举例：
 
-### 掩码输出的三处保护点
-
-| 位置 | 掩码规则 |
-|---|---|
-| 管理端 Entry 视图 | `sensitivity == secret` 时返回 `******` |
-| Release snapshot | 按 metadata 中 `secret` 标记返回掩码 |
-| 审计记录 | before/after 写入前经过 `masked_value` |
-
-此外，向管理端传回 `******` 也会被拒绝写入，防止把占位符当作真实密码上传。
-
-### 重载策略与敏感级别升级注意事项
-
-- 在 `PUT /api/v1/entries` 或批处理中传入的 `reload` 可覆盖 schema 中已定义的策略；当 schema 中不存在对应键时才会使用请求值，因此新增配置项需显式指定。
-- 敏感级别在 schema 缺失时可临时提升，但应避免在生产中将重要业务值提升到 `secret` 而不配置主密钥——否则写入会直接报错。
-- `reload=restart` 或 `reload=snapshot` 会在服务端返回给 SDK，由 SDK 决定是否触发重启或全量刷新，调用方不应忽略该响应字段。
+- `该 app+env 尚无发布版本`（snapshot）
+- `key 非法：'<key>'（需形如 group.field 的小写点路径）`（validate_key）
+- `未知环境 '<other>'（允许 dev/uat/prod）`（normalize_env）
+- `生产环境写入需携带 confirm_env="prod"`（check_prod_confirm）
+- `{key} 为 secret，未配置主密钥（EIM_CONFIG_MASTER_KEY），拒绝写入`（prepare_value）
+- `{key} 为 secret，值必须是字符串`（prepare_value）
+- `{key} 为掩码占位值，请填写真实值或保持不修改`（prepare_value）
+- `values 不能为空`（import / put_entries_batch）
+- `编辑台为空，无可发布内容`（publish）
 
 **章节来源**
-- [routes.rs:58-86](file://crates/config-service/src/routes.rs#L58-L86)
-- [routes.rs:108-134](file://crates/config-service/src/routes.rs#L108-L134)
-- [routes.rs:135-177](file://crates/config-service/src/routes.rs#L135-L177)
+- [routes.rs:53-120](file://crates/config-service/src/routes.rs#L53-L120)
+- [domain.rs:14-32](file://crates/config-service/src/domain.rs#L14-L32)
+- [middleware.rs:66-82](file://crates/config-service/src/middleware.rs#L66-L82)
 
----
+## 幂等性与并发注意事项
 
-## 常见问题排查
+| 场景 | 语义 | 实践建议 |
+| --- | --- | --- |
+| 单键更新 `PUT /api/v1/entries` | 非天然幂等；同一 key 多次提交会产生多条审计记录与多个版本 | 传入 `base_revision` 确保只有基线未变化时才生效，得到 `409` 表示有其他并发提交 |
+| 批量提交 `PUT /api/v1/entries/batch` | 校验阶段“全对/全错”，但写入阶段是顺序 upsert；若某条 upsert 中途报错，前面已成功写入的条目不会回滚 | 使用 `base_revision` 让整批失败快速失败；避免在生产重复提交 |
+| 删除 `DELETE /api/v1/entries` | 非幂等；重复删除已删除键返回 404 | 先 GET entries 确认 key 存在，或忽略 404 |
+| 发布 `POST /api/v1/publish` | 基于 `draft_snapshot` 快照；同一时刻两个发布竞争会因 `base_revision` 冲突而一个得 409 | 务必传 `base_revision` 以串行化发布序列 |
+| 回滚 `POST /api/v1/rollback` | 回滚后创建新 `revision`，历史保留；同 `base_revision` 保护 | 目标版本可能已被后续发布覆盖，需用 `releases` 确认 revision |
+| 版本号单调性 | 版本号来自存储层自增（PG 或 mem 自增），每次发布必递增，永不重用 | 客户端不应假设版本号连续性，应接受任意大于当前值的 revision |
+| 发布后不可变约束 | Release 一旦落库即为不可变快照；后续操作只能新增 revision，不能修改旧行 | 任何“修正”都要以新版本呈现 |
+| 生产写保护 | 对 `env=prod` 的请求若不带 `confirm_env=prod` 一律返回 400 | 自动化流程应在脚本里显式携带该参数 |
 
-| 现象 | 优先检查 |
-|---|---|
-| 管理端全部返回 `401` | 确认请求头为 `Authorization: Bearer` 且令牌未过期 |
-| 管理员令牌有效但仍返回 `403` | 确认角色包含 `admin` |
-| 内部接口返回 `401` | 核对 `x-internal-token` 与配置文件中的 `internal_token` |
-| 生产写报错 | 确认请求体中的 `confirm_env` 为 `"prod"` |
-| 写入或发布返回 `409` | 拉取最新版本后使用新的 `base_revision` |
-| `base_revision` 正确仍冲突 | 检查是否存在多个客户端并发发布同 app+env |
-| 配置值没变化 | 检查 schema 的 type、min、max、options 是否拒绝 |
-| key 报 `Bad Request` | 确认键满足小写点路径且至少两段 |
-| SDK 无法拿到 secret | 确认已配置主密钥，并使用内网内部接口 |
-| 审计没有 after 值 | 确认是删除操作后为 `null`，或该 key 是 secret |
-| `/api/v1/audit` 无法写入 | 路由只开放 GET，POST 未被注册 |
-| 管理端“服务实际配置”面板显示“无法采集” | 确认管理服务本身可达且已启动，采集过程与配置中心 API 互不依赖 |
-| 某行“来源”显示未上报 | 该服务尚未上报实例应用版本或上一次采集失败 |
-| “生效版本”提示应用失败 | 检查 `details.config_apply_failed` 是否为 `"true"` |
-| “备份版本”提示写入失败 | 检查 `details.config_backup_failed` 是否为 `"true"` |
-
-性能方面需注意：
-
-- 每次发布会读取当前活跃 release 并用数据库咨询锁串行化发布。
-- `batch` 接口会在循环中对每个 key 执行 upsert，因此适合中小规模表单提交；大批量导入应优先考虑内部 import。
-- 审计写入失败不会阻断主流程，因此审计缺失不能作为写入失败的诊断结论。
-- 内部快照在未配置主密钥时会跳过 secret，并记录告警，不会导致整个快照加载失败。
-- 管理端的系统配置状态接口由管理端自行向下游逐个采集，属于额外调用开销；面板以 15 秒为周期轮询，采集失败不影响其他管理操作。
+存储层 `StoreError::Conflict` 是唯一一处用于并发控制的显式信号，由 `base_revision` 不匹配驱动，并在 `put_entry`、`put_entries_batch`、`delete_entry`、`publish` 等处统一透出。
 
 **章节来源**
-- [routes.rs:58-86](file://crates/config-service/src/routes.rs#L58-L86)
-- [routes.rs:179-211](file://crates/config-service/src/routes.rs#L179-L211)
-- [store_pg.rs:280-343](file://crates/config-service/src/store_pg.rs#L280-L343)
-- [ConfigRuntime.tsx:1-100](file://clients/admin/src/components/ConfigRuntime.tsx#L1-L100)
+- [routes.rs:121-200](file://crates/config-service/src/routes.rs#L121-L200)
+- [routes.rs:700-760](file://crates/config-service/src/routes.rs#L700-L760)
+- [store.rs:8-17](file://crates/config-service/src/store.rs#L8-L17)
+
+## curl 调用示例
+
+以下示例均假设 config-service 监听 `localhost:9010`，内部令牌为 `test-internal-token`。生产部署请以实际地址与环境为准。
+
+#### 1）健康检查（无需鉴权）
+
+```bash
+curl -sS http://localhost:9010/healthz
+```
+
+预期返回包含 `service=config-service` 与 `version` 的 JSON。
+
+#### 2）查询 schema 与草稿（JWT + admin）
+
+先生成 admin JWT 存到 `$TOKEN`，然后：
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9010/api/v1/items?app=auth"
+
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9010/api/v1/entries?app=auth&env=dev"
+```
+
+#### 3）创建配置项并发布（单键）
+
+```bash
+curl -sS -X PUT -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "auth",
+    "env": "dev",
+    "key": "security.mfa_force",
+    "value": true,
+    "note": "首次启用 MFA"
+  }' \
+  "http://localhost:9010/api/v1/entries"
+```
+
+预期返回 `entry` 与 `release`，其中 `release.revision` 应为 `1`。
+
+#### 4）批量提交并提交新版本
+
+```bash
+curl -sS -X PUT -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "auth",
+    "env": "dev",
+    "values": {
+      "security.mfa_force": true,
+      "security.session_ttl_hours": 12
+    },
+    "note": "整表同步"
+  }' \
+  "http://localhost:9010/api/v1/entries/batch"
+```
+
+#### 5）主动发布
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "auth",
+    "env": "dev",
+    "note": "手工发布 r2"
+  }' \
+  "http://localhost:9010/api/v1/publish"
+```
+
+#### 6）拉取指定 release 或查看所有版本
+
+```bash
+# 查看所有版本
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9010/api/v1/releases?app=auth&env=dev"
+
+# 只看活跃版本
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9010/api/v1/releases?app=auth&env=dev&active_only=true"
+```
+
+#### 7）回滚到指定版本
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "app_id": "auth",
+    "env": "dev",
+    "revision": 1
+  }' \
+  "http://localhost:9010/api/v1/rollback"
+```
+
+#### 8）查询实例注册表
+
+```bash
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9010/api/v1/instances?app=auth&env=dev"
+```
+
+#### 9）SDK 拉取活跃快照（内部令牌）
+
+```bash
+curl -sS -H "x-internal-token: test-internal-token" \
+  "http://localhost:9010/internal/v1/snapshot?app=auth&env=dev"
+```
+
+响应中带 `ETag`；下次拉取可附加 `If-None-Match`：
+
+```bash
+curl -sS -H "x-internal-token: test-internal-token" \
+  -H "If-None-Match: \"auth-dev-1\"" \
+  "http://localhost:9010/internal/v1/snapshot?app=auth&env=dev"
+```
+
+若未发生变化，返回 `304 Not Modified`。
+
+#### 10）实例上报应用结果
+
+```bash
+curl -sS -X POST -H "x-internal-token: test-internal-token" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "instance_id": "pod-a",
+    "app_id": "auth",
+    "env": "dev",
+    "revision": "2",
+    "applied_ok": true,
+    "delivery": {"received":"2","pending_restart":[]}
+  }' \
+  "http://localhost:9010/internal/v1/instances/applied"
+```
+
+预期返回 `{"ok":true}`。
+
+## 测试覆盖的典型场景
+
+测试位于 `tests/api.rs`（内存存储，默认执行）与 `tests/instance_pg.rs`（需 `EIM_TEST_DATABASE_URL`，用 `ignore` 标记需显式指定运行）。
+
+#### `api.rs` 覆盖的场景
+
+| 测试 | 场景 | 断言 |
+| --- | --- | --- |
+| `healthz_public` | 公共端点无鉴权可访问 | 200，`service == "config-service"` |
+| `snapshot_auth_and_etag` | 内部令牌错误 → 401；无发布 → 404；正常 → 带 revision 与 values；If-None-Match → 304 | 覆盖 auth、etag、not_found 三条分支 |
+| `save_publish_conflict_rollback` | 保存即发布成功 → revision 递增；过期 base_revision → 409（code 5004）；回滚到 r1 → 生成 r3 且历史保留 | 验证并发冲突与回滚语义 |
+
+`save_publish_conflict_rollback` 的流程体现了“并发 → 冲突”与“回滚 → 新 revision”的契约：首次 `PUT` 指定 `base_revision=1` 成功生成 r2；再次用旧 `base_revision=1` 提交同一 key 时返回 409 与 `code=5004`；`rollback` 到 r1 后生成 r3。这帮助读者确认：**版本号保证单调递增，但不会出现空洞跳跃**。
+
+#### `instance_pg.rs` 覆盖的场景
+
+| 测试 | 场景 | 断言 |
+| --- | --- | --- |
+| `postgres_instance_delivery_roundtrip` | PG 后端 upsert → 多实例 → delivery 覆盖 → 查询一致性 | 2 条记录，delivery 与 heartbeat_at 正确 |
+| `memory_release_targets` | 内存存储下发布 targets 冻结语义 | 在线实例数量与首次确认心跳 |
+| `pg_release_targets` | 同上但以 PGStore 执行 | 同上 |
+
+`frozen_release_targets` 辅助函数验证了关键发行约束：初始发布只记录当时在线的实例作为 targets；随后实例上线（上报 heartbeat）后再次发布才会纳入 targets；`get_release` 的历史 release 保留当时的 targets 快照（包含该实例的首次确认心跳时间戳），从而证明 **发布目标的视图随时间冻结，便于回溯评估扩散范围**。
+
+**章节来源**
+- [api.rs:1-200](file://crates/config-service/tests/api.rs#L1-L200)
+- [instance_pg.rs:1-121](file://crates/config-service/tests/instance_pg.rs#L1-L121)
+
+## 故障排查指南
+
+| 现象 | 可能原因 | 排查手段 |
+| --- | --- | --- |
+| 内部端点统一返回 401 | 未配置 `EIM_INTERNAL_TOKEN` 或服务端 `x-internal-token` 不一致 | 查看启动日志中的 `未配置内部令牌（EIM_INTERNAL_TOKEN），SDK 内部端点将拒绝所有请求` 告警；比对两端 token 字节串 |
+| 写 secret 字段报 400 | 未设置 `EIM_CONFIG_MASTER_KEY` 或在 strict security 下启用了写 | 主密钥缺失时报 `{key} 为 secret，未配置主密钥（EIM_CONFIG_MASTER_KEY），拒绝写入`；同时 `strict_security()` 会在没有 master key 时阻止写 secret |
+| secret 字段下载后仍是密文 | 未给对应 key 设置 `sensitivity=secret` | 检查 schema 中该 key 的敏感度标注，或入参传入 `sensitivity` 后重试 |
+| 写 prod 总是 400 | 遗漏 `confirm_env=prod` | 在请求中补上 |
+| 并发提交频繁 409 | 多个管理端/CI 同时写同一 env | 客户端轮询 `base_revision` 并重试 |
+| 返回 429 | 请求速率超过限流 | 观察 `Retry-After` 头；可通过 `EIM_API_RATE_LIMIT` 调整；开启 `EIM_REDIS_URL` 可在多副本间共享计数 |
+| 本地调试限流不生效 | 测试直连无真实 IP | 限流代码在无法解析 IP 时直接放行，属预期行为 |
+| 快照返回 304 | 客户端带了与服务器相同的 ETag | 属于优化命中，重新拉取时去掉 If-None-Match 即可 |
+
+安全方面还需留意：`EIM_JWT_SECRET` 与 `EIM_DATABASE_URL` 可从环境变量覆盖配置；`EIM_CONFIG_SERVICE_CONFIG` 指向 TOML 配置路径；`EIM_CONFIG_MASTER_KEY` 必须是 Base64 编码的 32 字节密钥，且**不落库**，必须随备份一同保存，因为它是唯一能恢复 secret 的凭据。
+
+**章节来源**
+- [main.rs:22-54](file://crates/config-service/src/main.rs#L22-L54)
+- [middleware.rs:66-82](file://crates/config-service/src/middleware.rs#L66-L82)
+- [routes.rs:121-200](file://crates/config-service/src/routes.rs#L121-L200)
+- [rate_limit.rs:1-30](file://crates/common/src/rate_limit.rs#L1-L30)
+
+## 结论
+
+config-service 的 API 围绕「草稿 + 发布」这一双态模型展开：编辑台 (`Entry`) 承载随时可改的临时配置，Release 则是不可变的历史快照，SDK 仅消费 `active=true` 的版本。鉴权层面通过三段 Router + 两层中间件（内部 token / JWT+admin）形成清晰边界；错误体系借助 `Protocol Error Body` 统一收敛到 `error + code + message` 结构；并发控制以 `base_revision` 乐观锁为核心，并以 409/`ConfigConflict` 暴露冲突；生产写防护依赖 `confirm_env=prod` 显式确认；所有接口均受 `common::rate_limit` 保护的固定窗口限流。测试覆盖了认证失败、版本冲突、回滚、发布 targets 冻结等关键分支，可作为接口契约的最小验收基线。
+
+对于使用者，最需要注意的是：
+
+- 所有写操作（尤其是 prod）必须理解 `base_revision` 与 `confirm_env` 的作用，否则将收到 409 或 400；
+- 版本号永远单调递增，回滚会生成新 revision 而非改写旧行；
+- 内部端点必须在内网可信通道中使用，不要将其暴露在公网；
+- 调用方应优先使用 ETag 与 `If-None-Match` 降低快照带宽消耗，并在 429 时遵循 `Retry-After` 退避。

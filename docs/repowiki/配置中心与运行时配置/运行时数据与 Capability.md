@@ -2,493 +2,574 @@
 
 <cite>
 **本文档引用的文件**
+- [capability.rs](file://crates/common/src/capability.rs)
+- [registry.rs](file://crates/common/src/runtime_config/registry.rs)
+- [brand.rs](file://crates/common/src/runtime_config/brand.rs)
+- [security.rs](file://crates/common/src/runtime_config/security.rs)
+- [runtime_config.rs](file://crates/common/src/runtime_config.rs)
+- [routes.rs](file://crates/admin-service/src/routes.rs)
+- [main.rs](file://crates/admin-service/src/main.rs)
+- [lib.rs](file://crates/admin-service/src/lib.rs)
+- [ModulesPage.tsx](file://clients/admin/src/pages/ModulesPage.tsx)
+- [roles.json](file://data/roles.json)
+- [security-policy.json](file://data/security-policy.json)
 - [brand.json](file://data/brand.json)
 - [modules.json](file://data/modules.json)
 - [modules-overrides.json](file://data/modules-overrides.json)
-- [roles.json](file://data/roles.json)
-- [security-policy.json](file://data/security-policy.json)
-- [runtime_config.rs](file://crates/common/src/runtime_config.rs)
-- [capability.rs](file://crates/common/src/capability.rs)
-- [main.rs（admin-service）](file://crates/admin-service/src/main.rs)
-- [routes.rs（admin-service）](file://crates/admin-service/src/routes.rs)
-- [lib.rs（admin-service）](file://crates/admin-service/src/lib.rs)
-- [bus.rs（im-service）](file://crates/im-service/src/bus.rs)
+- [bus.json](file://deploy/compose/seed/capabilities/bus.json)
+- [deployment.json](file://deploy/compose/seed/capabilities/deployment.json)
 </cite>
 
 ## 目录
-
 1. [引言](#引言)
 2. [项目结构](#项目结构)
 3. [核心组件](#核心组件)
 4. [架构总览](#架构总览)
 5. [详细组件分析](#详细组件分析)
 6. [依赖关系分析](#依赖关系分析)
-7. [性能考虑](#性能考虑)
+7. [性能考量](#性能考量)
 8. [故障排查指南](#故障排查指南)
 9. [结论](#结论)
+10. [附录：新增能力改动清单](#附录新增能力改动清单)
 
 ## 引言
 
-本仓库的运行时配置由两部分组成：
+本项目的运行时数据位于 `data/*.json`，它们不是普通的数据文件，而是**服务能力的声明来源**。这些 JSON 在进程启动时被读取（bootstrap 阶段），随后通过 admin-service 暴露的管理 API 被管理员在线调整；修改后会直接落盘持久化，并被运行期热加载或重新读取。
 
-一是 `data/` 目录中的静态或管理端写入型 JSON 数据，用于品牌展示、员工端模块导航、角色权限与安全策略。这些文件在应用启动时作为默认值加载；部分字段由管理端运行时修改，并通过共享数据目录在多服务实例间传递。
+需要区分的两类数据：
 
-二是基于 `common` crate 的运行时配置与 Capability 能力体系，包括安全策略存储、部署模式、拓扑能力、能力配置信封、消息总线参数及其校验与持久化机制。该体系遵循“管理面单写、业务面只读”的设计：只有 admin-service 负责写入 `data/capabilities/<name>.json`，其他服务通过内部端点读取，并根据版本变化决定是否需要热更或重启。
+- **部署级能力（Capability）**：由 `deploy/compose/seed/capabilities/*.json` 提供种子，最终持久化为 `data/capabilities/<name>.json`，用于描述「以什么拓扑运行、消息总线用什么实现」。
+- **业务运行时配置（Runtime Config）**：由 `data/*.json` 提供种子，包括品牌（`brand.json`）、安全策略（`security-policy.json`）、模块列表（`modules.json` / `modules-overrides.json`）、角色与权限（`roles.json`）以及服务实例注册表（`registry.rs` 管理的 service registry）。
+
+所有种子文件在服务首次启动且目标文件缺失时会被自动写入磁盘；之后一切变更都走管理 API。这种设计让**「种子 + 可写持久层」既可作为开箱即用的默认值，也可作为运维基准线**。
+
+**本节来源**
+- [capability.rs:1-30](file://crates/common/src/capability.rs#L1-L30)
+- [runtime_config.rs:1-15](file://crates/common/src/runtime_config.rs#L1-L15)
 
 ## 项目结构
 
-`data/` 目录包含品牌、模块清单、模块覆盖规则、角色清单与安全策略五个 JSON 资源。Capability 相关文件定义在 `crates/common` 中，并由 admin-service 注册为写入方，由 im-service 等消费方作为只读数据源使用。
+运行时数据及其 Rust 侧的读写的对应关系如下：
 
 ```mermaid
 graph TB
-    Admin["admin-service<br/>唯一写入方"] --> DataDir["data/ 运行数据目录"]
-    Services["auth-service、im-service、mail-service 等"] --> InternalApi["内部端点<br/>api/v1/internal/capabilities/{name}"]
-    DataDir --> Security["security-policy.json"]
-    DataDir --> Modules["modules.json"]
-    DataDir --> Overrides["modules-overrides.json"]
-    DataDir --> Brand["brand.json"]
-    DataDir --> Roles["roles.json"]
-    CapDir["data/capabilities/<name>.json"] --> CapabilityStore["CapabilityStore<T>"]
-    Services --> CapabilityStore
+    subgraph "运行时数据 (data/)"
+        Brand["brand.json"]
+        Security["security-policy.json"]
+        Modules["modules.json"]
+        Overrides["modules-overrides.json"]
+        Roles["roles.json"]
+    end
+
+    subgraph "能力种子 (deploy/.../capabilities/)"
+        SeedBus["bus.json"]
+        SeedDeploy["deployment.json"]
+    end
+
+    subgraph "common 公共库"
+        BrStore["BrandConfigStore"]
+        SecStore["SecurityPolicyStore"]
+        CapStore["CapabilityStore<T>"]
+        RegStore["ServiceRegistryStore"]
+    end
+
+    subgraph "admin-service"
+        AdminRoutes["routes.rs<br/>公开 API"]
+        MainInit["main.rs<br/>初始化"]
+    end
+
+    Brand --> BrStore
+    Security --> SecStore
+    Modules --> MainInit
+    Overrides --> MainInit
+    Roles --> MainInit
+    SeedBus --> CapStore
+    SeedDeploy --> CapStore
+    BrStore -.持久化.-> Brand
+    SecStore -.持久化.-> Security
+    RegStore --- MainInit
 ```
 
-图表来源
-- [runtime_config.rs:15-30](file://crates/common/src/runtime_config.rs#L15-L30)
-- [capability.rs:1-10](file://crates/common/src/capability.rs#L1-L10)
-- [routes.rs（admin-service）:121-129](file://crates/admin-service/src/routes.rs#L121-L129)
-- [routes.rs（admin-service）:1216-1226](file://crates/admin-service/src/routes.rs#L1216-L1226)
+**图表来源**
+- [brand.rs:20-109](file://crates/common/src/runtime_config/brand.rs#L20-L109)
+- [security.rs:90-207](file://crates/common/src/runtime_config/security.rs#L90-L207)
+- [capability.rs:286-430](file://crates/common/src/capability.rs#L286-L430)
+- [registry.rs:95-205](file://crates/common/src/runtime_config/registry.rs#L95-L205)
 
-本节不涉及具体函数行号，因此不附加“章节来源”。
+**本节来源**
+- [main.rs:35-43](file://crates/admin-service/src/main.rs#L35-L43)
+- [main.rs:71-71](file://crates/admin-service/src/main.rs#L71-L71)
+- [main.rs:154-160](file://crates/admin-service/src/main.rs#L154-L160)
 
 ## 核心组件
 
-`data/` 下的运行时资源承担以下职责：
+### capability.rs —— 能力声明结构
 
-| 文件 | 作用 | 关键字段 |
+`crates/common/src/capability.rs` 定义了能力体系的全部数据结构，可分为三层：
+
+1. **部署模式与拓扑（DeploymentMode / Topology）**
+   - `DeploymentMode` 是一个封闭枚举：`standalone`、`cluster`、`ha-pair`、`edge-core`，使用 `serde(rename_all = "kebab-case")` 序列化。
+   - `Topology` 是业务代码只读的布尔开关集合：`multi_node`、`cross_site`、`edge_relay`、`media_regional`。
+   - `Topology::from_mode(mode)` 是**唯一的映射入口**——新增部署模式只需改这里一处，保证 `mode → 拓扑能力` 的一致性。
+   - `DeploymentParams::topology()` 由参数构造 `Topology` 并附带 `site_id`。
+
+2. **能力配置信封（CapabilityConfig<T>）**
+   - 这是 admin-service 唯一写入的结构，其他服务只读：
+     - `name`：能力名，如 `deployment`、`bus`。
+     - `enabled`：布尔开关。
+     - `version`：递增版本号，服务端轮询比对变化。
+     - `updated_at`、`updated_by`：审计字段，系统初始化写 `system`。
+     - `apply`：`Hot` 或 `Restart`，决定是否需要重启生效。
+     - `params`：泛型参数包，具体类型取决于能力名。
+   - `CapabilityApply` 只有两种：`hot`（运行中热更）与 `restart`（需重启进程）。
+
+3. **参数定义与校验**
+   - `DeploymentParams`：`mode` 与可选的 `site_id`。
+   - `BusParams`：`mode`（memory / pubsub / stream）、`channel`、`redis_url`（支持 `${ENV}` 插值）、`allow_degraded`。
+   - `validate_deployment(p)`：禁止 `ha-pair` 缺省 `site_id`。
+   - `validate_bus(p, deployment)`：校验 Redis URL 协议、频道非空，并且 `standalone` 模式不允许 `pubsub`/`stream`。
+
+**向后兼容语义**
+
+`CapabilityStore::load(path, name, apply, defaults)` 在文件不存在时使用 `defaults` 生成种子（`version=1`, `updated_by=system`）并落盘。因此旧部署只要把种子放到 `deploy/compose/seed/capabilities/` 下，就能在首次启动自动生成 `data/capabilities/<name>.json`，无需手工建文件。
+
+**服务启动时如何依据 capability 决定是否注册路由**
+
+`admin-service/src/main.rs` 在启动时依次：
+1. 从 TOML 设置加载 `capability_path("deployment")`，并用 `BusParams` 等 seed 初始化 `CapabilityStore`。
+2. 解析 `DeploymentParams` 得到 `Topology`。
+3. 根据 `apply` 是否为 `Restart` 决定某些配置项是否允许热更新。
+4. 暴露 `/api/v1/internal/capabilities/{name}` 内部端点供其他服务拉取当前版本。
+
+由于 `Topology` 是唯一真实源，业务代码应判断 `Topology::multi_node` 等布尔量，而不是散落 `if mode == ...`。
+
+**本节来源**
+- [capability.rs:25-160](file://crates/common/src/capability.rs#L25-L160)
+- [capability.rs:286-430](file://crates/common/src/capability.rs#L286-L430)
+- [main.rs:154-160](file://crates/admin-service/src/main.rs#L154-L160)
+
+### roles.json —— 角色与权限映射
+
+`data/roles.json` 是一个数组，每个元素代表一个内置角色：
+
+| 关键字段 | 含义 |
+|---|---|
+| `id` | 角色标识，如 `admin`、`user` |
+| `name` | 人类可读名称 |
+| `description` | 说明 |
+| `builtin` | 是否为内置角色（内置不可删除） |
+| `all_menus` | 是否拥有全部菜单可见权限 |
+| `menu_ids` | 按白名单显式列出的菜单 ID 集合 |
+| `permissions` | 资源权限字符串数组，如 `["*"]` 表示全权限 |
+
+**role → permission 的语义**
+
+- `admin` 角色 `builtin=true`、`all_menus=true`、`permissions=["*"]`，拥有全部菜单与操作权限，且不可删除。
+- `user` 角色 `builtin=true`、`all_menus=false`，并通过 `menu_ids` 显式列出可用菜单（chat、contacts、ai、files、mail、todos、meetings、toolbox），`permissions` 为空数组表示不拥有额外资源权限。
+
+**登录用户的可视菜单与可用按钮**
+
+登录用户携带的角色列表会传入 `effective_modules()`（来自 `common::roles`），与模块注册表一起过滤出该用户可见的模块。管理后台的 Users/Roles/Modules 页面是否可见，也由 RBAC 角色库控制。前端侧由 `Clients/admin/src/api.ts` 的鉴权上下文驱动；后端侧 `routes.rs` 中所有 `/api/v1/admin/*` 路由由 `middleware.rs` 做角色守卫。
+
+**本节来源**
+- [roles.json:1-31](file://data/roles.json#L1-L31)
+- [routes.rs:50-64](file://crates/admin-service/src/routes.rs#L50-L64)
+
+### security-policy.json —— 安全基线
+
+`data/security-policy.json` 提供初始安全策略，其字段在 `SecurityPolicy` 中统一定义：
+
+| 关键字段 | 类型 | 默认值 | 含义 |
+|---|---|---|---|
+| `mfa_force` | bool | false | 强制 TOTP 动码令，开启后所有用户登录必须携带验证码 |
+| `radius_enabled` | bool | false | RADIUS 硬件令牌开关（预留，当前未实现） |
+| `session_ttl_hours` | u32 | 8 | 会话有效期（小时），影响新签发 JWT |
+| `totp.issuer` | string | EnterpriseIM | 动码令 App 显示的应用名 |
+| `totp.step` | u64 | 30 | 时间步长（秒） |
+| `totp.digits` | u32 | 6 | 验证码位数 |
+| `totp.window` | u32 | 1 | 时间窗容差（±N 个步长） |
+| `totp.bind_prompt_limit` | u32 | 3 | 绑定提醒次数上限 |
+
+**约束与安全基线**
+
+- `SecurityPolicyStore::resolve_center()` 对策略做严格校验：`session_ttl_hours` 必须在 `1..=720`，`step` 在 `15..=300`，`digits` 在 `6..=8`，`window <= 3`，`bind_prompt_limit <= 99`，且 `totp.issuer` 非空且长度 ≤ 32；同时禁止 `radius_enabled = true`。
+- `SecurityPolicyStore::set()` 在持久化前会把 `session_ttl_hours` 钳制到 `1..=720`、`bind_prompt_limit` 钳制到 `<=99`。
+- 登录流程每次调用 `current()` 都会先尝试 `reload_if_changed()`，从而感知 admin-service 的外部写入，实现跨服务热加载。
+- MFA 相关逻辑（MFARequired、绑定失败返回 MfaRequired）在 `auth-service` 的 `service/mfa.rs` 中消费该策略。
+
+**会议与会话吊销**
+
+会话 TTL 直接影响新签发的 JWT 有效期；会话吊销由 JWT 撤销列表（Redis 设备表）实现，见 `common/session_grant.lua` 与会话校验流程。MFA 策略在 `sessions` 登录后强制引导用户完成绑定。
+
+**本节来源**
+- [security-policy.json:1-12](file://data/security-policy.json#L1-L12)
+- [security.rs:1-90](file://crates/common/src/runtime_config/security.rs#L1-L90)
+- [security.rs:130-207](file://crates/common/src/runtime_config/security.rs#L130-L207)
+- [runtime_config.rs:150-190](file://crates/common/src/runtime_config.rs#L150-L190)
+
+### brand.json —— 品牌外观数据
+
+`data/brand.json` 描述软件的品牌外观，供员工端与邮件发信方使用：
+
+| 关键字段 | 类型 | 含义 |
 |---|---|---|
-| [brand.json](file://data/brand.json) | 品牌展示数据，被前端与管理端统一使用 | `app_name`、`company_name`、`logo` |
-| [modules.json](file://data/modules.json) | 员工端导航菜单的数据源 | `id`、`label`、`icon`、`route`、`enabled`、`ready`、`description`、`roles` |
-| [modules-overrides.json](file://data/modules-overrides.json) | 对 `modules.json` 的增量覆盖 | 以模块 `id` 为键的增量对象 |
-| [roles.json](file://data/roles.json) | 内置管理员与普通员工的角色描述与菜单权限 | `id`、`name`、`description`、`builtin`、`all_menus`、`menu_ids`、`permissions` |
-| [security-policy.json](file://data/security-policy.json) | 登录流程实时读取的安全策略 | `mfa_force`、`radius_enabled`、`session_ttl_hours`、`totp.*` |
+| `app_name` | string | 软件名称，限制 1~32 字 |
+| `company_name` | string | 公司名称，限制 ≤ 32 字 |
+| `logo` | string? | LOGO 的 data URL（`data:image/...;base64,...`）；None 表示使用内置默认图标 |
 
-[modules.json](file://data/modules.json) 是员工端模块面板的直接数据源。当前已启用消息、通讯录、AI 助手、文件、邮件、待办和会议，工具箱默认禁用且未就绪。每个模块通过 `id` 参与角色菜单绑定；空数组表示不限制到特定角色集合。
+**Logo 清洗与大小限制**
 
-[modules-overrides.json](file://data/modules-overrides.json) 采用“按 `id` 合并”的模式。它不替换整个模块列表，而是把 `ai` 的 `enabled` 与 `roles` 作为覆盖层注入基础清单之上，适合在不改动基线文件的前提下调整灰度或环境差异。
+`clean_logo()` 会校验 Logo 必须是图片 data URL 且字符数不超过 `LOGO_MAX_CHARS`（约 400,000，对应 300 KB 二进制），否则返回错误。`BrandConfigStore::apply_patch()` 执行部分更新时会重新校验并落盘。
 
-[roles.json](file://data/roles.json) 区分内置角色与非内置角色。`admin` 拥有全部菜单与全部权限且不可删除；`user` 默认拥有完整员工菜单集合，但可以通过 `menu_ids` 与 `permissions` 精确收窄。
+**运行时注入位置**
 
-[security-policy.json](file://data/security-policy.json) 的顶层字段对应 [`SecurityPolicy`](file://crates/common/src/runtime_config.rs)；嵌套的 `totp` 对象对应 [`TotpPolicy`](file://crates/common/src/runtime_config.rs)。当旧版策略文件缺少 `totp` 时，运行时退化为发行方、步长、验证码位数、时间窗与绑定提醒次数默认值。
+- 员工端登录页、侧边栏、浏览器标题均读取 `app_name` / `company_name` / `logo`。
+- 网关对外公开 `/api/v1/brand` 接口，员工端可在登录前请求。
+- 邮件发信方使用该信息作为发件人显示名称。
 
-**章节来源**
+**本节来源**
 - [brand.json:1-5](file://data/brand.json#L1-L5)
+- [brand.rs:1-109](file://crates/common/src/runtime_config/brand.rs#L1-L109)
+- [routes.rs:937-955](file://crates/admin-service/src/routes.rs#L937-L955)
+
+### modules.json 与 modules-overrides.json —— 模块列表与覆盖
+
+`data/modules.json` 是**菜单注册表的唯一事实源**，类型为对象数组：
+
+| 关键字段 | 类型 | 含义 |
+|---|---|---|
+| `id` | string | 模块标识，如 `chat`、`mail`、`ai` |
+| `label` | string | 显示名称 |
+| `icon` | string | 图标标识（如 `msg`、`mail`、`video`） |
+| `route` | string | Web 前端路由路径 |
+| `enabled` | bool | 是否启用 |
+| `ready` | bool | 是否就绪（依赖外部服务） |
+| `description` | string | 功能描述 |
+| `roles` | string[] | 授权角色 ID 列表 |
+
+**覆盖语义**
+
+`data/modules-overrides.json` 维持旧版覆盖语义：当 `modules.json` 缺失或无效时，服务端会把覆盖清单中的 `enabled` 与 `roles` 应用到种子清单上，并持久化为新的 `modules.json`。例如示例中 `{"ai": {"enabled": true, "roles": []}}` 用于覆盖 AI 模块的启用状态与角色。
+
+当前部署默认把所有模块 `enabled=true` 且 `ready=true`，仅 `toolbox` 默认为关闭。
+
+**admin-service 的 ModulesPage 消费方式**
+
+前端 `Clients/admin/src/pages/ModulesPage.tsx` 通过以下 API 维护菜单：
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| GET | `/api/v1/admin/modules` | 列出全部模块 |
+| POST | `/api/v1/admin/modules` | 创建模块 |
+| PUT | `/api/v1/admin/modules/{id}` | 更新模块（`enabled`、`roles`、`label`、`icon`、`route`、`description`、`ready`） |
+| DELETE | `/api/v1/admin/modules/{id}` | 删除模块 |
+| POST | `/api/v1/admin/modules/reorder` | 拖拽重排 |
+
+后端 `routes.rs` 中的 `list_modules`、`admin_create_module`、`updateModule`、`remove`、`reorderModules` 分别调用 `ModuleRegistry` 的对应方法，并把结果写回 `data/modules.json`。
+
+**员工端导航数据来源**
+
+`GET /api/v1/modules`（员工端会话鉴权）会调用 `effective_modules(&state.modules, &state.roles, &claims.roles)`，将管理员设定的角色与当前用户角色做交集，输出该用户可见的模块清单，供客户端渲染侧边栏与路由。
+
+**本节来源**
 - [modules.json:1-82](file://data/modules.json#L1-L82)
 - [modules-overrides.json:1-6](file://data/modules-overrides.json#L1-L6)
-- [roles.json:1-31](file://data/roles.json#L1-L31)
-- [security-policy.json:1-12](file://data/security-policy.json#L1-L12)
+- [modules-page:1-200](file://clients/admin/src/pages/ModulesPage.tsx#L1-L200)
+- [routes.rs:442-478](file://crates/admin-service/src/routes.rs#L442-L478)
+- [routes.rs:610-627](file://crates/admin-service/src/routes.rs#L610-L627)
+- [main.rs:35-43](file://crates/admin-service/src/main.rs#L35-L43)
+
+### runtime_config/registry.rs —— 实例注册表
+
+`registry.rs` 管理 `data/service-registry.json`，描述已注册的服务实例，供 gateway 动态路由。
+
+**关键字段**
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `service` | string | 服务名（gateway / auth-service / im-service / file-service / ai-service / admin-service） |
+| `url` | string | 访问地址（http(s)、redis(s)、rtmp(s) 等，依 type 而定） |
+| `enabled` | bool | 是否启用；停用则不参与路由与监控采集 |
+| `label` | string? | 备注，如节点位置/机房 |
+| `kind` | enum | 服务类型，见下表 |
+| `region` | string? | 区域/机房（预留） |
+| `zone` | string? | 可用区（预留） |
+| `weight` | u32? | 路由权重（预留；当前为轮询，后续启用） |
+
+**服务类型（ServiceKind）**
+
+| 取值 | HTTP 轮询 | 用途 |
+|---|---|---|
+| `Http` | 是 | 常规 HTTP 服务（默认，旧数据缺省时为此） |
+| `Redis` | 否 | 消息总线；网关不参与 HTTP 轮询 |
+| `Rtmp` | 否 | 流媒体推流节点（预留） |
+| `Sfu` | 否 | 视频会议 SFU/TURN 节点（预留） |
+| `AsrWorker` | 否 | 会议记录 ASR 转写节点（预留） |
+
+`ServiceInstance.enabled_urls(service)` 会过滤出同一服务的启用且 `is_http()` 为真的实例地址列表，供 gateway 轮询做负载均衡。
+
+**注册表存储行为**
+
+- `load(path, seed)`：文件缺失时用种子初始化并落盘；之后不覆盖。
+- `upsert(inst)`：按 `service + url` 唯一，新增或更新；URL 带尾斜杠会被 trim。
+- `remove(service, url)`：删除条目并持久化。
+- `list()`：按 service、url 排序，顺序稳定。
+- 内部端点响应体 `RegistryPayload` 包含 `managed`（包括已停用的静态服务）与 `instances`（仅启用实例）。
+
+**Gateway 轮询流程**
+
+gateway 定期 `GET /api/v1/internal/registry`，拿到 `instances` 后构建各上游地址列表；若注册表不可达则回退静态配置上游，不中断服务。
+
+**本节来源**
+- [registry.rs:1-205](file://crates/common/src/runtime_config/registry.rs#L1-L205)
+- [routes.rs:1070-1135](file://crates/admin-service/src/routes.rs#L1070-L1135)
+- [main.rs:141-141](file://crates/admin-service/src/main.rs#L141-L141)
+
+### 与 config-service 的关系
+
+`config-service` 统一负责**配置 Schema、存储后端与加密掩码**：它同时持有 `store_mem` 与 `store_pg` 两个持久化后端，并为 `data/*.json` 这类种子数据提供「bootstrap 阶段填充 → 持久层落盘 → 管理后台可调」的能力闭环。
+
+在 bootstrap 阶段：
+
+- `CapabilityStore::load()` 发现文件缺失时写入 `data/capabilities/<name>.json`。
+- `ServiceRegistryStore::load()` 发现文件缺失时写入 `data/service-registry.json`。
+- `BrandConfigStore::load()` 文件损坏或缺失时回退默认品牌。
+- `SecurityPolicyStore::load()` 文件缺失或损坏时回退 TOML 默认值。
+- `ModuleRegistry::load()` 以 `modules.toml` 为种子，并在 `modules.json` 缺失时应用 `modules-overrides.json` 后写出。
+
+在运行期：
+
+- 管理后台（admin-service）通过上述 Store 的 `apply_patch` / `set` / `upsert` 等方法进行变更。
+- 读取方使用 `get()` / `current()` / `enabled_urls()` 等只读接口，必要时触发 `reload_if_changed()` 实现跨进程热加载。
+
+`config-service` 还提供 `config_center` 子模块（缓存、合并、dot-path 展开），用于把形如 `security.mfa_force=true` 的配置投影为结构化的 `SecurityPolicy`。
+
+**本节来源**
+- [runtime_config.rs:1-15](file://crates/common/src/runtime_config.rs#L1-L15)
+- [security.rs:90-207](file://crates/common/src/runtime_config/security.rs#L90-L207)
+- [capability.rs:286-430](file://crates/common/src/capability.rs#L286-L430)
+- [registry.rs:95-130](file://crates/common/src/runtime_config/registry.rs#L95-L130)
+- [brand.rs:70-109](file://crates/common/src/runtime_config/brand.rs#L70-L109)
 
 ## 架构总览
 
+下图展示运行时数据的完整生命周期：**种子文件 → 首次启动落盘 → 管理后台变更 → 运行期热加载 → 消费者读取**。
+
 ```mermaid
 sequenceDiagram
-    participant Admin as "admin-service"
-    participant Store as "SecurityPolicyStore / CapabilityStore"
-    participant File as "data/ 与 data/capabilities/"
-    participant Auth as "auth-service"
-    participant IM as "im-service"
+    participant Bootstrap as "Bootstrap 阶段"
+    participant FS as "data/*.json"
+    participant Store as "XXXConfigStore"
+    participant AdminAPI as "admin-service API"
+    participant Consumer as "消费者服务"
 
-    Admin->>Store: "set 或 update"
-    Store->>File: "write_private 写入 JSON"
-    Auth->>Store: "current"
-    Store->>File: "检查 mtime"
-    alt 文件已变更
-        Store->>Store: "反序列化为 SecurityPolicy"
+    Bootstrap->>FS: 检查文件是否存在
+    alt 文件缺失或无效
+        Bootstrap->>FS: 写入种子（seed）
+    else 文件存在
+        Bootstrap->>Store: load(path, defaults)
     end
-    IM->>Admin: "请求内部端点"
-    Admin-->>IM: "返回 CapabilityConfig"
-    IM->>IM: "比较 version 并决定 Hot 或 Restart"
+    Store-->>Bootstrap: 内存快照
+    Note over Store,Consumer: 启动完成后仅内存快照
+    AdminAPI->>Store: apply_patch() / set() / upsert()
+    Store->>FS: 持久化写
+    Consumer->>Store: current() / get() / enabled_urls()
+    Store->>Consumer: 返回最新值
+    Consumer->>Store: reload_if_changed()
+    Store->>FS: 检测 mtime 变化
+    Store->>Consumer: 通知已热加载
 ```
 
-图表来源
-- [runtime_config.rs:115-162](file://crates/common/src/runtime_config.rs#L115-L162)
-- [capability.rs:274-426](file://crates/common/src/capability.rs#L274-L426)
-- [routes.rs（admin-service）:1216-1226](file://crates/admin-service/src/routes.rs#L1216-L1226)
-- [bus.rs（im-service）:494-527](file://crates/im-service/src/bus.rs#L494-L527)
+**图表来源**
+- [capability.rs:300-430](file://crates/common/src/capability.rs#L300-L430)
+- [security.rs:130-207](file://crates/common/src/runtime_config/security.rs#L130-L207)
+- [registry.rs:95-130](file://crates/common/src/runtime_config/registry.rs#L95-L130)
+- [brand.rs:70-109](file://crates/common/src/runtime_config/brand.rs#L70-L109)
 
-`SecurityPolicyStore` 面向认证相关字段，`CapabilityStore<T>` 面向部署模式与消息总线配置。两者都通过 `Mutex` 保证同一进程内并发安全的内存拷贝，并通过文件最后修改时间决定是否从磁盘重新加载。版本字段则由 `CapabilityConfig` 显式表达，供调用方进行幂等比较。
+**本节来源**
+- [main.rs:35-71](file://crates/admin-service/src/main.rs#L35-L71)
+- [routes.rs:50-64](file://crates/admin-service/src/routes.rs#L50-L64)
 
 ## 详细组件分析
 
-### 运行时安全策略与 SecurityPolicyStore
-
-[`SecurityPolicy`](file://crates/common/src/runtime_config.rs) 将多因素认证开关、RADIUS 预留开关、JWT 会话有效期与 TOTP 参数聚合为单一策略对象。会话时长以小时为单位影响新签发的令牌；TOTP 的 `issuer` 主要影响绑定界面展示，`step`、`digits`、`window` 参与实际验证计算。
-
-[`SecurityPolicyStore`](file://crates/common/src/runtime_config.rs) 的线程安全状态包含三部分：当前策略、文件路径以及上次成功加载的文件修改时间。其生命周期可分为三个阶段：
-
-1. **加载阶段**：读取文件并反序列化；失败时使用传入默认值。随后记录初始 `mtime`，使后续无变更时避免重复磁盘读取。
-2. **热加载阶段**：`reload_if_changed` 只在外部进程修改文件且修改时间发生变化时重新读取并反序列化。加载成功后更新内存数据和 `mtime`。
-3. **写入阶段**：`set` 先做数值收敛，再把收敛后的结果保存到内存和磁盘，最后刷新基线 `mtime`。
-
-`set` 的校验具有以下边界含义：
-
-| 字段 | 约束 | 说明 |
-|---|---|---|
-| `session_ttl_hours` | 取值收敛至 `1 ~ 720` | 超出范围不会拒绝请求，而是被钳制为最小值或最大值 |
-| `totp.bind_prompt_limit` | 取值收敛至不超过 `99` | 上限防止异常绑定弹窗数量，`0` 仍允许以代表“直接强制绑定而不提醒”的行为语义 |
-| `mfa_force`、`radius_enabled`、`totp.*` | 不做额外裁剪 | 由调用方或服务契约保证类型正确性 |
-
-值得注意的是，`persist` 通过内部辅助方法写入私有权限的文件；这意味着即使外层目录存在，也应保留创建父目录与私有写入逻辑，以降低生产环境中配置泄露风险。
+### Capability 体系的数据流
 
 ```mermaid
 flowchart TD
-    Start(["set 调用入口"]) --> ClampSession["钳制 session_ttl_hours 至 1~720"]
-    ClampSession --> ClampPrompt["限定 totp.bind_prompt_limit ≤ 99"]
-    ClampPrompt --> SaveMemory["保存收敛后的内存副本"]
-    SaveMemory --> WriteDisk["持久化到 data/security-policy.json"]
-    WriteDisk --> SyncMtime["同步最近一次写入的文件修改时间"]
-    SyncMtime --> End(["返回结果"])
+    Seed["deploy/.../capabilities/<name>.json<br/>bus.json / deployment.json"] --> Load["CapabilityStore::load()<br/>文件缺失时以 defaults 生成种子"]
+    Load --> Persist["persist()<br/>写入 data/capabilities/<name>.json"]
+    Persist --> AdminAPI["admin-service<br/>/api/v1/admin/capabilities"]
+    AdminAPI --> Update["CapabilityStore::update()<br/>version++、updated_by"]
+    Update --> Persist
+    AdminAPI --> Get["/api/v1/internal/capabilities/<name>"]
+    Internal["其他服务<br/>内部端点轮询"] --> Reload["reload_if_changed()<br/>mtime 变化则热加载"]
+    Reload --> Current["current()"]
+    Current --> Business["业务代码<br/>只读 Topology 布尔量"]
 ```
 
-图表来源
-- [runtime_config.rs:138-162](file://crates/common/src/runtime_config.rs#L138-L162)
-- [runtime_config.rs:164-173](file://crates/common/src/runtime_config.rs#L164-L173)
+**图表来源**
+- [capability.rs:286-430](file://crates/common/src/capability.rs#L286-L430)
+- [routes.rs:1248-1315](file://crates/admin-service/src/routes.rs#L1248-L1315)
 
-#### 安全策略数据模型
-
-```mermaid
-classDiagram
-    class TotpPolicy {
-        +string issuer
-        +u64 step
-        +u32 digits
-        +u32 window
-        +u32 bind_prompt_limit
-    }
-
-    class SecurityPolicy {
-        +bool mfa_force
-        +bool radius_enabled
-        +u32 session_ttl_hours
-        +TotpPolicy totp
-    }
-
-    class SecurityPolicyStore {
-        -PathBuf path
-        -SecurityPolicy data
-        -SystemTime mtime
-        +load(path, defaults) SecurityPolicyStore
-        +get() SecurityPolicy
-        +reload_if_changed() void
-        +current() SecurityPolicy
-        +set(policy) Result
-        +persist() Result
-    }
-
-    SecurityPolicyStore --> SecurityPolicy : "维护内存副本"
-    SecurityPolicy --> TotpPolicy : "包含"
-```
-
-图表来源
-- [runtime_config.rs:24-136](file://crates/common/src/runtime_config.rs#L24-L136)
-- [runtime_config.rs:138-173](file://crates/common/src/runtime_config.rs#L138-L173)
-
-### Capability 体系
-
-Capability 体系用于描述“服务能以何种方式运行”。它把部署模式、拓扑布尔量、生效方式和运行时参数分离开来，使业务代码不再散落 `if mode == ...` 判断。
-
-`DeploymentMode` 是封闭枚举，支持 kebab-case 字符串解析，新增模式时必须补充解析与拓扑映射。`Topology` 则把抽象模式翻译为业务可读布尔信号：是否多节点、是否跨站点、是否边缘中继、媒体是否就近部署，以及可选的站点标识。
-
-`CapabilityConfig<T>` 是一个泛型配置信封，其中 `version` 是唯一用于判断“内容已变化”的递增数字。`apply` 声明该能力变更后属于运行期热更新，还是必须重启进程。`updated_at` 与 `updated_by` 提供审计线索。
-
-`BusParams` 承载消息总线的运行参数，支持三种总线模式：内存、Redis Pub/Sub，以及预留的 Stream。当 Redis 不可用时，`allow_degraded` 决定是否回落到本地广播；接口返回前会通过 URL 掩码避免泄漏密码，同时支持 `${ENV}` 占位符展开环境变量。
-
-`validate_deployment` 和 `validate_bus` 共同构成保存时的前置校验。前者确保主备模式填写了非空 `site_id`；后者确保频道名有效、Redis 地址合法、单机模式不启用 Redis 总线，并明确拒绝尚未实现的 Stream 模式。
-
-#### 部署模式与拓扑映射
-
-| 部署模式 | `multi_node` | `cross_site` | `edge_relay` | `media_regional` |
-|---|---:|---:|---:|---:|
-| `standalone` | 否 | 否 | 否 | 否 |
-| `cluster` | 是 | 否 | 否 | 否 |
-| `ha-pair` | 是 | 是 | 否 | 是 |
-| `edge-core` | 是 | 否 | 是 | 是 |
-
-```mermaid
-classDiagram
-    class DeploymentMode {
-        +Standalone
-        +Cluster
-        +HaPair
-        +EdgeCore
-        +as_str() string
-        +parse(s) DeploymentMode
-    }
-
-    class Topology {
-        +DeploymentMode mode
-        +string site_id
-        +bool multi_node
-        +bool cross_site
-        +bool edge_relay
-        +bool media_regional
-        +from_mode(mode) Topology
-    }
-
-    class CapabilityApply {
-        +Hot
-        +Restart
-    }
-
-    class CapabilityConfig {
-        +string name
-        +bool enabled
-        +u64 version
-        +i64 updated_at
-        +string updated_by
-        +CapabilityApply apply
-        +T params
-    }
-
-    class BusParams {
-        +BusMode mode
-        +string channel
-        +string redis_url
-        +bool allow_degraded
-    }
-
-    class DeploymentParams {
-        +DeploymentMode mode
-        +string site_id
-        +topology() Topology
-    }
-
-    CapabilityConfig ..> DeploymentParams : "params 可为 DeploymentParams"
-    CapabilityConfig ..> BusParams : "params 可为 BusParams"
-    DeploymentParams --> DeploymentMode : "使用"
-    DeploymentParams --> Topology : "生成"
-```
-
-图表来源
-- [capability.rs:17-200](file://crates/common/src/capability.rs#L17-L200)
-
-#### BusParams 校验流程
+### 安全性校验流程
 
 ```mermaid
 flowchart TD
-    Start(["validate_bus(params, deployment)"]) --> CheckMode{"总线模式"}
-    CheckMode -->|Memory| Pass["校验通过"]
-    CheckMode -->|Stream| RejectStream["拒绝：Redis Stream 未实现"]
-    CheckMode -->|Pubsub| ValidateChannel{"频道名非空？"}
-    ValidateChannel -->|否| EmptyChannel["错误：频道名不能为空"]
-    ValidateChannel -->|是| ValidateUrl{"redis_url 非空且格式正确？"}
-    ValidateUrl -->|否| InvalidUrl["错误：需要 redis:// 或 rediss:// 地址"]
-    ValidateUrl -->|是| StandaloneCheck{"部署模式是否 standalone？"}
-    StandaloneCheck -->|是| StandaloneReject["错误：单机忽略跨节点总线"]
-    StandaloneCheck -->|否| Pass
-    RejectStream --> End(["结束"])
-    EmptyChannel --> End
-    InvalidUrl --> End
-    StandaloneReject --> End
-    Pass --> End
+    Input["SecurityPolicy"] --> Clamp["钳制 session_ttl_hours ∈ [1,720]<br/>bind_prompt_limit ≤ 99"]
+    Clamp --> Project["resolve_center()<br/>dot-path 投影为结构化策略"]
+    Project --> Validate["校验：<br/>session_ttl_hours ∈ [1,720]<br/>step ∈ [15,300]<br/>digits ∈ [6,8]<br/>window ≤ 3<br/>bind_prompt_limit ≤ 99<br/>issuer 非空且 ≤ 32 字<br/>radius_enabled 不得为真"]
+    Validate --> Valid{"全部通过?"}
+    Valid -->|是| Save["持久化 + 更新 mtime"]
+    Valid -->|否| Err["返回 Error，原值不变"]
+    Save --> HotReload["reload_if_changed()"]
+    HotReload --> Current["current()"]
 ```
 
-图表来源
-- [capability.rs:203-234](file://crates/common/src/capability.rs#L203-L234)
+**图表来源**
+- [security.rs:130-207](file://crates/common/src/runtime_config/security.rs#L130-L207)
 
-#### CapabilityStore 版本与热加载流程
-
-`CapabilityStore<T>` 的实现思路与 `SecurityPolicyStore` 相似，但额外维护配置信封的版本历史。首次加载缺失文件时会用 `system` 用户、版本号 `1` 及传入默认参数生成种子配置并立即落盘。每次 `update` 都会饱和自增 `version`，更新时间戳并记录操作人。
-
-其他服务轮询内部端点或周期性调用 `current` 后，应优先比较 `version`。若 `version` 未变化，可认为配置稳定；若发生变化，再结合 `apply` 决定热更还是重启。
+### 注册表增删改查流程
 
 ```mermaid
 sequenceDiagram
-    participant Reader as "业务服务"
-    participant Store as "CapabilityStore<T>"
-    participant Disk as "data/capabilities/<name>.json"
+    participant UI as "管理后台"
+    participant Routes as "admin-service routes.rs"
+    participant Store as "ServiceRegistryStore"
+    participant FS as "data/service-registry.json"
+    participant Gateway as "gateway"
 
-    Reader->>Store: "current()"
-    Store->>Store: "reload_if_changed()"
-    Store->>Disk: "stat 获取 mtime"
-    alt mtime 未变化
-        Store-->>Reader: "返回内存副本"
-    else mtime 变化
-        Store->>Disk: "读取并反序列化 CapabilityConfig"
-        Store->>Store: "替换内存副本"
-        Store-->>Reader: "返回新版本配置"
-    end
+    UI->>Routes: POST /api/v1/admin/registry (upsert)
+    Routes->>Store: upsert(ServiceInstance)
+    Store->>Store: validate_instance_url(kind, url)
+    Store->>FS: persist()
+    UI->>Routes: GET /api/v1/internal/registry
+    Routes->>Store: list() / enabled_urls(service)
+    Store->>Routes: 启用实例列表
+    Gateway->>Routes: 轮询 GET /api/v1/internal/registry
+    Routes-->>Gateway: RegistryPayload{managed, instances}
+    Gateway-->>UI: 基于 instances 动态路由
 ```
 
-图表来源
-- [capability.rs:274-426](file://crates/common/src/capability.rs#L274-L426)
+**图表来源**
+- [registry.rs:95-205](file://crates/common/src/runtime_config/registry.rs#L95-L205)
+- [routes.rs:1070-1135](file://crates/admin-service/src/routes.rs#L1070-L1135)
 
-### admin-service：Capabilty 的唯一写方
-
-admin-service 在初始化时分别构建 `SecurityPolicyStore`、`CapabilityStore<DeploymentParams>` 和 `CapabilityStore<BusParams>`。这两个部署类配置默认加载到内存，并以 `data/capabilities/deployment.json` 与 `data/capabilities/bus.json` 作为持久位置。
-
-管理端对外暴露的能力接口分为两类：
-
-| 端点 | 用途 | 权限与行为 |
-|---|---|---|
-| `GET /api/v1/admin/capabilities/{name}` | 管理员查看部署与总线配置 | 返回 `CapabilityConfig`；总线配置会对敏感字段做视图封装 |
-| `PUT /api/v1/admin/capabilities/{name}` | 更新并持久化能力 | 先校验参数，再执行 `update`，自动递增版本、设置更新人和时间 |
-| `GET /api/v1/internal/capabilities/{name}` | 其他服务读取能力 | 需要内部凭证；不允许越权访问其他名称 |
-
-管理端的写入分支还会根据能力名称选择对应的参数结构体并进行有效性校验。对于总线配置，测试端点会进一步执行 Redis 连接串的环境变量插值，但不会向消费者输出原始密码。
+### 模块管理前端流程图
 
 ```mermaid
-sequenceDiagram
-    participant AdminClient as "管理客户端"
-    participant Routes as "admin-service routes"
-    participant Store as "CapabilityStore<T>"
-    participant Validate as "validate_*"
-    participant API as "internal capability 端点"
-    participant Consumer as "im-service 等"
-
-    AdminClient->>Routes: "PUT /api/v1/admin/capabilities/deployment"
-    Routes->>Validate: "validate_deployment"
-    alt 校验失败
-        Routes-->>AdminClient: "400 并携带错误信息"
-    else 校验成功
-        Routes->>Store: "update(enabled, params, updated_by)"
-        Store->>Store: "版本自增并落盘"
-        Routes-->>AdminClient: "返回新版本配置视图"
-    end
-
-    Consumer->>API: "GET /api/v1/internal/capabilities/deployment"
-    API->>Store: "get 或 current"
-    Store-->>Consumer: "CapabilityConfig"
-    Consumer->>Consumer: "比较 version 与 apply"
+flowchart TD
+    Open["打开 ModulesPage"] --> Load["GET /api/v1/admin/modules<br>+ listRoles()"]
+    Load --> Edit["编辑/禁用/创建模块"]
+    Edit --> Validate{"前端校验<br/>id / label / route 格式"}
+    Validate -->|失败| ShowErr["显示错误提示"]
+    Validate -->|通过| Submit["PUT /api/v1/admin/modules/{id}<br/>POST /api/v1/admin/modules/reorder"]
+    Submit --> Success["刷新 modules 列表"]
+    Success --> UserView["effective_modules()<br>按用户角色过滤"]
+    UserView --> Nav["员工端侧边栏与路由"]
 ```
 
-图表来源
-- [routes.rs（admin-service）:121-129](file://crates/admin-service/src/routes.rs#L121-L129)
-- [routes.rs（admin-service）:1047-1092](file://crates/admin-service/src/routes.rs#L1047-L1092)
-- [routes.rs（admin-service）:1134-1148](file://crates/admin-service/src/routes.rs#L1134-L1148)
-- [routes.rs（admin-service）:1216-1226](file://crates/admin-service/src/routes.rs#L1216-L1226)
-- [lib.rs（admin-service）:51-54](file://crates/admin-service/src/lib.rs#L51-L54)
+**图表来源**
+- [modules-page:1-200](file://clients/admin/src/pages/ModulesPage.tsx#L1-L200)
+- [routes.rs:442-627](file://crates/admin-service/src/routes.rs#L442-L627)
 
-### im-service 等服务的只读接入
-
-消费方并不直接读取 `data/capabilities/` 目录，而是通过 admin-service 的内部端点拉取配置。`im-service` 的消息总线组件在初始化时默认使用 `Standalone` 拓扑，并在运行时定期尝试拉取 `deployment` 与 `bus` 两个能力。拉取到的 `CapabilityConfig` 会被解释成业务可用的 `Topology` 与总线配置。
-
-这种设计带来三个好处：
-
-1. 读写职责清晰，避免多个进程同时写入造成竞态。
-2. 所有版本变化经过统一的 `Version` 字段暴露，读取方可自行实现缓存与降级策略。
-3. 敏感参数由写入方控制输出视图，避免在服务间链路误传明文。
-
-**章节来源**
-- [bus.rs（im-service）:310-320](file://crates/im-service/src/bus.rs#L310-L320)
-- [bus.rs（im-service）:488-527](file://crates/im-service/src/bus.rs#L488-L527)
+**本节来源**
+- [capability.rs:286-430](file://crates/common/src/capability.rs#L286-L430)
+- [security.rs:130-207](file://crates/common/src/runtime_config/security.rs#L130-L207)
+- [registry.rs:95-205](file://crates/common/src/runtime_config/registry.rs#L95-L205)
+- [modules-page:1-200](file://clients/admin/src/pages/ModulesPage.tsx#L1-L200)
 
 ## 依赖关系分析
 
 ```mermaid
 graph LR
-    CommonCommon["crates/common/src/capability.rs"] --> AdminMain["admin-service main.rs"]
-    CommonRuntime["crates/common/src/runtime_config.rs"] --> AdminMain
-    AdminRoutes["admin-service routes.rs"] --> CommonCommon
-    AdminRoutes --> CommonRuntime
-    AdminLib["admin-service lib.rs"] --> CommonCommon
-    ImBus["im-service bus.rs"] --> CommonCommon
+    CapStore["capability.rs<br/>CapabilityStore"] --> RouteCap["admin-service routes.rs<br/>internal_capability"]
+    BrandStore["runtime_config/brand.rs<br/>BrandConfigStore"] --> RouteBrand["admin-service routes.rs<br/>public_brand / admin_get_brand"]
+    SecStore["runtime_config/security.rs<br/>SecurityPolicyStore"] --> RouteSec["admin-service routes.rs<br/>Security pages"]
+    RegStore["runtime_config/registry.rs<br/>ServiceRegistryStore"] --> RouteReg["admin-service routes.rs<br/>internal_registry"]
+    ModuleRegistry["common::modules<br/>ModuleRegistry"] --> RouteMod["admin-service routes.rs<br/>admin_*_modules"]
+    RouteCap --> MainInit["admin-service main.rs"]
+    RouteBrand --> MainInit
+    RouteSec --> MainInit
+    RouteReg --> MainInit
+    RouteMod --> MainInit
 ```
 
-图表来源
-- [main.rs（admin-service）:1-10](file://crates/admin-service/src/main.rs#L1-L10)
-- [main.rs（admin-service）:10-15](file://crates/admin-service/src/main.rs#L10-L15)
-- [main.rs（admin-service）:121-130](file://crates/admin-service/src/main.rs#L121-L130)
-- [routes.rs（admin-service）:19-21](file://crates/admin-service/src/routes.rs#L19-L21)
-- [lib.rs（admin-service）:21-26](file://crates/admin-service/src/lib.rs#L21-L26)
-- [bus.rs（im-service）:13-16](file://crates/im-service/src/bus.rs#L13-L16)
+**图表来源**
+- [lib.rs:22-43](file://crates/admin-service/src/lib.rs#L22-L43)
+- [routes.rs:50-64](file://crates/admin-service/src/routes.rs#L50-L64)
+- [routes.rs:438-627](file://crates/admin-service/src/routes.rs#L438-L627)
+- [routes.rs:1070-1135](file://crates/admin-service/src/routes.rs#L1070-L1135)
+- [routes.rs:1248-1315](file://crates/admin-service/src/routes.rs#L1248-L1315)
 
-常见依赖风险在于扩展 `DeploymentMode` 或新增拓扑开关时的“双处修改”。由于 `from_mode` 是唯一来源，如果新增枚举成员时忘记补充拓扑元组，编译可能通过但运行期拓扑会返回旧默认值，进而导致多节点、跨站点或边缘功能未按预期开启。现有单元测试覆盖了四种模式的布尔期望，建议未来任何新增模式时同步完善该用例。
+**本节来源**
+- [lib.rs:22-43](file://crates/admin-service/src/lib.rs#L22-L43)
+- [routes.rs:50-64](file://crates/admin-service/src/routes.rs#L50-L64)
 
-另一个耦合点是 Redis 总线参数与服务实际部署形态。`validate_bus` 会阻止 `standalone` 使用 `pubsub`，但如果部署配置文件中的模式与实际运行参数不一致，消费者仍需依据自身业务做出降级处理。
+## 性能考量
 
-**章节来源**
-- [capability.rs:382-411](file://crates/common/src/capability.rs#L382-L411)
-- [capability.rs:203-234](file://crates/common/src/capability.rs#L203-L234)
+- **热加载而非全量重建**：`CapabilityStore::reload_if_changed()`、`SecurityPolicyStore::reload_if_changed()`、`BrandConfigStore` 的 `patch` 都在原地替换内存快照，避免进程重启带来的抖动。
+- **只读快照**：所有消费者通过 `get()` / `current()` 获取的是线程安全的 `Mutex` 保护快照，读写互斥开销极小。
+- **stable ordering**：`ServiceRegistryStore::list()` 和 `enabled_urls()` 都对结果排序，使 gateway 轮询时的地址顺序稳定，有利于缓存命中与观测对比。
+- **种子落盘一次**：`load` 只在首次文件缺失时写入 seed，避免频繁 IO。
+- **IO 最小化**：`persist()` 仅在真正发生写入时才调用，且使用 `fsutil::write_private()` 确保原子性与权限安全。
 
-## 性能考虑
-
-这两个存储机制的共同特征是“高频只读、低频写入”：
-
-- 每次请求读取时先做 `mtime` 比较，只有在外部写入后才进行 I/O 和 JSON 解析。
-- 解析结果仅存入内存 `Mutex`，减少锁竞争区域。
-- `CapabilityConfig.version` 让调用方可避免不必要的重解析或重启。
-- `mask_url_secret` 和 `interpolate_env` 在接口响应或参数校验阶段触发，不应将其放入每消息路径。
-
-优化建议如下：
-
-1. 如果多节点间文件共享存在较大延迟，应优先依赖 `version` 做幂等缓存，而不是每 N 毫秒频繁检查文件时间。
-2. 对 `SecurityPolicy.session_ttl_hours` 这类较小范围整数的裁剪成本可忽略，不建议为此引入复杂配置表。
-3. 若 Redis 连接开销显著，应在总线配置落地后建立单次或带 TTL 的连接池，而不是每次轮询时重新解析 URL。
-4. `bind_prompt_limit` 的上限已足够抑制异常输入；若未来要求严格非法拒绝而非收敛，应改用返回明确错误的方式，以便管理端能感知失败原因。
-
-本节为通用指导，不直接引用具体源码行。
+[本节无源码引用，为通用指导]
 
 ## 故障排查指南
 
-### 修改模块启用状态
-
-员工端模块清单由 `modules.json` 提供，覆盖规则由 `modules-overrides.json` 合并。若只想临时打开或关闭某个模块，推荐优先修改覆盖文件，而不要直接改动基线清单。这样可以保留默认部署状态，便于不同环境复现问题。
-
-建议验证步骤：
-
-1. 确认覆盖文件中使用的 `id` 与基线一致。
-2. 刷新管理端页面与员工端导航菜单。
-3. 如果覆盖未生效，检查基线中对应 `id` 是否已被重命名或删除。
-4. 对比 `enabled`、`ready` 与 `roles` 的交互关系：未就绪的模块不应进入正常导航流。
-
-### 切换部署模式
-
-切换部署模式后，`apply` 决定了后续行为：
-
-| 生效方式 | 验证命令建议 | 注意事项 |
+| 现象 | 可能原因 | 排查方法 |
 |---|---|---|
-| `hot` | 刷新业务服务的配置缓存或等待一次内部端点轮询完成 | 无需重启，适合总线通道、重试窗口等纯运行时开关 |
-| `restart` | 重启受影响的服务进程 | 适用于 `DeploymentMode`、网络拓扑、媒体部署位置等需重建状态的模式变更 |
+| 登录后看不到某个菜单 | 用户角色未被授予该模块的 `roles`，或模块 `enabled=false` | 在 ModulesPage 中检查 `roles` 与 `enabled`，确认 RBAC 角色包含该模块 |
+| 安全策略保存失败 | 越界（session_ttl_hours 不在 1~720、digits 不在 6~8 等） | 查看 `resolve_center()` 报错信息；注意 `radius_enabled` 当前必须为 false |
+| TOTP 过期导致验证失败 | 修改了 `totp.step` / `digits` / `window` | 注意注释：已绑定用户按生成时的参数验证，修改可能导致存量用户验证失败 |
+| LOGO 无法显示 | 非图片 data URL 或超过 300 KB | 检查 `clean_logo()` 校验规则 |
+| gateway 找不到上游 | 服务未登记或 `enabled=false`，或 `kind` 非 `Http` | 检查 `/api/v1/internal/registry` 返回值；确认 `ServiceInstance.kind` |
+| bus 模式配置不生效 | `standalone` 下使用了 `pubsub`/`stream` | 参考 `validate_bus()`；需切换为 `cluster` |
+| 能力配置未热加载 | 文件未变化或外部写入未被感知 | 确认 `reload_if_changed()` 是否被调用，以及 `mtime` 是否正确更新 |
 
-常见问题：
-
-| 现象 | 可能原因 | 处理方式 |
-|---|---|---|
-| 切换 `ha-pair` 后保存失败 | `site_id` 为空或仅含空白字符 | 必填非空站点标识，否则 `validate_deployment` 拒绝保存 |
-| 主备模式保存成功但拓扑不正确 | 旧缓存未失效 | 确认内部端点返回的 `version` 递增，并按 `apply` 重启 |
-| 日志中出现“能力配置已热加载” | 外部进程写入了新 `mtime` | 若业务期望重启生效，请手动终止并重新启动服务 |
-| 日志中未发现重新加载 | 文件未被其他进程修改或 `mtime` 未变化 | 检查数据来源是否为 admin-service 写入的路径 |
-| 主备复制成功但未进入高可用 | 跨站点能力取决于上层部署 | `Topology.cross_site` 仅为能力标记，是否实际主备切换还需看数据库与集群编排 |
-
-### Redis 总线配置错误
-
-当 `BusParams.mode` 为 `pubsub` 时，下列情况会被拒绝：
-
-- 频道名为空或只有空白字符。
-- `redis_url` 为空。
-- `redis_url` 不以 `redis://` 或 `rediss://` 开头。
-- 部署模式为 `standalone`。
-- 显式选择了尚未实现的 `Stream` 模式。
-
-如果配置中包含环境变量占位符，应先通过管理端测试端点或服务端日志确认插值结果，再确认 Redis 可连接。
-
-### hot 与 restart 的差异
-
-不要把 `apply` 理解为“永远需要重启”或“永远不需要重启”，而应把它理解为“生效边界声明”。`hot` 表示读取方可以在进程内热替换配置；`restart` 表示某些状态必须在进程启动阶段初始化。因此切换 `DeploymentMode` 后，即使内部端点返回了新版本，也必须重启对应服务进程，才能使新的 `Topology` 真正影响多节点广播、站点路由或边缘中继逻辑。
-
-**章节来源**
-- [capability.rs:178-200](file://crates/common/src/capability.rs#L178-L200)
-- [capability.rs:203-234](file://crates/common/src/capability.rs#L203-L234)
-- [runtime_config.rs:138-162](file://crates/common/src/runtime_config.rs#L138-L162)
+**本节来源**
+- [security.rs:130-207](file://crates/common/src/runtime_config/security.rs#L130-L207)
+- [capability.rs:200-285](file://crates/common/src/capability.rs#L200-L285)
+- [brand.rs:70-109](file://crates/common/src/runtime_config/brand.rs#L70-L109)
+- [registry.rs:95-130](file://crates/common/src/runtime_config/registry.rs#L95-L130)
 
 ## 结论
 
-运行时数据与 Capability 体系在本仓库中承担了“业务外观、模块导航、角色与安全策略”和“部署形态、拓扑能力、消息总线”两大职责。它们共享同一个稳健原则：
+`data/*.json` 与 `deploy/compose/seed/capabilities/*.json` 共同构成了本系统的**可配置部署与运行时能力声明层**。`capability.rs` 用单一 `Topology` 布尔量屏蔽了部署模式差异，`roles.json` 用内建角色与 `permissions` 实现了菜单可见性控制，`security-policy.json` 集中承载了密码复杂度、MFA、会话 TTL 等安全基线，`brand.json` 注入品牌外观，`modules.json` / `modules-overrides.json` 决定了菜单注册与覆盖关系，而 `registry.rs` 提供了服务实例的动态注册表以支撑 gateway 的动态路由。所有数据遵循「种子 → 持久层 → 管理 API 可调」的统一范式，在保障启动即用性的同时保留了灵活的生产期调优能力。
 
-- 数据源集中：`data/` 与 `data/capabilities/` 作为真实唯一来源。
-- 写入职责单一：只有 admin-service 负责写入。
-- 读取职责分散：其他服务通过受控内部端点获取，并以 `version` 判断变更。
-- 热加载可控：文件 `mtime` 变化才触发重载，避免频繁 I/O。
-- 校验前置：部署模式与总线模式在进入持久化之前就被约束。
+[本节无源码引用，为总结]
 
-修改模块启用状态应优先使用 `modules-overrides.json`；切换部署模式后必须按 `apply` 决定是否需要重启；主备模式必须提供有效的 `site_id`。只要守住这四条规则，运行时配置就可以在保证安全的同时保持演进弹性。
+## 附录：新增能力改动清单
+
+若要新增一个能力（例如一个新的业务模块或服务开关），需要改动的文件如下：
+
+1. **能力定义**
+   - `crates/common/src/capability.rs`：在 `DeploymentMode` / `BusParams` 或自定义参数结构中添加新字段与校验规则。
+   - 如需新部署模式：在 `Topology::from_mode` 中补充映射，保持封闭集合一致性。
+
+2. **种子数据**
+   - `deploy/compose/seed/capabilities/<new-name>.json`：提供首次启动种子（`name`、`enabled`、`version`、`updated_by="system"`、`apply`、`params`）。
+
+3. **admin-service 集成**
+   - `crates/admin-service/src/lib.rs`：把新的 `CapabilityStore` / Store 加入 `AdminState`。
+   - `crates/admin-service/src/main.rs`：在初始化处加载新能力（`settings.capability_path("<new-name>")`）。
+   - `crates/admin-service/src/routes.rs`：暴露新的查询与修改 API（`/api/v1/admin/capabilities/<name>` 风格），或新增业务专用 API。
+
+4. **运行时配置类新增能力**
+   - `crates/common/src/runtime_config/<feature>.rs`：定义结构与 `Store`（参照 `brand.rs` / `security.rs`）。
+   - `crates/common/src/runtime_config.rs`：`pub mod` 导出新模块。
+   - `data/<feature>.json`：添加初始值，并在 admin-service 启动时加载。
+
+5. **消费者接入**
+   - 读取方使用 `get()` / `current()` / `enabled_urls()`，按需调用 `reload_if_changed()`。
+   - 若为新模块，需在 `modules.json` 中登记并配置 `roles`，由 `effective_modules()` 消费。
+
+6. **文档与测试**
+   - 更新 `docs/repowiki/配置中心与运行时配置/运行时数据与 Capability.md`。
+   - 在 `runtime_config.rs` 与 `capability.rs` 的测试中加入边界用例（越界、恢复默认值、热加载）。
+
+**本节来源**
+- [capability.rs:25-160](file://crates/common/src/capability.rs#L25-L160)
+- [main.rs:35-71](file://crates/admin-service/src/main.rs#L35-L71)
+- [lib.rs:22-43](file://crates/admin-service/src/lib.rs#L22-L43)
+- [bus.json:1-14](file://deploy/compose/seed/capabilities/bus.json#L1-L14)
