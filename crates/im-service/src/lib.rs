@@ -10,6 +10,7 @@
 pub mod bus;
 pub mod filestore;
 pub mod memory;
+pub mod notify;
 pub mod postgres;
 pub mod registry;
 pub mod routes;

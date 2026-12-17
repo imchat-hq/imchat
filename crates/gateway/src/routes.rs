@@ -93,6 +93,31 @@ pub fn router(state: GatewayState) -> Router {
             "/api/v1/conversations/{*rest}",
             axum::routing::any(crate::proxy::proxy_im),
         )
+        // 通知中心 / 推送设备 / 用户侧公告（8.3；17.5 新增显式路由 → im-service）
+        .route(
+            "/api/v1/notifications",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
+        .route(
+            "/api/v1/notifications/{*rest}",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
+        .route(
+            "/api/v1/devices",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
+        .route(
+            "/api/v1/devices/{*rest}",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
+        .route(
+            "/api/v1/announcements",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
+        .route(
+            "/api/v1/announcements/{*rest}",
+            axum::routing::any(crate::proxy::proxy_im),
+        )
         // 文件列表裸路径（{*rest} 不匹配空路径，需单独注册）
         .route(
             "/api/v1/files",

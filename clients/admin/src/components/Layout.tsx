@@ -11,6 +11,7 @@ const NAV_TOP = [
   { to: '/roles', label: '角色管理', end: false, icon: 'user-check' },
   { to: '/modules', label: '菜单管理', end: false, icon: 'layout' },
   { to: '/services', label: '服务管理', end: false, icon: 'server' },
+  { to: '/announcements', label: '系统公告', end: false, icon: 'bell' },
 ];
 
 /** 「服务配置」分组：邮件 / 动码令 / LDAP / 部署与总线 / 客户端品牌 */

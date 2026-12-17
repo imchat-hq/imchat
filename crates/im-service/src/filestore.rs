@@ -14,7 +14,12 @@
 //! 兼容旧版：旧 `im.json`（含 messages/last_read 全量快照）仍可直接加载。
 
 use crate::memory::{ImSnapshot, MemoryStore, SnapshotMessages, SnapshotRead};
-use crate::store::{Conversation, ImStore, MessageSearch, StoreError, StoredMessage};
+use crate::store::{
+    AnnouncementDispatch, Conversation, ConversationEvent, ImStore, MessageSearch,
+    NewAnnouncementDispatch, NewNotification, NewOutboxTask, NotificationRecord, NotificationState,
+    NotificationSync, NotifyLevel, NotifyStore, NotifyUseCases, OutboxTask, RecordedResult,
+    SourceNotificationStats, StoreError, StoredMessage, UpsertDevice, UserDevice,
+};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -690,5 +695,334 @@ mod tests {
         let h = reloaded.history(conv_id, a, None, None, 20).await.unwrap();
         assert_eq!(h.len(), 6);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}
+
+#[async_trait]
+impl NotifyStore for FileStore {
+    async fn append_conversation_event(
+        &self,
+        conv_id: Uuid,
+        actor_id: Option<Uuid>,
+        event_type: protocol::ws::ConversationEventType,
+        payload: serde_json::Value,
+    ) -> Result<ConversationEvent, StoreError> {
+        self.inner
+            .append_conversation_event(conv_id, actor_id, event_type, payload)
+            .await
+    }
+
+    async fn list_conversation_events(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        before_event_seq: Option<u64>,
+        after_event_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<ConversationEvent>, StoreError> {
+        self.inner
+            .list_conversation_events(conv_id, user, before_event_seq, after_event_seq, limit)
+            .await
+    }
+
+    async fn ensure_notification(
+        &self,
+        new: NewNotification,
+    ) -> Result<(NotificationRecord, bool), StoreError> {
+        self.inner.ensure_notification(new).await
+    }
+
+    async fn notification_state(&self, user: Uuid) -> Result<NotificationState, StoreError> {
+        self.inner.notification_state(user).await
+    }
+
+    async fn list_notifications(
+        &self,
+        user: Uuid,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<NotificationSync, StoreError> {
+        self.inner.list_notifications(user, after_seq, limit).await
+    }
+
+    async fn mark_notifications_read(
+        &self,
+        user: Uuid,
+        up_to_seq: Option<u64>,
+        ids: Option<Vec<Uuid>>,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .mark_notifications_read(user, up_to_seq, ids)
+            .await
+    }
+
+    async fn delete_notifications(&self, user: Uuid, ids: Vec<Uuid>) -> Result<u64, StoreError> {
+        self.inner.delete_notifications(user, ids).await
+    }
+
+    async fn unread_notification_count(&self, user: Uuid) -> Result<u64, StoreError> {
+        self.inner.unread_notification_count(user).await
+    }
+
+    async fn list_notifications_history(
+        &self,
+        user: Uuid,
+        before_seq: Option<u64>,
+        limit: usize,
+        category: Option<&str>,
+        unread_only: bool,
+        include_deleted: bool,
+    ) -> Result<Vec<NotificationRecord>, StoreError> {
+        self.inner
+            .list_notifications_history(
+                user,
+                before_seq,
+                limit,
+                category,
+                unread_only,
+                include_deleted,
+            )
+            .await
+    }
+
+    async fn get_notification(
+        &self,
+        user: Uuid,
+        notification_id: Uuid,
+    ) -> Result<Option<NotificationRecord>, StoreError> {
+        self.inner.get_notification(user, notification_id).await
+    }
+
+    async fn get_user_announcement_notification(
+        &self,
+        user: Uuid,
+        announcement_id: Uuid,
+    ) -> Result<Option<NotificationRecord>, StoreError> {
+        self.inner
+            .get_user_announcement_notification(user, announcement_id)
+            .await
+    }
+
+    async fn upsert_announcement_dispatch(
+        &self,
+        new: NewAnnouncementDispatch,
+    ) -> Result<AnnouncementDispatch, StoreError> {
+        self.inner.upsert_announcement_dispatch(new).await
+    }
+
+    async fn get_announcement_dispatch(
+        &self,
+        announcement_id: Uuid,
+        version: i32,
+    ) -> Result<Option<AnnouncementDispatch>, StoreError> {
+        self.inner
+            .get_announcement_dispatch(announcement_id, version)
+            .await
+    }
+
+    async fn get_announcement_dispatch_by_id(
+        &self,
+        dispatch_id: Uuid,
+    ) -> Result<Option<AnnouncementDispatch>, StoreError> {
+        self.inner
+            .get_announcement_dispatch_by_id(dispatch_id)
+            .await
+    }
+
+    async fn delete_notifications_by_source(
+        &self,
+        source_type: &str,
+        source_id: Uuid,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .delete_notifications_by_source(source_type, source_id)
+            .await
+    }
+
+    async fn notification_stats_by_source(
+        &self,
+        source_type: &str,
+        source_id: Uuid,
+    ) -> Result<SourceNotificationStats, StoreError> {
+        self.inner
+            .notification_stats_by_source(source_type, source_id)
+            .await
+    }
+
+    async fn update_announcement_dispatch(
+        &self,
+        announcement_id: Uuid,
+        version: i32,
+        processed_targets: u64,
+        snapshot_cursor: &str,
+        status: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .update_announcement_dispatch(
+                announcement_id,
+                version,
+                processed_targets,
+                snapshot_cursor,
+                status,
+            )
+            .await
+    }
+
+    async fn enqueue_outbox(&self, task: NewOutboxTask) -> Result<Option<i64>, StoreError> {
+        self.inner.enqueue_outbox(task).await
+    }
+
+    async fn claim_outbox_batch(
+        &self,
+        node_id: &str,
+        batch: usize,
+        lease_ms: i64,
+    ) -> Result<Vec<OutboxTask>, StoreError> {
+        self.inner
+            .claim_outbox_batch(node_id, batch, lease_ms)
+            .await
+    }
+
+    async fn reclaim_expired_outbox(&self, max_attempts: u32) -> Result<u64, StoreError> {
+        self.inner.reclaim_expired_outbox(max_attempts).await
+    }
+
+    async fn complete_outbox(&self, id: i64, node_id: &str) -> Result<bool, StoreError> {
+        self.inner.complete_outbox(id, node_id).await
+    }
+
+    async fn fail_outbox(
+        &self,
+        id: i64,
+        node_id: &str,
+        error: &str,
+        next_retry_at: i64,
+        max_attempts: u32,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .fail_outbox(id, node_id, error, next_retry_at, max_attempts)
+            .await
+    }
+
+    async fn cancel_outbox(&self, id: i64) -> Result<bool, StoreError> {
+        self.inner.cancel_outbox(id).await
+    }
+
+    async fn upsert_user_device(&self, device: UpsertDevice) -> Result<UserDevice, StoreError> {
+        self.inner.upsert_user_device(device).await
+    }
+
+    async fn list_user_devices(&self, user: Uuid) -> Result<Vec<UserDevice>, StoreError> {
+        self.inner.list_user_devices(user).await
+    }
+
+    async fn delete_user_device(&self, user: Uuid, device_id: Uuid) -> Result<bool, StoreError> {
+        self.inner.delete_user_device(user, device_id).await
+    }
+
+    async fn get_notify_level(&self, conv_id: Uuid, user: Uuid) -> Result<NotifyLevel, StoreError> {
+        self.inner.get_notify_level(conv_id, user).await
+    }
+
+    async fn set_notify_level(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        level: NotifyLevel,
+    ) -> Result<(), StoreError> {
+        self.inner.set_notify_level(conv_id, user, level).await
+    }
+}
+
+#[async_trait]
+impl NotifyUseCases for FileStore {
+    async fn open_dm_recorded(&self, a: Uuid, b: Uuid) -> Result<RecordedResult, StoreError> {
+        self.inner.open_dm_recorded(a, b).await
+    }
+
+    async fn create_group_recorded(
+        &self,
+        title: String,
+        creator: Uuid,
+        member_ids: Vec<Uuid>,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .create_group_recorded(title, creator, member_ids)
+            .await
+    }
+
+    async fn invite_members_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        targets: Vec<Uuid>,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .invite_members_recorded(conv_id, actor, targets)
+            .await
+    }
+
+    async fn remove_group_member_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        target: Uuid,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .remove_group_member_recorded(conv_id, actor, target)
+            .await
+    }
+
+    async fn leave_group_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner.leave_group_recorded(conv_id, actor).await
+    }
+
+    async fn rename_group_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        title: String,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .rename_group_recorded(conv_id, actor, title)
+            .await
+    }
+
+    async fn set_announcement_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        announcement: Option<String>,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .set_announcement_recorded(conv_id, actor, announcement)
+            .await
+    }
+
+    async fn transfer_owner_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        new_owner: Uuid,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .transfer_owner_recorded(conv_id, actor, new_owner)
+            .await
+    }
+
+    async fn set_group_admin_recorded(
+        &self,
+        conv_id: Uuid,
+        actor: Uuid,
+        target: Uuid,
+        add: bool,
+    ) -> Result<RecordedResult, StoreError> {
+        self.inner
+            .set_group_admin_recorded(conv_id, actor, target, add)
+            .await
     }
 }

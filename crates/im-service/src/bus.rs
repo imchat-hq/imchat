@@ -24,10 +24,13 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-/// 事件协议版本（跨版本升级时用于兼容判断）
-pub const EVENT_SCHEMA_VERSION: u32 = 1;
+/// 事件协议版本（7.4：v2 新增 conversation_event / notification / notification_read）
+///
+/// 兼容策略 A：字段只做向后兼容扩展（缺失字段 `#[serde(default)]`），
+/// 新 kind/新帧类型默认被 `notifications.bus_new_kinds_enabled` 门控。
+pub const EVENT_SCHEMA_VERSION: u32 = 2;
 
-/// 总线事件：`kind=chat` 用 members，`kind=notice` 用 user_ids
+/// 总线事件：`members` 与 `user_ids` 共同作为投递目标（并集去重）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BusEvent {
     pub v: u32,
@@ -70,7 +73,7 @@ impl BusEvent {
         }
     }
 
-    /// 系统通知事件（会话创建等）
+    /// 系统通知事件（旧兼容 kind：会话创建/群变更等）
     pub fn notice(user_ids: Vec<Uuid>, frame: WsFrame) -> Self {
         Self {
             v: EVENT_SCHEMA_VERSION,
@@ -83,13 +86,60 @@ impl BusEvent {
         }
     }
 
-    /// 本节点需要投递的目标用户
-    fn targets(&self) -> Vec<Uuid> {
-        if self.kind == "notice" {
-            self.user_ids.clone()
-        } else {
-            self.members.clone()
+    /// 会话事件（7.4）：`members`=当前成员，`user_ids`=受影响但不在当前成员中的用户
+    pub fn conversation_event(
+        conv_id: Uuid,
+        members: Vec<Uuid>,
+        user_ids: Vec<Uuid>,
+        frame: WsFrame,
+    ) -> Self {
+        Self {
+            v: EVENT_SCHEMA_VERSION,
+            kind: "conversation_event".into(),
+            conv_id: Some(conv_id),
+            max_seq: None,
+            members,
+            user_ids,
+            frame,
         }
+    }
+
+    /// 通知中心新通知（7.4）
+    pub fn notification(user_id: Uuid, frame: WsFrame) -> Self {
+        Self {
+            v: EVENT_SCHEMA_VERSION,
+            kind: "notification".into(),
+            conv_id: None,
+            max_seq: None,
+            members: Vec::new(),
+            user_ids: vec![user_id],
+            frame,
+        }
+    }
+
+    /// 通知已读水位同步（7.4）：跨节点广播给该用户所有在线连接
+    pub fn notification_read(user_id: Uuid, read_up_to_seq: u64) -> Self {
+        let frame = WsFrame::notification_read(read_up_to_seq);
+        Self {
+            v: EVENT_SCHEMA_VERSION,
+            kind: "notification_read".into(),
+            conv_id: None,
+            max_seq: None,
+            members: Vec::new(),
+            user_ids: vec![user_id],
+            frame,
+        }
+    }
+
+    /// 本节点需要投递的目标用户（`members ∪ user_ids` 去重；旧 kind 仅用其一，行为不变）
+    pub(crate) fn targets(&self) -> Vec<Uuid> {
+        let mut out = self.members.clone();
+        for u in &self.user_ids {
+            if !out.contains(u) {
+                out.push(*u);
+            }
+        }
+        out
     }
 }
 
@@ -900,6 +950,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_bus_delivers_union_target_event() {
+        let bus = Arc::new(MemoryBus::new());
+        let got: Arc<std::sync::Mutex<Vec<BusEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        let handle = tokio::spawn(bus.clone().run(Arc::new(move |ev| {
+            g.lock().unwrap().push(ev);
+        })));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (conv, m1, m2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let frame = WsFrame::conversation_event(conv, serde_json::json!({"event_seq": 1}));
+        bus.publish(&BusEvent::conversation_event(
+            conv,
+            vec![m1],
+            vec![m2, m1],
+            frame,
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        handle.abort();
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].v, EVENT_SCHEMA_VERSION);
+        assert_eq!(events[0].kind, "conversation_event");
+        let targets = events[0].targets();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&m1) && targets.contains(&m2));
+    }
+
+    /// 7.4 兼容：v1 旧事件可被 v2 反序列化；v2 新帧会被旧节点严格帧类型拒绝
+    #[test]
+    fn v1_event_compat_and_old_node_rejects_new_frame_kind() {
+        let user = Uuid::new_v4();
+        let conv = Uuid::new_v4();
+        let old_event = serde_json::json!({
+            "v": 1,
+            "kind": "notice",
+            "user_ids": [user],
+            "frame": {
+                "msg_type": "system_notice",
+                "conv_id": conv,
+                "payload": { "event": "conversation_created" },
+                "ts": 1
+            }
+        });
+        let parsed: BusEvent = serde_json::from_value(old_event).unwrap();
+        assert_eq!(parsed.v, 1);
+        assert_eq!(parsed.kind, "notice");
+        assert_eq!(parsed.targets(), vec![user]);
+
+        // v2 新帧：notification / conversation_event
+        let new_event = BusEvent::notification(
+            user,
+            WsFrame::notification(serde_json::json!({"notification_id": Uuid::new_v4()})),
+        );
+        let v = serde_json::to_value(&new_event).unwrap();
+        assert_eq!(v["v"], 2);
+        assert_eq!(v["kind"], "notification");
+
+        // 模拟旧节点严格旧枚举解析：遇到未知 msg_type 必然失败（由消费端 catch_unwind + ACK 兜底）
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldFrame {
+            msg_type: OldMsgType,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        #[allow(dead_code)]
+        enum OldMsgType {
+            Chat,
+            Ack,
+            ReadReceipt,
+            Presence,
+            Ping,
+            Pong,
+            Error,
+            SystemNotice,
+        }
+        assert!(serde_json::from_value::<OldFrame>(v["frame"].clone()).is_err());
+
+        // 但 v2 节点可正常解析新帧
+        let back: BusEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(back.kind, "notification");
+        assert_eq!(back.targets(), vec![user]);
+    }
+
+    #[tokio::test]
     async fn supervisor_falls_back_and_reports_status() {
         let hits = Arc::new(AtomicUsize::new(0));
         let h = hits.clone();
@@ -924,23 +1061,41 @@ mod tests {
             return;
         };
         let channel = format!("eim:test:{}", Uuid::new_v4());
-        let hits = Arc::new(AtomicUsize::new(0));
-        let h = hits.clone();
+        let got: Arc<std::sync::Mutex<Vec<BusEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
         let sub = Arc::new(RedisPubSubBus::connect(&url, &channel).await.unwrap());
-        let handle = tokio::spawn(sub.run(Arc::new(move |_ev| {
-            h.fetch_add(1, Ordering::SeqCst);
+        let handle = tokio::spawn(sub.run(Arc::new(move |ev| {
+            g.lock().unwrap().push(ev);
         })));
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         let pub_bus = RedisPubSubBus::connect(&url, &channel).await.unwrap();
         let conv = Uuid::new_v4();
+        let (m1, m2) = (Uuid::new_v4(), Uuid::new_v4());
         pub_bus
-            .publish(&BusEvent::chat(conv, 1, vec![Uuid::new_v4()], frame(conv)))
+            .publish(&BusEvent::chat(conv, 1, vec![m1], frame(conv)))
+            .await
+            .unwrap();
+        pub_bus
+            .publish(&BusEvent::conversation_event(
+                conv,
+                vec![m1],
+                vec![m2],
+                WsFrame::conversation_event(conv, serde_json::json!({"event_seq": 1})),
+            ))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         handle.abort();
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        let new_ev = events
+            .iter()
+            .find(|e| e.kind == "conversation_event")
+            .unwrap();
+        let targets = new_ev.targets();
+        assert!(targets.contains(&m1) && targets.contains(&m2));
+        assert_eq!(targets.len(), 2);
     }
 
     // ---------- Redis Stream 解析单测 ----------
@@ -1126,5 +1281,39 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(600)).await;
         task2.abort();
         assert_eq!(hits2.load(Ordering::SeqCst), 0);
+    }
+
+    /// Redis Stream 模式：v2 新 kind 事件可投递且目标为 members ∪ user_ids
+    #[tokio::test]
+    async fn redis_stream_delivers_new_kind_union_targets() {
+        let Ok(url) = std::env::var("EIM_TEST_REDIS_URL") else {
+            return;
+        };
+        let stream = format!("eim:test:{}", Uuid::new_v4());
+        let node = format!("node-{}", Uuid::new_v4());
+        let bus = Arc::new(RedisStreamBus::connect(&url, &stream, &node).await.unwrap());
+        let got: Arc<std::sync::Mutex<Vec<BusEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        let task = tokio::spawn(bus.clone().run(Arc::new(move |ev| {
+            g.lock().unwrap().push(ev);
+        })));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (conv, m1, m2) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        bus.publish(&BusEvent::conversation_event(
+            conv,
+            vec![m1],
+            vec![m2],
+            WsFrame::conversation_event(conv, serde_json::json!({"event_seq": 1})),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        task.abort();
+        let events = got.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].v, EVENT_SCHEMA_VERSION);
+        let targets = events[0].targets();
+        assert!(targets.contains(&m1) && targets.contains(&m2));
+        assert_eq!(targets.len(), 2);
     }
 }

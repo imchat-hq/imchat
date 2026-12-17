@@ -20,6 +20,18 @@ import Avatar from './Avatar';
 import NavSettingsModal from './NavSettingsModal';
 import SettingsModal, { SettingsOpenContext } from './SettingsModal';
 import TodoReminder from './TodoReminder';
+import NotificationCenter from './NotificationCenter';
+import {
+  CATEGORY_LABELS,
+  NOTIFICATION_EVENT,
+  getNotificationCenterState,
+  getNotifyPrefs,
+  shouldAlertNotification,
+  startNotificationCenter,
+  stopNotificationCenter,
+  subscribeNotificationCenter,
+} from '../api/notifications';
+import type { NotificationItem } from '../types';
 import { BADGE_ITEM_ID, MAIL_BADGE_ITEM_ID, NAV_REGISTRY, type NavItem } from '../config/nav';
 import TitleBar, { MacTrafficLights, isMacDesktopShell } from './TitleBar';
 import {
@@ -30,7 +42,12 @@ import {
   windowStartDrag,
 } from '../api/tauriBridge';
 import { MAIL_NEW_EVENT } from '../api/mail';
-import { flashTitle, showDesktopNotification } from '../alerts/notify';
+import {
+  flashTitle,
+  playAlert,
+  showDesktopNotification,
+  showUnifiedNotification,
+} from '../alerts/notify';
 import { startMailWatch } from '../alerts/mailWatch';
 import { MAIL_PREFS_CHANGED_EVENT, mailNotifyEnabled } from '../alerts/mailPrefs';
 import { useNavPrefs } from '../config/navPrefs';
@@ -69,6 +86,8 @@ export default function Shell() {
   const [navSettingsOpen, setNavSettingsOpen] = useState(false);
   // 个人中心弹窗（微信式左菜单右配置）；null = 关闭
   const [settingsTab, setSettingsTab] = useState<string | null>(null);
+  const [notifyOpen, setNotifyOpen] = useState(false);
+  const [notifyUnread, setNotifyUnread] = useState(() => getNotificationCenterState().unread);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const gearRef = useRef<HTMLDivElement | null>(null);
   /** 全局在线状态（PresenceProvider 轮询，会中页面同样保持心跳） */
@@ -81,6 +100,49 @@ export default function Shell() {
     if (me?.user_id) loadMyProfile(me.user_id);
     else clearMyProfile();
   }, [me?.user_id]);
+
+  // 通知中心：登录后启动单例同步（游标持久化 + WS 新帧 + 断线重连补拉）
+  useEffect(() => {
+    if (!me?.user_id) {
+      stopNotificationCenter();
+      return;
+    }
+    startNotificationCenter(me.user_id);
+    return () => stopNotificationCenter();
+  }, [me?.user_id]);
+  useEffect(
+    () => subscribeNotificationCenter(() => setNotifyUnread(getNotificationCenterState().unread)),
+    [],
+  );
+  // 统一提醒：新通知经 notify.prefs 判定后走 Web / Tauri 原生通知 + 提示音（旧 TODO/邮件路径暂不变）
+  useEffect(() => {
+    const onNotify = (event: Event) => {
+      const item = (event as CustomEvent<NotificationItem>).detail;
+      if (!item) return;
+      void getNotifyPrefs()
+        .then((prefs) => {
+          if (!shouldAlertNotification(item, prefs)) return;
+          const title =
+            item.title?.trim() ||
+            item.title_key ||
+            CATEGORY_LABELS[item.category] ||
+            '新通知';
+          const body = item.body?.trim() || item.body_key || '';
+          if (document.hidden) flashTitle(title);
+          if (prefs.sound) playAlert('msg');
+          if (prefs.desktop) {
+            void showUnifiedNotification(title, body, `notify-${item.notification_id}`, () => {
+              setNotifyOpen(true);
+            });
+          }
+        })
+        .catch(() => {
+          /* 偏好读取失败不阻断提醒 */
+        });
+    };
+    window.addEventListener(NOTIFICATION_EVENT, onNotify);
+    return () => window.removeEventListener(NOTIFICATION_EVENT, onNotify);
+  }, []);
 
   const openSettings = (tab?: string) => setSettingsTab(tab ?? 'general');
   const closeSettings = () => {
@@ -360,6 +422,19 @@ export default function Shell() {
             </NavLink>
           ))}
           <div className="spacer" />
+          <button
+            type="button"
+            className="ic"
+            title={`通知中心${notifyUnread > 0 ? `（${notifyUnread} 条未读）` : ''}`}
+            aria-label="通知中心"
+            style={{ background: 'transparent', border: 'none', cursor: 'pointer', position: 'relative' }}
+            onClick={() => setNotifyOpen(true)}
+          >
+            <Icon name="bell" />
+            {notifyUnread > 0 && (
+              <span className="badge">{notifyUnread > 99 ? '99+' : notifyUnread}</span>
+            )}
+          </button>
           <div className="rail-user" ref={gearRef}>
             <button
               className="avatar-btn gear-btn"
@@ -383,6 +458,7 @@ export default function Shell() {
           onReset={reset}
         />
       )}
+      {notifyOpen && <NotificationCenter onClose={() => setNotifyOpen(false)} />}
       {settingsTab !== null && (
         <SettingsModal initialTab={settingsTab} onClose={closeSettings} />
       )}

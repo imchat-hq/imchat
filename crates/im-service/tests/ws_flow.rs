@@ -50,6 +50,7 @@ fn build_state(store: Arc<dyn ImStore>) -> AppState {
             database: Default::default(),
             admin_url: String::new(),
             internal_token: None,
+            notifications: Default::default(),
         },
     )
 }

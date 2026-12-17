@@ -86,6 +86,133 @@ UPDATE conversations c
  WHERE c.kind = 'group' AND c.owner IS NULL;
 "#;
 
+/// 迁移 v4：系统通知子系统（见 docs/23-系统通知架构设计方案 第 6 节）
+const MIGRATION_V4_SYSTEM_NOTIFICATION: &str = r#"
+-- R-15 成员加入时间（0 = 存量成员豁免，可见全部历史）
+ALTER TABLE conversation_members
+    ADD COLUMN IF NOT EXISTS joined_at BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE conversation_members
+    ADD COLUMN IF NOT EXISTS notify_level TEXT NOT NULL DEFAULT 'all';
+CREATE INDEX IF NOT EXISTS idx_members_conv_joined
+    ON conversation_members (conv_id, joined_at);
+
+ALTER TABLE conversations
+    ADD COLUMN IF NOT EXISTS event_seq BIGINT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS conversation_events (
+    event_id     UUID PRIMARY KEY,
+    conv_id      UUID NOT NULL,
+    event_seq    BIGINT NOT NULL,
+    anchor_seq   BIGINT NOT NULL DEFAULT 0,
+    event_type   TEXT NOT NULL,
+    actor_id     UUID,
+    payload      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at   BIGINT NOT NULL,
+    UNIQUE (conv_id, event_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_conversation_events_conv_seq
+    ON conversation_events (conv_id, event_seq);
+CREATE INDEX IF NOT EXISTS idx_conversation_events_conv_anchor
+    ON conversation_events (conv_id, anchor_seq, event_seq);
+
+CREATE TABLE IF NOT EXISTS user_notification_state (
+    user_id            UUID PRIMARY KEY,
+    last_seq           BIGINT NOT NULL DEFAULT 0,
+    read_up_to         BIGINT NOT NULL DEFAULT 0,
+    pruned_before_seq  BIGINT NOT NULL DEFAULT 0,
+    updated_at         BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notifications (
+    notification_id UUID PRIMARY KEY,
+    user_id         UUID NOT NULL,
+    seq             BIGINT NOT NULL,
+    category        TEXT NOT NULL,
+    notif_type      TEXT NOT NULL,
+    title_key       TEXT NOT NULL,
+    body_key        TEXT,
+    params          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    title           TEXT,
+    body            TEXT,
+    payload         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    source_type     TEXT,
+    source_id       UUID,
+    dedupe_key      TEXT,
+    created_at      BIGINT NOT NULL,
+    read_at         BIGINT,
+    deleted_at      BIGINT,
+    UNIQUE (user_id, seq),
+    UNIQUE (user_id, dedupe_key)
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_seq
+    ON notifications (user_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_user_unread
+    ON notifications (user_id, created_at DESC)
+    WHERE read_at IS NULL AND deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_notifications_source
+    ON notifications (source_type, source_id);
+
+CREATE TABLE IF NOT EXISTS announcement_dispatches (
+    dispatch_id       UUID PRIMARY KEY,
+    announcement_id   UUID NOT NULL,
+    version           INT NOT NULL,
+    action            TEXT NOT NULL DEFAULT 'publish',
+    title             TEXT NOT NULL,
+    body              TEXT NOT NULL,
+    payload           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    priority          INT NOT NULL DEFAULT 0,
+    total_targets     BIGINT NOT NULL DEFAULT 0,
+    processed_targets BIGINT NOT NULL DEFAULT 0,
+    snapshot_cursor   TEXT NOT NULL DEFAULT '0',
+    status            TEXT NOT NULL DEFAULT 'publishing',
+    created_by        UUID NOT NULL,
+    created_at        BIGINT NOT NULL,
+    updated_at        BIGINT NOT NULL,
+    UNIQUE (announcement_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_dispatches_status
+    ON announcement_dispatches (status, updated_at);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+    id             BIGSERIAL PRIMARY KEY,
+    event_id       UUID NOT NULL,
+    channel        TEXT NOT NULL,
+    target         JSONB NOT NULL,
+    payload        JSONB NOT NULL,
+    dedupe_key     TEXT NOT NULL UNIQUE,
+    status         TEXT NOT NULL DEFAULT 'pending',
+    attempts       INT NOT NULL DEFAULT 0,
+    next_retry_at  BIGINT NOT NULL,
+    locked_by      TEXT,
+    locked_until   BIGINT,
+    last_error     TEXT,
+    created_at     BIGINT NOT NULL,
+    sent_at        BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_pending
+    ON notification_outbox (status, next_retry_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_sending_lease
+    ON notification_outbox (status, locked_until);
+
+CREATE TABLE IF NOT EXISTS user_devices (
+    device_id         UUID PRIMARY KEY,
+    user_id           UUID NOT NULL,
+    platform          TEXT NOT NULL,
+    provider          TEXT NOT NULL,
+    device_token      TEXT,
+    push_subscription JSONB,
+    push_enabled      BOOLEAN NOT NULL DEFAULT true,
+    last_seen_at      BIGINT,
+    last_error        TEXT,
+    created_at        BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_devices_user
+    ON user_devices (user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_devices_provider_token
+    ON user_devices (provider, device_token)
+    WHERE device_token IS NOT NULL;
+"#;
+
 #[derive(sqlx::FromRow)]
 struct ConvRow {
     id: Uuid,
@@ -142,7 +269,7 @@ impl TryFrom<MsgRow> for StoredMessage {
 }
 
 pub struct PgStore {
-    pool: PgPool,
+    pub(crate) pool: PgPool,
 }
 
 impl PgStore {
@@ -168,6 +295,11 @@ impl PgStore {
                     name: "legacy_group_owner",
                     sql: MIGRATION_V3_LEGACY_GROUP_OWNER,
                 },
+                common::pg::Migration {
+                    version: 4,
+                    name: "system_notification",
+                    sql: MIGRATION_V4_SYSTEM_NOTIFICATION,
+                },
             ],
         )
         .await?;
@@ -179,7 +311,10 @@ impl PgStore {
         StoreError::Backend(Box::new(e.into()))
     }
 
-    async fn load_conversation(&self, id: Uuid) -> Result<Option<Conversation>, StoreError> {
+    pub(crate) async fn load_conversation(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<Conversation>, StoreError> {
         let row = sqlx::query_as::<_, ConvRow>(
             "SELECT id, kind, title, created_at, last_seq, last_msg_ts, \
                     owner, announcement, admins \
@@ -250,9 +385,26 @@ impl PgStore {
         Ok(())
     }
 
+    /// 读取成员加入时间水位（0 = 存量成员，不做入群时间过滤）
+    async fn joined_at_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        conv_id: Uuid,
+        user: Uuid,
+    ) -> Result<i64, StoreError> {
+        sqlx::query_scalar(
+            "SELECT joined_at FROM conversation_members WHERE conv_id = $1 AND user_id = $2",
+        )
+        .bind(conv_id)
+        .bind(user)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(PgStore::err)
+    }
+
     /// 群操作前置：锁会话行 + 校验是群 + 校验请求者是成员，返回 (owner, admins)
     /// 非群 / 不存在 → Err；非成员 → Err；供 invite/rename/announcement 等复用
-    async fn assert_group_tx(
+    pub(crate) async fn assert_group_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         conv_id: Uuid,
@@ -294,6 +446,12 @@ impl PgStore {
             "dm_index",
             "conversation_members",
             "conversations",
+            "conversation_events",
+            "notifications",
+            "user_notification_state",
+            "announcement_dispatches",
+            "notification_outbox",
+            "user_devices",
         ] {
             sqlx::query(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
                 .execute(&self.pool)
@@ -347,11 +505,12 @@ impl ImStore for PgStore {
         .map_err(PgStore::err)?;
         for m in [a, b] {
             sqlx::query(
-                "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
+                "INSERT INTO conversation_members (conv_id, user_id, joined_at) VALUES ($1, $2, $3) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(conv_id)
             .bind(m)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(PgStore::err)?;
@@ -393,11 +552,12 @@ impl ImStore for PgStore {
         // 成员写入失败必须回滚，避免出现"创建成功但无人可进"的空群
         for m in &members {
             sqlx::query(
-                "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
+                "INSERT INTO conversation_members (conv_id, user_id, joined_at) VALUES ($1, $2, $3) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(conv_id)
             .bind(m)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(PgStore::err)?;
@@ -579,6 +739,7 @@ impl ImStore for PgStore {
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.assert_member_tx(&mut tx, conv_id, user).await?;
+        let joined_at = self.joined_at_tx(&mut tx, conv_id, user).await?;
         tx.commit()
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
@@ -590,11 +751,13 @@ impl ImStore for PgStore {
             let rows = sqlx::query_as::<_, MsgRow>(
                 "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
                  FROM messages WHERE conv_id = $1 AND seq > $2 \
+                   AND ($4::bigint = 0 OR ts >= $4) \
                  ORDER BY seq ASC LIMIT $3",
             )
             .bind(conv_id)
             .bind(a)
             .bind(limit_i)
+            .bind(joined_at)
             .fetch_all(&self.pool)
             .await;
             (rows, false)
@@ -603,21 +766,25 @@ impl ImStore for PgStore {
             let rows = sqlx::query_as::<_, MsgRow>(
                 "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
                  FROM messages WHERE conv_id = $1 AND seq < $2 \
+                   AND ($4::bigint = 0 OR ts >= $4) \
                  ORDER BY seq DESC LIMIT $3",
             )
             .bind(conv_id)
             .bind(b)
             .bind(limit_i)
+            .bind(joined_at)
             .fetch_all(&self.pool)
             .await;
             (rows, true)
         } else {
             let rows = sqlx::query_as::<_, MsgRow>(
                 "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
-                 FROM messages WHERE conv_id = $1 ORDER BY seq DESC LIMIT $2",
+                 FROM messages WHERE conv_id = $1 AND ($3::bigint = 0 OR ts >= $3) \
+                 ORDER BY seq DESC LIMIT $2",
             )
             .bind(conv_id)
             .bind(limit_i)
+            .bind(joined_at)
             .fetch_all(&self.pool)
             .await;
             (rows, true)
@@ -646,6 +813,7 @@ impl ImStore for PgStore {
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.assert_member_tx(&mut tx, conv_id, user).await?;
+        let joined_at = self.joined_at_tx(&mut tx, conv_id, user).await?;
         tx.commit().await.map_err(PgStore::err)?;
 
         let limit_i = i64::try_from(search.limit).map_err(|e| StoreError::Backend(Box::new(e)))?;
@@ -674,6 +842,7 @@ impl ImStore for PgStore {
                AND ($4::bigint IS NULL OR ts <= $4) \
                AND ($5::uuid IS NULL OR sender_id = $5) \
                AND ($6::bigint IS NULL OR seq < $6) \
+               AND ($8::bigint = 0 OR ts >= $8) \
              ORDER BY seq DESC LIMIT $7",
         )
         .bind(conv_id)
@@ -683,6 +852,7 @@ impl ImStore for PgStore {
         .bind(search.sender_id)
         .bind(before_i)
         .bind(limit_i)
+        .bind(joined_at)
         .fetch_all(&self.pool)
         .await
         .map_err(PgStore::err)?;
@@ -696,6 +866,7 @@ impl ImStore for PgStore {
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         self.assert_member_tx(&mut tx, conv_id, user).await?;
+        let joined_at = self.joined_at_tx(&mut tx, conv_id, user).await?;
 
         let last: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(last_read_seq), 0) FROM read_positions \
@@ -713,10 +884,13 @@ impl ImStore for PgStore {
         let last_u = u64::try_from(last).map_err(|e| StoreError::Backend(Box::new(e)))?;
         let rows = sqlx::query_as::<_, MsgRow>(
             "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
-             FROM messages WHERE conv_id = $1 AND seq > $2 ORDER BY seq ASC",
+             FROM messages WHERE conv_id = $1 AND seq > $2 \
+               AND ($3::bigint = 0 OR ts >= $3) \
+             ORDER BY seq ASC",
         )
         .bind(conv_id)
         .bind(i64::try_from(last_u).map_err(|e| StoreError::Backend(Box::new(e)))?)
+        .bind(joined_at)
         .fetch_all(&self.pool)
         .await
         .map_err(PgStore::err)?;
@@ -746,6 +920,7 @@ impl ImStore for PgStore {
              JOIN conversation_members cm ON cm.conv_id = m.conv_id AND cm.user_id = $1 \
              LEFT JOIN read_positions rp ON rp.conv_id = m.conv_id AND rp.user_id = $1 \
              WHERE m.seq > COALESCE(rp.last_read_seq, 0) \
+               AND (cm.joined_at = 0 OR m.ts >= cm.joined_at) \
                AND ($2::BIGINT IS NULL OR (m.ts, m.conv_id, m.seq) > ($2, $3, $4)) \
              ORDER BY m.ts ASC, m.conv_id ASC, m.seq ASC \
              LIMIT $5",
@@ -839,21 +1014,40 @@ impl ImStore for PgStore {
         if !is_owner && !is_admin {
             return Err(StoreError::NotGroupOwnerOrAdmin);
         }
+        let now = chrono::Utc::now().timestamp_millis();
+        let last_seq: i64 = sqlx::query_scalar("SELECT last_seq FROM conversations WHERE id = $1")
+            .bind(conv_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(PgStore::err)?;
         let mut added = Vec::new();
         for m in new_member_ids {
             if m == requester {
                 continue;
             }
             let res = sqlx::query(
-                "INSERT INTO conversation_members (conv_id, user_id) VALUES ($1, $2) \
+                "INSERT INTO conversation_members (conv_id, user_id, joined_at) VALUES ($1, $2, $3) \
                  ON CONFLICT DO NOTHING",
             )
             .bind(conv_id)
             .bind(m)
+            .bind(now)
             .execute(&mut *tx)
             .await
             .map_err(PgStore::err)?;
             if res.rows_affected() > 0 {
+                // R-15：新成员未读基线 = 加入时会话最新序号，避免入群前历史计入未读
+                sqlx::query(
+                    "INSERT INTO read_positions (conv_id, user_id, last_read_seq) VALUES ($1, $2, $3) \
+                     ON CONFLICT (conv_id, user_id) \
+                     DO UPDATE SET last_read_seq = GREATEST(read_positions.last_read_seq, EXCLUDED.last_read_seq)",
+                )
+                .bind(conv_id)
+                .bind(m)
+                .bind(last_seq)
+                .execute(&mut *tx)
+                .await
+                .map_err(PgStore::err)?;
                 added.push(m);
             }
         }

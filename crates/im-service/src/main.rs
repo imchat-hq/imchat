@@ -94,6 +94,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // 系统通知 Outbox relay：多节点并行运行（抢占/租约/僵尸回收均在存储层保证）
+    let node_id = std::env::var("EIM_NODE_ID").unwrap_or_else(|_| "im-node".into());
+    im_service::notify::outbox::spawn_default_worker(
+        state.clone(),
+        node_id,
+        admin_url.clone(),
+        internal_token.clone(),
+    );
+
     let app = routes::router(state)
         .layer(common::http::body_limit())
         .layer(axum::middleware::from_fn_with_state(

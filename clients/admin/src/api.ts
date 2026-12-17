@@ -92,6 +92,141 @@ export function deleteRole(id: string): Promise<RolesResponse> {
   });
 }
 
+// ==================== 系统公告（8.3 / 17.7） ====================
+
+export type AnnouncementStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'publishing'
+  | 'published'
+  | 'withdrawn';
+
+export interface AnnouncementAudience {
+  all?: boolean;
+  user_ids?: string[];
+  org_ids?: string[];
+  role_ids?: string[];
+  /** 兼容字段：与 role_ids 合并 */
+  roles?: string[];
+}
+
+export interface Announcement {
+  id: string;
+  title: string;
+  body: string;
+  payload: Record<string, unknown>;
+  priority: number;
+  audience: AnnouncementAudience;
+  status: AnnouncementStatus;
+  publish_at?: number | null;
+  expire_at?: number | null;
+  created_by: string;
+  created_at: number;
+  updated_at: number;
+  snapshot_version?: number | null;
+  total_targets: number;
+  dispatched_at?: number | null;
+  withdrawn_at?: number | null;
+  dispatch_id?: string | null;
+}
+
+export interface AnnouncementListResponse {
+  announcements: Announcement[];
+}
+
+export interface AnnouncementStats {
+  announcement_id: string;
+  status: AnnouncementStatus;
+  snapshot_version?: number | null;
+  total_targets: number;
+  total: number;
+  read: number;
+  unread: number;
+  deleted: number;
+  dispatch?: {
+    dispatch_id?: string;
+    status?: string;
+    processed_count?: number;
+    total_targets?: number;
+    last_error?: string | null;
+  } | null;
+}
+
+export interface AnnouncementInput {
+  title: string;
+  body: string;
+  payload?: Record<string, unknown>;
+  priority: number;
+  audience: AnnouncementAudience;
+  publish_at?: number;
+  expire_at?: number;
+}
+
+export function listAnnouncements(params?: {
+  status?: string;
+  limit?: number;
+  before?: number;
+}): Promise<AnnouncementListResponse> {
+  const q = new URLSearchParams();
+  if (params?.status) q.set('status', params.status);
+  if (params?.limit) q.set('limit', String(params.limit));
+  if (params?.before) q.set('before', String(params.before));
+  const suffix = q.toString() ? `?${q.toString()}` : '';
+  return api<AnnouncementListResponse>(`/api/v1/admin/announcements${suffix}`);
+}
+
+export function getAnnouncement(id: string): Promise<Announcement> {
+  return api<Announcement>(`/api/v1/admin/announcements/${encodeURIComponent(id)}`);
+}
+
+export function createAnnouncement(input: AnnouncementInput): Promise<Announcement> {
+  return api<Announcement>('/api/v1/admin/announcements', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAnnouncement(
+  id: string,
+  patch: Partial<AnnouncementInput>,
+): Promise<Announcement> {
+  return api<Announcement>(`/api/v1/admin/announcements/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export function previewAnnouncementAudience(
+  audience: AnnouncementAudience,
+): Promise<{ total: number }> {
+  return api<{ total: number }>('/api/v1/admin/announcements/preview-audience', {
+    method: 'POST',
+    body: JSON.stringify({ audience }),
+  });
+}
+
+export function publishAnnouncement(
+  id: string,
+  opts: { confirm: boolean; publish_at?: number },
+): Promise<Announcement> {
+  return api<Announcement>(`/api/v1/admin/announcements/${encodeURIComponent(id)}/publish`, {
+    method: 'POST',
+    body: JSON.stringify(opts),
+  });
+}
+
+export function withdrawAnnouncement(id: string): Promise<Announcement> {
+  return api<Announcement>(`/api/v1/admin/announcements/${encodeURIComponent(id)}/withdraw`, {
+    method: 'POST',
+  });
+}
+
+export function getAnnouncementStats(id: string): Promise<AnnouncementStats> {
+  return api<AnnouncementStats>(
+    `/api/v1/admin/announcements/${encodeURIComponent(id)}/stats`,
+  );
+}
+
 export interface TotpPolicy {
   /** 发行方：动码令 App 绑定展示的应用名 */
   issuer: string;

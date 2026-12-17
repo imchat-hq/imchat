@@ -207,7 +207,7 @@ export interface ChatMessage {
 }
 
 export interface WsFrame {
-  /** snake_case：chat / ack / read_receipt / presence / ping / pong / error / system_notice */
+  /** snake_case：chat / ack / read_receipt / presence / ping / pong / error / system_notice / conversation_event / notification / notification_read */
   msg_type: string;
   msg_id?: string;
   conv_id?: string;
@@ -217,6 +217,118 @@ export interface WsFrame {
   sender_id?: string;
   payload: Record<string, unknown>;
   ts: number;
+}
+
+// ==================== 系统通知中心 / 会话事件 / 公告（17.7） ====================
+
+export type NotificationCategoryValue = 'system' | 'chat' | 'announcement' | 'task' | 'meeting' | 'mail' | 'todo';
+
+export interface NotificationItem {
+  notification_id: string;
+  seq: number;
+  category: string;
+  /** 事件类型（如 member_invited / announcement） */
+  type: string;
+  title_key: string;
+  body_key?: string | null;
+  params: Record<string, unknown>;
+  title?: string | null;
+  body?: string | null;
+  payload: Record<string, unknown>;
+  source_type?: string | null;
+  source_id?: string | null;
+  created_at: number;
+  read_at?: number | null;
+  deleted: boolean;
+}
+
+export interface NotificationSyncResponse {
+  items: NotificationItem[];
+  next_seq: number;
+  has_more: boolean;
+  resync_required: boolean;
+  pruned_before_seq: number;
+}
+
+export interface NotificationHistoryResponse {
+  items: NotificationItem[];
+  has_more: boolean;
+}
+
+export interface NotificationReadResponse {
+  read_up_to_seq: number;
+}
+
+export type ConversationEventTypeValue =
+  | 'conversation_created'
+  | 'member_invited'
+  | 'member_removed'
+  | 'member_left'
+  | 'group_renamed'
+  | 'announcement_changed'
+  | 'owner_transferred'
+  | 'admin_added'
+  | 'admin_removed'
+  | (string & {});
+
+export interface ConversationEventItem {
+  event_id: string;
+  conv_id: string;
+  event_seq: number;
+  anchor_seq: number;
+  event_type: ConversationEventTypeValue;
+  actor_id?: string | null;
+  payload: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface ConversationEventsResponse {
+  items: ConversationEventItem[];
+  next_event_seq: number;
+  min_event_seq?: number;
+  has_more: boolean;
+}
+
+export type NotifyLevelValue = 'all' | 'mention' | 'muted';
+
+export interface UserAnnouncementItem {
+  announcement_id: string;
+  version: number;
+  title: string;
+  body: string;
+  payload: Record<string, unknown>;
+  priority: number;
+  created_at: number;
+  read_at?: number | null;
+  notification_id: string;
+  seq: number;
+}
+
+export interface NotifyPrefs {
+  /** 类别开关（缺省视为开启）；announcement 紧急公告可穿透 */
+  categories: Record<string, boolean>;
+  quiet_hours: {
+    enabled: boolean;
+    /** HH:mm */
+    start: string;
+    /** HH:mm */
+    end: string;
+  };
+  /** 桌面通知 */
+  desktop: boolean;
+  /** 提示音 */
+  sound: boolean;
+}
+
+export interface UserDevice {
+  device_id: string;
+  user_id: string;
+  platform: string;
+  provider: string;
+  device_token?: string | null;
+  push_enabled: boolean;
+  created_at: number;
+  updated_at: number;
 }
 
 /** 后端错误码（protocol::error::ErrorCode） */

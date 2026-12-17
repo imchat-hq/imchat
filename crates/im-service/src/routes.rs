@@ -3,17 +3,19 @@
 //! - 公共路径：/healthz、/ws（WS 在升级前自行校验 token）
 //! - 其余 /api/* 要求 Bearer JWT，Claims 注入请求扩展
 
-use crate::store::{Conversation, ConversationKind, MessageSearch, StoredMessage};
+use crate::store::{
+    Conversation, MessageSearch, NotificationRecord, NotifyLevel, StoredMessage, UpsertDevice,
+};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Extension, Json, Router};
 use protocol::api::HealthResponse;
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
-use protocol::ws::WsFrame;
+use protocol::ws::{NotificationCategory, WsFrame};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -34,6 +36,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/internal/conversations/{id}/members",
             get(internal_members),
+        )
+        // 系统通知内部端点（5.4 / 8.3）：统一通知接入、公告投放/撤回/进度/统计
+        .route(
+            "/api/v1/internal/notifications",
+            post(crate::notify::internal::post_internal_notification),
+        )
+        .route(
+            "/api/v1/internal/announcements/dispatch",
+            post(crate::notify::internal::post_announcement_dispatch),
+        )
+        .route(
+            "/api/v1/internal/announcements/dispatches/{dispatch_id}",
+            get(crate::notify::internal::get_announcement_dispatch),
+        )
+        .route(
+            "/api/v1/internal/announcements/{id}/stats",
+            get(crate::notify::internal::get_announcement_stats),
         )
         .route("/ws", get(crate::ws::ws_handler))
         // WS 一次性票据：客户端先用 Bearer 换票，避免 JWT 出现在 WS URL
@@ -77,6 +96,45 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/conversations/{id}/admins/{target}",
             post(set_group_admin),
+        )
+        // 会话事件（8.2）：after 增量升序 / before 向前倒序 / 无参最近一页
+        .route(
+            "/api/v1/conversations/{id}/events",
+            get(conversation_events),
+        )
+        // 单会话通知偏好（8.3 / 6.6）
+        .route(
+            "/api/v1/conversations/{id}/notification-pref",
+            put(set_conversation_notification_pref),
+        )
+        // 通知中心（8.3）：同步 / 历史 / 已读 / 删除 / 未读数
+        .route("/api/v1/notifications", get(notification_history))
+        .route("/api/v1/notifications/sync", get(notification_sync))
+        .route("/api/v1/notifications/read", post(mark_notifications_read))
+        .route(
+            "/api/v1/notifications/read-all",
+            post(read_all_notifications),
+        )
+        .route(
+            "/api/v1/notifications/unread-count",
+            get(unread_notification_count),
+        )
+        .route(
+            "/api/v1/notifications/{notification_id}/read",
+            patch(mark_notification_read),
+        )
+        .route(
+            "/api/v1/notifications/{notification_id}",
+            delete(delete_notification),
+        )
+        // 推送设备登记（8.3 / 6.6）
+        .route("/api/v1/devices/register", post(register_device))
+        .route("/api/v1/devices/{device_id}", delete(delete_device))
+        // 用户侧公告（8.3）：仅返回已发布且本人可见的投放快照
+        .route("/api/v1/announcements", get(list_announcements))
+        .route(
+            "/api/v1/announcements/{announcement_id}",
+            get(get_announcement),
         )
         // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
         .layer(common::http::cors_layer())
@@ -336,12 +394,13 @@ async fn create_dm(
     if req.peer_id == me {
         return Err(ApiError(ErrorCode::BadRequest));
     }
-    let conv = state
+    let recorded = state
         .store
-        .open_dm(me, req.peer_id)
+        .open_dm_recorded(me, req.peer_id)
         .await
         .map_err(ApiError::from_store)?;
-    // 新会话推送：在线成员实时看到会话出现（SystemNotice，经总线跨节点）
+    let conv = recorded.conversation.ok_or(ApiError(ErrorCode::Internal))?;
+    // 过渡期兼容：17.4 Outbox relay 接管前，仍向在线成员广播旧 SystemNotice
     notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
 }
@@ -369,17 +428,23 @@ async fn create_group(
     if others.is_empty() {
         return Err(ApiError(ErrorCode::BadRequest));
     }
-    let conv = state
+    let recorded = state
         .store
-        .create_group(title, me, others)
+        .create_group_recorded(title, me, others)
         .await
         .map_err(ApiError::from_store)?;
+    let conv = recorded.conversation.ok_or(ApiError(ErrorCode::Internal))?;
+    // 过渡期兼容：17.4 Outbox relay 接管前，仍向在线成员广播旧 SystemNotice
     notify_conversation_created(&state, &conv).await;
     Ok(Json(conv))
 }
 
 /// 向会话全体成员推送"新会话已创建"系统通知（在线成员实时刷新会话列表）
 async fn notify_conversation_created(state: &AppState, conv: &Conversation) {
+    // 7.4 策略 A：开关打开后旧链路静默，由 Outbox 新 kind 双发兼容帧
+    if state.settings.notifications.bus_new_kinds_enabled {
+        return;
+    }
     let frame = protocol::ws::WsFrame::system_notice(
         conv.id,
         serde_json::json!({ "event": "conversation_created", "conversation": conv }),
@@ -632,17 +697,9 @@ async fn leave_group(
     let me = claims
         .user_id()
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
-    let conv = state
-        .store
-        .get_conversation(id)
-        .await
-        .ok_or(ApiError(ErrorCode::ConversationNotFound))?;
-    if conv.kind != ConversationKind::Group {
-        return Err(ApiError(ErrorCode::BadRequest));
-    }
     state
         .store
-        .remove_member(id, me)
+        .leave_group_recorded(id, me)
         .await
         .map_err(ApiError::from_store)?;
     Ok(StatusCode::NO_CONTENT)
@@ -657,23 +714,26 @@ async fn invite_group_members(
     let me = claims
         .user_id()
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
-    let added = state
+    let recorded = state
         .store
-        .invite_members(id, me, req.member_ids)
+        .invite_members_recorded(id, me, req.member_ids)
         .await
         .map_err(ApiError::from_store)?;
-    // 广播：通知群里所有人（包括新加入者）
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let payload = serde_json::json!({
-            "action": "invited",
-            "added": added,
-            "requester": me,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(conv.members, frame))
-            .await;
+    let added = recorded.added;
+    // 广播：开关关闭时走旧链路；打开时由 Outbox conversation_event 双发
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let payload = serde_json::json!({
+                "action": "invited",
+                "added": added,
+                "requester": me,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(conv.members, frame))
+                .await;
+        }
     }
     Ok(Json(serde_json::json!({ "added": added })))
 }
@@ -694,24 +754,26 @@ async fn remove_group_member(
     let was_admin = conv_before.admins.contains(&target);
     state
         .store
-        .remove_group_member(id, me, target)
+        .remove_group_member_recorded(id, me, target)
         .await
         .map_err(ApiError::from_store)?;
-    // 广播：通知被移除者 + 群里剩下的人
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let mut receivers = conv.members.clone();
-        receivers.push(target); // 被移除者也要收到
-        let payload = serde_json::json!({
-            "action": "removed",
-            "target": target,
-            "requester": me,
-            "was_admin": was_admin,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(receivers, frame))
-            .await;
+    // 广播：通知被移除者 + 群里剩下的人（开关打开后由 Outbox 双发）
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let mut receivers = conv.members.clone();
+            receivers.push(target); // 被移除者也要收到
+            let payload = serde_json::json!({
+                "action": "removed",
+                "target": target,
+                "requester": me,
+                "was_admin": was_admin,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(receivers, frame))
+                .await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -727,20 +789,22 @@ async fn rename_group(
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     state
         .store
-        .rename_group(id, me, req.title.clone())
+        .rename_group_recorded(id, me, req.title.clone())
         .await
         .map_err(ApiError::from_store)?;
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let payload = serde_json::json!({
-            "action": "renamed",
-            "new_title": req.title,
-            "requester": me,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(conv.members, frame))
-            .await;
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let payload = serde_json::json!({
+                "action": "renamed",
+                "new_title": req.title,
+                "requester": me,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(conv.members, frame))
+                .await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -756,20 +820,22 @@ async fn set_announcement(
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     state
         .store
-        .set_announcement(id, me, req.announcement.clone())
+        .set_announcement_recorded(id, me, req.announcement.clone())
         .await
         .map_err(ApiError::from_store)?;
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let payload = serde_json::json!({
-            "action": "announcement_set",
-            "announcement": req.announcement,
-            "requester": me,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(conv.members, frame))
-            .await;
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let payload = serde_json::json!({
+                "action": "announcement_set",
+                "announcement": req.announcement,
+                "requester": me,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(conv.members, frame))
+                .await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -785,20 +851,22 @@ async fn transfer_owner(
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     state
         .store
-        .transfer_owner(id, me, req.new_owner)
+        .transfer_owner_recorded(id, me, req.new_owner)
         .await
         .map_err(ApiError::from_store)?;
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let payload = serde_json::json!({
-            "action": "owner_transferred",
-            "new_owner": req.new_owner,
-            "requester": me,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(conv.members, frame))
-            .await;
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let payload = serde_json::json!({
+                "action": "owner_transferred",
+                "new_owner": req.new_owner,
+                "requester": me,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(conv.members, frame))
+                .await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -814,26 +882,29 @@ async fn set_group_admin(
         .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
     state
         .store
-        .set_group_admin(id, me, target, req.add)
+        .set_group_admin_recorded(id, me, target, req.add)
         .await
         .map_err(ApiError::from_store)?;
-    if let Some(conv) = state.store.get_conversation(id).await {
-        let payload = serde_json::json!({
-            "action": if req.add { "admin_added" } else { "admin_removed" },
-            "target": target,
-            "requester": me,
-        });
-        let frame = WsFrame::system_notice(id, payload);
-        let _ = state
-            .bus
-            .publish(crate::bus::BusEvent::notice(conv.members, frame))
-            .await;
+    if !state.settings.notifications.bus_new_kinds_enabled {
+        if let Some(conv) = state.store.get_conversation(id).await {
+            let payload = serde_json::json!({
+                "action": if req.add { "admin_added" } else { "admin_removed" },
+                "target": target,
+                "requester": me,
+            });
+            let frame = WsFrame::system_notice(id, payload);
+            let _ = state
+                .bus
+                .publish(crate::bus::BusEvent::notice(conv.members, frame))
+                .await;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ==================== 错误映射 ====================
 
+#[derive(Debug)]
 pub struct ApiError(ErrorCode);
 
 impl ApiError {
@@ -849,6 +920,11 @@ impl ApiError {
             | crate::store::StoreError::TargetNotMember
             | crate::store::StoreError::CannotRemoveOwner => ApiError(ErrorCode::BadRequest),
             crate::store::StoreError::AlreadyMember => ApiError(ErrorCode::Conflict),
+            crate::store::StoreError::NotFound => ApiError(ErrorCode::NotFound),
+            crate::store::StoreError::InvalidInput(msg) => {
+                tracing::warn!("存储输入非法: {msg}");
+                ApiError(ErrorCode::BadRequest)
+            }
             crate::store::StoreError::Backend(inner) => {
                 tracing::error!("存储后端错误: {inner}");
                 ApiError(ErrorCode::Internal)
@@ -862,6 +938,606 @@ impl IntoResponse for ApiError {
         let status =
             StatusCode::from_u16(self.0.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(ApiErrorBody::with_code(self.0))).into_response()
+    }
+}
+
+// ==================== 17.5：会话事件 / 通知中心 / 设备 / 公告 ====================
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationEventsQuery {
+    #[serde(default)]
+    pub after_event_seq: Option<u64>,
+    #[serde(default)]
+    pub before_event_seq: Option<u64>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct ConversationEventsResponse {
+    items: Vec<crate::store::ConversationEvent>,
+    next_event_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_event_seq: Option<u64>,
+    has_more: bool,
+}
+
+/// `GET /api/v1/conversations/{id}/events`（8.2）
+///
+/// - after_event_seq：增量模式，升序返回，has_more 表示后方还有更新事件；
+/// - before_event_seq / 无参：向前翻页/最近一页，倒序返回（最近在前），has_more 表示前方还有更早事件；
+/// - 同时传 after 与 before 返回 400；入群前事件由仓储按 joined_at 过滤（R-15）。
+async fn conversation_events(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<ConversationEventsQuery>,
+) -> Result<Json<ConversationEventsResponse>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    if q.after_event_seq.is_some() && q.before_event_seq.is_some() {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    let limit = q.limit.clamp(1, 200);
+    let fetch = limit + 1;
+    if let Some(after) = q.after_event_seq {
+        let mut rows = state
+            .store
+            .list_conversation_events(id, me, None, Some(after), fetch)
+            .await
+            .map_err(ApiError::from_store)?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_event_seq = rows.last().map(|e| e.event_seq).unwrap_or(after);
+        Ok(Json(ConversationEventsResponse {
+            items: rows,
+            next_event_seq,
+            min_event_seq: None,
+            has_more,
+        }))
+    } else {
+        let mut rows = state
+            .store
+            .list_conversation_events(id, me, q.before_event_seq, None, fetch)
+            .await
+            .map_err(ApiError::from_store)?;
+        let has_more = rows.len() > limit;
+        if rows.len() > limit {
+            let drop_n = rows.len() - limit;
+            rows.drain(0..drop_n);
+        }
+        let min_event_seq = rows.first().map(|e| e.event_seq);
+        let next_event_seq = rows.last().map(|e| e.event_seq).unwrap_or(0);
+        rows.reverse();
+        Ok(Json(ConversationEventsResponse {
+            items: rows,
+            next_event_seq,
+            min_event_seq,
+            has_more,
+        }))
+    }
+}
+
+/// 单会话通知偏好请求（8.3 / 6.6）
+#[derive(Debug, Deserialize)]
+pub struct NotificationPrefRequest {
+    pub notify_level: String,
+}
+
+async fn set_conversation_notification_pref(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<NotificationPrefRequest>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let level =
+        NotifyLevel::parse(req.notify_level.trim()).ok_or(ApiError(ErrorCode::BadRequest))?;
+    state
+        .store
+        .set_notify_level(id, me, level)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Serialize)]
+struct NotificationItem {
+    notification_id: Uuid,
+    seq: u64,
+    category: String,
+    #[serde(rename = "type")]
+    notif_type: String,
+    title_key: String,
+    body_key: Option<String>,
+    params: serde_json::Value,
+    title: Option<String>,
+    body: Option<String>,
+    payload: serde_json::Value,
+    source_type: Option<String>,
+    source_id: Option<Uuid>,
+    created_at: i64,
+    read_at: Option<i64>,
+    deleted: bool,
+}
+
+fn notification_item(n: &NotificationRecord) -> NotificationItem {
+    NotificationItem {
+        notification_id: n.notification_id,
+        seq: n.seq,
+        category: n.category.clone(),
+        notif_type: n.notif_type.clone(),
+        title_key: n.title_key.clone(),
+        body_key: n.body_key.clone(),
+        params: n.params.clone(),
+        title: n.title.clone(),
+        body: n.body.clone(),
+        payload: n.payload.clone(),
+        source_type: n.source_type.clone(),
+        source_id: n.source_id,
+        created_at: n.created_at,
+        read_at: n.read_at,
+        deleted: n.deleted_at.is_some(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotificationSyncQuery {
+    #[serde(default)]
+    pub after_seq: u64,
+    #[serde(default = "default_sync_limit")]
+    pub limit: usize,
+}
+
+fn default_sync_limit() -> usize {
+    100
+}
+
+/// `GET /api/v1/notifications/sync?after_seq=&limit=`（8.3 增量同步）
+async fn notification_sync(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<NotificationSyncQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let limit = q.limit.clamp(1, 500);
+    let sync = state
+        .store
+        .list_notifications(me, q.after_seq, limit)
+        .await
+        .map_err(ApiError::from_store)?;
+    let items: Vec<NotificationItem> = sync.notifications.iter().map(notification_item).collect();
+    let next_seq = items.last().map(|i| i.seq).unwrap_or(q.after_seq);
+    Ok(Json(serde_json::json!({
+        "items": items,
+        "next_seq": next_seq,
+        "has_more": sync.has_more,
+        "resync_required": sync.resync_required,
+        "pruned_before_seq": sync.state.pruned_before_seq,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotificationHistoryQuery {
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub unread_only: bool,
+    #[serde(default)]
+    pub include_deleted: bool,
+}
+
+/// `GET /api/v1/notifications?before_seq=&limit=&category=&unread_only=`（8.3 历史筛选）
+async fn notification_history(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<NotificationHistoryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let category = match q
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            NotificationCategory::parse(raw)
+                .ok_or(ApiError(ErrorCode::BadRequest))?
+                .as_str(),
+        ),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let mut rows = state
+        .store
+        .list_notifications_history(
+            me,
+            q.before_seq,
+            limit + 1,
+            category,
+            q.unread_only,
+            q.include_deleted,
+        )
+        .await
+        .map_err(ApiError::from_store)?;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let items: Vec<NotificationItem> = rows.iter().map(notification_item).collect();
+    Ok(Json(serde_json::json!({
+        "items": items,
+        "has_more": has_more,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct NotificationReadRequest {
+    #[serde(default)]
+    pub up_to_seq: Option<u64>,
+    #[serde(default)]
+    pub ids: Option<Vec<Uuid>>,
+}
+
+/// `POST /api/v1/notifications/read`：按水位或指定 ID 标记已读（仅本人数据）
+async fn mark_notifications_read(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<NotificationReadRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let has_ids = req.ids.as_ref().is_some_and(|v| !v.is_empty());
+    if req.up_to_seq.is_none() && !has_ids {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    if let Some(ids) = &req.ids {
+        if ids.is_empty() {
+            return Err(ApiError(ErrorCode::BadRequest));
+        }
+    }
+    state
+        .store
+        .mark_notifications_read(me, req.up_to_seq, req.ids)
+        .await
+        .map_err(ApiError::from_store)?;
+    let state_after = state
+        .store
+        .notification_state(me)
+        .await
+        .map_err(ApiError::from_store)?;
+    if state.settings.notifications.bus_new_kinds_enabled {
+        state
+            .bus
+            .publish(crate::bus::BusEvent::notification_read(
+                me,
+                state_after.read_up_to,
+            ))
+            .await;
+    }
+    Ok(Json(serde_json::json!({
+        "read_up_to_seq": state_after.read_up_to,
+    })))
+}
+
+/// `POST /api/v1/notifications/read-all`
+async fn read_all_notifications(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let current = state
+        .store
+        .notification_state(me)
+        .await
+        .map_err(ApiError::from_store)?;
+    state
+        .store
+        .mark_notifications_read(me, Some(current.last_seq), None)
+        .await
+        .map_err(ApiError::from_store)?;
+    let after = state
+        .store
+        .notification_state(me)
+        .await
+        .map_err(ApiError::from_store)?;
+    if state.settings.notifications.bus_new_kinds_enabled {
+        state
+            .bus
+            .publish(crate::bus::BusEvent::notification_read(
+                me,
+                after.read_up_to,
+            ))
+            .await;
+    }
+    Ok(Json(serde_json::json!({
+        "read_up_to_seq": after.read_up_to,
+    })))
+}
+
+/// `PATCH /api/v1/notifications/{id}/read`
+async fn mark_notification_read(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(notification_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let exists = state
+        .store
+        .get_notification(me, notification_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    if exists.is_none() {
+        return Err(ApiError(ErrorCode::NotFound));
+    }
+    state
+        .store
+        .mark_notifications_read(me, None, Some(vec![notification_id]))
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/v1/notifications/{id}`（软删除，保留墓碑）
+async fn delete_notification(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(notification_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let exists = state
+        .store
+        .get_notification(me, notification_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    if exists.is_none() {
+        return Err(ApiError(ErrorCode::NotFound));
+    }
+    state
+        .store
+        .delete_notifications(me, vec![notification_id])
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/notifications/unread-count`（统一口径：未读且未删除）
+async fn unread_notification_count(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let count = state
+        .store
+        .unread_notification_count(me)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(Json(serde_json::json!({ "unread": count })))
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RegisterDeviceRequest {
+    #[serde(default)]
+    pub device_id: Option<Uuid>,
+    pub platform: String,
+    pub provider: String,
+    #[serde(default)]
+    pub device_token: Option<String>,
+    #[serde(default)]
+    pub push_subscription: Option<serde_json::Value>,
+    #[serde(default = "default_true")]
+    pub push_enabled: bool,
+}
+
+/// `POST /api/v1/devices/register`（6.6 / 8.3）
+async fn register_device(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Json(req): Json<RegisterDeviceRequest>,
+) -> Result<Json<crate::store::UserDevice>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let platform = req.platform.trim().to_string();
+    let provider = req.provider.trim().to_string();
+    if platform.is_empty()
+        || platform.chars().count() > 32
+        || provider.is_empty()
+        || provider.chars().count() > 32
+    {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    if req.device_token.as_deref().is_some_and(|t| t.len() > 4096) {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    if req.push_subscription.as_ref().is_some_and(|s| {
+        serde_json::to_string(s)
+            .map(|x| x.len())
+            .unwrap_or(usize::MAX)
+            > 16 * 1024
+    }) {
+        return Err(ApiError(ErrorCode::BadRequest));
+    }
+    let device = state
+        .store
+        .upsert_user_device(UpsertDevice {
+            device_id: req.device_id,
+            user_id: me,
+            platform,
+            provider,
+            device_token: req.device_token,
+            push_subscription: req.push_subscription,
+            push_enabled: req.push_enabled,
+        })
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(Json(device))
+}
+
+/// `DELETE /api/v1/devices/{device_id}`（仅本人设备）
+async fn delete_device(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(device_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let removed = state
+        .store
+        .delete_user_device(me, device_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    if !removed {
+        return Err(ApiError(ErrorCode::NotFound));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AnnouncementListQuery {
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct UserAnnouncementItem {
+    announcement_id: Uuid,
+    version: i32,
+    title: String,
+    body: String,
+    payload: serde_json::Value,
+    priority: i32,
+    created_at: i64,
+    read_at: Option<i64>,
+    notification_id: Uuid,
+    seq: u64,
+}
+
+/// 从通知快照解析可见公告：仅 dispatch 已 `published` 且 action=publish 时可见
+async fn announcement_view(
+    state: &AppState,
+    rec: &NotificationRecord,
+) -> Result<Option<UserAnnouncementItem>, ApiError> {
+    let Some(announcement_id) = rec.source_id else {
+        return Ok(None);
+    };
+    let version = rec
+        .payload
+        .get("version")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| i32::try_from(v).ok())
+        .unwrap_or(1);
+    let Some(dispatch) = state
+        .store
+        .get_announcement_dispatch(announcement_id, version)
+        .await
+        .map_err(ApiError::from_store)?
+    else {
+        return Ok(None);
+    };
+    if dispatch.status != "published" || dispatch.action != "publish" {
+        return Ok(None);
+    }
+    if let Some(expire_at) = dispatch.payload.get("expire_at").and_then(|v| v.as_i64()) {
+        if expire_at <= chrono::Utc::now().timestamp_millis() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(UserAnnouncementItem {
+        announcement_id,
+        version,
+        title: dispatch.title,
+        body: dispatch.body,
+        payload: dispatch.payload,
+        priority: dispatch.priority,
+        created_at: rec.created_at,
+        read_at: rec.read_at,
+        notification_id: rec.notification_id,
+        seq: rec.seq,
+    }))
+}
+
+/// `GET /api/v1/announcements?before_seq=&limit=`（用户侧公告列表）
+async fn list_announcements(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Query(q): Query<AnnouncementListQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let limit = q.limit.unwrap_or(20).clamp(1, 100);
+    let mut rows = state
+        .store
+        .list_notifications_history(
+            me,
+            q.before_seq,
+            limit + 1,
+            Some(NotificationCategory::Announcement.as_str()),
+            false,
+            false,
+        )
+        .await
+        .map_err(ApiError::from_store)?;
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    let next_before_seq = rows.last().map(|n| n.seq);
+    let mut items = Vec::new();
+    for rec in &rows {
+        if let Some(view) = announcement_view(&state, rec).await? {
+            items.push(view);
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "items": items,
+        "has_more": has_more,
+        "next_before_seq": next_before_seq,
+    })))
+}
+
+/// `GET /api/v1/announcements/{announcement_id}`（用户侧公告详情）
+async fn get_announcement(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(announcement_id): Path<Uuid>,
+) -> Result<Json<UserAnnouncementItem>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let rec = state
+        .store
+        .get_user_announcement_notification(me, announcement_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .ok_or(ApiError(ErrorCode::NotFound))?;
+    match announcement_view(&state, &rec).await? {
+        Some(view) => Ok(Json(view)),
+        None => Err(ApiError(ErrorCode::NotFound)),
     }
 }
 
@@ -890,5 +1566,548 @@ mod delivery_tests {
         .await
         .is_none());
         assert_eq!(failures, 3);
+    }
+}
+
+#[cfg(test)]
+mod notify_route_tests {
+    use super::*;
+    use crate::memory::MemoryStore;
+    use crate::store::{ImStore, NewAnnouncementDispatch, NewNotification};
+    use common::config::ImSettings;
+    use protocol::ws::ConversationEventType;
+    use std::sync::Arc;
+
+    fn state() -> (AppState, Arc<MemoryStore>, Arc<dyn ImStore>) {
+        let mem = Arc::new(MemoryStore::new());
+        let store: Arc<dyn ImStore> = mem.clone();
+        let state = AppState::new(store.clone(), ImSettings::default());
+        (state, mem, store)
+    }
+
+    fn claims(uid: Uuid) -> SessionClaims {
+        SessionClaims {
+            sub: uid.to_string(),
+            username: "tester".into(),
+            dept: "QA".into(),
+            roles: vec![],
+            iat: 0,
+            exp: i64::MAX,
+            jti: Uuid::new_v4(),
+            device: "pc".into(),
+            token_type: "access".into(),
+            iss: None,
+            aud: None,
+        }
+    }
+
+    fn notif(user: Uuid, category: NotificationCategory, key: &str) -> NewNotification {
+        NewNotification {
+            user_id: user,
+            category,
+            notif_type: "test_event".into(),
+            title_key: "notif.test.title".into(),
+            body_key: None,
+            params: serde_json::json!({}),
+            title: Some("标题".into()),
+            body: Some("正文".into()),
+            payload: serde_json::json!({"deep_link": "/x"}),
+            source_type: Some("test".into()),
+            source_id: Some(Uuid::new_v4()),
+            dedupe_key: key.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_sync_history_read_delete_and_unread() {
+        let (st, _mem, store) = state();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let (n1, _) = store
+            .ensure_notification(notif(u1, NotificationCategory::System, "k1"))
+            .await
+            .unwrap();
+        store
+            .ensure_notification(notif(u1, NotificationCategory::Task, "k2"))
+            .await
+            .unwrap();
+
+        // sync：全量升序，next_seq=2
+        let Json(sync) = notification_sync(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(NotificationSyncQuery {
+                after_seq: 0,
+                limit: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync["items"].as_array().unwrap().len(), 1);
+        assert_eq!(sync["items"][0]["seq"], 1);
+        assert_eq!(sync["next_seq"], 1);
+        assert_eq!(sync["has_more"], true);
+        assert_eq!(sync["resync_required"], false);
+
+        // 历史筛选：category=task，倒序
+        let Json(hist) = notification_history(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(NotificationHistoryQuery {
+                before_seq: None,
+                limit: Some(50),
+                category: Some("task".into()),
+                unread_only: false,
+                include_deleted: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hist["items"].as_array().unwrap().len(), 1);
+        assert_eq!(hist["items"][0]["seq"], 2);
+
+        // 未读数 + 水位已读
+        let Json(unread) = unread_notification_count(State(st.clone()), Extension(claims(u1)))
+            .await
+            .unwrap();
+        assert_eq!(unread["unread"], 2);
+        let Json(read) = mark_notifications_read(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Json(NotificationReadRequest {
+                up_to_seq: Some(1),
+                ids: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["read_up_to_seq"], 1);
+        let Json(unread) = unread_notification_count(State(st.clone()), Extension(claims(u1)))
+            .await
+            .unwrap();
+        assert_eq!(unread["unread"], 1);
+
+        // 他人不可读/删/标记
+        let err = mark_notification_read(
+            State(st.clone()),
+            Extension(claims(u2)),
+            Path(n1.notification_id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+        let err = delete_notification(
+            State(st.clone()),
+            Extension(claims(u2)),
+            Path(n1.notification_id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+
+        // 本人删除后：历史默认隐藏、墓碑仍在 sync 中（deleted=true）
+        assert_eq!(
+            delete_notification(
+                State(st.clone()),
+                Extension(claims(u1)),
+                Path(n1.notification_id)
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        let Json(hist) = notification_history(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(NotificationHistoryQuery {
+                before_seq: None,
+                limit: Some(50),
+                category: None,
+                unread_only: false,
+                include_deleted: false,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hist["items"].as_array().unwrap().len(), 1);
+        let Json(sync) = notification_sync(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(NotificationSyncQuery {
+                after_seq: 0,
+                limit: 100,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync["items"].as_array().unwrap().len(), 2);
+        assert_eq!(sync["items"][0]["deleted"], true);
+        assert_eq!(sync["items"][1]["deleted"], false);
+
+        // read-all：水位到 last_seq
+        let Json(all) = read_all_notifications(State(st.clone()), Extension(claims(u1)))
+            .await
+            .unwrap();
+        assert_eq!(all["read_up_to_seq"], 2);
+        let Json(unread) = unread_notification_count(State(st), Extension(claims(u1)))
+            .await
+            .unwrap();
+        assert_eq!(unread["unread"], 0);
+    }
+
+    #[tokio::test]
+    async fn conversation_events_after_before_pagination_and_exclusion() {
+        let (st, _mem, store) = state();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let recorded = store.open_dm_recorded(u1, u2).await.unwrap();
+        let conv = recorded.conversation.unwrap().id;
+        for _ in 0..3 {
+            store
+                .append_conversation_event(
+                    conv,
+                    Some(u1),
+                    ConversationEventType::GroupRenamed,
+                    serde_json::json!({"title": "x"}),
+                )
+                .await
+                .unwrap();
+        }
+
+        // 互斥校验
+        let err = conversation_events(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Path(conv),
+            Query(ConversationEventsQuery {
+                after_event_seq: Some(0),
+                before_event_seq: Some(3),
+                limit: 50,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::BadRequest);
+
+        // after 增量升序 + limit/has_more
+        let Json(page1) = conversation_events(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Path(conv),
+            Query(ConversationEventsQuery {
+                after_event_seq: Some(0),
+                before_event_seq: None,
+                limit: 2,
+            }),
+        )
+        .await
+        .unwrap();
+        let seqs: Vec<u64> = page1.items.iter().map(|e| e.event_seq).collect();
+        assert_eq!(seqs, vec![1, 2]);
+        assert_eq!(page1.next_event_seq, 2);
+        assert!(page1.has_more);
+
+        // before 向前翻页倒序
+        let Json(older) = conversation_events(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Path(conv),
+            Query(ConversationEventsQuery {
+                after_event_seq: None,
+                before_event_seq: Some(3),
+                limit: 50,
+            }),
+        )
+        .await
+        .unwrap();
+        let seqs: Vec<u64> = older.items.iter().map(|e| e.event_seq).collect();
+        assert_eq!(seqs, vec![2, 1]);
+        assert_eq!(older.min_event_seq, Some(1));
+        assert_eq!(older.next_event_seq, 2);
+        assert!(!older.has_more);
+
+        // 非成员 403
+        let err = conversation_events(
+            State(st),
+            Extension(claims(Uuid::new_v4())),
+            Path(conv),
+            Query(ConversationEventsQuery {
+                after_event_seq: Some(0),
+                before_event_seq: None,
+                limit: 50,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn devices_preferences_and_user_announcements() {
+        let (st, _mem, store) = state();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let recorded = store.open_dm_recorded(u1, u2).await.unwrap();
+        let conv = recorded.conversation.unwrap().id;
+
+        // 设备注册 / 注销
+        let Json(dev) = register_device(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Json(RegisterDeviceRequest {
+                device_id: None,
+                platform: "web".into(),
+                provider: "webpush".into(),
+                device_token: None,
+                push_subscription: Some(serde_json::json!({"endpoint": "https://push.example"})),
+                push_enabled: true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dev.user_id, u1);
+        // 他人删除 → 404
+        let err = delete_device(
+            State(st.clone()),
+            Extension(claims(u2)),
+            Path(dev.device_id),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+        assert_eq!(
+            delete_device(
+                State(st.clone()),
+                Extension(claims(u1)),
+                Path(dev.device_id)
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+
+        // 单会话偏好
+        assert_eq!(
+            set_conversation_notification_pref(
+                State(st.clone()),
+                Extension(claims(u1)),
+                Path(conv),
+                Json(NotificationPrefRequest {
+                    notify_level: "muted".into()
+                })
+            )
+            .await
+            .unwrap(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            store.get_notify_level(conv, u1).await.unwrap(),
+            NotifyLevel::Muted
+        );
+        let err = set_conversation_notification_pref(
+            State(st.clone()),
+            Extension(claims(Uuid::new_v4())),
+            Path(conv),
+            Json(NotificationPrefRequest {
+                notify_level: "all".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, ErrorCode::Forbidden);
+
+        // 公告：未 published 不可见；published 后可列表/详情
+        let ann_id = Uuid::new_v4();
+        let creator = Uuid::new_v4();
+        store
+            .upsert_announcement_dispatch(NewAnnouncementDispatch {
+                announcement_id: ann_id,
+                version: 1,
+                action: "publish".into(),
+                title: "系统维护".into(),
+                body: "今晚升级".into(),
+                payload: serde_json::json!({"deep_link": "/announcements/x"}),
+                priority: 1,
+                total_targets: 1,
+                created_by: creator,
+            })
+            .await
+            .unwrap();
+        let mut ann_notif = notif(u1, NotificationCategory::Announcement, "ann:k1");
+        ann_notif.source_type = Some("announcement".into());
+        ann_notif.source_id = Some(ann_id);
+        ann_notif.payload = serde_json::json!({"announcement_id": ann_id, "version": 1});
+        store.ensure_notification(ann_notif).await.unwrap();
+
+        let Json(before) = list_announcements(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(AnnouncementListQuery {
+                before_seq: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(before["items"].as_array().unwrap().len(), 0);
+        let err = get_announcement(State(st.clone()), Extension(claims(u1)), Path(ann_id))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+
+        assert!(store
+            .update_announcement_dispatch(ann_id, 1, 1, "1", "published")
+            .await
+            .unwrap());
+        let Json(list) = list_announcements(
+            State(st.clone()),
+            Extension(claims(u1)),
+            Query(AnnouncementListQuery {
+                before_seq: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            list["items"][0]["announcement_id"],
+            serde_json::json!(ann_id)
+        );
+        assert_eq!(list["items"][0]["title"], "系统维护");
+        let Json(detail) = get_announcement(State(st.clone()), Extension(claims(u1)), Path(ann_id))
+            .await
+            .unwrap();
+        assert_eq!(detail.title, "系统维护");
+        let err = get_announcement(State(st), Extension(claims(u2)), Path(ann_id))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn r15_history_and_search_routes_hide_prejoin_messages() {
+        let (st, _mem, store) = state();
+        let (owner, existing, newcomer) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let conv = store
+            .create_group("研发群".into(), owner, vec![existing])
+            .await
+            .unwrap();
+        let old1 = store
+            .append(
+                conv.id,
+                owner,
+                Uuid::new_v4(),
+                serde_json::json!({"text": "历史 alpha"}),
+            )
+            .await
+            .unwrap();
+        let old2 = store
+            .append(
+                conv.id,
+                existing,
+                Uuid::new_v4(),
+                serde_json::json!({"text": "历史 beta"}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .invite_members(conv.id, owner, vec![newcomer])
+            .await
+            .unwrap();
+        let new1 = store
+            .append(
+                conv.id,
+                owner,
+                Uuid::new_v4(),
+                serde_json::json!({"text": "新消息 alpha"}),
+            )
+            .await
+            .unwrap();
+
+        // 旧成员接口：历史与搜索均可见全部
+        let Json(old_hist) = history(
+            State(st.clone()),
+            Extension(claims(existing)),
+            Path(conv.id),
+            Query(HistoryQuery {
+                before_seq: None,
+                after_seq: None,
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            old_hist.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![old1.seq, old2.seq, new1.seq]
+        );
+        let Json(old_search) = search_messages(
+            State(st.clone()),
+            Extension(claims(existing)),
+            Path(conv.id),
+            Query(SearchMessagesQuery {
+                q: Some("历史".into()),
+                from_ts: None,
+                to_ts: None,
+                sender_id: None,
+                before_seq: None,
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(old_search.messages.len(), 2);
+
+        // 新成员接口：历史与搜索结果都只含入群后消息（R-15）
+        let Json(new_hist) = history(
+            State(st.clone()),
+            Extension(claims(newcomer)),
+            Path(conv.id),
+            Query(HistoryQuery {
+                before_seq: None,
+                after_seq: None,
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            new_hist.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![new1.seq]
+        );
+        let Json(new_search) = search_messages(
+            State(st.clone()),
+            Extension(claims(newcomer)),
+            Path(conv.id),
+            Query(SearchMessagesQuery {
+                q: Some("历史".into()),
+                from_ts: None,
+                to_ts: None,
+                sender_id: None,
+                before_seq: None,
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(new_search.messages.is_empty());
+        let Json(new_search) = search_messages(
+            State(st),
+            Extension(claims(newcomer)),
+            Path(conv.id),
+            Query(SearchMessagesQuery {
+                q: Some("新消息".into()),
+                from_ts: None,
+                to_ts: None,
+                sender_id: None,
+                before_seq: None,
+                limit: 10,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_search.messages.len(), 1);
     }
 }

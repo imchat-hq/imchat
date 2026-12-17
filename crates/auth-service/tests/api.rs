@@ -1802,3 +1802,162 @@ async fn strict_unavailable_issuer_returns_503() {
     assert_eq!(status, 503);
     assert_eq!(body["code"], 5003);
 }
+
+// ==================== 服务间内部端点（受众解析 / 批量偏好） ====================
+
+#[tokio::test]
+async fn internal_audience_resolve_union_pagination_and_active_filter() {
+    let app = app(false).await;
+    let token = login_token(&app, "admin", "admin123").await;
+    // 取目录用户 ID
+    let (status, users) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let arr = users.as_array().unwrap();
+    let admin_id = arr.iter().find(|u| u["username"] == "admin").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let zhang_id = arr.iter().find(|u| u["username"] == "zhangming").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 角色解析（角色成员权威在 auth 域）：admin 角色仅 admin 用户
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/audiences/resolve",
+        None,
+        Some(serde_json::json!({"role_ids": ["admin"], "limit": 100})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["total"], 1);
+    assert_eq!(v["user_ids"][0], serde_json::json!(admin_id));
+    assert_eq!(v["done"], true);
+
+    // 指定用户 + 角色并集去重；limit=1 游标分页
+    let (status, page1) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/audiences/resolve",
+        None,
+        Some(serde_json::json!({
+            "user_ids": [zhang_id, admin_id],
+            "role_ids": ["admin"],
+            "cursor": "0",
+            "limit": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{page1}");
+    assert_eq!(page1["total"], 2);
+    assert_eq!(page1["user_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(page1["done"], false);
+    let cursor = page1["next_cursor"].as_str().unwrap().to_string();
+    let (status, page2) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/audiences/resolve",
+        None,
+        Some(serde_json::json!({
+            "user_ids": [zhang_id, admin_id],
+            "role_ids": ["admin"],
+            "cursor": cursor,
+            "limit": 1
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{page2}");
+    assert_eq!(page2["user_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["done"], true);
+
+    // 非法 cursor / limit → 400
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/audiences/resolve",
+        None,
+        Some(serde_json::json!({"all": true, "cursor": "abc"})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/audiences/resolve",
+        None,
+        Some(serde_json::json!({"all": true, "limit": 0})),
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+async fn internal_preferences_batch_reads_notify_prefs() {
+    let app = app(false).await;
+    let token = login_token(&app, "admin", "admin123").await;
+    let (status, users) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/users",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let arr = users.as_array().unwrap();
+    let admin_id = arr.iter().find(|u| u["username"] == "admin").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let zhang_id = arr.iter().find(|u| u["username"] == "zhangming").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let prefs = serde_json::json!({"categories": {"im": true}, "quiet_hours": {"enabled": false}});
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/me/preferences",
+        Some(&token),
+        Some(serde_json::json!({"key": "notify.prefs", "value": prefs})),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/preferences/batch",
+        None,
+        Some(serde_json::json!({
+            "user_ids": [admin_id, zhang_id, admin_id],
+            "key": "notify.prefs"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["values"][&admin_id], prefs);
+    // 未设置偏好的用户不出现在 values 中
+    assert!(v["values"].get(&zhang_id).is_none());
+
+    // 非法键 → 400
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::POST,
+        "/api/v1/internal/preferences/batch",
+        None,
+        Some(serde_json::json!({"user_ids": [admin_id], "key": ""})),
+    )
+    .await;
+    assert_eq!(status, 400);
+}

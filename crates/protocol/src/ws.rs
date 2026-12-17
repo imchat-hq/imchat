@@ -26,6 +26,92 @@ pub enum WsMessageType {
     Error,
     /// 系统通知（入群/退群/会议卡片等）
     SystemNotice,
+    /// 会话事件（持久化时间线事件提示）
+    ConversationEvent,
+    /// 通知中心新通知
+    Notification,
+    /// 通知已读水位同步（多端）
+    NotificationRead,
+}
+
+/// 会话事件类型（与 `conversation_events.event_type` 对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationEventType {
+    ConversationCreated,
+    MemberInvited,
+    MemberLeft,
+    MemberRemoved,
+    GroupRenamed,
+    AnnouncementChanged,
+    OwnerTransferred,
+    AdminAdded,
+    AdminRemoved,
+}
+
+impl ConversationEventType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConversationCreated => "conversation_created",
+            Self::MemberInvited => "member_invited",
+            Self::MemberLeft => "member_left",
+            Self::MemberRemoved => "member_removed",
+            Self::GroupRenamed => "group_renamed",
+            Self::AnnouncementChanged => "announcement_changed",
+            Self::OwnerTransferred => "owner_transferred",
+            Self::AdminAdded => "admin_added",
+            Self::AdminRemoved => "admin_removed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "conversation_created" => Some(Self::ConversationCreated),
+            "member_invited" => Some(Self::MemberInvited),
+            "member_left" => Some(Self::MemberLeft),
+            "member_removed" => Some(Self::MemberRemoved),
+            "group_renamed" => Some(Self::GroupRenamed),
+            "announcement_changed" => Some(Self::AnnouncementChanged),
+            "owner_transferred" => Some(Self::OwnerTransferred),
+            "admin_added" => Some(Self::AdminAdded),
+            "admin_removed" => Some(Self::AdminRemoved),
+            _ => None,
+        }
+    }
+}
+
+/// 用户通知类别（与 `notifications.category` 对应）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationCategory {
+    Conversation,
+    Announcement,
+    Security,
+    Task,
+    System,
+}
+
+impl NotificationCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conversation => "conversation",
+            Self::Announcement => "announcement",
+            Self::Security => "security",
+            Self::Task => "task",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "conversation" => Some(Self::Conversation),
+            "announcement" => Some(Self::Announcement),
+            "security" => Some(Self::Security),
+            "task" => Some(Self::Task),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +231,48 @@ impl WsFrame {
             ts: chrono::Utc::now().timestamp_millis(),
         }
     }
+
+    /// 会话事件帧（payload 含 event_id/event_seq/anchor_seq 等）
+    pub fn conversation_event(conv_id: Uuid, payload: serde_json::Value) -> Self {
+        Self {
+            msg_type: WsMessageType::ConversationEvent,
+            msg_id: None,
+            conv_id: Some(conv_id),
+            conv_seq: None,
+            client_msg_id: None,
+            sender_id: None,
+            payload,
+            ts: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// 通知中心新通知帧（payload 含 notification_id/seq/category/...）
+    pub fn notification(payload: serde_json::Value) -> Self {
+        Self {
+            msg_type: WsMessageType::Notification,
+            msg_id: None,
+            conv_id: None,
+            conv_seq: None,
+            client_msg_id: None,
+            sender_id: None,
+            payload,
+            ts: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    /// 通知已读水位同步帧（payload 含 read_up_to_seq）
+    pub fn notification_read(read_up_to_seq: u64) -> Self {
+        Self {
+            msg_type: WsMessageType::NotificationRead,
+            msg_id: None,
+            conv_id: None,
+            conv_seq: None,
+            client_msg_id: None,
+            sender_id: None,
+            payload: serde_json::json!({ "read_up_to_seq": read_up_to_seq }),
+            ts: chrono::Utc::now().timestamp_millis(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -198,5 +326,44 @@ mod tests {
         assert!(!json.contains("msg_id"));
         assert!(!json.contains("conv_seq"));
         assert!(!json.contains("sender_id"));
+    }
+
+    #[test]
+    fn notification_frames_roundtrip() {
+        let conv = Uuid::new_v4();
+        let ev = WsFrame::conversation_event(conv, serde_json::json!({"event_seq": 3}));
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(json.contains("conversation_event"));
+        let back: WsFrame = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.msg_type, WsMessageType::ConversationEvent);
+        assert_eq!(back.conv_id, Some(conv));
+
+        let n = WsFrame::notification(serde_json::json!({"seq": 5}));
+        let back: WsFrame = serde_json::from_str(&serde_json::to_string(&n).unwrap()).unwrap();
+        assert_eq!(back.msg_type, WsMessageType::Notification);
+        assert_eq!(back.payload["seq"], 5);
+
+        let r = WsFrame::notification_read(9);
+        let back: WsFrame = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.msg_type, WsMessageType::NotificationRead);
+        assert_eq!(back.payload["read_up_to_seq"], 9);
+    }
+
+    #[test]
+    fn event_type_and_category_parse_roundtrip() {
+        for t in [
+            ConversationEventType::ConversationCreated,
+            ConversationEventType::MemberInvited,
+            ConversationEventType::AdminRemoved,
+        ] {
+            assert_eq!(ConversationEventType::parse(t.as_str()), Some(t));
+        }
+        for c in [
+            NotificationCategory::Conversation,
+            NotificationCategory::Announcement,
+            NotificationCategory::System,
+        ] {
+            assert_eq!(NotificationCategory::parse(c.as_str()), Some(c));
+        }
     }
 }

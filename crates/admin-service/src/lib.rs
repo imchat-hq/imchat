@@ -12,6 +12,7 @@
 //!
 //! 安全边界：本服务只监听内网管理网段；所有管理 API 要求 JWT + admin 角色。
 
+pub mod announcements;
 pub mod middleware;
 pub mod proxy;
 pub mod routes;
@@ -50,6 +51,8 @@ pub struct AdminState {
     pub deployment: Arc<CapabilityStore<DeploymentParams>>,
     /// 消息总线能力配置（data/capabilities/bus.json；热更新）
     pub bus: Arc<CapabilityStore<BusParams>>,
+    /// 公告主数据与受众快照存储（data/announcements.json + data/announcements-audience/）
+    pub announcements: Arc<announcements::AnnouncementStore>,
     /// 内部端点令牌（未配置时内部能力端点拒绝所有请求）
     pub internal_token: Option<String>,
     /// 上游调用客户端（登录代理 / 用户管理代理 / 监控聚合）
