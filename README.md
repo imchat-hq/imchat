@@ -19,7 +19,7 @@
 - [功能特性](#功能特性)
 - [服务与端口](#服务与端口)
 - [技术栈](#技术栈)
-- [架构总览](#架构总览)
+- [项目架构](#项目架构)
 - [快速开始](#快速开始)
 - [目录结构](#目录结构)
 - [配置说明](#配置说明)
@@ -154,49 +154,95 @@
 认证     jsonwebtoken 9 · otpauth 0.5（TOTP）· argon2 · aes-gcm · sha2
 前端     React 18 · TypeScript · Vite · pnpm（管理后台用 Ant Design 6）
 桌面     Tauri 2（WebView2 / WKWebView）+ Rust 内核
-数据     PostgreSQL 16 · Redis（多副本消息总线）· MinIO（对象存储）
+数据     PostgreSQL 16 · Redis（跨节点消息总线：Pub/Sub 或 Stream 消费组；限流与吊销共享计数）· MinIO（对象存储）
 AI       内置哈希向量（开发）/ OpenAI 兼容 embedding 服务（生产）· vLLM 或企业 API
 协议     邮件 IMAP/SMTP（mail-parser + lettuce）· 实时音视频 LiveKit
 ```
 
 ---
 
-## 架构总览
+## 项目架构
+
+> 更细的逐模块拆解见 [Repo Wiki 架构总览](docs/repowiki/架构总览.md)（自动生成，含时序图与源码引用）。
+
+### 整体拓扑
 
 ```
-浏览器 / 桌面端
-      │  同源 /api/* 与 /ws
+浏览器 / 桌面端 / 管理后台
+      │  同源 /api/* 与 /ws（管理后台另走 admin-service :8090）
       ▼
 ┌─────────────────────────────┐
 │ gateway :8080               │  静态托管 + 反向代理 + WS 透传
-│  ├─ JWT 白名单中间件         │
-│  ├─ 注册表动态路由（3s）     │
-│  └─ 上游不可达 → 静态配置    │
+│  ├─ JWT 白名单中间件         │  签名校验 + 吊销检查，不解析业务语义
+│  ├─ 注册表动态路由（3s）     │  轮询 admin-service 实例注册表
+│  └─ 上游不可达 → 静态配置    │  gateway.toml [upstream] 兜底
 └──────┬──────────────────────┘
        │
        ├─→ auth-service  :8081 ──→ PostgreSQL / 内存
-       ├─→ im-service    :8082 ──→ PostgreSQL + Redis 总线
+       ├─→ im-service    :8082 ──→ PostgreSQL + Redis 总线（内存 / Pub/Sub / Stream）
        ├─→ file-service  :8083 ──→ 本地盘 / MinIO
-       ├─→ ai-service    :8084 ──→ data/kb + embedding
+       ├─→ ai-service    :8084 ──→ data/kb + Embedding 服务
        ├─→ task-service  :8085 ──→ PostgreSQL / 内存
        ├─→ mail-service  :8086 ──→ IMAP / SMTP 服务器
-       ├─→ meet-service  :8087 ──→ LiveKit
-       └─→ admin-service :8090 ──→ data/*.json + PostgreSQL
+       ├─→ meet-service  :8087 ──→ PostgreSQL / data/meetings.json + LiveKit
+       └─→ admin-service :8090 ──→ data/*.json + PostgreSQL（管理 BFF + 监控聚合）
 
 config-service :8088 ──→ PostgreSQL / data/config-center.json
-      ▲  各服务 SDK 拉取快照（带本地缓存兜底，中心故障不影响运行）
+      ▲  common::config_center SDK 拉取快照（ETag/304 + 本地缓存兜底，中心故障不影响运行）
 
-管理后台（独立域名/端口）──→ admin-service :8090
-会议音视频 ──→ 客户端直连 LiveKit（不经网关）
+管理后台（独立域名/端口）──→ admin-service :8090 ──→ config-service :8088（BFF 透传）
+会议音视频 ──→ 客户端直连 LiveKit SFU（RTP 不经网关）
 ```
 
-要点：
+### 分层职责
 
-- 所有服务共享同一个 PostgreSQL，表名前缀按领域区分
-- 网关不校验 JWT 业务语义（仅校验签名与吊销），WS 握手由 im-service 校验
-- 管理端配置写入 `data/*.json`，依赖方按 mtime 热加载或 3–5s 轮询
-- 服务实例注册表使网关支持动态扩容与轮询负载均衡
-- 配置中心异常时各服务使用内存值 + 本地缓存继续工作（降级约定）
+| 层 | 组成 | 职责 |
+| --- | --- | --- |
+| 客户端层 | `clients/web`、`clients/desktop`（Tauri 2 壳）、`clients/admin` | 员工端、桌面端、管理后台三套独立前端，只通过 HTTP / WebSocket 访问后端 |
+| 接入层 | `gateway` | 同源入口：静态托管 Web 产物、`/api/*` 反代、`/ws` 帧透传、JWT 前置校验（签名 + 吊销表）、按服务注册表动态路由 |
+| 业务服务层 | 10 个独立 axum 服务（上述端口） | 每个服务独立进程、独立端口；共享 `crates/protocol`（DTO / WS 帧 / 错误码）与 `crates/common`（配置、JWT、会话槽位、运行时配置、指标、PG 连接池），无内嵌/单二进制模式 |
+| 配置与运行时 | `config-service` + SDK、`data/*.json`、能力配置 | 统一配置中心（schema / 发布 / 回滚 / 审计 / 加密）；运行态策略与能力信封（部署拓扑、消息总线模式、模块开关）由管理端下发并热加载 |
+| 基础设施层 | PostgreSQL 16、Redis 7+、MinIO（可选）、LiveKit（可选） | 共享 PG 一库多领域前缀；Redis 承载跨节点消息总线、限流与吊销共享计数；LiveKit 承担音视频 SFU |
+
+### 关键链路
+
+| 链路 | 流程要点 |
+| --- | --- |
+| 认证与会话 | 登录 → auth-service 签发 access/refresh 并写会话槽位 `eim:slot:{user}:{device}`（pc / mobile / admin 三类）→ 网关逐请求验签并检查吊销 → 同类设备后踢前、跨类互不影响；WS 握手由 im-service 复核令牌。详见[认证与会话策略](#认证与会话策略) |
+| 消息实时投递 | WS 上行 `chat` 帧 → im-service `append` 落库（`conv_seq` 单调递增、`client_msg_id` 幂等去重）→ 总线发布（`BusSupervisor`：内存 broadcast / Redis Pub/Sub / **Redis Stream 消费组** `im-node:{node_id}`，至少一次）→ 各节点连接注册表写扩散给本机在线用户。总线只负责“尽快送达”，一致性由落库序号与客户端 `last_read_seq` 离线补发 / `catch_up` 追平保障；发布失败自动回落本地内存广播 |
+| 系统通知与公告 | im-service 内置 notify 子系统：写通知记录 + Outbox 任务 → `OutboxRelay` 抢占、指数退避重试、死信 → 公告按冻结受众快照分页扇出（幂等、可撤回收敛）→ 在线用户经总线推 `notification` / `conversation_event` 帧；`PushProvider` 为 WebPush / APNs / FCM 等预留通道适配器 |
+| 文件 | sha256 内容寻址秒传去重；分片会话 + 断点续传；大文件 MinIO 预签名直传；下载走短期票据（TTL）；类型魔数校验 + 可插拔扫描钩子 |
+| 会议 | meet-service 管理会议生命周期并签发 LiveKit 入会 token；音视频 RTP 由客户端直连 LiveKit SFU，不经过网关 |
+| 配置中心 | config-service 按 `app + env` 维度维护 schema，草稿 → 不可变发布版本 → 回滚（新版本）/ 审计；`secret` 值 AES-256-GCM 信封加密（主密钥 `EIM_CONFIG_MASTER_KEY` 不入库），管理端读写与审计中掩码；服务侧 SDK 拉取快照（ETag/304，本地缓存 ≤ 7 天，中心不可达时回退缓存 → TOML 基线，**绝不阻断启动**）；管理端保存安全 / 会议 / 品牌配置为写穿透（先发布中心，失败不落本地），本地 `data/*.json` 为投影 |
+
+### 核心扩展点
+
+| 抽象 | 位置 | 实现 |
+| --- | --- | --- |
+| `ImStore`（会话 / 消息存储） | `crates/im-service` | 内存 / PostgreSQL（开发期文件归档 `data/im.json` + JSONL 追加日志） |
+| `EventBus`（消息总线） | `crates/im-service/src/bus.rs` | 内存 broadcast / Redis Pub/Sub / Redis Stream，由 `BusSupervisor` 按能力配置热切换并降级 |
+| `AuthProvider`（认证源） | `crates/auth-service` | `local` / `mock_ldap`（开发）/ LDAP / AD（自研 LDAP v3 客户端）；OIDC / SAML 为预留入口 |
+| `PushProvider`（推送通道） | `crates/im-service/src/notify/push.rs` | 预留适配器（WebPush / APNs / FCM / 国内厂商） |
+| `config_center` SDK | `crates/common/src/config_center` | 未配置 `EIM_CONFIG_URL` + `EIM_APP_ID` 时完全旁路；已接入 auth / meet / file / ai / admin |
+| 能力配置信封 | `data/capabilities/*.json`、`common::capability` | 部署拓扑 `standalone / cluster / ha-pair / edge-core` 与总线模式 `memory / pubsub / stream` 版本化下发、5s 轮询热切换 |
+
+### 配置与降级约定
+
+配置优先级：**代码默认值 → `config/*.toml` → `EIM_*` 环境变量 → 配置中心 overlay（仅已发布键）→ `data/*.json` 运行态**。
+
+- 配置中心不可达：生产优先以本地缓存（last-known-good）启动，无缓存时回落 TOML 基线并打印 ERROR 告警（不拒绝启动）；运行期轮询失败保留当前生效值
+- im-service 总线发布 3s 超时或 Redis 异常 → 回落本地内存广播并标记 `degraded`；消息可由会话序号追平
+- gateway 注册表轮询失败或为空 → 回退静态 `[upstream]` 配置
+- 管理端未接入中心的运行态文件仍按 mtime 热加载或 3–5s 轮询；严格模式（`EIM_ENV=production`）禁止内存 / 文件存储兜底
+
+### 部署形态
+
+| 形态 | 说明 |
+| --- | --- |
+| 本地开发 | 内存 / 文件存储 + 单进程内存总线，最小集合 `auth + im + gateway + web` |
+| Docker Compose | `deploy/compose/docker-compose.a.yml`：PostgreSQL + Redis + LiveKit + 10 个服务容器，能力种子写入 `cluster` 拓扑与 Redis 总线 |
+| Kubernetes | `deploy/k8s/`：各服务 Deployment / Service / HPA / Ingress / PDB / PostgreSQL 备份 CronJob；config-service 多副本 + `EIM_CONFIG_MASTER_KEY` Secret |
+| 多副本要点 | 有状态服务必须接 PG；im-service 多副本需非 `standalone` 拓扑 + 一致 `channel` 的 Redis 总线（Stream 模式 `EIM_NODE_ID` 须稳定唯一）；网关按注册表轮询 im 副本 |
 
 ---
 
@@ -662,6 +708,7 @@ clients/desktop/
 
 | 文档 | 说明 |
 | --- | --- |
+| [Repo Wiki 文档](docs/repowiki/README.md) | 基于源码自动生成的完整技术文档（106 篇）：[架构总览](docs/repowiki/架构总览.md)、各服务模块、数据模型、API 参考手册、部署与运维等 |
 | [01-需求文档](docs/01-需求文档.md) | PRD：功能需求（FR-*）、非功能需求（NFR）、角色、阶段范围 |
 | [02-需求分析与拆分](docs/02-需求分析与拆分.md) | WBS 分解、MoSCoW 优先级、依赖关系、迭代计划、工作量估算 |
 | [03-架构设计文档](docs/03-架构设计文档.md) | 五层架构、技术选型、消息投递/认证/文件直传/RAG 设计、ADR |
@@ -729,7 +776,7 @@ clients/desktop/
 - 本地账号忘记密码需由管理员重置（暂无自助找回密码 / 邮箱验证码流程）；LDAP/AD 账号需在企业目录中修改密码
 - 多网关路由表（Redis）未完成
 - AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
-- 管理端运行时配置仍以 `data/*.json` 为主，跨机多副本需共享存储；配置中心（config-service）已落地，正在逐步迁移消费方
+- 配置中心已接入 auth / meet / file / ai / admin（安全 / 会议 / 品牌为写穿透、中心优先）；im / gateway / task 未迁移，其运行态配置仍依赖 `data/*.json`，多副本需共享存储
 - 配置中心暂未接入网关代理，需直连 :8088
 - 文件病毒/内容扫描为空实现，无图片缩略图；会议 ASR 实时转写未实现
 - 移动端未开始；`toolbox` 模块为占位
