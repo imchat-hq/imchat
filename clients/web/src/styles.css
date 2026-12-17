@@ -1201,6 +1201,18 @@ html.tauri-shell body { background: transparent !important; }
   border-color: transparent transparent transparent var(--bubble-me);
 }
 .msg.pending .bub { opacity: .65; }
+/* 历史消息跳转定位高亮 */
+.msg.jump-highlight .bub {
+  box-shadow: 0 0 0 2px var(--accent), 0 0 14px rgba(79, 140, 255, .35);
+  transition: box-shadow .2s;
+}
+.jump-latest-btn {
+  position: sticky; bottom: 0; align-self: center; flex: none; z-index: 3;
+  background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+  border-radius: 14px; padding: 5px 14px; font-size: 11px; cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .25);
+}
+.jump-latest-btn:hover { color: var(--text); border-color: var(--accent); }
 
 /* 群聊消息：气泡上方显示发送者姓名 */
 .msg .bub-wrap { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
@@ -1372,6 +1384,54 @@ html.tauri-shell body { background: transparent !important; }
 .modal-item .mi-sub { font-size: 11px; color: var(--muted); }
 .modal-item .si { color: var(--accent); }
 .modal-empty { color: var(--muted); font-size: 12px; text-align: center; padding: 24px; }
+
+/* ===== 历史消息查询弹窗 ===== */
+.history-modal { width: 760px; max-width: 94vw; height: 620px; max-height: 84vh; }
+.hist-filters {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  padding: 10px 12px; border-bottom: 1px solid var(--line);
+}
+.hist-field {
+  display: flex; align-items: center; gap: 5px; background: var(--input-bg);
+  border: 1px solid var(--line); border-radius: 7px; padding: 4px 8px; color: var(--muted);
+}
+.hist-field input, .hist-field select {
+  background: transparent; border: none; outline: none; color: var(--text); font-size: 12px;
+}
+.hist-field select option { background: var(--panel); color: var(--text); }
+.hist-field input[type="date"] { color-scheme: dark; }
+[data-theme="light"] .hist-field input[type="date"] { color-scheme: light; }
+.hist-keyword { flex: 1; min-width: 150px; }
+.hist-keyword input { width: 100%; }
+.hist-sep { font-size: 11px; color: var(--muted); }
+.hist-btn {
+  background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+  border-radius: 7px; padding: 5px 12px; font-size: 12px; cursor: pointer;
+}
+.hist-btn:hover { border-color: var(--accent); }
+.hist-btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.hist-btn:disabled { opacity: .6; cursor: default; }
+.hist-error { margin: 8px 12px 0; font-size: 12px; color: var(--red); }
+.hist-list { flex: 1; min-height: 0; overflow: auto; padding: 6px 8px; }
+.hist-item {
+  display: flex; gap: 10px; padding: 8px 10px; border-radius: 8px; align-items: flex-start;
+  width: 100%; border: none; background: transparent; color: inherit; font: inherit;
+  text-align: left; cursor: pointer;
+}
+.hist-item:hover { background: var(--panel2); }
+.hist-item-main { flex: 1; min-width: 0; }
+.hist-item-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.hist-sender { font-size: 12px; font-weight: 600; color: var(--text); }
+.hist-time { font-size: 11px; color: var(--muted); flex: none; }
+.hist-text {
+  margin-top: 3px; font-size: 12.5px; color: var(--text);
+  white-space: pre-wrap; word-break: break-word; line-height: 1.5;
+}
+.hist-more { display: flex; justify-content: center; padding: 10px 0 4px; }
+.hist-foot {
+  padding: 8px 12px; border-top: 1px solid var(--line);
+  font-size: 11px; color: var(--muted);
+}
 
 /* 发起群聊弹层：小标题 / 多选态 / 勾选框 / 底部按钮 */
 .modal-sub {
@@ -4654,6 +4714,7 @@ html.tauri-shell body { background: transparent !important; }
 /* 气泡 + 引用小字：竖向排列，自己发送时右对齐 */
 .msg-col { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; }
 .msg.me .msg-col { align-items: flex-end; }
+.msg-read-state { margin-top: 2px; font-size: 10.5px; color: var(--muted); }
 .quote-bar {
   display: flex;
   align-items: center;

@@ -2,6 +2,7 @@
 import { api } from './client';
 import type {
   AuthPublicConfig,
+  BootstrapAdminRequest,
   LoginResponse,
   MeInfo,
   RegisterRequest,
@@ -78,5 +79,21 @@ export function register(req: RegisterRequest): Promise<RegisterResponse> {
   return api<RegisterResponse>('/api/v1/auth/register', {
     method: 'POST',
     body: JSON.stringify(req),
+  });
+}
+
+/** 首启管理员初始化：仅在系统尚无启用中管理员时可用 */
+export function bootstrapAdmin(req: BootstrapAdminRequest): Promise<void> {
+  return api<void>('/api/v1/auth/bootstrap-admin', {
+    method: 'POST',
+    body: JSON.stringify(req),
+  });
+}
+
+/** 已登录用户自助修改本地账号密码 */
+export function changePassword(oldPassword: string, newPassword: string): Promise<void> {
+  return api<void>('/api/v1/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify({ old_password: oldPassword, new_password: newPassword }),
   });
 }

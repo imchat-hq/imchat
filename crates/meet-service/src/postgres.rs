@@ -8,6 +8,7 @@
 
 use crate::model::{
     LocationType, Meeting, MeetingPatch, MeetingPerson, MeetingStatus, ParticipantStatus,
+    WebhookEventRecord,
 };
 use crate::store::{MeetingStore, StoreError, StoreResult};
 use async_trait::async_trait;
@@ -54,6 +55,25 @@ CREATE TABLE IF NOT EXISTS eim_meeting_participants (
 );
 CREATE INDEX IF NOT EXISTS idx_meeting_participants_user ON eim_meeting_participants (user_id);
 ALTER TABLE eim_meeting_participants ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'accepted';
+"#;
+
+/// 迁移 v2：Webhook 事件落库（幂等键持久化 + 审计）
+const MIGRATION_V2_WEBHOOK_EVENTS: &str = r#"
+CREATE TABLE IF NOT EXISTS eim_meeting_webhook_events (
+    id BIGSERIAL PRIMARY KEY,
+    event_id TEXT,
+    dedup_key TEXT UNIQUE,
+    event TEXT NOT NULL,
+    room_name TEXT NOT NULL DEFAULT '',
+    meeting_id UUID,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    received_at BIGINT NOT NULL,
+    outcome TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_meeting_webhook_events_meeting
+    ON eim_meeting_webhook_events (meeting_id, received_at);
+CREATE INDEX IF NOT EXISTS idx_meeting_webhook_events_room
+    ON eim_meeting_webhook_events (room_name, received_at);
 "#;
 
 const COLS: &str = "id, meeting_no, title, agenda, start_at, end_at, location_type, location, \
@@ -111,7 +131,23 @@ pub struct PgStore {
 impl PgStore {
     pub async fn connect(url: &str, max_connections: u32) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, "meet-service", SCHEMA).await?;
+        common::pg::apply_migrations(
+            &pool,
+            "meet-service",
+            &[
+                common::pg::Migration {
+                    version: 1,
+                    name: "baseline",
+                    sql: SCHEMA,
+                },
+                common::pg::Migration {
+                    version: 2,
+                    name: "webhook_events",
+                    sql: MIGRATION_V2_WEBHOOK_EVENTS,
+                },
+            ],
+        )
+        .await?;
         Ok(Self { pool })
     }
 
@@ -410,5 +446,64 @@ impl MeetingStore for PgStore {
         .await
         .map_err(Self::db_err)?;
         self.get_by_room(room_name).await
+    }
+
+    async fn webhook_event_exists(&self, dedup_key: &str) -> StoreResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM eim_meeting_webhook_events WHERE dedup_key = $1)",
+        )
+        .bind(dedup_key)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Self::db_err)
+    }
+
+    async fn record_webhook_event(&self, record: &WebhookEventRecord) -> StoreResult<()> {
+        sqlx::query(
+            "INSERT INTO eim_meeting_webhook_events \
+             (event_id, dedup_key, event, room_name, meeting_id, payload, received_at, outcome) \
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8) \
+             ON CONFLICT (dedup_key) DO NOTHING",
+        )
+        .bind(&record.event_id)
+        .bind(&record.dedup_key)
+        .bind(&record.event)
+        .bind(&record.room_name)
+        .bind(record.meeting_id)
+        .bind(record.payload.to_string())
+        .bind(record.received_at)
+        .bind(&record.outcome)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::db_err)?;
+        Ok(())
+    }
+
+    async fn list_webhook_events(&self, meeting_id: Uuid) -> StoreResult<Vec<WebhookEventRecord>> {
+        let rows = sqlx::query(
+            "SELECT event_id, dedup_key, event, room_name, meeting_id, payload::text AS payload, \
+                    received_at, outcome \
+             FROM eim_meeting_webhook_events \
+             WHERE meeting_id = $1 ORDER BY received_at ASC, id ASC",
+        )
+        .bind(meeting_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(Self::db_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let payload_text: String = row.try_get("payload").map_err(Self::db_err)?;
+            out.push(WebhookEventRecord {
+                event_id: row.try_get("event_id").map_err(Self::db_err)?,
+                dedup_key: row.try_get("dedup_key").map_err(Self::db_err)?,
+                event: row.try_get("event").map_err(Self::db_err)?,
+                room_name: row.try_get("room_name").map_err(Self::db_err)?,
+                meeting_id: row.try_get("meeting_id").map_err(Self::db_err)?,
+                payload: serde_json::from_str(&payload_text).unwrap_or(serde_json::Value::Null),
+                received_at: row.try_get("received_at").map_err(Self::db_err)?,
+                outcome: row.try_get("outcome").map_err(Self::db_err)?,
+            });
+        }
+        Ok(out)
     }
 }

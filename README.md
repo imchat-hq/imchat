@@ -274,6 +274,8 @@ cd clients/admin && pnpm build   # dist/ 由 admin-service 托管
 
 演示账号（仅 mock_ldap）：`admin/admin123`、`zhangming/pass123`、`wangfang/pass123`。
 
+> 首次启动且系统尚无启用中管理员时，登录页会自动显示「初始化管理员」入口，用于创建首个管理员账号；创建后该入口自动关闭，后续可通过「安全设置 → 修改密码」自助修改本地账号密码。
+
 ### 5. 冒烟验证
 
 ```bash
@@ -700,7 +702,8 @@ clients/desktop/
 
 - 群聊已支持创建 / 成员管理 / 广播（读扩散）；超大规模群分片扩展尚未实现
 - 真实 LDAP / AD 目录已对接（支持 `ldap://`/`ldaps://`）；OIDC/SAML 与 RADIUS 硬件令牌仍在规划中
-- 已读回执 UI 链路、多网关路由表（Redis）未完成
+- 多网关路由表（Redis）未完成
+- 本地账号忘记密码需由管理员重置（暂无自助找回密码 / 邮箱验证码流程）
 - AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
 - 管理端运行时配置仍以 `data/*.json` 为主，跨机多副本需共享存储；配置中心（config-service）已落地，正在逐步迁移消费方
 - 配置中心暂未接入网关代理，需直连 :8088

@@ -8,7 +8,7 @@
 //! 会议数据量小（千级），这样实现简单且不会出现半写文件。
 
 use crate::memory::MemoryStore;
-use crate::model::{Meeting, MeetingPatch, MeetingPerson, ParticipantStatus};
+use crate::model::{Meeting, MeetingPatch, MeetingPerson, ParticipantStatus, WebhookEventRecord};
 use crate::store::{MeetingStore, StoreError, StoreResult};
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -17,12 +17,15 @@ pub struct FileStore {
     inner: MemoryStore,
     writes: std::sync::Mutex<()>,
     path: PathBuf,
+    /// Webhook 事件审计文件（与会议数据分文件，保持 meetings.json 向后兼容）
+    events_path: PathBuf,
 }
 
 impl FileStore {
     /// 加载（文件不存在 → 空存储；文件损坏 → 告警并空存储，不阻断启动）
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
+        let events_path = path.with_extension("webhooks.json");
         let inner = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<Vec<Meeting>>(&text) {
                 Ok(list) => {
@@ -47,11 +50,49 @@ impl FileStore {
                 MemoryStore::new()
             }
         };
+        if let Ok(text) = std::fs::read_to_string(&events_path) {
+            match serde_json::from_str::<Vec<WebhookEventRecord>>(&text) {
+                Ok(list) => {
+                    tracing::info!(
+                        path = %events_path.display(),
+                        events = list.len(),
+                        "Webhook 事件文件已加载"
+                    );
+                    inner.restore_webhook_events(list);
+                }
+                Err(e) => tracing::warn!(
+                    path = %events_path.display(),
+                    error = %e,
+                    "Webhook 事件文件损坏，忽略历史审计记录"
+                ),
+            }
+        }
         Self {
             inner,
             path,
+            events_path,
             writes: Default::default(),
         }
+    }
+
+    /// Webhook 事件原子落盘
+    fn persist_events(&self) -> StoreResult<()> {
+        let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = self.events_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| StoreError::Db(format!("创建会议数据目录失败: {e}")))?;
+            }
+        }
+        let snapshot = self.inner.webhook_snapshot();
+        let text = serde_json::to_string_pretty(&snapshot)
+            .map_err(|e| StoreError::Db(format!("序列化 Webhook 事件失败: {e}")))?;
+        let tmp = self.events_path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)
+            .map_err(|e| StoreError::Db(format!("写入 Webhook 事件失败: {e}")))?;
+        std::fs::rename(&tmp, &self.events_path)
+            .map_err(|e| StoreError::Db(format!("提交 Webhook 事件失败: {e}")))?;
+        Ok(())
     }
 
     /// 原子落盘：先写临时文件再 rename 覆盖，避免进程中断产生半写文件
@@ -153,6 +194,22 @@ impl MeetingStore for FileStore {
         }
         Ok(updated)
     }
+
+    async fn webhook_event_exists(&self, dedup_key: &str) -> StoreResult<bool> {
+        self.inner.webhook_event_exists(dedup_key).await
+    }
+
+    async fn record_webhook_event(&self, record: &WebhookEventRecord) -> StoreResult<()> {
+        self.inner.record_webhook_event(record).await?;
+        self.persist_events()
+    }
+
+    async fn list_webhook_events(
+        &self,
+        meeting_id: uuid::Uuid,
+    ) -> StoreResult<Vec<WebhookEventRecord>> {
+        self.inner.list_webhook_events(meeting_id).await
+    }
 }
 
 #[cfg(test)]
@@ -239,6 +296,45 @@ mod tests {
             done.get(created.id).await.unwrap().unwrap().status,
             MeetingStatus::Cancelled
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn webhook_events_persist_across_reload() {
+        let dir = std::env::temp_dir().join(format!(
+            "eim-meet-webhook-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("meetings.json");
+        let store = FileStore::load(&path);
+        let created = store.create(meeting("周会")).await.unwrap();
+
+        let rec = WebhookEventRecord {
+            event_id: Some("evt-1".into()),
+            dedup_key: Some("evt-1:mtg_x".into()),
+            event: "room_started".into(),
+            room_name: "mtg_x".into(),
+            meeting_id: Some(created.id),
+            payload: serde_json::json!({"event": "room_started"}),
+            received_at: 1_500,
+            outcome: "applied".into(),
+        };
+        store.record_webhook_event(&rec).await.unwrap();
+        // 重复写入幂等键不新增记录
+        store.record_webhook_event(&rec).await.unwrap();
+        assert!(store.webhook_event_exists("evt-1:mtg_x").await.unwrap());
+
+        let reloaded = FileStore::load(&path);
+        assert!(reloaded.webhook_event_exists("evt-1:mtg_x").await.unwrap());
+        let events = reloaded.list_webhook_events(created.id).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].outcome, "applied");
+        assert_eq!(events[0].payload["event"], "room_started");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -13,7 +13,7 @@ import { useEffect, useState, type ChangeEvent, type FormEvent, type MouseEvent 
 import { Navigate, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
-import { fetchAuthPublicConfig, register } from '../api/auth';
+import { bootstrapAdmin, fetchAuthPublicConfig, register } from '../api/auth';
 import Icon from '../components/Icons';
 import { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import {
@@ -30,7 +30,7 @@ import {
 import { useBrand } from '../config/brand';
 import { ErrCode } from '../types';
 
-type Mode = 'password' | 'verify' | 'register';
+type Mode = 'password' | 'verify' | 'register' | 'bootstrap';
 
 /** 6 格动态口令显示（同原型 .otp；透明输入框覆盖捕获按键） */
 function OtpBoxes({ value, onChange, autoFocus }: {
@@ -78,11 +78,14 @@ export default function LoginPage() {
   }, [desktop]);
   const [mode, setMode] = useState<Mode>('password');
   const [registrationEnabled, setRegistrationEnabled] = useState(false);
+  const [needsAdmin, setNeedsAdmin] = useState(false);
+  const [bootPrompted, setBootPrompted] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // 注册表单
   const [regName, setRegName] = useState('');
@@ -90,12 +93,27 @@ export default function LoginPage() {
   const [regPassword, setRegPassword] = useState('');
   const [regConfirm, setRegConfirm] = useState('');
   const [regDone, setRegDone] = useState<string | null>(null);
+  // 首启管理员初始化表单
+  const [bootName, setBootName] = useState('');
+  const [bootDisplay, setBootDisplay] = useState('');
+  const [bootPassword, setBootPassword] = useState('');
+  const [bootConfirm, setBootConfirm] = useState('');
+  const [bootDone, setBootDone] = useState(false);
   // 右侧面板：登录/注册 与 服务器设置 在同一窗口内切换（不弹独立窗口）
   const [pane, setPane] = useState<'auth' | 'server'>('auth');
   const [serverUrl, setServerUrl] = useState('');
   const [wsUrl, setWsUrl] = useState('');
   const [serverError, setServerError] = useState<string | null>(null);
   const [serverBusy, setServerBusy] = useState(false);
+
+  // 登录页一次性提示（如修改密码后强制重新登录）
+  useEffect(() => {
+    const raw = sessionStorage.getItem('eim_login_notice');
+    if (raw) {
+      sessionStorage.removeItem('eim_login_notice');
+      setNotice(raw);
+    }
+  }, []);
 
   // 登录页公开配置：默认隐藏注册入口，仅在服务端明确开启时展示；
   // 管理后台修改后，已打开的登录页通过窗口聚焦、可见性变化与定时刷新同步。
@@ -104,7 +122,9 @@ export default function LoginPage() {
     const load = () => {
       void fetchAuthPublicConfig()
         .then((cfg) => {
-          if (alive) setRegistrationEnabled(cfg.registration_enabled === true);
+          if (!alive) return;
+          setRegistrationEnabled(cfg.registration_enabled === true);
+          setNeedsAdmin(cfg.needs_admin === true);
         })
         .catch(() => {
           if (alive) setRegistrationEnabled(false);
@@ -133,6 +153,23 @@ export default function LoginPage() {
       setError(null);
     }
   }, [registrationEnabled, mode]);
+
+  // 检测到尚无管理员时，自动进入首启初始化界面（只主动切换一次）
+  useEffect(() => {
+    if (needsAdmin && !bootPrompted) {
+      setBootPrompted(true);
+      setMode('bootstrap');
+      setError(null);
+    }
+  }, [needsAdmin, bootPrompted]);
+
+  // 已存在管理员时强制离开初始化界面（初始化成功页除外）
+  useEffect(() => {
+    if (!needsAdmin && mode === 'bootstrap' && !bootDone) {
+      setMode('password');
+      setError(null);
+    }
+  }, [needsAdmin, mode, bootDone]);
 
   useEffect(() => {
     if (pane !== 'server' || !desktop) return;
@@ -175,6 +212,7 @@ export default function LoginPage() {
   /** 用当前账号密码（+ 可选动态码）尝试登录；处理 1003/1004 状态迁移 */
   const doLogin = async (code?: string) => {
     setError(null);
+    setNotice(null);
     setBusy(true);
     try {
       await login(username.trim(), password, code);
@@ -208,8 +246,45 @@ export default function LoginPage() {
       void doLogin();
     } else if (mode === 'register') {
       void doRegister();
+    } else if (mode === 'bootstrap') {
+      void doBootstrap();
     } else if (totpCode.length === 6) {
       void doLogin(totpCode);
+    }
+  };
+
+  /** 首启管理员初始化：提交后创建首个启用中的管理员账号 */
+  const doBootstrap = async () => {
+    if (busy) return;
+    setError(null);
+    if (bootPassword !== bootConfirm) {
+      setError('两次输入的密码不一致');
+      return;
+    }
+    setBusy(true);
+    try {
+      await bootstrapAdmin({
+        username: bootName.trim(),
+        password: bootPassword,
+        display_name: bootDisplay.trim() || undefined,
+      });
+      setBootDone(true);
+      setNeedsAdmin(false);
+      setBootPassword('');
+      setBootConfirm('');
+    } catch (err) {
+      if (err instanceof ApiError && err.code === ErrCode.UsernameTaken) {
+        setError('该用户名已被占用，请换一个');
+      } else if (err instanceof ApiError && err.code === ErrCode.Conflict) {
+        setNeedsAdmin(false);
+        setBootDone(false);
+        setMode('password');
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : '初始化失败');
+      }
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -341,7 +416,7 @@ export default function LoginPage() {
             <div className="lb-foot">安全 · 稳定 · 自主可控</div>
           </aside>
 
-          <section className={`login-pane${registrationEnabled ? '' : ' login-pane-solo'}`}>
+          <section className={`login-pane${registrationEnabled || needsAdmin ? '' : ' login-pane-solo'}`}>
             {pane === 'server' ? (
               <>
                 <div className="login-form">
@@ -395,14 +470,14 @@ export default function LoginPage() {
               </>
             ) : (
               <>
-            {registrationEnabled && (
+            {(registrationEnabled || needsAdmin) && (
               <div className="login-pane-head">
-                <div className="lp-tabs" role="tablist" aria-label="登录或注册">
+                <div className="lp-tabs" role="tablist" aria-label="登录、注册或初始化管理员">
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={mode !== 'register'}
-                    className={mode !== 'register' ? 'act' : ''}
+                    aria-selected={mode !== 'register' && mode !== 'bootstrap'}
+                    className={mode !== 'register' && mode !== 'bootstrap' ? 'act' : ''}
                     onClick={() => {
                       setMode('password');
                       setError(null);
@@ -410,32 +485,58 @@ export default function LoginPage() {
                   >
                     登录
                   </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={mode === 'register'}
-                    className={mode === 'register' ? 'act' : ''}
-                    onClick={() => {
-                      setMode('register');
-                      setError(null);
-                    }}
-                  >
-                    注册
-                  </button>
+                  {registrationEnabled && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mode === 'register'}
+                      className={mode === 'register' ? 'act' : ''}
+                      onClick={() => {
+                        setMode('register');
+                        setError(null);
+                      }}
+                    >
+                      注册
+                    </button>
+                  )}
+                  {needsAdmin && (
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={mode === 'bootstrap'}
+                      className={mode === 'bootstrap' ? 'act' : ''}
+                      onClick={() => {
+                        setMode('bootstrap');
+                        setError(null);
+                        setBootDone(false);
+                      }}
+                    >
+                      初始化管理员
+                    </button>
+                  )}
                 </div>
               </div>
             )}
             <h3>
-              {mode === 'register' ? '注册新账号' : mode === 'verify' ? '两步验证' : '欢迎回来'}
+              {mode === 'register'
+                ? '注册新账号'
+                : mode === 'verify'
+                  ? '两步验证'
+                  : mode === 'bootstrap'
+                    ? '初始化管理员'
+                    : '欢迎回来'}
             </h3>
             <div className="d">
               {mode === 'register'
                 ? '提交申请后由管理员审核开通'
                 : mode === 'verify'
                   ? '请输入验证器 App 中的 6 位动态码'
-                  : '使用企业账号登录'}
+                  : mode === 'bootstrap'
+                    ? '系统尚未创建管理员，请先创建首个管理员账号'
+                    : '使用企业账号登录'}
             </div>
 
+            {notice && <div className="form-notice">{notice}</div>}
             {error && <div className="login-error">{error}</div>}
 
         {mode === 'password' && (
@@ -558,6 +659,102 @@ export default function LoginPage() {
               </button>
               <div className="switchline">
                 注册后需管理员审核；企业目录（LDAP）账号请直接登录
+              </div>
+              <div className="bind-back">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('password');
+                    setError(null);
+                  }}
+                >
+                  ← 返回登录
+                </button>
+              </div>
+            </form>
+          )
+        )}
+
+        {mode === 'bootstrap' && (
+          bootDone ? (
+            <form onSubmit={(e) => e.preventDefault()}>
+              <div className="bind-steps" style={{ borderColor: 'rgba(56, 211, 159, 0.4)' }}>
+                ✅ 管理员账号已创建
+              </div>
+              <div className="login-hint" style={{ marginBottom: 12 }}>
+                请使用刚创建的管理员账号登录，并尽快在安全设置中修改密码或绑定动码令。
+              </div>
+              <button
+                type="button"
+                className="bigbtn"
+                onClick={() => {
+                  setMode('password');
+                  setBootDone(false);
+                  setUsername(bootName.trim());
+                  setPassword('');
+                  setBootName('');
+                  setBootDisplay('');
+                }}
+              >
+                去登录
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={submit}>
+              <label className="field">
+                <Icon name="user" size="sm" />
+                <input
+                  value={bootName}
+                  onChange={(e) => setBootName(e.target.value)}
+                  placeholder="管理员用户名（3-32 位字母/数字/_.-）"
+                  autoComplete="username"
+                  autoFocus
+                  required
+                  minLength={3}
+                  maxLength={32}
+                />
+              </label>
+              <label className="field">
+                <Icon name="users" size="sm" />
+                <input
+                  value={bootDisplay}
+                  onChange={(e) => setBootDisplay(e.target.value)}
+                  placeholder="显示昵称（选填，默认同用户名）"
+                  autoComplete="nickname"
+                  maxLength={32}
+                />
+              </label>
+              <label className="field">
+                <Icon name="lock" size="sm" />
+                <input
+                  type="password"
+                  value={bootPassword}
+                  onChange={(e) => setBootPassword(e.target.value)}
+                  placeholder="密码（8-64 位）"
+                  autoComplete="new-password"
+                  required
+                  minLength={8}
+                  maxLength={64}
+                />
+              </label>
+              <label className="field">
+                <Icon name="lock" size="sm" />
+                <input
+                  type="password"
+                  value={bootConfirm}
+                  onChange={(e) => setBootConfirm(e.target.value)}
+                  placeholder="确认密码"
+                  autoComplete="new-password"
+                  required
+                  minLength={8}
+                  maxLength={64}
+                />
+              </label>
+              <button type="submit" className="bigbtn" disabled={busy}>
+                {busy ? '创建中…' : '创建管理员账号'}
+              </button>
+              <div className="switchline">
+                仅在系统尚无启用中管理员时可用，创建后该入口自动关闭
               </div>
               <div className="bind-back">
                 <button

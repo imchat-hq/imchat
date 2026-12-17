@@ -72,6 +72,23 @@ pub struct CatchUpCursor {
     pub seq: u64,
 }
 
+/// 历史消息检索条件（全部可选；为空表示不过滤）
+#[derive(Debug, Clone, Default)]
+pub struct MessageSearch {
+    /// 内容关键字（模糊匹配，不区分大小写）
+    pub keyword: Option<String>,
+    /// 起始时间（unix 毫秒，含）
+    pub from_ts: Option<i64>,
+    /// 结束时间（unix 毫秒，含）
+    pub to_ts: Option<i64>,
+    /// 发送者 ID
+    pub sender_id: Option<Uuid>,
+    /// 翻页游标：只返回 seq 小于它的更早匹配
+    pub before_seq: Option<u64>,
+    /// 最多返回条数（倒序取最近）
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub msg_id: Uuid,
@@ -176,6 +193,15 @@ pub trait ImStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StoreError>;
 
+    /// 历史消息检索：按内容 / 时间范围 / 发送者过滤，按 seq **倒序**返回最近的匹配（最多 limit 条）。
+    /// `before_seq` 用于继续加载更早的匹配；调用者必须为会话成员。
+    async fn search_messages(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        search: &MessageSearch,
+    ) -> Result<Vec<StoredMessage>, StoreError>;
+
     /// 离线补发：返回该用户在此会话中 seq > last_read_seq 的全部消息
     async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError>;
 
@@ -191,6 +217,9 @@ pub trait ImStore: Send + Sync {
 
     /// 更新已读位点（只前进不后退）
     async fn mark_read(&self, conv_id: Uuid, user: Uuid, seq: u64) -> Result<(), StoreError>;
+
+    /// 会话各成员已读位点（仅返回已有记录的成员）
+    async fn read_positions(&self, conv_id: Uuid) -> Result<Vec<(Uuid, u64)>, StoreError>;
 
     /// 退出群聊：将用户从群成员中移除（非群/非成员报错）
     async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError>;

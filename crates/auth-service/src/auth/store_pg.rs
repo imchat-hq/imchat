@@ -64,8 +64,12 @@ CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
 );
 "#;
 
+/// 迁移 v2：密码变更时间（拒绝变更前签发的 refresh token）
+const MIGRATION_V2_PASSWORD_CHANGED_AT: &str =
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at BIGINT NOT NULL DEFAULT 0;";
+
 /// SELECT 列清单（UserRow 字段顺序与之对应）
-const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at, ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending";
+const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at, ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending, password_changed_at";
 
 #[derive(sqlx::FromRow)]
 struct UserRow {
@@ -96,6 +100,7 @@ struct UserRow {
     ldap_missing_runs: i32,
     ldap_revoked_at: i64,
     ldap_revoke_pending: bool,
+    password_changed_at: i64,
 }
 
 impl TryFrom<UserRow> for StoredUser {
@@ -129,6 +134,7 @@ impl TryFrom<UserRow> for StoredUser {
             mfa_required: r.mfa_required,
             mfa_bind_prompts: r.mfa_bind_prompts.max(0) as u32,
             password_hash: r.password_hash,
+            password_changed_at: r.password_changed_at,
             gender: r.gender,
             birthday: r.birthday,
             phone: r.phone,
@@ -177,7 +183,23 @@ impl PgUserStore {
         cipher: SeedCipher,
     ) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
-        common::pg::apply_schema(&pool, "auth-service/auth", SCHEMA).await?;
+        common::pg::apply_migrations(
+            &pool,
+            "auth-service/auth",
+            &[
+                common::pg::Migration {
+                    version: 1,
+                    name: "baseline",
+                    sql: SCHEMA,
+                },
+                common::pg::Migration {
+                    version: 2,
+                    name: "password_changed_at",
+                    sql: MIGRATION_V2_PASSWORD_CHANGED_AT,
+                },
+            ],
+        )
+        .await?;
         tracing::info!("PostgreSQL users 表已就绪");
         Ok(Self { pool, cipher })
     }
@@ -579,6 +601,71 @@ impl UserStore for PgUserStore {
         Ok(())
     }
 
+    async fn has_active_admin(&self) -> Result<bool, UserStoreError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM users \
+             WHERE roles @> '[\"admin\"]'::jsonb AND status = 'active' \
+               AND NOT ldap_revoke_pending AND NOT ldap_disabled)",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(backend_err)
+    }
+
+    async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
+        let roles = serde_json::to_value(&user.roles)
+            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
+        let source = source_str(user.source);
+        let status = status_str(user.status);
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        // 串行化首启引导：多副本并发只会有一个成功
+        sqlx::query("SELECT pg_advisory_xact_lock(191615, 5)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+        let has_admin = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users \
+             WHERE roles @> '[\"admin\"]'::jsonb AND status = 'active' \
+               AND NOT ldap_revoke_pending AND NOT ldap_disabled)",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        if has_admin {
+            return Ok(false);
+        }
+        let taken = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower($1))",
+        )
+        .bind(&user.username)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        if taken {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, department, roles, source, status, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(user.id)
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(&user.department)
+        .bind(&roles)
+        .bind(source)
+        .bind(status)
+        .bind(&user.password_hash)
+        .bind(user.created_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(true)
+    }
+
     async fn apply_admin_patch(
         &self,
         id: Uuid,
@@ -693,8 +780,9 @@ impl UserStore for PgUserStore {
 
     async fn set_password_hash(&self, id: Uuid, hash: &str) -> Result<(), UserStoreError> {
         let now = chrono::Utc::now().timestamp_millis();
-        let affected =
-            sqlx::query("UPDATE users SET password_hash = $2, updated_at = $3 WHERE id = $1")
+        let affected = sqlx::query(
+            "UPDATE users SET password_hash = $2, password_changed_at = $3, updated_at = $3 WHERE id = $1",
+        )
                 .bind(id)
                 .bind(hash)
                 .bind(now)
@@ -832,6 +920,7 @@ mod tests {
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: None,
+            password_changed_at: 0,
             gender: String::new(),
             birthday: String::new(),
             phone: String::new(),

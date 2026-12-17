@@ -10,15 +10,17 @@
  * - 绑定确认后，后续登录必须输入动码令。
  */
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
-import { totpBind, totpConfirm } from '../api/auth';
+import { changePassword, totpBind, totpConfirm } from '../api/auth';
 import { formatSecret } from '../auth/totp';
 import Icon from '../components/Icons';
 import { QRCodeSVG } from '@rc-component/qrcode';
 import type { TotpSetupResponse } from '../types';
 
 export default function SecuritySettingsPage({ embedded = false }: { embedded?: boolean }) {
-  const { clearMfaBindPrompt } = useAuth();
+  const { clearMfaBindPrompt, logout } = useAuth();
+  const navigate = useNavigate();
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
   const [code, setCode] = useState('');
   const [manual, setManual] = useState(false);
@@ -26,6 +28,13 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+
+  // 修改密码
+  const [oldPwd, setOldPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [newPwdConfirm, setNewPwdConfirm] = useState('');
+  const [pwdError, setPwdError] = useState<string | null>(null);
+  const [pwdBusy, setPwdBusy] = useState(false);
 
   const startBind = async () => {
     if (busy) return;
@@ -62,6 +71,35 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
       setError(err instanceof Error ? err.message : '验证码校验失败');
     } finally {
       setBusy(false);
+    }
+  };
+
+  const submitPassword = async () => {
+    if (pwdBusy) return;
+    setPwdError(null);
+    if (newPwd.length < 8 || newPwd.length > 64) {
+      setPwdError('新密码需 8~64 字符');
+      return;
+    }
+    if (newPwd !== newPwdConfirm) {
+      setPwdError('两次输入的新密码不一致');
+      return;
+    }
+    if (newPwd === oldPwd) {
+      setPwdError('新密码不能与原密码相同');
+      return;
+    }
+    setPwdBusy(true);
+    try {
+      await changePassword(oldPwd, newPwd);
+      // 服务端会吊销所有现有会话：清理本地登录态并回到登录页
+      sessionStorage.setItem('eim_login_notice', '密码已修改，请使用新密码重新登录');
+      logout();
+      navigate('/login', { replace: true });
+    } catch (err) {
+      setPwdError(err instanceof Error ? err.message : '修改密码失败');
+    } finally {
+      setPwdBusy(false);
     }
   };
 
@@ -195,6 +233,65 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
             </button>
           </div>
         )}
+      </div>
+
+      <div className="pcard security-wrap" style={{ marginTop: 16 }}>
+        <div className="h">
+          <span>修改密码</span>
+          <span className="pill b">安全</span>
+        </div>
+        <p className="security-note" style={{ marginTop: 0 }}>
+          仅本地账号支持在此修改密码；企业目录（LDAP）账号请在企业目录中修改，忘记密码请联系管理员重置。
+          修改成功后当前及所有已登录会话将失效，需使用新密码重新登录。
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitPassword();
+          }}
+        >
+          <label className="field" style={{ marginTop: 8 }}>
+            <Icon name="lock" size="sm" />
+            <input
+              type="password"
+              value={oldPwd}
+              onChange={(e) => setOldPwd(e.target.value)}
+              placeholder="原密码"
+              autoComplete="current-password"
+              required
+            />
+          </label>
+          <label className="field">
+            <Icon name="lock" size="sm" />
+            <input
+              type="password"
+              value={newPwd}
+              onChange={(e) => setNewPwd(e.target.value)}
+              placeholder="新密码（8-64 位）"
+              autoComplete="new-password"
+              required
+              minLength={8}
+              maxLength={64}
+            />
+          </label>
+          <label className="field">
+            <Icon name="lock" size="sm" />
+            <input
+              type="password"
+              value={newPwdConfirm}
+              onChange={(e) => setNewPwdConfirm(e.target.value)}
+              placeholder="确认新密码"
+              autoComplete="new-password"
+              required
+              minLength={8}
+              maxLength={64}
+            />
+          </label>
+          {pwdError && <div className="login-error">{pwdError}</div>}
+          <button type="submit" className="btn block" disabled={pwdBusy}>
+            {pwdBusy ? '提交中…' : '修改密码'}
+          </button>
+        </form>
       </div>
     </div>
   );

@@ -1,8 +1,30 @@
 //! 内存存储实现（开发/测试用，单副本，重启丢数据）
 
 use crate::store::{
-    CatchUpCursor, Conversation, ConversationKind, ImStore, StoreError, StoredMessage,
+    CatchUpCursor, Conversation, ConversationKind, ImStore, MessageSearch, StoreError,
+    StoredMessage,
 };
+
+/// 递归收集 JSON 中的字符串值（用于消息内容模糊搜索，不匹配字段名）
+fn collect_strings(v: &serde_json::Value, out: &mut String) {
+    match v {
+        serde_json::Value::String(s) => {
+            out.push_str(s);
+            out.push(' ');
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                collect_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for value in map.values() {
+                collect_strings(value, out);
+            }
+        }
+        _ => {}
+    }
+}
 use async_trait::async_trait;
 use std::collections::HashMap;
 use tokio::sync::RwLock;
@@ -376,6 +398,44 @@ impl ImStore for MemoryStore {
             .unwrap_or_default())
     }
 
+    async fn search_messages(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        search: &MessageSearch,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.assert_member(conv_id, user).await?;
+        let keyword = search
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let msgs = self.messages.read().await;
+        let mut out: Vec<StoredMessage> = msgs
+            .get(&conv_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|m| {
+                        search.before_seq.is_none_or(|b| m.seq < b)
+                            && search.from_ts.is_none_or(|from| m.ts >= from)
+                            && search.to_ts.is_none_or(|to| m.ts <= to)
+                            && search.sender_id.is_none_or(|s| m.sender_id == s)
+                            && keyword.as_deref().is_none_or(|kw| {
+                                let mut text = String::new();
+                                collect_strings(&m.payload, &mut text);
+                                text.to_lowercase().contains(kw)
+                            })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|m| std::cmp::Reverse(m.seq));
+        out.truncate(search.limit);
+        Ok(out)
+    }
+
     async fn catch_up_batch(
         &self,
         user: Uuid,
@@ -423,6 +483,15 @@ impl ImStore for MemoryStore {
             *entry = seq;
         }
         Ok(())
+    }
+
+    async fn read_positions(&self, conv_id: Uuid) -> Result<Vec<(Uuid, u64)>, StoreError> {
+        let lr = self.last_read.read().await;
+        Ok(lr
+            .iter()
+            .filter(|((c, _), _)| *c == conv_id)
+            .map(|((_, u), seq)| (*u, *seq))
+            .collect())
     }
 
     async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {
@@ -735,6 +804,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_messages_filters_and_orders() {
+        let s = MemoryStore::new();
+        let (a, b, outsider) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let conv = s.open_dm(a, b).await.unwrap();
+        let m1 = s
+            .append(conv.id, a, Uuid::new_v4(), payload("项目 Alpha 进度"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let m2 = s
+            .append(
+                conv.id,
+                b,
+                Uuid::new_v4(),
+                json!({ "file": { "name": "alpha-plan.pdf" } }),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let m3 = s
+            .append(conv.id, a, Uuid::new_v4(), payload("beta 讨论"))
+            .await
+            .unwrap();
+
+        // 关键字（不区分大小写、可匹配文件名），按 seq 倒序
+        let hits = s
+            .search_messages(
+                conv.id,
+                a,
+                &MessageSearch {
+                    keyword: Some("ALPHA".into()),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![m2.seq, m1.seq]
+        );
+
+        // 发送者过滤
+        let hits = s
+            .search_messages(
+                conv.id,
+                a,
+                &MessageSearch {
+                    sender_id: Some(b),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, m2.seq);
+
+        // 时间范围过滤
+        let hits = s
+            .search_messages(
+                conv.id,
+                a,
+                &MessageSearch {
+                    from_ts: Some(m2.ts),
+                    to_ts: Some(m2.ts),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, m2.seq);
+
+        // before_seq 翻页 + limit
+        let hits = s
+            .search_messages(
+                conv.id,
+                a,
+                &MessageSearch {
+                    before_seq: Some(m3.seq),
+                    limit: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].seq, m2.seq);
+
+        // 非成员禁止查询
+        let denied = s
+            .search_messages(
+                conv.id,
+                outsider,
+                &MessageSearch {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(denied, Err(StoreError::NotMember));
+    }
+
+    #[tokio::test]
     async fn create_group_membership_and_dedup() {
         let s = MemoryStore::new();
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -792,5 +967,8 @@ mod tests {
         // 位点只前进不后退
         s.mark_read(conv.id, b, 1).await.unwrap();
         assert_eq!(s.catch_up(conv.id, b).await.unwrap().len(), 1);
+        // 成员已读位点查询（历史「已读」恢复依据）
+        let reads = s.read_positions(conv.id).await.unwrap();
+        assert_eq!(reads, vec![(b, 2)]);
     }
 }

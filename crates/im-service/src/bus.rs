@@ -56,6 +56,19 @@ impl BusEvent {
         }
     }
 
+    /// 已读回执事件（广播给会话成员，用于发送者展示“已读”）
+    pub fn read_receipt(conv_id: Uuid, members: Vec<Uuid>, frame: WsFrame) -> Self {
+        Self {
+            v: EVENT_SCHEMA_VERSION,
+            kind: "read_receipt".into(),
+            conv_id: Some(conv_id),
+            max_seq: frame.conv_seq,
+            members,
+            user_ids: Vec::new(),
+            frame,
+        }
+    }
+
     /// 系统通知事件（会话创建等）
     pub fn notice(user_ids: Vec<Uuid>, frame: WsFrame) -> Self {
         Self {

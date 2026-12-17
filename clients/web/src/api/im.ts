@@ -40,6 +40,33 @@ export function getHistory(
   );
 }
 
+export interface SearchMessagesParams {
+  q?: string;
+  fromTs?: number;
+  toTs?: number;
+  senderId?: string;
+  beforeSeq?: number;
+  limit?: number;
+}
+
+/** 历史消息检索：按内容关键字 / 时间范围 / 发送者过滤，返回按 seq 倒序（最新在前） */
+export function searchMessages(
+  convId: string,
+  opts: SearchMessagesParams,
+): Promise<HistoryPage> {
+  const params = new URLSearchParams();
+  if (opts.q) params.set('q', opts.q);
+  if (opts.fromTs !== undefined) params.set('from_ts', String(opts.fromTs));
+  if (opts.toTs !== undefined) params.set('to_ts', String(opts.toTs));
+  if (opts.senderId) params.set('sender_id', opts.senderId);
+  if (opts.beforeSeq !== undefined) params.set('before_seq', String(opts.beforeSeq));
+  params.set('limit', String(opts.limit ?? 50));
+  return api<HistoryPage>(
+    `/api/v1/conversations/${convId}/messages/search?${params.toString()}`,
+    { signal: AbortSignal.timeout?.(15000) },
+  );
+}
+
 /** REST 发送消息（payload 由服务端透传并广播） */
 export function sendMessage(convId: string, payload: MsgPayload): Promise<ChatMessage> {
   return api<ChatMessage>(`/api/v1/conversations/${convId}/messages`, {
@@ -55,6 +82,18 @@ export function markRead(convId: string, seq: number): Promise<void> {
     signal: AbortSignal.timeout(10000),
     // 刷新/关闭页面时请求不被浏览器中断（避免控制台 ERR_ABORTED）
     keepalive: true,
+  });
+}
+
+export interface ReadPositionView {
+  user_id: string;
+  seq: number;
+}
+
+/** 会话成员已读位点（用于恢复历史消息的「已读」展示） */
+export function listReadPositions(convId: string): Promise<ReadPositionView[]> {
+  return api<ReadPositionView[]>(`/api/v1/conversations/${convId}/read`, {
+    signal: AbortSignal.timeout?.(10000),
   });
 }
 

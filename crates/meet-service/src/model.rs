@@ -148,6 +148,32 @@ impl Meeting {
     }
 }
 
+/// LiveKit Webhook 事件落库记录（幂等键持久化 + 审计）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookEventRecord {
+    /// LiveKit 事件 ID（回调提供时）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// 幂等键（`event_id:room`）；无事件 ID 时为 None
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    /// 事件类型（room_started / room_finished / ...）
+    pub event: String,
+    /// 回调中的房间名（无 room 字段时为空串）
+    #[serde(default)]
+    pub room_name: String,
+    /// 匹配到的会议 ID（未匹配或忽略时为 None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meeting_id: Option<Uuid>,
+    /// 原始回调 payload
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    /// 接收时间（unix 毫秒）
+    pub received_at: i64,
+    /// 处理结果：applied / ignored / unknown_meeting / failed
+    pub outcome: String,
+}
+
 /// 部分更新补丁（None = 不修改）
 #[derive(Debug, Clone, Default)]
 pub struct MeetingPatch {

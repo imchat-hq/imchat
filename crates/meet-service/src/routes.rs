@@ -7,7 +7,7 @@
 
 use crate::model::{
     generate_meeting_no, LocationType, Meeting, MeetingPatch, MeetingPerson, MeetingStatus,
-    ParticipantStatus,
+    ParticipantStatus, WebhookEventRecord,
 };
 use crate::token;
 use crate::AppState;
@@ -57,6 +57,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/meetings/{id}/participants", post(add_participants))
         .route("/api/v1/meetings/{id}/rsvp", post(rsvp_meeting))
         .route("/api/v1/meetings/{id}/join", post(join_meeting))
+        // Webhook 事件审计（仅组织者可见）
+        .route(
+            "/api/v1/meetings/{id}/webhook-events",
+            get(list_webhook_events),
+        )
         // Webhook 免 JWT，但强制校验 LiveKit 签名与 body 哈希
         .route("/api/v1/meetings/livekit/webhook", post(livekit_webhook))
         // CORS 统一由 common::http::cors_layer 构建：默认仅放行 Tauri 壳，EIM_CORS_ORIGINS 配置白名单
@@ -769,6 +774,30 @@ async fn join_meeting(
     }))
 }
 
+/// GET /api/v1/meetings/{id}/webhook-events — Webhook 事件审计（仅组织者）
+async fn list_webhook_events(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<WebhookEventRecord>>, Response> {
+    let me = me_of(&claims)?.to_string();
+    let meeting = state
+        .store
+        .get(id)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| err_response(ErrorCode::NotFound))?;
+    if !meeting.is_organizer(&me) {
+        return Err(err_response(ErrorCode::Forbidden));
+    }
+    let events = state
+        .store
+        .list_webhook_events(id)
+        .await
+        .map_err(store_err)?;
+    Ok(Json(events))
+}
+
 /// POST /api/v1/meetings/livekit/webhook — LiveKit 事件回调（免 JWT，签名校验）
 async fn livekit_webhook(
     State(state): State<AppState>,
@@ -798,30 +827,82 @@ async fn livekit_webhook(
         room: Option<WebhookRoom>,
     }
 
-    let event: WebhookEvent = match serde_json::from_slice(&body) {
+    let raw_payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "LiveKit Webhook body 解析失败");
             return bad_request("Webhook body 格式错误");
         }
     };
-    let Some(room) = event.room else {
-        tracing::debug!(event = %event.event, "LiveKit Webhook 无 room 字段，忽略");
-        return StatusCode::OK.into_response();
+    let event: WebhookEvent = match serde_json::from_value(raw_payload.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "LiveKit Webhook body 解析失败");
+            return bad_request("Webhook body 格式错误");
+        }
     };
-
     let at = now_ms();
-    // 幂等：同一事件重复投递直接返回成功（存储更新本身也已幂等）
+    let room_name = event
+        .room
+        .as_ref()
+        .map(|r| r.name.clone())
+        .unwrap_or_default();
+    // 幂等键：优先 `event_id:room`；无房间事件退化为 `event_id`
     let dedup_key = event
         .id
         .as_deref()
         .filter(|id| !id.is_empty())
-        .map(|id| format!("{id}:{}", room.name));
+        .map(|id| match &event.room {
+            Some(r) => format!("{id}:{}", r.name),
+            None => id.to_string(),
+        });
+
     if let Some(key) = dedup_key.as_deref() {
-        if state.webhook_dedup.contains(key) {
-            tracing::info!(event = %event.event, room = %room.name, "Webhook 重复投递，已忽略");
-            return StatusCode::OK.into_response();
+        match state.store.webhook_event_exists(key).await {
+            Ok(true) => {
+                tracing::info!(event = %event.event, room = %room_name, "Webhook 重复投递，已忽略");
+                return StatusCode::OK.into_response();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = ?e, "查询 Webhook 幂等键失败，继续处理");
+            }
         }
+    }
+
+    let make_record = |outcome: &str, meeting_id: Option<Uuid>| WebhookEventRecord {
+        event_id: event.id.clone(),
+        dedup_key: dedup_key.clone(),
+        event: event.event.clone(),
+        room_name: room_name.clone(),
+        meeting_id,
+        payload: raw_payload.clone(),
+        received_at: at,
+        outcome: outcome.to_string(),
+    };
+
+    let Some(room) = event.room.as_ref() else {
+        tracing::debug!(event = %event.event, "LiveKit Webhook 无 room 字段，忽略");
+        if let Err(e) = state
+            .store
+            .record_webhook_event(&make_record("ignored", None))
+            .await
+        {
+            tracing::warn!(error = ?e, "记录 Webhook 事件失败");
+        }
+        return StatusCode::OK.into_response();
+    };
+
+    if !matches!(event.event.as_str(), "room_started" | "room_finished") {
+        tracing::debug!(event = %event.event, room = %room.name, "LiveKit Webhook 事件已忽略");
+        if let Err(e) = state
+            .store
+            .record_webhook_event(&make_record("ignored", None))
+            .await
+        {
+            tracing::warn!(error = ?e, "记录 Webhook 事件失败");
+        }
+        return StatusCode::OK.into_response();
     }
 
     // 回写失败重试 3 次（50/100/200ms）；仍失败返回 500，由 LiveKit 继续重投
@@ -830,10 +911,7 @@ async fn livekit_webhook(
         result = match event.event.as_str() {
             "room_started" => state.store.mark_started(&room.name, at).await,
             "room_finished" => state.store.mark_ended(&room.name, at).await,
-            other => {
-                tracing::debug!(event = other, room = %room.name, "LiveKit Webhook 事件已忽略");
-                return StatusCode::OK.into_response();
-            }
+            _ => unreachable!("已过滤非房间生命周期事件"),
         };
         if result.is_ok() {
             break;
@@ -851,17 +929,34 @@ async fn livekit_webhook(
     }
     match result {
         Ok(Some(m)) => {
-            if let Some(key) = dedup_key {
-                state.webhook_dedup.remember(key);
+            if let Err(e) = state
+                .store
+                .record_webhook_event(&make_record("applied", Some(m.id)))
+                .await
+            {
+                tracing::warn!(error = ?e, "记录 Webhook 事件失败");
             }
             tracing::info!(event = %event.event, room = %room.name, meeting = %m.id, "会议状态已回写");
             StatusCode::OK.into_response()
         }
         Ok(None) => {
+            if let Err(e) = state
+                .store
+                .record_webhook_event(&make_record("unknown_meeting", None))
+                .await
+            {
+                tracing::warn!(error = ?e, "记录 Webhook 事件失败");
+            }
             tracing::warn!(room = %room.name, "Webhook 对应的会议不存在");
             StatusCode::OK.into_response()
         }
         Err(e) => {
+            // 失败记录不写入幂等键（避免阻断重投），仅保留审计痕迹
+            let mut failed = make_record("failed", None);
+            failed.dedup_key = None;
+            if let Err(we) = state.store.record_webhook_event(&failed).await {
+                tracing::warn!(error = ?we, "记录 Webhook 失败事件失败");
+            }
             tracing::error!(error = ?e, "Webhook 回写失败");
             err_response(ErrorCode::Internal)
         }
@@ -930,7 +1025,6 @@ mod tests {
                 )),
                 common::runtime_config::MeetServiceConfig::from(&settings.livekit),
             )),
-            webhook_dedup: Arc::new(crate::WebhookDedup::default()),
         };
         (router(state), settings)
     }
@@ -1192,6 +1286,37 @@ mod tests {
             Some(ended_at),
             "重复 Webhook 不应改变 ended_at"
         );
+
+        // Webhook 事件落库审计：组织者可查询（重复投递只落一条），普通成员禁止
+        let (status, events) = send(
+            &app,
+            req_empty(
+                "GET",
+                &format!("/api/v1/meetings/{id}/webhook-events"),
+                &organizer,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let arr = events.as_array().expect("events array");
+        assert_eq!(arr.len(), 3, "started + finished + 重复事件仅落一条");
+        assert!(arr.iter().all(|e| e["meeting_id"] == id));
+        assert!(arr
+            .iter()
+            .any(|e| e["event"] == "room_started" && e["outcome"] == "applied"));
+        assert!(arr
+            .iter()
+            .any(|e| e["event"] == "room_finished" && e["outcome"] == "applied"));
+        let (status, _) = send(
+            &app,
+            req_empty(
+                "GET",
+                &format!("/api/v1/meetings/{id}/webhook-events"),
+                &member,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
         // 已结束入会 410
         let (status, _) = send(

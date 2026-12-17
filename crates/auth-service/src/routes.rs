@@ -32,9 +32,10 @@ use axum::routing::{get, patch, post, put};
 use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
-    AdminUserPatch, AdminUserView, CreateAdminUserRequest, HealthResponse, LoginRequest,
-    LogoutRequest, RefreshRequest, RegisterRequest, RegisterResponse, ResetPasswordRequest,
-    TotpConfirmRequest, TotpSetupResponse, TotpStatusResponse, UserSource, UserStatus,
+    AdminUserPatch, AdminUserView, BootstrapAdminRequest, ChangePasswordRequest,
+    CreateAdminUserRequest, HealthResponse, LoginRequest, LogoutRequest, RefreshRequest,
+    RegisterRequest, RegisterResponse, ResetPasswordRequest, TotpConfirmRequest, TotpSetupResponse,
+    TotpStatusResponse, UserSource, UserStatus,
 };
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
@@ -75,6 +76,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/register", post(register))
+        // 首启管理员初始化：仅在尚无启用中管理员时可用
+        .route("/api/v1/auth/bootstrap-admin", post(bootstrap_admin))
+        // 已登录用户自助修改本地账号密码
+        .route("/api/v1/auth/change-password", post(change_password))
         // 动码令绑定（需登录态；不再用账号密码换种子）
         .route("/api/v1/auth/totp/bind", post(totp_bind))
         .route("/api/v1/auth/totp/confirm", post(totp_confirm))
@@ -355,17 +360,86 @@ async fn logout(
     out
 }
 
-/// 登录页公开配置（未登录可读）：是否开放自助注册
+/// 登录页公开配置（未登录可读）：是否开放自助注册、是否需要首启管理员初始化
 #[derive(Debug, Serialize)]
 struct PublicConfigResponse {
     registration_enabled: bool,
+    needs_admin: bool,
 }
 
 async fn public_config(State(state): State<AppState>) -> Json<PublicConfigResponse> {
     let policy = state.service.policy_store().current();
+    let needs_admin = state.service.bootstrap_needed().await.unwrap_or(false);
     Json(PublicConfigResponse {
         registration_enabled: policy.registration_enabled,
+        needs_admin,
     })
+}
+
+/// 首启管理员初始化（无启用中管理员时公开可用；初始化完成后返回 409）
+async fn bootstrap_admin(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(req): Json<BootstrapAdminRequest>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .service
+        .bootstrap_admin_with_ip(&req, ip)
+        .await
+        .map_err(ApiError)?;
+    Ok(StatusCode::CREATED)
+}
+
+/// 已登录用户自助修改本地账号密码（LDAP/企业目录账号返回明确提示）
+async fn change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordRequest>,
+) -> Result<StatusCode, CodeError> {
+    let claims = claims_from_headers(&state, &headers)
+        .await
+        .map_err(|e| CodeError(e.0.error_code(), None))?;
+    let uid = claims
+        .user_id()
+        .map_err(|_| CodeError(ErrorCode::Unauthorized, None))?;
+    let store = state.service.user_store();
+    let user = store
+        .get_by_id(uid)
+        .await
+        .map_err(|e| {
+            tracing::warn!(err = %e, "用户目录查询失败");
+            CodeError(ErrorCode::Internal, None)
+        })?
+        .ok_or(CodeError(ErrorCode::NotFound, None))?;
+    let Some(hash) = user.password_hash.as_deref() else {
+        return Err(CodeError::bad_request("企业目录账号请在企业目录中修改密码"));
+    };
+    if user.source != UserSource::Local {
+        return Err(CodeError::bad_request("企业目录账号请在企业目录中修改密码"));
+    }
+    if !(8..=64).contains(&req.new_password.chars().count()) {
+        return Err(CodeError::bad_request("新密码需 8~64 字符"));
+    }
+    if req.old_password == req.new_password {
+        return Err(CodeError::bad_request("新密码不能与原密码相同"));
+    }
+    if !password::verify_password(&req.old_password, hash) {
+        return Err(CodeError::bad_request("原密码错误"));
+    }
+    let new_hash = password::hash_password(&req.new_password).map_err(|e| {
+        tracing::warn!(err = %e, "密码哈希失败");
+        CodeError(ErrorCode::Internal, None)
+    })?;
+    store.set_password_hash(uid, &new_hash).await.map_err(|e| {
+        tracing::warn!(err = %e, "修改密码失败");
+        CodeError(ErrorCode::Internal, None)
+    })?;
+    tracing::info!(user = %user.username, "用户自助修改密码成功");
+    state
+        .service
+        .revoke_sessions_after_password_change(uid)
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// 自助注册（本地账号；默认待管理员审核；注册开关关闭时拒绝）
@@ -625,6 +699,10 @@ impl IntoResponse for ApiError {
             AuthError::RegistrationDisabled => {
                 ApiErrorBody::new(code, "自助注册功能未开启".to_string())
             }
+            AuthError::BootstrapAlreadyDone => {
+                ApiErrorBody::new(code, "管理员账号已初始化，请直接登录".to_string())
+            }
+            AuthError::BadRequest(msg) => ApiErrorBody::new(code, msg.clone()),
             _ => ApiErrorBody::with_code(code),
         };
         (status, Json(body)).into_response()
@@ -1287,6 +1365,10 @@ async fn admin_reset_password(
         CodeError(ErrorCode::Internal, None)
     })?;
     tracing::info!(user = %user.username, "管理员重置本地账号密码");
+    state
+        .service
+        .revoke_sessions_after_password_change(target)
+        .await;
     Ok(Json(serde_json::json!({ "status": "ok" })))
 }
 

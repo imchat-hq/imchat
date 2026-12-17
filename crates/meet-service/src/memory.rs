@@ -1,6 +1,6 @@
 //! 内存版会议存储（开发/测试；重启丢数据）
 
-use crate::model::{Meeting, MeetingPatch, MeetingStatus};
+use crate::model::{Meeting, MeetingPatch, MeetingStatus, WebhookEventRecord};
 use crate::store::{MeetingStore, StoreError, StoreResult};
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(Default)]
 pub struct MemoryStore {
     meetings: std::sync::RwLock<HashMap<Uuid, Meeting>>,
+    webhook_events: std::sync::RwLock<Vec<WebhookEventRecord>>,
 }
 
 impl MemoryStore {
@@ -33,7 +34,24 @@ impl MemoryStore {
         let map: HashMap<Uuid, Meeting> = list.into_iter().map(|m| (m.id, m)).collect();
         Self {
             meetings: std::sync::RwLock::new(map),
+            webhook_events: std::sync::RwLock::new(Vec::new()),
         }
+    }
+
+    /// Webhook 事件全量快照（供文件存储持久化）
+    pub fn webhook_snapshot(&self) -> Vec<WebhookEventRecord> {
+        self.webhook_events
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 恢复 Webhook 事件（文件存储启动加载）
+    pub fn restore_webhook_events(&self, list: Vec<WebhookEventRecord>) {
+        *self
+            .webhook_events
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = list;
     }
 }
 
@@ -190,6 +208,43 @@ impl MeetingStore for MemoryStore {
             m.updated_at = at;
         }
         Ok(Some(m.clone()))
+    }
+
+    async fn webhook_event_exists(&self, dedup_key: &str) -> StoreResult<bool> {
+        Ok(self
+            .webhook_events
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|r| r.dedup_key.as_deref() == Some(dedup_key)))
+    }
+
+    async fn record_webhook_event(&self, record: &WebhookEventRecord) -> StoreResult<()> {
+        let mut list = self
+            .webhook_events
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = record.dedup_key.as_deref() {
+            if list.iter().any(|r| r.dedup_key.as_deref() == Some(key)) {
+                return Ok(());
+            }
+        }
+        list.push(record.clone());
+        Ok(())
+    }
+
+    async fn list_webhook_events(&self, meeting_id: Uuid) -> StoreResult<Vec<WebhookEventRecord>> {
+        let list = self
+            .webhook_events
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<WebhookEventRecord> = list
+            .iter()
+            .filter(|r| r.meeting_id == Some(meeting_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| r.received_at);
+        Ok(out)
     }
 }
 

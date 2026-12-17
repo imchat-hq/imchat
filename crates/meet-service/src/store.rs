@@ -6,7 +6,7 @@
 //!
 //! 权限模型：会议仅组织者与参会人可见；修改/取消仅组织者。
 
-use crate::model::{Meeting, MeetingPatch, MeetingPerson, ParticipantStatus};
+use crate::model::{Meeting, MeetingPatch, MeetingPerson, ParticipantStatus, WebhookEventRecord};
 use async_trait::async_trait;
 use uuid::Uuid;
 
@@ -58,4 +58,13 @@ pub trait MeetingStore: Send + Sync {
 
     /// LiveKit `room_finished` 回写；按房间名匹配
     async fn mark_ended(&self, room_name: &str, at: i64) -> StoreResult<Option<Meeting>>;
+
+    /// Webhook 幂等键是否已处理过（命中即直接 200，不再重复变更）
+    async fn webhook_event_exists(&self, dedup_key: &str) -> StoreResult<bool>;
+
+    /// 落库一条 Webhook 事件记录（审计 + 幂等键持久化）
+    async fn record_webhook_event(&self, record: &WebhookEventRecord) -> StoreResult<()>;
+
+    /// 按会议查询 Webhook 事件记录（按接收时间升序）
+    async fn list_webhook_events(&self, meeting_id: Uuid) -> StoreResult<Vec<WebhookEventRecord>>;
 }

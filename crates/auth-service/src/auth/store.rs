@@ -43,6 +43,8 @@ pub struct StoredUser {
     pub mfa_bind_prompts: u32,
     /// 本地账号密码哈希（argon2id PHC；LDAP 账号为 None）
     pub password_hash: Option<String>,
+    /// 最近一次密码变更时间（unix 毫秒；0 = 从未变更）：用于拒绝变更前签发的 refresh token
+    pub password_changed_at: i64,
     // ---- 用户自助资料（仅本人/admin 可改；登录目录同步不覆盖）----
     /// 性别：""（未设置）| male | female
     pub gender: String,
@@ -111,6 +113,7 @@ impl StoredUser {
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: None,
+            password_changed_at: 0,
             gender: String::new(),
             birthday: String::new(),
             phone: String::new(),
@@ -149,6 +152,7 @@ impl StoredUser {
             mfa_required: None,
             mfa_bind_prompts: 0,
             password_hash: Some(password_hash),
+            password_changed_at: 0,
             gender: String::new(),
             birthday: String::new(),
             phone: String::new(),
@@ -383,6 +387,13 @@ pub trait UserStore: Send + Sync {
 
     /// 创建本地注册账号（用户名冲突返回 UsernameTaken）
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError>;
+
+    /// 是否存在启用中的管理员账号（首启管理员引导判断）
+    async fn has_active_admin(&self) -> Result<bool, UserStoreError>;
+
+    /// 原子创建首个管理员：仅当不存在启用中的管理员时写入。
+    /// 返回 `true` = 创建成功；`false` = 已存在管理员，未写入。
+    async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError>;
 
     /// 管理员部分更新（status/roles/display_name）；返回更新后的条目，不存在返回 None
     async fn apply_admin_patch(
@@ -656,6 +667,34 @@ impl UserStore for MemoryUserStore {
         Ok(())
     }
 
+    async fn has_active_admin(&self) -> Result<bool, UserStoreError> {
+        let users = self.users.lock().unwrap();
+        Ok(users.values().any(|u| {
+            u.roles.iter().any(|r| r == "admin") && u.effective_status() == UserStatus::Active
+        }))
+    }
+
+    async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
+        let mut users = self.users.lock().unwrap();
+        if users.values().any(|u| {
+            u.roles.iter().any(|r| r == "admin") && u.effective_status() == UserStatus::Active
+        }) {
+            return Ok(false);
+        }
+        if users.values().any(|u| {
+            u.username == user.username
+                || (u.ldap.is_some() && u.username.eq_ignore_ascii_case(&user.username))
+        }) {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut e = user.clone();
+        e.created_at = now;
+        e.updated_at = now;
+        users.insert(e.id, e);
+        Ok(true)
+    }
+
     async fn apply_admin_patch(
         &self,
         id: Uuid,
@@ -733,8 +772,10 @@ impl UserStore for MemoryUserStore {
         let mut users = self.users.lock().unwrap();
         match users.get_mut(&id) {
             Some(e) => {
+                let now = chrono::Utc::now().timestamp_millis();
                 e.password_hash = Some(hash.to_string());
-                e.updated_at = chrono::Utc::now().timestamp_millis();
+                e.password_changed_at = now;
+                e.updated_at = now;
                 Ok(())
             }
             None => Err(UserStoreError::NotFound(id)),

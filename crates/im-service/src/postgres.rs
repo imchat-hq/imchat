@@ -9,7 +9,8 @@
 //! `cargo test -p im-service`，未设置时 PG 用例自动跳过。
 
 use crate::store::{
-    CatchUpCursor, Conversation, ConversationKind, ImStore, StoreError, StoredMessage,
+    CatchUpCursor, Conversation, ConversationKind, ImStore, MessageSearch, StoreError,
+    StoredMessage,
 };
 use async_trait::async_trait;
 use sqlx::postgres::PgPool;
@@ -592,6 +593,61 @@ impl ImStore for PgStore {
         }
     }
 
+    async fn search_messages(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        search: &MessageSearch,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Backend(Box::new(e)))?;
+        self.assert_member_tx(&mut tx, conv_id, user).await?;
+        tx.commit().await.map_err(PgStore::err)?;
+
+        let limit_i = i64::try_from(search.limit).map_err(|e| StoreError::Backend(Box::new(e)))?;
+        let before_i = match search.before_seq {
+            Some(b) => Some(i64::try_from(b).map_err(|e| StoreError::Backend(Box::new(e)))?),
+            None => None,
+        };
+        // 转义 LIKE 通配符（默认转义符为反斜杠），避免用户输入 %/_ 变成通配
+        let keyword = search
+            .keyword
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|k| {
+                let escaped = k
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            });
+        let rows = sqlx::query_as::<_, MsgRow>(
+            "SELECT conv_id, seq, msg_id, sender_id, client_msg_id, payload, ts \
+             FROM messages WHERE conv_id = $1 \
+               AND ($2::text IS NULL OR payload::text ILIKE $2) \
+               AND ($3::bigint IS NULL OR ts >= $3) \
+               AND ($4::bigint IS NULL OR ts <= $4) \
+               AND ($5::uuid IS NULL OR sender_id = $5) \
+               AND ($6::bigint IS NULL OR seq < $6) \
+             ORDER BY seq DESC LIMIT $7",
+        )
+        .bind(conv_id)
+        .bind(keyword)
+        .bind(search.from_ts)
+        .bind(search.to_ts)
+        .bind(search.sender_id)
+        .bind(before_i)
+        .bind(limit_i)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(PgStore::err)?;
+        rows.into_iter().map(StoredMessage::try_from).collect()
+    }
+
     async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError> {
         let mut tx = self
             .pool
@@ -690,6 +746,19 @@ impl ImStore for PgStore {
             .await
             .map_err(|e| StoreError::Backend(Box::new(e)))?;
         Ok(())
+    }
+
+    async fn read_positions(&self, conv_id: Uuid) -> Result<Vec<(Uuid, u64)>, StoreError> {
+        let rows: Vec<(Uuid, i64)> =
+            sqlx::query_as("SELECT user_id, last_read_seq FROM read_positions WHERE conv_id = $1")
+                .bind(conv_id)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(PgStore::err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(user, seq)| (user, seq.max(0) as u64))
+            .collect())
     }
 
     async fn remove_member(&self, conv_id: Uuid, user: Uuid) -> Result<(), StoreError> {

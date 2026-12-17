@@ -137,6 +137,29 @@ pub struct RegisterResponse {
     pub message: String,
 }
 
+/// GET /api/v1/auth/bootstrap-status —— 是否需要首启管理员引导
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapStatusResponse {
+    /// true = 当前系统尚无启用中的管理员，需要初始化
+    pub needs_admin: bool,
+}
+
+/// POST /api/v1/auth/bootstrap-admin —— 首次启动初始化管理员账号
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapAdminRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+/// POST /api/v1/auth/change-password —— 已登录用户自助修改本地账号密码
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub old_password: String,
+    pub new_password: String,
+}
+
 // ==================== 管理用户管理（auth-service /api/v1/admin/users*） ====================
 
 /// 用户目录条目（管理后台用户管理列表项）

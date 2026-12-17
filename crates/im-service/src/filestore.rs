@@ -14,7 +14,7 @@
 //! 兼容旧版：旧 `im.json`（含 messages/last_read 全量快照）仍可直接加载。
 
 use crate::memory::{ImSnapshot, MemoryStore, SnapshotMessages, SnapshotRead};
-use crate::store::{Conversation, ImStore, StoreError, StoredMessage};
+use crate::store::{Conversation, ImStore, MessageSearch, StoreError, StoredMessage};
 use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -332,6 +332,15 @@ impl ImStore for FileStore {
             .await
     }
 
+    async fn search_messages(
+        &self,
+        conv_id: Uuid,
+        user: Uuid,
+        search: &MessageSearch,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        self.inner.search_messages(conv_id, user, search).await
+    }
+
     async fn catch_up(&self, conv_id: Uuid, user: Uuid) -> Result<Vec<StoredMessage>, StoreError> {
         self.inner.catch_up(conv_id, user).await
     }
@@ -370,6 +379,10 @@ impl ImStore for FileStore {
             self.check_write(&mut failed, self.compact_locked().await)?;
         }
         Ok(())
+    }
+
+    async fn read_positions(&self, conv_id: Uuid) -> Result<Vec<(Uuid, u64)>, StoreError> {
+        self.inner.read_positions(conv_id).await
     }
 
     // ============== 群管理（委托 inner + 落盘快照） ==============

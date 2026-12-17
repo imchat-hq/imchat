@@ -124,7 +124,6 @@ async fn main() -> anyhow::Result<()> {
         store,
         settings: Arc::new(settings.clone()),
         livekit,
-        webhook_dedup: Arc::new(meet_service::WebhookDedup::default()),
     };
 
     tokio::spawn(routes::retry_rooms(state.clone()));

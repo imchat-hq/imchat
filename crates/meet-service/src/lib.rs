@@ -6,6 +6,8 @@
 //! 存储双实现（`store::MeetingStore` trait）：
 //! - `memory::MemoryStore`：内存版（开发/测试）
 //! - `postgres::PgStore`：PostgreSQL 版（生产）
+//!
+//! Webhook 幂等键与事件审计由 `MeetingStore` 持久化（重启不丢失）。
 
 pub mod filestore;
 pub mod memory;
@@ -16,38 +18,7 @@ pub mod store;
 pub mod token;
 
 use common::config::MeetSettings;
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
-/// Webhook 幂等键缓存（审计 H-02）：LiveKit 会重试投递，命中即直接返回 200。
-/// 有界 FIFO，避免内存无界增长；键为 `event_id:room`。
-#[derive(Default)]
-pub struct WebhookDedup {
-    seen: Mutex<VecDeque<String>>,
-}
-
-impl WebhookDedup {
-    const CAP: usize = 4096;
-
-    pub fn contains(&self, key: &str) -> bool {
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|k| k == key)
-    }
-
-    pub fn remember(&self, key: String) {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.iter().any(|k| k == &key) {
-            return;
-        }
-        seen.push_back(key);
-        while seen.len() > Self::CAP {
-            seen.pop_front();
-        }
-    }
-}
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -55,6 +26,4 @@ pub struct AppState {
     pub settings: Arc<MeetSettings>,
     /// LiveKit 接入配置（data/meet-config.json；管理后台可改，按 mtime 热加载）
     pub livekit: Arc<common::runtime_config::MeetConfigStore>,
-    /// Webhook 幂等缓存
-    pub webhook_dedup: Arc<WebhookDedup>,
 }

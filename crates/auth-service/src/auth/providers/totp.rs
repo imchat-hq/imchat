@@ -213,6 +213,7 @@ mod tests {
                 mfa_required: None,
                 mfa_bind_prompts: 0,
                 password_hash: None,
+                password_changed_at: 0,
                 gender: String::new(),
                 birthday: String::new(),
                 phone: String::new(),

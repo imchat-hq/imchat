@@ -3,7 +3,7 @@
 //! - 公共路径：/healthz、/ws（WS 在升级前自行校验 token）
 //! - 其余 /api/* 要求 Bearer JWT，Claims 注入请求扩展
 
-use crate::store::{Conversation, ConversationKind, StoredMessage};
+use crate::store::{Conversation, ConversationKind, MessageSearch, StoredMessage};
 use crate::AppState;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
@@ -45,12 +45,20 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/conversations/{id}/messages",
             get(history).post(send_message),
         )
+        // 历史消息检索（内容关键字 / 时间范围 / 发送者，按 seq 倒序返回）
+        .route(
+            "/api/v1/conversations/{id}/messages/search",
+            get(search_messages),
+        )
         // 撤回消息（仅发送者本人、2 分钟内）：追加一条撤回标记并广播
         .route(
             "/api/v1/conversations/{id}/messages/{msg_id}/recall",
             post(recall_message),
         )
-        .route("/api/v1/conversations/{id}/read", post(mark_read))
+        .route(
+            "/api/v1/conversations/{id}/read",
+            get(list_reads).post(mark_read),
+        )
         .route("/api/v1/conversations/{id}/leave", post(leave_group))
         .route(
             "/api/v1/conversations/{id}/invite",
@@ -173,6 +181,33 @@ fn default_limit() -> usize {
 
 #[derive(Debug, Deserialize)]
 pub struct MarkReadRequest {
+    pub seq: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchMessagesQuery {
+    /// 内容关键字（模糊匹配，不区分大小写）
+    #[serde(default)]
+    pub q: Option<String>,
+    /// 起始时间（unix 毫秒，含）
+    #[serde(default)]
+    pub from_ts: Option<i64>,
+    /// 结束时间（unix 毫秒，含）
+    #[serde(default)]
+    pub to_ts: Option<i64>,
+    /// 发送者 ID
+    #[serde(default)]
+    pub sender_id: Option<Uuid>,
+    /// 翻页游标：只返回 seq 小于它的更早匹配
+    #[serde(default)]
+    pub before_seq: Option<u64>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReadPositionView {
+    pub user_id: Uuid,
     pub seq: u64,
 }
 
@@ -390,6 +425,37 @@ async fn history(
     }
 }
 
+/// 历史消息检索（按内容 / 日期范围 / 发送者过滤；返回按 seq 倒序的匹配，最新在前）
+async fn search_messages(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(conv_id): Path<Uuid>,
+    Query(q): Query<SearchMessagesQuery>,
+) -> Result<Json<HistoryResponse>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let search = MessageSearch {
+        keyword: q
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        from_ts: q.from_ts,
+        to_ts: q.to_ts,
+        sender_id: q.sender_id,
+        before_seq: q.before_seq,
+        limit: q.limit.clamp(1, 200),
+    };
+    let messages = state
+        .store
+        .search_messages(conv_id, me, &search)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(Json(HistoryResponse { messages }))
+}
+
 /// REST 发送消息（与 WS 发送共用存储与广播链路）
 async fn send_message(
     State(state): State<AppState>,
@@ -507,7 +573,54 @@ async fn mark_read(
         .mark_read(conv_id, me, req.seq)
         .await
         .map_err(ApiError::from_store)?;
+    broadcast_read_receipt(&state, conv_id, me, req.seq).await;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 会话成员已读位点（仅成员可查询；用于客户端恢复历史消息的「已读」展示）
+async fn list_reads(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(conv_id): Path<Uuid>,
+) -> Result<Json<Vec<ReadPositionView>>, ApiError> {
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError(ErrorCode::Unauthorized))?;
+    let conv = state
+        .store
+        .get_conversation(conv_id)
+        .await
+        .ok_or(ApiError(ErrorCode::ConversationNotFound))?;
+    if !conv.members.contains(&me) {
+        return Err(ApiError(ErrorCode::Forbidden));
+    }
+    let rows = state
+        .store
+        .read_positions(conv_id)
+        .await
+        .map_err(ApiError::from_store)?;
+    Ok(Json(
+        rows.into_iter()
+            .map(|(user_id, seq)| ReadPositionView { user_id, seq })
+            .collect(),
+    ))
+}
+
+/// 广播已读回执给会话成员（含已读者本人；客户端按最大位点合并）
+pub(crate) async fn broadcast_read_receipt(
+    state: &AppState,
+    conv_id: Uuid,
+    reader: Uuid,
+    seq: u64,
+) {
+    let Some(members) = delivery_members(conv_id, || state.store.members(conv_id)).await else {
+        return;
+    };
+    let frame = WsFrame::read_receipt_broadcast(conv_id, seq, reader);
+    let _ = state
+        .bus
+        .publish(crate::bus::BusEvent::read_receipt(conv_id, members, frame))
+        .await;
 }
 
 /// 退出群聊：将当前用户从群成员中移除（仅群聊可用）

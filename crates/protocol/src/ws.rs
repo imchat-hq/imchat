@@ -105,6 +105,20 @@ impl WsFrame {
         }
     }
 
+    /// 服务端广播的已读回执：`sender_id` 为已读用户，`conv_seq` 为其已读位点
+    pub fn read_receipt_broadcast(conv_id: Uuid, seq: u64, reader_id: Uuid) -> Self {
+        Self {
+            msg_type: WsMessageType::ReadReceipt,
+            msg_id: None,
+            conv_id: Some(conv_id),
+            conv_seq: Some(seq),
+            client_msg_id: None,
+            sender_id: Some(reader_id),
+            payload: serde_json::Value::Null,
+            ts: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
     pub fn pong() -> Self {
         Self {
             msg_type: WsMessageType::Pong,

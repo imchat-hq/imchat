@@ -59,6 +59,8 @@ export interface MeInfo {
 export interface AuthPublicConfig {
   /** 是否开放自助注册；关闭后登录页隐藏注册入口且后端拒绝注册 */
   registration_enabled: boolean;
+  /** 尚未存在启用中的管理员：登录页展示首启管理员初始化入口 */
+  needs_admin?: boolean;
 }
 
 export interface LoginResponse {
@@ -99,6 +101,13 @@ export interface RegisterRequest {
 export interface RegisterResponse {
   status: string;
   message: string;
+}
+
+/** 首启管理员初始化请求（仅在尚无启用中管理员时允许） */
+export interface BootstrapAdminRequest {
+  username: string;
+  password: string;
+  display_name?: string;
 }
 
 /** 模块注册表项（服务端下发：导航与功能开关，见 auth-service modules.rs） */
@@ -221,6 +230,7 @@ export const ErrCode = {
   AccountDisabled: 1010,
   AccountPending: 1011,
   UsernameTaken: 1012,
+  Conflict: 5002,
 } as const;
 
 // ==================== AI 助手（RAG） ====================

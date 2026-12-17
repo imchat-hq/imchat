@@ -36,6 +36,8 @@ pub enum AuthError {
     UsernameTaken,
     #[error("self registration disabled")]
     RegistrationDisabled,
+    #[error("admin already initialized")]
+    BootstrapAlreadyDone,
     #[error("bad request: {0}")]
     BadRequest(String),
     #[error("directory unavailable")]
@@ -61,6 +63,7 @@ impl AuthError {
             AuthError::AccountPending => E::AccountPending,
             AuthError::UsernameTaken => E::UsernameTaken,
             AuthError::RegistrationDisabled => E::Forbidden,
+            AuthError::BootstrapAlreadyDone => E::Conflict,
             AuthError::BadRequest(_) => E::BadRequest,
             AuthError::SessionUnavailable | AuthError::DirectoryUnavailable => {
                 E::ServiceUnavailable
@@ -151,6 +154,7 @@ mod tests {
         assert_eq!(AuthError::AccountPending.error_code(), E::AccountPending);
         assert_eq!(AuthError::UsernameTaken.error_code(), E::UsernameTaken);
         assert_eq!(AuthError::RegistrationDisabled.error_code(), E::Forbidden);
+        assert_eq!(AuthError::BootstrapAlreadyDone.error_code(), E::Conflict);
         assert_eq!(
             AuthError::BadRequest("x".into()).error_code(),
             E::BadRequest

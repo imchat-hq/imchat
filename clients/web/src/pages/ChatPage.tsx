@@ -47,6 +47,7 @@ import {
   inviteGroupMembers,
   leaveGroup,
   listConversations,
+  listReadPositions,
   recallMessage,
   removeGroupMember,
   renameGroup,
@@ -62,6 +63,7 @@ import { getDepartmentMembers, getDepartmentTree, listUsers, type DepartmentNode
 import { getContactGroupMembers, listContactGroups, type ContactGroup } from '../api/contactGroups';
 import { isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
+import ChatHistoryModal from '../components/ChatHistoryModal';
 
 /** 会话置顶（个人中心 → 聊天；localStorage 持久化，置顶会话恒排在列表最前） */
 const PIN_KEY = 'eim-pinned-chats';
@@ -115,6 +117,8 @@ import type { ChatMessage, Conversation, MsgPayload, UserSummary, WsFrame } from
 type WsStatus = 'connecting' | 'open' | 'reconnecting';
 
 const HISTORY_LIMIT = 50;
+/** 点击历史查询结果跳转时，目标消息前/后各加载的上下文条数 */
+const JUMP_CONTEXT = 25;
 /** 两条消息间隔超过 5 分钟插入时间分隔（同原型 sysmsg） */
 const TIME_GAP_MS = 5 * 60 * 1000;
 
@@ -278,9 +282,17 @@ export default function ChatPage() {
   /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
   const uploads = useUploads(activeId);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  /** 已读回执位点：convId -> (readerId -> 已读到的最大 seq) */
+  const [readSeqs, setReadSeqs] = useState<Record<string, Record<string, number>>>({});
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [oldestSeq, setOldestSeq] = useState<number | null>(null);
+  /** 历史消息跳转：触发滚动定位的计数器 / 高亮 seq / 是否正在浏览历史窗口 */
+  const [jumpTick, setJumpTick] = useState(0);
+  const [highlightSeq, setHighlightSeq] = useState<number | null>(null);
+  const [historyWindow, setHistoryWindow] = useState(false);
+  const jumpTargetRef = useRef<{ msgId: string; seq: number } | null>(null);
+  const jumpTimerRef = useRef<number | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>(() => imSocketStatus());
   const [draft, setDraft] = useState('');
   const [unread, setUnread] = useState<Record<string, number>>(() => store.unread);
@@ -301,6 +313,8 @@ export default function ChatPage() {
   const [sideLoading, setSideLoading] = useState(false);
   /** 会话信息抽屉（群聊：群名/成员/在线状态） */
   const [showInfo, setShowInfo] = useState(false);
+  /** 历史消息查询弹窗 */
+  const [showHistory, setShowHistory] = useState(false);
   /** 群成员搜索关键词 */
   const [infoQuery, setInfoQuery] = useState('');
   /** 群管理：编辑群名 */
@@ -467,6 +481,19 @@ export default function ChatPage() {
       if (frame.msg_type === 'system_notice') {
         const ev = (frame.payload ?? {}) as { event?: string };
         if (ev.event === 'conversation_created') void refreshConvsRef.current();
+        return;
+      }
+      // 已读回执：记录各成员在当前会话的已读位点（仅保留最大值）
+      if (frame.msg_type === 'read_receipt') {
+        const rid = frame.conv_id;
+        const reader = frame.sender_id;
+        const rseq = frame.conv_seq ?? 0;
+        if (!rid || !reader || rseq <= 0) return;
+        setReadSeqs((prev) => {
+          const cur = prev[rid] ?? {};
+          if ((cur[reader] ?? 0) >= rseq) return prev;
+          return { ...prev, [rid]: { ...cur, [reader]: rseq } };
+        });
         return;
       }
       // 注意：服务端 WsMessageType 为 snake_case 序列化（chat/error/ping…）
@@ -750,6 +777,9 @@ export default function ChatPage() {
     setMessages(activeId ? [...real, ...pendingFor(meId, activeId)] : real);
     setHasMore(paging?.hasMore ?? false);
     setOldestSeq(paging?.oldestSeq ?? null);
+    setHistoryWindow(false);
+    setHighlightSeq(null);
+    jumpTargetRef.current = null;
     if (!activeId) return;
 
     let cancelled = false;
@@ -820,6 +850,33 @@ export default function ChatPage() {
     if (latest) syncRef.current?.reconcile(latest);
   }, [activeId, convs]);
 
+  // 进入会话时拉取成员已读位点，恢复历史消息的「已读」展示（WS 仅推送增量）
+  useEffect(() => {
+    if (!activeId) return;
+    let alive = true;
+    void listReadPositions(activeId)
+      .then((rows) => {
+        if (!alive) return;
+        setReadSeqs((prev) => {
+          const cur = { ...(prev[activeId] ?? {}) };
+          let changed = false;
+          for (const r of rows) {
+            if ((cur[r.user_id] ?? 0) < r.seq) {
+              cur[r.user_id] = r.seq;
+              changed = true;
+            }
+          }
+          return changed ? { ...prev, [activeId]: cur } : prev;
+        });
+      })
+      .catch(() => {
+        /* 位点恢复失败不影响消息展示 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeId]);
+
   // ---- 数据层回写（write-through）：页面状态一变就同步到内存数据层，离开页面后不丢 ----
   useEffect(() => {
     store.convs = convs;
@@ -888,11 +945,33 @@ export default function ChatPage() {
     [meId, store],
   );
 
-  // 新消息滚动到底部
+  // 新消息滚动到底部；历史跳转时定位到目标消息并高亮；浏览历史窗口时保持当前位置
   useEffect(() => {
     const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages, activeId, uploads.length]);
+    if (!el) return;
+    const target = jumpTargetRef.current;
+    if (target) {
+      jumpTargetRef.current = null;
+      const node = el.querySelector<HTMLElement>(`[data-seq="${target.seq}"]`);
+      if (node) {
+        node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        setHighlightSeq(target.seq);
+        if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+        jumpTimerRef.current = window.setTimeout(() => setHighlightSeq(null), 2400);
+        return;
+      }
+    }
+    if (historyWindow) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, activeId, uploads.length, jumpTick, historyWindow]);
+
+  // 组件卸载时清理高亮定时器
+  useEffect(
+    () => () => {
+      if (jumpTimerRef.current) window.clearTimeout(jumpTimerRef.current);
+    },
+    [],
+  );
 
   const loadMore = useCallback(async () => {
     if (!activeId || oldestSeqRef.current === null || loadingMore) return;
@@ -923,6 +1002,75 @@ export default function ChatPage() {
       setLoadingMore(false);
     }
   }, [activeId, loadingMore]);
+
+  /** 点击历史查询结果：定位到对应消息（若不在当前消息列表，则按 seq 拉取上下文窗口） */
+  const jumpToMessage = useCallback(
+    async (target: ChatMessage) => {
+      if (!activeId) return;
+      setShowHistory(false);
+      const existing = messages.find(
+        (m) => m.msg_id === target.msg_id || (m.seq && m.seq === target.seq),
+      );
+      if (existing) {
+        jumpTargetRef.current = { msgId: existing.msg_id, seq: existing.seq };
+        setJumpTick((t) => t + 1);
+        return;
+      }
+      const convId = activeId;
+      const owner = syncRef.current;
+      try {
+        const [beforePage, afterPage] = await Promise.all([
+          getHistory(convId, { beforeSeq: target.seq + 1, limit: JUMP_CONTEXT + 1 }),
+          getHistory(convId, { afterSeq: target.seq, limit: JUMP_CONTEXT }),
+        ]);
+        if (activeRef.current !== convId || syncRef.current !== owner) return;
+        const byId = new Map<string, ChatMessage>();
+        for (const m of [...beforePage.messages, ...afterPage.messages]) {
+          if (m.conv_id === convId) byId.set(m.msg_id, m);
+        }
+        byId.set(target.msg_id, target);
+        const win = [...byId.values()].sort(
+          (a, b) => (a.seq || 0) - (b.seq || 0),
+        );
+        if (!win.length) return;
+        const pendingMsgs = messages.filter((m) => m.pending);
+        setMessages([...win, ...pendingMsgs]);
+        setHasMore(beforePage.messages.length === JUMP_CONTEXT + 1);
+        setOldestSeq(win[0].seq || null);
+        setHistoryWindow(true);
+        jumpTargetRef.current = { msgId: target.msg_id, seq: target.seq };
+        setJumpTick((t) => t + 1);
+      } catch (e) {
+        setNotice(errMessage(e));
+      }
+    },
+    [activeId, messages],
+  );
+
+  /** 从历史窗口返回最新一页消息 */
+  const returnToLatest = useCallback(async () => {
+    if (!activeId) return;
+    const convId = activeId;
+    const owner = syncRef.current;
+    try {
+      const page = await getHistory(convId, { limit: HISTORY_LIMIT });
+      if (activeRef.current !== convId || syncRef.current !== owner) return;
+      const msgs = page.messages.filter((m) => m.conv_id === convId);
+      const pendingMsgs = messages.filter((m) => m.pending);
+      setMessages(
+        [...msgs, ...pendingMsgs].sort(
+          (a, b) =>
+            (a.seq || Number.MAX_SAFE_INTEGER) - (b.seq || Number.MAX_SAFE_INTEGER),
+        ),
+      );
+      setHasMore(msgs.length === HISTORY_LIMIT);
+      setOldestSeq(msgs[0]?.seq ?? null);
+      setHistoryWindow(false);
+      setHighlightSeq(null);
+    } catch (e) {
+      setNotice(errMessage(e));
+    }
+  }, [activeId, messages]);
 
   const doSend = async () => {
     const text = draft.trim();
@@ -1698,6 +1846,11 @@ export default function ChatPage() {
   const activeConv = convs.find((c) => c.id === activeId) ?? null;
   const activePeer = activeConv ? peerOf(activeConv) : null;
 
+  // 切换会话时关闭历史查询弹窗
+  useEffect(() => {
+    setShowHistory(false);
+  }, [activeId]);
+
   /** 群成员（含自己）：自己置顶，在线优先，其余按姓名排序 */
   const activeMembers = useMemo(() => {
     if (!activeConv) return [];
@@ -1934,7 +2087,8 @@ export default function ChatPage() {
       nodes.push(
         <div
           key={m.msg_id}
-          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}`}
+          data-seq={m.seq || undefined}
+          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}${highlightSeq === m.seq ? ' jump-highlight' : ''}`}
           onContextMenu={(e) => {
             e.preventDefault();
             setMsgMenu({
@@ -1999,6 +2153,17 @@ export default function ChatPage() {
             </div>
             {/* 引用：气泡下方灰色小字（微信式） */}
             <BubbleQuote payload={m.payload} />
+            {mine && !m.pending && !m.failed && m.seq > 0 && activeConv && (() => {
+              const readers = activeConv.members.filter(
+                (id) => id !== meId && (readSeqs[activeConv.id]?.[id] ?? 0) >= m.seq,
+              ).length;
+              if (readers <= 0) return null;
+              return (
+                <div className="msg-read-state">
+                  {activeConv.kind === 'group' ? `${readers}人已读` : '已读'}
+                </div>
+              );
+            })()}
             </div>
           )}
         </div>,
@@ -2216,6 +2381,13 @@ export default function ChatPage() {
                 )}
               </div>
               <div className="ops">
+                <span
+                  className="ops-btn"
+                  title="查看历史消息"
+                  onClick={() => setShowHistory(true)}
+                >
+                  <Icon name="clock" size="sm" />
+                </span>
                 <span
                   className="ops-btn"
                   style={notifyOn ? { color: 'var(--accent2)' } : undefined}
@@ -2835,6 +3007,15 @@ export default function ChatPage() {
                   </div>
                 </div>
               ))}
+              {historyWindow && (
+                <button
+                  type="button"
+                  className="jump-latest-btn"
+                  onClick={() => void returnToLatest()}
+                >
+                  回到最新消息
+                </button>
+              )}
             </div>
             </div>
 
@@ -3643,6 +3824,21 @@ export default function ChatPage() {
               )}
           </div>
         </>
+      )}
+
+      {/* 历史消息查询弹窗：按内容 / 成员 / 日期范围过滤当前会话历史消息 */}
+      {showHistory && activeConv && (
+        <ChatHistoryModal
+          convId={activeConv.id}
+          title={convName(activeConv)}
+          members={activeMembers}
+          meId={meId}
+          meName={myProfile?.display_name || me?.username || '我'}
+          meAvatar={myProfile?.avatar || ''}
+          meColor={myProfile?.avatar_color || avColor(me?.username ?? 'me')}
+          onClose={() => setShowHistory(false)}
+          onJump={(m) => void jumpToMessage(m)}
+        />
       )}
 
       {/* 转发：选择目标会话 */}

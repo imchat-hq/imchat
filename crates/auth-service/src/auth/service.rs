@@ -9,8 +9,8 @@ use super::{password, AuthError, AuthProvider, UserProfile};
 use common::config::{AuthSection, JwtConfig};
 use common::runtime_config::SecurityPolicyStore;
 use protocol::api::{
-    LoginRequest, LoginResponse, RegisterRequest, RegisterResponse, TotpSetupRequest,
-    TotpSetupResponse, TotpStatusResponse, UserInfo, UserStatus,
+    BootstrapAdminRequest, LoginRequest, LoginResponse, RegisterRequest, RegisterResponse,
+    TotpSetupRequest, TotpSetupResponse, TotpStatusResponse, UserInfo, UserStatus,
 };
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -118,6 +118,8 @@ pub struct AuthService {
     ip_limiter: IpRateLimiter,
     /// 注册 IP 限流（审计 S8）
     register_limiter: IpRateLimiter,
+    /// 首启管理员初始化 IP 限流
+    bootstrap_limiter: IpRateLimiter,
     /// 设备会话槽位（同设备类别后踢前；Redis 可用时多副本共享）
     slots: common::session::DeviceSlots,
 }
@@ -143,6 +145,7 @@ impl AuthService {
             policy,
             ip_limiter: IpRateLimiter::new("login-ip", "EIM_LOGIN_IP_RATE", 30),
             register_limiter: IpRateLimiter::new("register-ip", "EIM_REGISTER_IP_RATE", 10),
+            bootstrap_limiter: IpRateLimiter::new("bootstrap-ip", "EIM_BOOTSTRAP_IP_RATE", 5),
             slots: common::session::DeviceSlots::new(),
         }
     }
@@ -267,6 +270,70 @@ impl AuthService {
     /// 登录：主认证 + 状态门控 + 可选 MFA（不启用 IP 限流，供内部/测试调用）
     pub async fn login(&self, req: &LoginRequest) -> Result<LoginResponse, AuthError> {
         self.login_with_ip(req, None).await
+    }
+
+    /// 是否需要首启管理员引导（尚无启用中的管理员）
+    pub async fn bootstrap_needed(&self) -> Result<bool, AuthError> {
+        let has_admin = self
+            .users
+            .has_active_admin()
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        Ok(!has_admin)
+    }
+
+    /// 首次启动初始化管理员账号：仅在系统尚无启用中管理员时允许。
+    pub async fn bootstrap_admin_with_ip(
+        &self,
+        req: &BootstrapAdminRequest,
+        ip: Option<IpAddr>,
+    ) -> Result<(), AuthError> {
+        if let Some(ip) = ip {
+            if let Err(retry_after_secs) = self.bootstrap_limiter.check(ip).await {
+                tracing::warn!(ip = %ip, retry_after_secs, "管理员初始化被拒：IP 限流");
+                return Err(AuthError::RateLimited { retry_after_secs });
+            }
+        }
+        let username = req.username.trim();
+        let valid = (3..=32).contains(&username.chars().count())
+            && username
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if !valid {
+            return Err(AuthError::BadRequest(
+                "用户名需 3~32 字符，仅限字母、数字、_ . -".into(),
+            ));
+        }
+        if !(8..=64).contains(&req.password.chars().count()) {
+            return Err(AuthError::BadRequest("密码需 8~64 字符".into()));
+        }
+        let display_name = req
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(username);
+        if display_name.chars().count() > 32 {
+            return Err(AuthError::BadRequest("昵称不超过 32 字符".into()));
+        }
+        let hash = password::hash_password(&req.password)
+            .map_err(|e| AuthError::Internal(e.to_string()))?;
+        let mut user = StoredUser::new_local(Uuid::new_v4(), username, display_name, "", hash);
+        user.status = UserStatus::Active;
+        user.roles = vec!["admin".into()];
+        let created = self
+            .users
+            .create_first_admin(&user)
+            .await
+            .map_err(|e| match e {
+                UserStoreError::UsernameTaken(_) => AuthError::UsernameTaken,
+                other => AuthError::Internal(other.to_string()),
+            })?;
+        if !created {
+            return Err(AuthError::BootstrapAlreadyDone);
+        }
+        tracing::info!(user = %username, "首启管理员账号已初始化");
+        Ok(())
     }
 
     /// 登录（带来源 IP：启用 IP 级限流）
@@ -608,6 +675,11 @@ impl AuthService {
         if user.ldap_revoked_at > 0 && claims.iat <= user.ldap_revoked_at / 1000 {
             return Err(AuthError::InvalidCredentials);
         }
+        // 密码变更后旧 refresh 令牌失效（秒级比较；允许同一秒内重新登录签发的新令牌）
+        if user.password_changed_at > 0 && claims.iat < user.password_changed_at / 1000 {
+            tracing::warn!(user = %user.username, "密码已变更，旧 refresh 令牌失效");
+            return Err(AuthError::InvalidCredentials);
+        }
         let policy = self.policy.current();
         let (token, expires_at, new_refresh, refresh_expires_at) = self
             .issue_tokens(
@@ -637,6 +709,15 @@ impl AuthService {
             mfa_bind_required: false,
             mfa_bind_prompts_remaining: 0,
         })
+    }
+
+    /// 密码变更后撤销该用户所有现有会话：
+    /// - access token 的 jti 立即进入吊销集合（网关与各服务拒绝）
+    /// - 旧 refresh token 因签发时间早于 `password_changed_at` 在 `refresh()` 中被拒绝
+    pub async fn revoke_sessions_after_password_change(&self, user_id: Uuid) {
+        let policy = self.policy.current();
+        let access_ttl = self.access_ttl_secs(i64::from(policy.session_ttl_hours) * 3600);
+        common::session::revoke_user_access(user_id, access_ttl.max(60) + 300).await;
     }
 
     /// 登出：吊销当前 access（按 Authorization）与 refresh token
@@ -861,6 +942,46 @@ mod tests {
             .unwrap();
         assert_eq!(new_login.user.id, login.user.id);
         assert!(common::session::is_revoked(&access.jti).await);
+    }
+
+    #[tokio::test]
+    async fn password_change_revokes_existing_sessions() {
+        let store = mem_store();
+        let hash = crate::auth::password::hash_password("oldpass123").unwrap();
+        let mut user = StoredUser::new_local(Uuid::new_v4(), "pwduser", "改密用户", "IT", hash);
+        user.status = UserStatus::Active;
+        store.create_local(&user).await.unwrap();
+        let svc = service_with_store(false, store.clone());
+
+        let login = svc
+            .login(&login_req("pwduser", "oldpass123", None))
+            .await
+            .unwrap();
+        let access = common::jwt::decode(svc.jwt_config(), &login.token).unwrap();
+        let refresh = login.refresh_token.clone().unwrap();
+
+        // 跨过一秒，确保新时间戳与旧令牌 iat 不同（秒级比较）
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        let new_hash = crate::auth::password::hash_password("newpass456").unwrap();
+        store.set_password_hash(user.id, &new_hash).await.unwrap();
+        svc.revoke_sessions_after_password_change(user.id).await;
+
+        assert!(common::session::is_revoked(&access.jti).await);
+        assert!(matches!(
+            svc.refresh(&refresh).await,
+            Err(AuthError::InvalidCredentials)
+        ));
+        // 新密码可重新登录并拿到未被吊销的新会话
+        assert!(svc
+            .login(&login_req("pwduser", "oldpass123", None))
+            .await
+            .is_err());
+        let relogin = svc
+            .login(&login_req("pwduser", "newpass456", None))
+            .await
+            .unwrap();
+        let new_access = common::jwt::decode(svc.jwt_config(), &relogin.token).unwrap();
+        assert!(!common::session::is_revoked(&new_access.jti).await);
     }
 
     #[tokio::test]

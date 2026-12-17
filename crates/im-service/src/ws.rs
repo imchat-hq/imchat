@@ -175,18 +175,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: SessionClaims
                                     WsMessageType::Ping => {
                                         let _ = tx.try_send(Outbound::Frame(WsFrame::pong()));
                                     }
-                                    // 已读回执：推进 last_read_seq，不产生 HTTP 请求
+                                    // 已读回执：推进 last_read_seq 并广播给会话成员
                                     WsMessageType::ReadReceipt => {
                                         if let (Some(conv_id), Some(seq)) = (frame.conv_id, frame.conv_seq) {
                                             if seq > 0 {
-                                                if let Err(e) =
-                                                    state.store.mark_read(conv_id, user_id, seq).await
-                                                {
-                                                    tracing::warn!(
+                                                match state.store.mark_read(conv_id, user_id, seq).await {
+                                                    Ok(()) => {
+                                                        crate::routes::broadcast_read_receipt(
+                                                            &state, conv_id, user_id, seq,
+                                                        )
+                                                        .await;
+                                                    }
+                                                    Err(e) => tracing::warn!(
                                                         ?conv_id,
                                                         ?user_id,
                                                         "WS 已读位点推进失败: {e}"
-                                                    );
+                                                    ),
                                                 }
                                             }
                                         }
