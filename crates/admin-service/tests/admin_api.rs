@@ -1831,16 +1831,38 @@ async fn capability_config_internal_and_admin_flow() {
     .await;
     assert_eq!(status, 400, "standalone 不允许 pubsub: {v}");
 
-    // Stream 预留：明确拒绝
+    // Stream 模式：单机拒绝，切到 cluster 后可保存且密码掩码
     let (status, v) = api_req(
         &app,
         axum::http::Method::PUT,
         "/api/v1/admin/capabilities/bus",
         Some(&admin),
-        Some(serde_json::json!({"params": {"mode": "stream", "channel": "im:events", "redis_url": "redis://10.0.0.20:6379/0"}})),
+        Some(serde_json::json!({"enabled": true, "params": {"mode": "stream", "channel": "im:events", "redis_url": "redis://eim:stream-secret@10.0.0.20:6379/0"}})),
     )
     .await;
-    assert_eq!(status, 400, "{v}");
+    assert_eq!(status, 400, "standalone 不允许 stream: {v}");
+
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/deployment",
+        Some(&admin),
+        Some(serde_json::json!({"params": {"mode": "cluster"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/admin/capabilities/bus",
+        Some(&admin),
+        Some(serde_json::json!({"enabled": true, "params": {"mode": "stream", "channel": "im:events", "redis_url": "redis://eim:stream-secret@10.0.0.20:6379/0"}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["params"]["mode"], "stream");
+    assert!(v["params"]["redis_url"].as_str().unwrap().contains("***"));
+    assert!(!v.to_string().contains("stream-secret"));
 
     // 未知能力 → 404
     let (status, _) = api_req(

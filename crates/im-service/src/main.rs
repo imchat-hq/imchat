@@ -49,6 +49,21 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(PgStore::connect(&settings.database.url, settings.database.max_connections).await?)
     };
 
+    // Redis Stream 每节点独立消费组依赖稳定节点标识：未显式配置时用 主机名:监听地址，
+    // 保证同一节点重启后仍能补消费自己未 ACK 的 pending 消息
+    if std::env::var("EIM_NODE_ID")
+        .ok()
+        .map(|v| v.trim().is_empty())
+        .unwrap_or(true)
+    {
+        let host = std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .unwrap_or_else(|_| "im-node".into());
+        let node_id = format!("{host}:{}", settings.server.addr);
+        std::env::set_var("EIM_NODE_ID", &node_id);
+        tracing::info!(node_id = %node_id, "未配置 EIM_NODE_ID，使用默认节点标识");
+    }
+
     let state = AppState::new(store, settings.clone());
 
     // 能力配置轮询：admin_url + 内部令牌齐备时启用（部署模式/消息总线热更新）

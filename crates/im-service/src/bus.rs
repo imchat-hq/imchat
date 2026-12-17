@@ -3,6 +3,7 @@
 //! 设计见 docs/06-可配置部署架构与消息总线设计.md：
 //! - `MemoryBus`：tokio::broadcast，单进程（默认，无新增依赖）；
 //! - `RedisPubSubBus`：Redis PUBLISH/SUBSCRIBE，至多一次，丢事件由 conv_seq 补拉兜底；
+//! - `RedisStreamBus`：Redis Stream + 每节点独立消费组，至少一次（未 ACK 可补消费）；
 //! - `BusSupervisor`：按管理端下发的 bus 能力配置热切换，失败自动回落本地广播。
 //!
 //! 事件投递采用统一写扩散：事件带 `members`（群 ≤1000），每个节点只投递给
@@ -275,11 +276,315 @@ impl EventBus for RedisPubSubBus {
     }
 }
 
+// ==================== Redis Stream 总线 ====================
+
+/// Stream 近似裁剪长度：约保留最近 10 万条事件，防止 Redis 内存无限增长
+pub const STREAM_MAX_LEN: usize = 100_000;
+/// 单次 XREADGROUP 拉取条数
+const STREAM_READ_COUNT: usize = 100;
+/// 无新事件时的轮询间隔（非阻塞读，避免占用连接的阻塞命令与超时问题）
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Redis Stream 总线（至少一次投递）。
+///
+/// Redis Stream 的消费组是"竞争消费"：同一消费组内一条消息只会投给一个消费者。
+/// 而 IM 多节点需要广播（每个节点都要拿到事件再投递给本节点在线用户），因此
+/// **每个节点使用独立消费组** `im-node:{node_id}` 消费同一条 Stream，
+/// 消费成功后 `XACK`；节点重连/重启后先用 `XREADGROUP ... 0` 补消费自己未 ACK
+/// 的 pending 消息，再切到 `>` 消费新消息。重复投递由客户端 `msg_id`/`seq` 去重。
+pub struct RedisStreamBus {
+    url: String,
+    stream: String,
+    group: String,
+    consumer: String,
+    publisher: tokio::sync::Mutex<Option<RedisConn>>,
+}
+
+impl RedisStreamBus {
+    /// 建立并验证连接（认证/选库 + 创建消费组），成功后才进入热切换。
+    pub async fn connect(url: &str, stream: &str, node_id: &str) -> anyhow::Result<Self> {
+        let stream = stream.trim();
+        let node = node_id.trim();
+        if stream.is_empty() {
+            anyhow::bail!("Redis Stream 名称不能为空");
+        }
+        if node.is_empty() {
+            anyhow::bail!("Redis Stream 节点标识不能为空");
+        }
+        let conn = RedisConn::connect(url).await?;
+        let bus = Self {
+            url: url.trim().to_string(),
+            stream: stream.to_string(),
+            group: format!("im-node:{node}"),
+            consumer: node.to_string(),
+            publisher: tokio::sync::Mutex::new(Some(conn)),
+        };
+        // 建组用独立连接：失败直接返回错误，由监管决定是否降级
+        let mut group_conn = RedisConn::connect(&bus.url).await?;
+        bus.ensure_group(&mut group_conn).await?;
+        Ok(bus)
+    }
+
+    async fn ensure_group(&self, conn: &mut RedisConn) -> anyhow::Result<()> {
+        match conn
+            .command(&[
+                b"XGROUP",
+                b"CREATE",
+                self.stream.as_bytes(),
+                self.group.as_bytes(),
+                b"$",
+                b"MKSTREAM",
+            ])
+            .await?
+        {
+            Resp::Simple(s) if s.eq_ignore_ascii_case("OK") => Ok(()),
+            Resp::Error(e) if e.contains("BUSYGROUP") => Ok(()),
+            Resp::Error(e) => anyhow::bail!("Redis XGROUP CREATE 失败：{e}"),
+            other => anyhow::bail!("Redis XGROUP CREATE 响应异常：{other:?}"),
+        }
+    }
+
+    async fn publish_once(
+        conn: &mut RedisConn,
+        stream: &str,
+        payload: &[u8],
+    ) -> anyhow::Result<()> {
+        let max_len = STREAM_MAX_LEN.to_string();
+        match conn
+            .command(&[
+                b"XADD",
+                stream.as_bytes(),
+                b"MAXLEN",
+                b"~",
+                max_len.as_bytes(),
+                b"*",
+                b"event",
+                payload,
+            ])
+            .await?
+        {
+            Resp::Simple(_) | Resp::Bulk(_) => Ok(()),
+            Resp::Error(e) => anyhow::bail!("Redis XADD 失败：{e}"),
+            other => anyhow::bail!("Redis XADD 响应异常：{other:?}"),
+        }
+    }
+
+    async fn read_group(
+        &self,
+        conn: &mut RedisConn,
+        start: &[u8],
+    ) -> anyhow::Result<Vec<(String, Option<Vec<u8>>)>> {
+        let count = STREAM_READ_COUNT.to_string();
+        let resp = conn
+            .command(&[
+                b"XREADGROUP",
+                b"GROUP",
+                self.group.as_bytes(),
+                self.consumer.as_bytes(),
+                b"COUNT",
+                count.as_bytes(),
+                b"STREAMS",
+                self.stream.as_bytes(),
+                start,
+            ])
+            .await?;
+        parse_xreadgroup_response(resp)
+    }
+
+    /// 投递并确认：先同步交给本节点 handler，再批量 XACK。
+    /// handler 异常/解析失败也 ACK，避免毒丸消息永久卡住消费组。
+    async fn process_entries(
+        &self,
+        conn: &mut RedisConn,
+        handler: &EventHandler,
+        entries: Vec<(String, Option<Vec<u8>>)>,
+    ) -> anyhow::Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        for (id, payload) in &entries {
+            match payload {
+                Some(bytes) => match serde_json::from_slice::<BusEvent>(bytes) {
+                    Ok(ev) => handler(ev),
+                    Err(e) => {
+                        tracing::warn!(stream = %self.stream, id = %id, "Stream 事件解析失败，已跳过: {e}");
+                    }
+                },
+                None => {
+                    tracing::warn!(stream = %self.stream, id = %id, "Stream 事件缺少 event 字段，已跳过");
+                }
+            }
+        }
+        let mut cmd: Vec<&[u8]> = Vec::with_capacity(3 + entries.len());
+        cmd.push(b"XACK");
+        cmd.push(self.stream.as_bytes());
+        cmd.push(self.group.as_bytes());
+        for (id, _) in &entries {
+            cmd.push(id.as_bytes());
+        }
+        match conn.command(&cmd).await? {
+            Resp::Int(_) => Ok(()),
+            Resp::Error(e) => anyhow::bail!("Redis XACK 失败：{e}"),
+            other => anyhow::bail!("Redis XACK 响应异常：{other:?}"),
+        }
+    }
+
+    async fn consume_loop(&self, handler: &EventHandler) -> anyhow::Result<()> {
+        let mut conn = RedisConn::connect(&self.url).await?;
+        self.ensure_group(&mut conn).await?;
+
+        // 重连后先补消费本节点尚未 ACK 的 pending 消息（最多处理当前积压）
+        loop {
+            let entries = self.read_group(&mut conn, b"0").await?;
+            if entries.is_empty() {
+                break;
+            }
+            self.process_entries(&mut conn, handler, entries).await?;
+        }
+
+        tracing::info!(
+            stream = %self.stream,
+            group = %self.group,
+            consumer = %self.consumer,
+            addr = %conn.endpoint(),
+            "Redis Stream 总线已订阅"
+        );
+
+        loop {
+            let entries = self.read_group(&mut conn, b">").await?;
+            if entries.is_empty() {
+                tokio::time::sleep(STREAM_POLL_INTERVAL).await;
+                continue;
+            }
+            self.process_entries(&mut conn, handler, entries).await?;
+        }
+    }
+}
+
+/// 解析 `XREADGROUP ... STREAMS stream >` 响应：
+/// `[[stream, [[id, [field, value, ...]], ...]], ...]`
+fn parse_xreadgroup_response(resp: Resp) -> anyhow::Result<Vec<(String, Option<Vec<u8>>)>> {
+    match resp {
+        Resp::Array(None) => Ok(Vec::new()),
+        Resp::Array(Some(streams)) => {
+            let mut out = Vec::new();
+            for stream in streams {
+                let Resp::Array(Some(parts)) = stream else {
+                    continue;
+                };
+                if parts.len() < 2 {
+                    continue;
+                }
+                let Resp::Array(Some(messages)) = &parts[1] else {
+                    continue;
+                };
+                for msg in messages {
+                    let Resp::Array(Some(fields)) = msg else {
+                        continue;
+                    };
+                    if fields.len() < 2 {
+                        continue;
+                    }
+                    let id = match &fields[0] {
+                        Resp::Bulk(Some(b)) => String::from_utf8_lossy(b).into_owned(),
+                        _ => continue,
+                    };
+                    let payload = match &fields[1] {
+                        Resp::Array(Some(kv)) => {
+                            let mut found = None;
+                            let mut i = 0;
+                            while i + 1 < kv.len() {
+                                if let Resp::Bulk(Some(k)) = &kv[i] {
+                                    if k == b"event" {
+                                        if let Resp::Bulk(Some(v)) = &kv[i + 1] {
+                                            found = Some(v.clone());
+                                            break;
+                                        }
+                                    }
+                                }
+                                i += 2;
+                            }
+                            found
+                        }
+                        _ => None,
+                    };
+                    out.push((id, payload));
+                }
+            }
+            Ok(out)
+        }
+        Resp::Error(e) => anyhow::bail!("Redis XREADGROUP 失败：{e}"),
+        other => anyhow::bail!("Redis XREADGROUP 响应异常：{other:?}"),
+    }
+}
+
+/// 本节点标识：优先 `EIM_NODE_ID`，否则 `hostname:pid`。
+/// main 启动时会用 `hostname:监听地址` 填充，使同一节点重启后仍能补消费自己的 pending。
+fn default_node_id() -> String {
+    if let Some(id) = std::env::var("EIM_NODE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return id;
+    }
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "im-node".into());
+    format!("{host}:{}", std::process::id())
+}
+
+#[async_trait]
+impl EventBus for RedisStreamBus {
+    fn kind(&self) -> &'static str {
+        "redis-stream"
+    }
+
+    async fn publish(&self, event: &BusEvent) -> anyhow::Result<()> {
+        let payload = serde_json::to_vec(event)?;
+        let mut guard = self.publisher.lock().await;
+        let mut last_err: Option<anyhow::Error> = None;
+        for _ in 0..2 {
+            if guard.is_none() {
+                match RedisConn::connect(&self.url).await {
+                    Ok(c) => *guard = Some(c),
+                    Err(e) => return Err(e),
+                }
+            }
+            match guard.as_mut() {
+                Some(conn) => match Self::publish_once(conn, &self.stream, &payload).await {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = Some(e);
+                        *guard = None;
+                    }
+                },
+                None => break,
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Redis Stream 发布连接不可用")))
+    }
+
+    async fn run(self: Arc<Self>, handler: EventHandler) -> anyhow::Result<()> {
+        let mut backoff = 1u64;
+        loop {
+            match self.consume_loop(&handler).await {
+                Ok(()) => backoff = 1,
+                Err(e) => {
+                    tracing::warn!(err = %e, "Redis Stream 总线消费中断，{}s 后重连", backoff);
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(10);
+        }
+    }
+}
+
 // ==================== 总线监管（热切换） ====================
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BusStatus {
-    /// 当前生效总线：memory / redis-pubsub
+    /// 当前生效总线：memory / redis-pubsub / redis-stream
     pub bus: String,
     /// 已应用的 bus 配置版本
     pub bus_version: u64,
@@ -372,12 +677,13 @@ impl BusSupervisor {
         }
     }
 
-    fn switch_to_redis(&self, bus: Arc<RedisPubSubBus>) {
+    fn switch_to_redis_bus(&self, bus: Arc<dyn EventBus>) {
+        let kind = bus.kind();
         let handler = self.handler.clone();
         let bus_for_run = bus.clone();
         let handle = tokio::spawn(async move {
             if let Err(e) = bus_for_run.run(handler).await {
-                tracing::error!("Redis 总线订阅循环退出: {e}");
+                tracing::error!(bus = kind, "Redis 总线订阅循环退出: {e}");
             }
         });
         if let Some(old) = self.runner.lock().unwrap().replace(handle) {
@@ -385,11 +691,11 @@ impl BusSupervisor {
         }
         *self.current.write().unwrap() = bus;
         if let Ok(mut st) = self.status.lock() {
-            st.bus = "redis-pubsub".into();
+            st.bus = kind.to_string();
             st.degraded = false;
             st.last_error = None;
         }
-        tracing::info!("已切换到 Redis Pub/Sub 总线");
+        tracing::info!(bus = kind, "已切换到 Redis 总线");
     }
 
     pub fn status(&self) -> BusStatus {
@@ -431,19 +737,7 @@ impl BusSupervisor {
                     st.bus_version = cfg.version;
                 }
             }
-            BusMode::Stream => {
-                tracing::warn!(
-                    version = cfg.version,
-                    "Redis Stream 总线未实现，保持本地广播"
-                );
-                self.switch_to_memory();
-                if let Ok(mut st) = self.status.lock() {
-                    st.bus_version = cfg.version;
-                    st.degraded = true;
-                    st.last_error = Some("stream 总线未实现".into());
-                }
-            }
-            BusMode::Pubsub => {
+            bus_mode @ (BusMode::Pubsub | BusMode::Stream) => {
                 if mode == DeploymentMode::Standalone {
                     tracing::warn!(
                         version = cfg.version,
@@ -455,21 +749,35 @@ impl BusSupervisor {
                     }
                     return;
                 }
+                let expected_kind = if bus_mode == BusMode::Stream {
+                    "redis-stream"
+                } else {
+                    "redis-pubsub"
+                };
                 let already = {
                     let cur = self.current.read().unwrap();
                     let st = self.status.lock().unwrap();
-                    cur.kind() == "redis-pubsub" && st.bus_version == cfg.version
+                    cur.kind() == expected_kind && st.bus_version == cfg.version
                 };
                 if already {
                     return;
                 }
                 let url = interpolate_env(&cfg.params.redis_url);
-                match RedisPubSubBus::connect(&url, &cfg.params.channel).await {
+                let connected: anyhow::Result<Arc<dyn EventBus>> = if bus_mode == BusMode::Stream {
+                    RedisStreamBus::connect(&url, &cfg.params.channel, &default_node_id())
+                        .await
+                        .map(|b| Arc::new(b) as Arc<dyn EventBus>)
+                } else {
+                    RedisPubSubBus::connect(&url, &cfg.params.channel)
+                        .await
+                        .map(|b| Arc::new(b) as Arc<dyn EventBus>)
+                };
+                match connected {
                     Ok(bus) => {
                         if let Ok(mut st) = self.status.lock() {
                             st.bus_version = cfg.version;
                         }
-                        self.switch_to_redis(Arc::new(bus));
+                        self.switch_to_redis_bus(bus);
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -633,5 +941,190 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         handle.abort();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    // ---------- Redis Stream 解析单测 ----------
+
+    fn bulk(s: &str) -> Resp {
+        Resp::Bulk(Some(s.as_bytes().to_vec()))
+    }
+
+    fn xreadgroup_sample(id: &str, payload: &[u8]) -> Resp {
+        Resp::Array(Some(vec![Resp::Array(Some(vec![
+            bulk("im:events"),
+            Resp::Array(Some(vec![Resp::Array(Some(vec![
+                bulk(id),
+                Resp::Array(Some(vec![
+                    bulk("event"),
+                    Resp::Bulk(Some(payload.to_vec())),
+                ])),
+            ]))])),
+        ]))]))
+    }
+
+    #[test]
+    fn parse_xreadgroup_response_extracts_event_field() {
+        let resp = xreadgroup_sample("1700000000000-0", b"{\"v\":1}");
+        let entries = parse_xreadgroup_response(resp).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "1700000000000-0");
+        assert_eq!(entries[0].1.as_deref(), Some(&b"{\"v\":1}"[..]));
+
+        // 空结果（XREADGROUP 无新消息返回 *-1 / nil）
+        assert!(parse_xreadgroup_response(Resp::Array(None))
+            .unwrap()
+            .is_empty());
+        // Redis 错误（如 NOGROUP）必须上抛，触发重连/建组
+        assert!(parse_xreadgroup_response(Resp::Error("NOGROUP No such key".into())).is_err());
+    }
+
+    #[test]
+    fn parse_xreadgroup_response_skips_missing_event_field() {
+        let resp = Resp::Array(Some(vec![Resp::Array(Some(vec![
+            bulk("im:events"),
+            Resp::Array(Some(vec![Resp::Array(Some(vec![
+                bulk("1700000000000-1"),
+                Resp::Array(Some(vec![bulk("other"), bulk("x")])),
+            ]))])),
+        ]))]));
+        let entries = parse_xreadgroup_response(resp).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].1.is_none());
+    }
+
+    // ---------- Redis Stream 集成测试（门控：EIM_TEST_REDIS_URL） ----------
+
+    /// 多节点广播：不同 node_id 各自独立消费组，均应收到同一条事件
+    #[tokio::test]
+    async fn redis_stream_broadcasts_to_each_node_once() {
+        let Ok(url) = std::env::var("EIM_TEST_REDIS_URL") else {
+            return;
+        };
+        let stream = format!("eim:test:{}", Uuid::new_v4());
+        let bus_a = Arc::new(
+            RedisStreamBus::connect(&url, &stream, &format!("node-a-{}", Uuid::new_v4()))
+                .await
+                .unwrap(),
+        );
+        let bus_b = Arc::new(
+            RedisStreamBus::connect(&url, &stream, &format!("node-b-{}", Uuid::new_v4()))
+                .await
+                .unwrap(),
+        );
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let ha = hits_a.clone();
+        let hb = hits_b.clone();
+        let task_a = tokio::spawn(bus_a.clone().run(Arc::new(move |_| {
+            ha.fetch_add(1, Ordering::SeqCst);
+        })));
+        let task_b = tokio::spawn(bus_b.clone().run(Arc::new(move |_| {
+            hb.fetch_add(1, Ordering::SeqCst);
+        })));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let conv = Uuid::new_v4();
+        bus_a
+            .publish(&BusEvent::chat(conv, 1, vec![Uuid::new_v4()], frame(conv)))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        task_a.abort();
+        task_b.abort();
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    /// 离线补消费：节点首次连接建组后下线，期间发布的事件在相同 node_id 重连后补收
+    #[tokio::test]
+    async fn redis_stream_offline_messages_replayed_on_reconnect() {
+        let Ok(url) = std::env::var("EIM_TEST_REDIS_URL") else {
+            return;
+        };
+        let stream = format!("eim:test:{}", Uuid::new_v4());
+        let node = format!("node-{}", Uuid::new_v4());
+        let bus = Arc::new(RedisStreamBus::connect(&url, &stream, &node).await.unwrap());
+        let hits_first = Arc::new(AtomicUsize::new(0));
+        let h1 = hits_first.clone();
+        let task = tokio::spawn(bus.clone().run(Arc::new(move |_| {
+            h1.fetch_add(1, Ordering::SeqCst);
+        })));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 节点离线期间发布
+        let conv = Uuid::new_v4();
+        bus.publish(&BusEvent::chat(conv, 1, vec![Uuid::new_v4()], frame(conv)))
+            .await
+            .unwrap();
+
+        // 相同 node_id 重连：同一消费组继续读取，补收离线期间事件
+        let bus2 = Arc::new(RedisStreamBus::connect(&url, &stream, &node).await.unwrap());
+        let hits_reconnect = Arc::new(AtomicUsize::new(0));
+        let h2 = hits_reconnect.clone();
+        let task2 = tokio::spawn(bus2.clone().run(Arc::new(move |_| {
+            h2.fetch_add(1, Ordering::SeqCst);
+        })));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        task2.abort();
+        assert_eq!(hits_first.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_reconnect.load(Ordering::SeqCst), 1);
+    }
+
+    /// pending 补消费：上一次进程读到但未 ACK 的消息，重连后先由 `0` 补投递并 ACK
+    #[tokio::test]
+    async fn redis_stream_pending_unacked_delivered_on_reconnect() {
+        let Ok(url) = std::env::var("EIM_TEST_REDIS_URL") else {
+            return;
+        };
+        let stream = format!("eim:test:{}", Uuid::new_v4());
+        let node = format!("node-{}", Uuid::new_v4());
+        let group = format!("im-node:{node}");
+        let bus = RedisStreamBus::connect(&url, &stream, &node).await.unwrap();
+        let conv = Uuid::new_v4();
+        bus.publish(&BusEvent::chat(conv, 1, vec![Uuid::new_v4()], frame(conv)))
+            .await
+            .unwrap();
+
+        // 模拟上一进程已读入 pending 但未 ACK 就崩溃
+        let mut conn = RedisConn::connect(&url).await.unwrap();
+        let resp = conn
+            .command(&[
+                b"XREADGROUP",
+                b"GROUP",
+                group.as_bytes(),
+                node.as_bytes(),
+                b"COUNT",
+                b"10",
+                b"STREAMS",
+                stream.as_bytes(),
+                b">",
+            ])
+            .await
+            .unwrap();
+        assert_eq!(parse_xreadgroup_response(resp).unwrap().len(), 1);
+
+        // 相同 node_id 重连：应从 `0` 补消费 pending 并 ACK
+        let bus2 = Arc::new(RedisStreamBus::connect(&url, &stream, &node).await.unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let task = tokio::spawn(bus2.clone().run(Arc::new(move |_| {
+            h.fetch_add(1, Ordering::SeqCst);
+        })));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        task.abort();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // 已 ACK：再次连接同一 node_id 不应重复投递 pending
+        let bus3 = Arc::new(RedisStreamBus::connect(&url, &stream, &node).await.unwrap());
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let h2 = hits2.clone();
+        let task2 = tokio::spawn(bus3.clone().run(Arc::new(move |_| {
+            h2.fetch_add(1, Ordering::SeqCst);
+        })));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        task2.abort();
+        assert_eq!(hits2.load(Ordering::SeqCst), 0);
     }
 }

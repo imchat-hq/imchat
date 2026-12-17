@@ -146,14 +146,14 @@ impl DeploymentParams {
     }
 }
 
-/// 总线模式（stream 预留，选到即明确拒绝）
+/// 总线模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BusMode {
     #[default]
     Memory,
     Pubsub,
-    /// 预留：Redis Stream（本期未实现）
+    /// Redis Stream：至少一次投递，每个节点独立消费组
     Stream,
 }
 
@@ -206,14 +206,18 @@ pub fn validate_deployment(p: &DeploymentParams) -> Result<(), String> {
 pub fn validate_bus(p: &BusParams, deployment: DeploymentMode) -> Result<(), String> {
     match p.mode {
         BusMode::Memory => Ok(()),
-        BusMode::Stream => Err("Redis Stream 总线本期未实现，请选择 memory 或 pubsub".into()),
-        BusMode::Pubsub => {
+        BusMode::Pubsub | BusMode::Stream => {
             if p.channel.trim().is_empty() {
                 return Err("频道名不能为空".into());
             }
             let url = p.redis_url.trim();
             if url.is_empty() {
-                return Err("pubsub 模式必须填写 Redis 地址".into());
+                let label = if p.mode == BusMode::Stream {
+                    "stream"
+                } else {
+                    "pubsub"
+                };
+                return Err(format!("{label} 模式必须填写 Redis 地址"));
             }
             if !(url.starts_with("redis://") || url.starts_with("rediss://")) {
                 return Err("Redis 地址必须以 redis:// 或 rediss:// 开头".into());
@@ -441,9 +445,15 @@ mod tests {
         p.channel = "im:events".into();
         p.mode = BusMode::Stream;
         assert!(
-            validate_bus(&p, DeploymentMode::Cluster).is_err(),
-            "stream 未实现"
+            validate_bus(&p, DeploymentMode::Cluster).is_ok(),
+            "stream 模式合法"
         );
+        assert!(
+            validate_bus(&p, DeploymentMode::Standalone).is_err(),
+            "standalone 不允许 stream"
+        );
+        p.redis_url = "http://x".into();
+        assert!(validate_bus(&p, DeploymentMode::Cluster).is_err());
     }
 
     #[test]

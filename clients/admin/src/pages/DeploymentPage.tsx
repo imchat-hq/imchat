@@ -238,7 +238,7 @@ export default function DeploymentPage() {
   if (error && !deployment && !bus) return <div className="page-error">{error}</div>;
   if (!deployment || !bus) return <div className="page-center">加载中…</div>;
 
-  const pubsubBlocked = busMode === 'pubsub' && mode === 'standalone';
+  const pubsubBlocked = busMode !== 'memory' && mode === 'standalone';
 
   const nodeColumns: ColumnsType<ServiceInstance> = [
     {
@@ -360,7 +360,8 @@ export default function DeploymentPage() {
         style={{ marginBottom: 14 }}
       >
         <div className="section-desc">
-          多节点部署时，消息通过 Redis Pub/Sub 投递到其他节点。未启用或 Redis 不可用时，
+          多节点部署时，消息通过 Redis 投递到其他节点：pubsub 至多一次，stream 每个节点独立消费组、
+          未 ACK 可补消费（至少一次，客户端按 msg_id 去重）。未启用或 Redis 不可用时，
           按「允许降级」继续本地广播，消息仍落库，客户端重连可补拉。
         </div>
 
@@ -371,20 +372,20 @@ export default function DeploymentPage() {
 
           <Row gutter={16}>
             <Col xs={24} md={12}>
-              <Form.Item label="总线模式" extra="生产多节点请选择 pubsub">
+              <Form.Item label="总线模式" extra="生产多节点推荐 pubsub（简单）或 stream（至少一次）">
                 <Select
                   value={busMode}
                   onChange={(value) => setBusMode(value as BusMode)}
                   options={[
                     { value: 'memory', label: 'memory（进程内）' },
                     { value: 'pubsub', label: 'pubsub（Redis 发布订阅）' },
-                    { value: 'stream', label: 'stream（预留，未实现）' },
+                    { value: 'stream', label: 'stream（Redis Stream）' },
                   ]}
                 />
               </Form.Item>
             </Col>
             <Col xs={24} md={12}>
-              <Form.Item label="频道名" extra="所有 im-service 节点订阅同一频道">
+              <Form.Item label="频道名" extra="所有 im-service 节点使用同一频道/Stream 名称">
                 <Input
                   className="mono"
                   value={channel}
@@ -420,7 +421,7 @@ export default function DeploymentPage() {
           <Alert
             type="warning"
             showIcon
-            title="当前部署模式为「单机」，保存 pubsub 会被拒绝：请先将部署模式切换为「单机房多节点」。"
+            title="当前部署模式为「单机」，保存 pubsub/stream 会被拒绝：请先将部署模式切换为「单机房多节点」。"
             style={{ marginTop: 12 }}
           />
         )}
