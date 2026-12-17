@@ -16,6 +16,7 @@
 
 ## 目录
 
+- [界面预览](#界面预览)
 - [功能特性](#功能特性)
 - [服务与端口](#服务与端口)
 - [技术栈](#技术栈)
@@ -33,6 +34,17 @@
 - [已知限制](#已知限制)
 - [许可证](#许可证)
 - [参与贡献](#参与贡献)
+- [当前状态](#当前状态)
+
+---
+
+## 界面预览
+
+| 登录页 | 通讯录与群组 |
+| --- | --- |
+| ![登录页](screenshots/login.png) | ![通讯录与群组](screenshots/contacts-groups.jpg) |
+
+> 聊天、邮件、待办、AI 助手、会议、桌面端便利贴与管理后台请在本地启动后查看（见[快速开始](#快速开始)）。
 
 ---
 
@@ -85,7 +97,7 @@
 - 登录锁定（5 次 / 15 分钟）、登录 IP 限流（支持 Redis 共享计数）
 - **多端在线策略**：PC 与手机可同时在线，同类设备「后踢前」，管理后台独立类别不互踢（详见[认证与会话策略](#认证与会话策略)）
 - MFA 策略、会话 TTL、绑定提醒次数（管理端可配，auth 热加载）
-- 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录、auth/task 无数据库拒绝启动（禁止内存存储）
+- 严格模式：`EIM_ENV=production` 时弱密钥/空密钥拒绝启动、禁用演示目录、auth/im/meet/task/mail/config 无数据库拒绝启动（禁止内存/文件存储兜底）
 - 隐私字段（手机/座机/邮箱/生日/签名）仅 admin 或本人可见
 
 ### 管理后台
@@ -421,7 +433,7 @@ imchat/
 ### 优先级
 
 ```
-代码默认值 → TOML → 环境变量覆盖 → 运行时 JSON（data/*.json）
+代码默认值 → config/*.toml → EIM_* 环境变量 → 配置中心 overlay（已接入服务）→ data/*.json 运行态
 ```
 
 ### TOML
@@ -447,12 +459,18 @@ imchat/
 | `EIM_ENV` | `dev` | `production` 启用严格校验：弱密钥/空密钥拒绝启动、禁用 mock 演示目录、禁用文件存储 |
 | `EIM_STRICT_SECURITY` | 空 | `1`/`true` 等价严格校验（本地验证用） |
 | `EIM_DATABASE_URL` | 空 | 覆盖各服务数据库地址；空 = 内存/文件存储（仅开发单副本；严格模式 auth/im/meet/task/mail/config 拒绝启动） |
+| `EIM_REPLICAS` | 1 | 副本数；`>1` 时禁止内存/本地文件存储，且必须配置 `EIM_INTERNAL_TOKEN`，否则拒绝启动 |
+| `EIM_ALLOW_FILE_STORAGE` | 空 | 生产模式确需本地文件存储时显式设 `1`（仅限单副本） |
 | `EIM_REDIS_URL` | 空 | 覆盖 Redis 地址；空 = 单机模式 |
+| `EIM_NODE_ID` | 空 | im-service 节点标识；Redis Stream 总线消费组为 `im-node:{node_id}`，多副本须稳定唯一（默认 `hostname:pid`） |
 | `EIM_INTERNAL_TOKEN` | 空 | 内部端点令牌；未配置时内部端点拒绝所有请求 |
 | `EIM_JWT_SECRET` | 空 | JWT 签名密钥，auth / gateway / admin / config-service 必须一致 |
 | `EIM_CONFIG_SERVICE_CONFIG` | `config/config-service.toml` | 配置中心配置文件路径 |
+| `EIM_CONFIG_URL` | 空 | 配置中心地址；与 `EIM_APP_ID` 同时设置才启用 `config_center` SDK（已接入 auth / meet / file / ai / admin） |
+| `EIM_APP_ID` | 空 | 本服务在配置中心的应用标识（`auth` / `meet` / `file` / `ai`；管理端为 `platform`） |
 | `EIM_CONFIG_MASTER_KEY` | 空 | 配置中心 secret 信封加密主密钥（Base64 的 32 字节）；生产必填，须随备份保存 |
 | `EIM_CORS_ORIGINS` | 空 | 逗号分隔可信来源白名单；空 = 仅默认放行 Tauri 壳来源 |
+| `EIM_TRUSTED_PROXIES` | 空 | 逗号分隔可信代理 CIDR；仅来自这些地址的 `X-Forwarded-For` 被采信，未配置时一律取 TCP 对端地址 |
 | `EIM_CSP_CONNECT_SRC` | 空 | 网关 SPA `connect-src` 额外放行的具体来源（空格/逗号分隔，如 `wss://livekit.example.com`）；严格模式默认仅 `'self'`，非严格模式默认放行本机 LiveKit |
 | `EIM_JWT_ISSUER` / `EIM_JWT_AUDIENCE` | 空 | 配置后签发写入并强制校验 |
 | `EIM_LOGIN_IP_RATE` | 30 | 登录入口每 IP 每分钟上限 |
@@ -718,9 +736,15 @@ clients/desktop/
 | [13-邮件服务器能力同步设计方案](docs/13-邮件服务器能力同步设计方案.md) | 文件夹角色映射、能力探测与降级 |
 | [14-统一配置中心架构设计](docs/14-统一配置中心架构设计.html) | 配置中心架构图 |
 | [17-统一配置中心实施方案](docs/17-统一配置中心实施方案.md) | 配置中心实施步骤与接口约定 |
+| [18-统一配置中心整体架构图](docs/18-统一配置中心整体架构图.html) | 配置中心整体架构图（HTML） |
+| [20-整体架构图](docs/20-整体架构图.html) | 平台整体架构图（HTML） |
+| [22-配置中心架构设计图](docs/22-配置中心架构设计图.html) | 配置中心详细架构设计图（HTML） |
+| [23-系统通知架构设计方案](docs/23-系统通知架构设计方案.md) | 通知中心、公告、Outbox 扇出与推送适配器设计 |
+| [24-系统通知全量测试总结报告](docs/24-系统通知全量测试总结报告.md) | 通知子系统测试覆盖与结论 |
 | [19-代码说明文档](docs/19-代码说明文档.md) | 代码地图：crate 职责、关键链路、数据模型、扩展指南、常见坑 |
 | [方案A-部署指南](docs/方案A-部署指南.md) | 单集群多副本部署步骤 |
 | [审计整改记录](docs/审计整改记录.md) | 历史审计问题与修复明细 |
+| [开源准备清单](docs/开源准备清单.md) | 开源发布前检查项与完成状态 |
 | [架构与原型图](prototype/architecture-and-prototype.html) | 整体架构 + 高保真原型（浏览器打开） |
 | [变更记录](CHANGELOG.md) | 版本变更历史 |
 
