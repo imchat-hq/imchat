@@ -40,11 +40,15 @@
 
 ## 界面预览
 
-| 登录页 | 通讯录与群组 |
+| 登录页（自定义品牌） | 两步验证 |
 | --- | --- |
-| ![登录页](screenshots/login.png) | ![通讯录与群组](screenshots/contacts-groups.jpg) |
+| ![登录页（自定义品牌）](screenshots/login-brand.png) | ![两步验证](screenshots/login-2fa.png) |
 
-> 聊天、邮件、待办、AI 助手、会议、桌面端便利贴与管理后台请在本地启动后查看（见[快速开始](#快速开始)）。
+| 即时通讯 | 待办事项 |
+| --- | --- |
+| ![即时通讯](screenshots/chat.png) | ![待办事项](screenshots/todo.png) |
+
+> 邮件、AI 助手、会议、桌面端便利贴与管理后台请在本地启动后查看（见[快速开始](#快速开始)）。
 
 ---
 
