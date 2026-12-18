@@ -9,7 +9,8 @@ from playwright.sync_api import sync_playwright
 
 
 def login(browser):
-    page = browser.new_page()
+    # 固定中文界面环境：i18n 会按 navigator.language 自动切换，而脚本断言的是中文文案
+    page = browser.new_page(locale="zh-CN")
     sent = []
 
     def route(req):
@@ -59,7 +60,7 @@ def messaging(browser):
                 break
             except OSError:
                 sleep(0.1)
-        page = browser.new_page()
+        page = browser.new_page(locale="zh-CN")
         page.route("**/blank", lambda r: r.fulfill(content_type="text/html", body="<body/>"))
         page.route(url + "/api/**", lambda r: r.fulfill(status=503, json={}))
         page.goto(url + "/blank")
