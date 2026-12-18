@@ -376,7 +376,7 @@
   function probe(server) {
     return invoke('probe_server', { url: server }).then(
       function (ok) { return ok ? null : '服务器无响应（/healthz 未返回 2xx）'; },
-      function (e) { return '连通性检测失败：' + String(e); }
+      function (e) { return String(e).replace(/^Error:\s*/, ''); }
     );
   }
 

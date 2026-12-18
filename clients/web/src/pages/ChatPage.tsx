@@ -40,6 +40,7 @@ import {
   getActiveLocale,
   formatDateTime as formatDateTimeCore,
 } from '../i18n';
+import { uuid } from '../utils/uuid';
 import {
   imSocketStatus,
   subscribeImFrames,
@@ -463,6 +464,23 @@ export default function ChatPage() {
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const activeRef = useRef<string | null>(null);
+  /** 已播放过大特效的消息：WS 实时帧与 HTTP 补拉可能重叠，同一条消息只播一次 */
+  const burstAnimatedRef = useRef<Set<string>>(new Set());
+  const tryPlayEmojiBurst = useCallback(
+    (m: Pick<ChatMessage, 'msg_id' | 'client_msg_id' | 'conv_id' | 'sender_id' | 'payload' | 'ts'>) => {
+      if (activeRef.current !== m.conv_id) return;
+      if (m.sender_id === meId) return;
+      if (typeof m.ts === 'number' && Date.now() - m.ts >= 10000) return;
+      const key = m.msg_id || m.client_msg_id;
+      if (!key || burstAnimatedRef.current.has(key)) return;
+      const burst = findAnimatedEmoji(m.payload?.text);
+      if (!burst) return;
+      if (burstAnimatedRef.current.size > 500) burstAnimatedRef.current.clear();
+      burstAnimatedRef.current.add(key);
+      triggerEmojiBurst(burst.char, burst.anim);
+    },
+    [meId, triggerEmojiBurst],
+  );
   /** 全局去重集合与各会话最大序号由数据层跨挂载保留（页面卸载再进入不重复处理旧帧） */
   const seenRef = store.seenRef;
   /** “当前消息区属于哪个会话”：回写数据层时用它挡住切换会话那一帧的旧消息 */
@@ -649,11 +667,8 @@ export default function ChatPage() {
       const isShake = shakePayload.shake === true;
       const isRecall = !!shakePayload.recall;
       const fresh = Date.now() - frame.ts < 10000;
-      // 对方发来动态表情：仅在当前会话播放一次大特效
-      if (!isEcho && fresh && isActive) {
-        const burst = findAnimatedEmoji(shakePayload.text);
-        if (burst) triggerEmojiBurst(burst.char, burst.anim);
-      }
+      // 对方发来动态表情：仅在当前会话播放一次大特效（HTTP 补拉路径在 merge 中兜底）
+      if (!isEcho && isActive) tryPlayEmojiBurst(incoming);
       if (isShake && !isEcho && fresh) {
         setShaking(true);
         window.setTimeout(() => setShaking(false), 600);
@@ -715,7 +730,7 @@ export default function ChatPage() {
         ),
       );
     },
-    [meId, notifyOn, pushToast, triggerEmojiBurst, t],
+    [meId, notifyOn, pushToast, triggerEmojiBurst, tryPlayEmojiBurst, t],
   );
 
   const applyFrameRef = useRef(applyFrame);
@@ -887,6 +902,7 @@ export default function ChatPage() {
       for (const m of page) {
         seenRef.current.add(m.msg_id);
         confirmMessage(m);
+        tryPlayEmojiBurst(m);
       }
       setMessages(prev => mergeMessages(prev, page, meId));
       const last = page[page.length - 1];
@@ -945,7 +961,7 @@ export default function ChatPage() {
       sync.stop();
       syncRef.current = null;
     };
-  }, [activeId, reportRead, store, seenRef, lastSeqRef, meId]);
+  }, [activeId, reportRead, store, seenRef, lastSeqRef, meId, tryPlayEmojiBurst]);
 
   useEffect(() => {
     const latest = convs.find(c => c.id === activeId)?.last_seq;
@@ -1303,7 +1319,7 @@ export default function ChatPage() {
     }
     setForwarding(true);
     try {
-      const id = crypto.randomUUID();
+      const id = uuid();
       if (!await enqueue({
         msg_id: 'tmp-' + id, client_msg_id: id, sender_id: meId,
         conv_id: conv.id, ts: Date.now(), payload, pending: true, seq: 0,
@@ -1501,7 +1517,7 @@ export default function ChatPage() {
   const sendPayload = useCallback(
     async (payload: MsgPayload): Promise<boolean> => {
       if (!activeId || !me) return false;
-      const cmid = crypto.randomUUID();
+      const cmid = uuid();
       const local: ChatMessage = {
         msg_id: `tmp-${cmid}`,
         conv_id: activeId,
@@ -1642,7 +1658,7 @@ export default function ChatPage() {
   /** 图片放入输入框（不立即发送，可补充文字） */
   const addPending = useCallback((file: File) => {
     const item: PendingFile = {
-      id: crypto.randomUUID(),
+      id: uuid(),
       file,
       url: URL.createObjectURL(file),
     };
@@ -2568,7 +2584,7 @@ export default function ChatPage() {
                     }
                   }}
                 >
-                  <Icon name="bell-off" size="sm" />
+                  <Icon name={convNotifyLevel === 'muted' ? 'bell-off' : 'bell'} size="sm" />
                 </span>
                 <span
                   className="ops-btn"
@@ -2580,7 +2596,7 @@ export default function ChatPage() {
                   }
                   onClick={toggleNotify}
                 >
-                  <Icon name={notifyOn ? 'bell' : 'bell-off'} size="sm" />
+                  <Icon name={notifyOn ? 'volume' : 'volume-off'} size="sm" />
                 </span>
                 <span className="ops-btn soon" title={t('chat.top.voiceSoon')}><Icon name="phone" size="sm" /></span>
                 <span className="ops-btn soon" title={t('chat.top.videoSoon')}><Icon name="video" size="sm" /></span>

@@ -12,6 +12,16 @@ import { fetchPresence, setMyPresence, type PresenceStatus } from '../api/presen
 
 /** 手动状态（在线/忙碌/离开）本地持久化键 */
 const MANUAL_KEY = 'eim-presence-manual';
+/** 跨窗口状态变更通知键（触发其它窗口立即刷新在线状态） */
+const SYNC_KEY = 'eim-presence-sync';
+
+function notifyPresenceChanged(): void {
+  try {
+    localStorage.setItem(SYNC_KEY, String(Date.now()));
+  } catch {
+    /* 隐私模式等场景忽略 */
+  }
+}
 
 export type ManualPresence = Exclude<PresenceStatus, 'meeting'>;
 
@@ -24,8 +34,8 @@ interface PresenceContextValue {
   manualStatus: ManualPresence;
   /** 设置自己的手动状态（在线/忙碌/离开） */
   setManualStatus: (status: ManualPresence) => Promise<void>;
-  /** 会中标记：true = 会议中，false = 恢复手动状态 */
-  setMeetingMode: (on: boolean) => void;
+  /** 会中标记：true = 会议中，false = 恢复手动状态；keepalive 用于关闭窗口前兜底 */
+  setMeetingMode: (on: boolean, keepalive?: boolean) => Promise<void>;
 }
 
 const PresenceContext = createContext<PresenceContextValue>({
@@ -33,7 +43,7 @@ const PresenceContext = createContext<PresenceContextValue>({
   isOnline: () => false,
   manualStatus: 'online',
   setManualStatus: async () => undefined,
-  setMeetingMode: () => undefined,
+  setMeetingMode: async () => undefined,
 });
 
 export const usePresence = () => useContext(PresenceContext);
@@ -76,12 +86,44 @@ export function PresenceProvider({ children }: { children: React.ReactNode }) {
     };
   }, [meId]);
 
-  // 登录后恢复上次选择的手动状态（默认在线）
+  // 登录后恢复上次选择的手动状态（默认在线），并清理异常退出残留的“会议中”状态
   useEffect(() => {
     if (!meId || syncedRef.current === meId) return;
     syncedRef.current = meId;
     const manual = readManualStatus();
-    if (manual !== 'online') void setMyPresence(manual).catch(() => undefined);
+    void (async () => {
+      try {
+        if (manual !== 'online') {
+          await setMyPresence(manual);
+          notifyPresenceChanged();
+          return;
+        }
+        // 当前不在会中页面（重启客户端/刷新主页）时，若服务端仍停留在 meeting，
+        // 说明上次会议窗口异常关闭未上报，主动恢复为手动状态
+        if (window.location.pathname.startsWith('/meetings/room/')) return;
+        const map = await fetchPresence();
+        if (map[meId] === 'meeting') {
+          await setMyPresence(manual);
+          setStatuses((prev) => ({ ...prev, [meId]: manual }));
+          notifyPresenceChanged();
+        }
+      } catch {
+        /* 网络异常时等下一轮轮询纠正 */
+      }
+    })();
+  }, [meId]);
+
+  // 其它窗口变更在线状态（如会议结束）时立即刷新，不等下一轮 15s 轮询
+  useEffect(() => {
+    if (!meId) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== SYNC_KEY) return;
+      void fetchPresence()
+        .then((map) => setStatuses(map))
+        .catch(() => undefined);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, [meId]);
 
   const setManualStatus = useCallback(
@@ -92,6 +134,7 @@ export function PresenceProvider({ children }: { children: React.ReactNode }) {
       setStatuses((prev) => ({ ...prev, [meId]: status }));
       try {
         await setMyPresence(status);
+        notifyPresenceChanged();
       } catch {
         /* 状态同步失败不影响本地展示，下轮轮询纠正 */
       }
@@ -100,11 +143,16 @@ export function PresenceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const setMeetingMode = useCallback(
-    (on: boolean) => {
+    async (on: boolean, keepalive = false) => {
       if (!meId) return;
       const target: PresenceStatus = on ? 'meeting' : readManualStatus();
       setStatuses((prev) => ({ ...prev, [meId]: target }));
-      void setMyPresence(target).catch(() => undefined);
+      try {
+        await setMyPresence(target, keepalive);
+        notifyPresenceChanged();
+      } catch {
+        /* 状态同步失败：页面卸载场景由 pagehide keepalive 兜底 */
+      }
     },
     [meId],
   );

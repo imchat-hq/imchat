@@ -114,6 +114,13 @@ class Sha256 {
   }
 }
 
+/** 计算内存缓冲区的 SHA-256（hex，小写）；不依赖 WebCrypto，非安全上下文也可用 */
+export async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  const hasher = new Sha256();
+  hasher.update(new Uint8Array(buf));
+  return hasher.digest();
+}
+
 /** 计算文件整文件 SHA-256（hex，小写）；按 4 MiB 切片增量读取 */
 export async function sha256File(
   file: File,

@@ -38,6 +38,7 @@ import {
 } from '../api/mailCache';
 import { MAIL_PREFS_CHANGED_EVENT } from '../alerts/mailPrefs';
 import { useAuth } from '../auth/AuthContext';
+import { uuid } from '../utils/uuid';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
@@ -346,7 +347,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   }, [messages, selected]);
 
   function newMail(preset: Partial<Draft> = {}) {
-    setCompose({ id: crypto.randomUUID(), to: [], subject: '', body: '', updated: Date.now(), ...preset });
+    setCompose({ id: uuid(), to: [], subject: '', body: '', updated: Date.now(), ...preset });
   }
 
   useEffect(() => {

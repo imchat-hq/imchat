@@ -10,6 +10,7 @@ import { getPreferences, savePreference } from './preferences';
 import { subscribeImFrames, subscribeImOpen } from './imSocket';
 import { isDesktopShell } from './tauriBridge';
 import { msg } from '../i18n/core';
+import { uuid } from '../utils/uuid';
 import type { MessageKey } from '../i18n/messages';
 import type {
   ConversationEventItem,
@@ -446,6 +447,22 @@ export function startNotificationCenter(userId: string) {
   };
   document.addEventListener('visibilitychange', onVisible);
   stopFns.push(() => document.removeEventListener('visibilitychange', onVisible));
+  // 兜底轮询：实时总线未启用/断线时也能在 30 秒内拿到新通知与未读数
+  const timer = window.setInterval(() => {
+    if (!document.hidden) void pullNow();
+  }, 30000);
+  stopFns.push(() => window.clearInterval(timer));
+  // 首次同步只拉取游标之后的新通知；刷新页面时内存列表为空，
+  // 需要额外拉取最近历史通知，否则游标已推进后列表会空白
+  void (async () => {
+    try {
+      const hist = await listNotifications({ limit: 200 });
+      mergeItems(hist.items ?? []);
+      await refreshUnread();
+    } catch {
+      /* 历史加载失败时仍由首次增量同步兜底 */
+    }
+  })();
   void pullNow();
 }
 
@@ -505,7 +522,7 @@ const DEVICE_KEY = 'eim.notify.deviceId';
 export async function registerCurrentDevice(): Promise<UserDevice> {
   let deviceId = localStorage.getItem(DEVICE_KEY);
   if (!deviceId) {
-    deviceId = crypto.randomUUID();
+    deviceId = uuid();
     localStorage.setItem(DEVICE_KEY, deviceId);
   }
   const desktop = isDesktopShell();

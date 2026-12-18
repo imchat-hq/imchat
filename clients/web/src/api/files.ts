@@ -1,7 +1,7 @@
 /** 文件传输 API（经网关代理到 file-service） */
 import { api, ApiError, getToken } from './client';
 import { downloadFileNative, isDesktopShell } from './tauriBridge';
-import { sha256File } from './sha256';
+import { sha256File, sha256Hex } from './sha256';
 import { msg } from '../i18n/core';
 
 export interface FileMeta {
@@ -173,13 +173,6 @@ async function errorOf(resp: Response): Promise<ApiError> {
     /* 非 JSON 错误体 */
   }
   return new ApiError(message, code, resp.status);
-}
-
-async function sha256Hex(buf: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
 }
 
 /** 续传指纹：同一文件（同名/同大小/同修改时间）在同一会话内复用 upload_id */

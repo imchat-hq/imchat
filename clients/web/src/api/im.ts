@@ -1,6 +1,7 @@
 /** IM 服务 REST API（经网关代理到 im-service；消息收发走 WebSocket） */
 import { api } from './client';
 import type { ChatMessage, Conversation, MsgPayload } from '../types';
+import { uuid } from '../utils/uuid';
 
 export function listConversations(): Promise<Conversation[]> {
   return api<Conversation[]>('/api/v1/conversations', { signal: AbortSignal.timeout?.(10000) });
@@ -71,7 +72,7 @@ export function searchMessages(
 export function sendMessage(convId: string, payload: MsgPayload): Promise<ChatMessage> {
   return api<ChatMessage>(`/api/v1/conversations/${convId}/messages`, {
     method: 'POST',
-    body: JSON.stringify({ client_msg_id: crypto.randomUUID(), payload }),
+    body: JSON.stringify({ client_msg_id: uuid(), payload }),
   });
 }
 

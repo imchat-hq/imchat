@@ -14,6 +14,7 @@ import { locateLocalFile } from './api/tauriBridge';
 import { rememberSentPath } from './sentFilesStore';
 import type { MsgPayload } from './types';
 import { msg } from './i18n/core';
+import { uuid } from './utils/uuid';
 
 export interface UploadTask {
   id: string;
@@ -96,7 +97,7 @@ export function clearUploads() {
 
 export function startUpload(file: File, convId: string, userId: string, text?: string): string {
   const task: UploadTask = {
-    id: crypto.randomUUID(),
+    id: uuid(),
     userId, owner: sessionGeneration(),
     convId,
     name: file.name,

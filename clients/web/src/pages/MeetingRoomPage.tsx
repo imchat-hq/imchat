@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEven
 import { useNavigate, useParams } from 'react-router-dom';
 import { ConnectionQuality, type Track } from 'livekit-client';
 import { useAuth } from '../auth/AuthContext';
+import { useMyProfile, loadMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import TitleBar, { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
@@ -97,9 +98,14 @@ export default function MeetingRoomPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const { me } = useAuth();
+  const myProfile = useMyProfile();
   const { t, formatDateTime } = useI18n();
   const meId = me?.user_id ?? '';
-  const meName = me?.username ?? t('meeting.me');
+  const meName = myProfile?.display_name || me?.username || t('meeting.me');
+  /** 独立会议窗口不会经过 Shell，需自行加载我的资料以取到头像/昵称 */
+  useEffect(() => {
+    if (meId) loadMyProfile(meId);
+  }, [meId]);
   /** 会中把在线状态标为“会议中”，离开后恢复手动状态（避免被误认为掉线） */
   const { setMeetingMode, manualStatus } = usePresence();
 
@@ -198,7 +204,7 @@ export default function MeetingRoomPage() {
   // 会中状态：有效会议加载后标记“会议中”，离开恢复在线/忙碌/离开
   useEffect(() => {
     if (!meeting?.id) return;
-    setMeetingMode(true);
+    void setMeetingMode(true);
     // 关闭窗口（含独立会议窗口的关闭按钮）时兜底恢复状态，keepalive 尽量送达
     const restore = () => {
       void setMyPresence(manualStatus, true).catch(() => undefined);
@@ -206,7 +212,7 @@ export default function MeetingRoomPage() {
     window.addEventListener('pagehide', restore);
     return () => {
       window.removeEventListener('pagehide', restore);
-      setMeetingMode(false);
+      void setMeetingMode(false);
     };
   }, [meeting?.id, setMeetingMode, manualStatus]);
 
@@ -254,13 +260,23 @@ export default function MeetingRoomPage() {
     [isLive, live.participants],
   );
 
+  const userById = useMemo(
+    () => new Map(inviteUsers.map((u) => [u.id, u])),
+    [inviteUsers],
+  );
+
   const tiles = useMemo<TileView[]>(() => {
     if (isLive) {
       return live.participants.map((participant) => {
         const person = meeting?.participants.find((p) => p.user_id === participant.identity);
+        const fresh = participant.isLocal ? undefined : userById.get(participant.identity);
         return {
           key: participant.identity,
-          name: participant.isLocal ? meName : participant.name,
+          name: participant.isLocal
+            ? meName
+            : fresh
+              ? fresh.display_name || fresh.username
+              : participant.name,
           isSelf: participant.isLocal,
           micOn: participant.micOn,
           camOn: participant.camOn,
@@ -269,8 +285,16 @@ export default function MeetingRoomPage() {
             participant.quality === ConnectionQuality.Poor ||
             participant.quality === ConnectionQuality.Lost,
           videoTrack: participant.videoTrack,
-          avatar: participant.isLocal ? undefined : person?.avatar,
-          color: participant.isLocal ? undefined : person?.color,
+          avatar: participant.isLocal
+            ? myProfile?.avatar || undefined
+            : fresh
+              ? fresh.avatar || undefined
+              : person?.avatar,
+          color: participant.isLocal
+            ? myProfile?.avatar_color || undefined
+            : fresh
+              ? fresh.avatar_color || undefined
+              : person?.color,
         };
       });
     }
@@ -283,9 +307,11 @@ export default function MeetingRoomPage() {
         micOn,
         camOn,
         speaking: false,
+        avatar: myProfile?.avatar || undefined,
+        color: myProfile?.avatar_color || undefined,
       },
     ];
-  }, [isLive, live.participants, meeting?.participants, meId, meName, micOn, camOn]);
+  }, [isLive, live.participants, meeting?.participants, meId, meName, micOn, camOn, myProfile, userById]);
 
   const micActive = isLive ? live.micOn : micOn;
   const camActive = isLive ? live.camOn : camOn;
@@ -320,9 +346,24 @@ export default function MeetingRoomPage() {
     [records, meeting?.title],
   );
 
-  // 打开邀请弹窗时按需加载同事列表；失败不影响复制邀请信息
+  // 加载最新用户目录：用于刷新远端参会人头像/昵称（会议快照可能已过期），也供邀请弹窗使用
   useEffect(() => {
-    if (!inviteOpen) return;
+    let active = true;
+    listUsers()
+      .then((list) => {
+        if (active) setInviteUsers(list);
+      })
+      .catch(() => {
+        /* 失败时回退会议快照头像 */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 打开邀请弹窗时若目录加载失败，再按需重试
+  useEffect(() => {
+    if (!inviteOpen || inviteUsers.length) return;
     let active = true;
     listUsers()
       .then((list) => {
@@ -334,7 +375,7 @@ export default function MeetingRoomPage() {
     return () => {
       active = false;
     };
-  }, [inviteOpen]);
+  }, [inviteOpen, inviteUsers.length]);
 
   const inviteCandidates = useMemo(() => {
     const existing = new Set((meeting?.participants ?? []).map((p) => p.user_id));
@@ -419,10 +460,9 @@ export default function MeetingRoomPage() {
 
   const leave = () => setLeaveOpen(true);
 
-  /** 桌面端关闭独立会议窗口；主窗口内开会 / 浏览器端返回会议列表 */
-  const confirmLeave = async () => {
+  /** 真正执行离开：停止录制、断开 LiveKit、上报状态后再关闭/跳转 */
+  const leaveNow = async () => {
     if (leaving) return;
-    setLeaveOpen(false);
     setLeaving(true);
     // 录制中先停止并保存，避免关闭窗口导致文件丢失（失败不阻塞离开）
     try {
@@ -431,8 +471,8 @@ export default function MeetingRoomPage() {
       /* 忽略录制停止异常 */
     }
     await live.leave();
-    // 关闭窗口前先恢复在线状态（独立窗口关闭后 React 卸载可能来不及上报）
-    setMeetingMode(false);
+    // 关闭窗口前先等待恢复状态完成上报，否则窗口销毁会中断请求导致一直显示“会议中”
+    await setMeetingMode(false, true);
     // 独立会议窗口：关闭成功即结束；否则（主窗口内开会）导航回会议列表
     if (await closeMeetingWindow()) return;
     // 浏览器独立弹窗：直接关闭本窗口，回到原来的聊天页
@@ -443,11 +483,18 @@ export default function MeetingRoomPage() {
     navigate('/meetings', { replace: true });
   };
 
+  /** 桌面端关闭独立会议窗口；主窗口内开会 / 浏览器端返回会议列表 */
+  const confirmLeave = async () => {
+    if (leaving) return;
+    setLeaveOpen(false);
+    await leaveNow();
+  };
+
   if (loading) {
     return (
       <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
-        <TitleBar title={t('meeting.page.title')} />
-        {macShell && <MacTrafficLights />}
+        <TitleBar title={t('meeting.page.title')} onClose={() => void leaveNow()} />
+        {macShell && <MacTrafficLights onClose={() => void leaveNow()} />}
         <p>{t('meeting.room.enter')}</p>
       </div>
     );
@@ -455,8 +502,8 @@ export default function MeetingRoomPage() {
   if (error || !meeting) {
     return (
       <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
-        <TitleBar title={t('meeting.page.title')} />
-        {macShell && <MacTrafficLights />}
+        <TitleBar title={t('meeting.page.title')} onClose={() => void leaveNow()} />
+        {macShell && <MacTrafficLights onClose={() => void leaveNow()} />}
         <Icon name="video" size="lg" />
         <p>{error || t('meeting.room.notFound')}</p>
         <button type="button" className="room-back" onClick={() => navigate('/meetings')}>
@@ -470,8 +517,11 @@ export default function MeetingRoomPage() {
 
   return (
     <div className={`room${desktopClass}`} onMouseDown={onRoomMouseDown}>
-      <TitleBar title={meeting.title || t('meeting.page.title')} />
-      {macShell && <MacTrafficLights />}
+      <TitleBar
+        title={meeting.title || t('meeting.page.title')}
+        onClose={() => void leaveNow()}
+      />
+      {macShell && <MacTrafficLights onClose={() => void leaveNow()} />}
       <header className="room-head">
         <div className="room-head-main">
           <h1>{meeting.title}</h1>

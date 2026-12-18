@@ -480,6 +480,49 @@
   max-width: 94vw;
   max-height: 90vh;
 }
+
+/* 取消会议确认弹窗（桌面端 WebView 不支持 window.confirm） */
+.modal.meeting-confirm {
+  width: min(420px, 92vw);
+  max-width: 92vw;
+  padding: 22px 22px 18px;
+  text-align: center;
+}
+.meeting-confirm-icon {
+  width: 48px;
+  height: 48px;
+  margin: 0 auto 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  color: var(--red);
+  background: rgba(255, 107, 107, .12);
+}
+.meeting-confirm h3 {
+  font-size: 15px;
+  font-weight: 650;
+  margin-bottom: 8px;
+}
+.meeting-confirm p {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.meeting-confirm-actions {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 18px;
+}
+.meeting-confirm-danger {
+  color: #fff;
+  border-color: transparent;
+  background: var(--red);
+}
+.meeting-confirm-danger:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
 .meeting-form {
   display: flex;
   flex-direction: column;
@@ -502,15 +545,203 @@
 .meeting-field textarea {
   width: 100%;
   min-width: 0;
-  padding: 9px 10px;
+  box-sizing: border-box;
   border: 1px solid var(--line);
   border-radius: 8px;
   outline: none;
   background: var(--input-bg);
   color: var(--text);
+  font: inherit;
   font-size: 13px;
 }
-.meeting-field textarea { resize: vertical; line-height: 1.5; }
+/* 统一单行控件高度，避免日期/时间/下拉框因原生样式出现高矮不一 */
+.meeting-field input,
+.meeting-field select {
+  height: 40px;
+  padding: 0 12px;
+  line-height: 40px;
+}
+.meeting-field input[type="date"],
+.meeting-field input[type="time"] {
+  padding: 0 10px;
+  line-height: normal;
+}
+.meeting-field select {
+  padding: 0 8px 0 12px;
+}
+.meeting-field textarea {
+  min-height: 84px;
+  padding: 10px 12px;
+  resize: vertical;
+  line-height: 1.5;
+}
+
+/* 自定义日期 / 时间选择器（桌面端 WebView 不渲染原生日期时间图标） */
+.meeting-picker-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+}
+.meeting-datetime-field {
+  position: relative;
+}
+.meeting-picker-trigger {
+  width: 100%;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+.meeting-picker-trigger:hover,
+.meeting-picker-trigger.open {
+  border-color: var(--accent);
+}
+.meeting-picker-trigger svg {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.meeting-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, .22);
+  padding: 10px;
+  box-sizing: border-box;
+}
+.meeting-cal {
+  width: 268px;
+}
+.meeting-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.meeting-cal-head button {
+  width: 26px;
+  height: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  cursor: pointer;
+}
+.meeting-cal-head button:hover {
+  background: var(--conv-hover);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.meeting-cal-week,
+.meeting-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.meeting-cal-week {
+  margin-bottom: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+.meeting-cal-day {
+  justify-self: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.meeting-cal-day:hover {
+  background: var(--conv-hover);
+}
+/* 当天：品牌色圆圈标记，不使用灰色 */
+.meeting-cal-day.today {
+  color: var(--accent);
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.meeting-cal-day.sel {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: none;
+}
+.meeting-time-pop {
+  width: 268px;
+}
+.meeting-time-grid {
+  display: grid;
+  gap: 4px;
+}
+.meeting-time-grid.hours {
+  grid-template-columns: repeat(6, 1fr);
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.meeting-time-grid.mins {
+  grid-template-columns: repeat(6, 1fr);
+}
+.meeting-time-cell {
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.meeting-time-cell:hover {
+  background: var(--conv-hover);
+}
+.meeting-time-cell.sel {
+  border-color: var(--accent);
+  background: rgba(79, 140, 255, .12);
+  color: var(--accent);
+  font-weight: 600;
+}
+.meeting-time-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+.meeting-time-done {
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
 .meeting-field input:focus,
 .meeting-field select:focus,
 .meeting-field textarea:focus { border-color: var(--accent); }

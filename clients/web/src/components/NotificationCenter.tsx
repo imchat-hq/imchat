@@ -27,8 +27,67 @@ import {
   type NotificationCenterState,
 } from '../api/notifications';
 import type { NotificationItem, NotifyPrefs, UserAnnouncementItem } from '../types';
+import './NotificationCenter.css';
 
 type Tab = 'notifications' | 'announcements' | 'prefs';
+
+const CATEGORY_ICONS: Record<string, string> = {
+  system: 'shield',
+  chat: 'msg',
+  announcement: 'bell',
+  task: 'check2',
+  meeting: 'video',
+  mail: 'mail',
+  todo: 'todo',
+};
+
+/** 技术性 payload 字段（内部 ID/序号/标记），不在界面上展示 */
+const HIDDEN_PAYLOAD_KEYS = new Set([
+  'conv_id', 'event_id', 'event_seq', 'actor_id', 'requester', 'user_id',
+  'target', 'added', 'meeting_id', 'task_id', 'file_id', 'announcement_id',
+  'owner', 'new_owner', 'id', 'ids', 'seq', 'source_id', 'request_id',
+  'was_admin', 'kind', 'event', 'type', 'notif_type', 'title_key',
+  'body_key', 'params', 'deep_link_id',
+]);
+
+/** 可读 payload 字段 → 本地化标签 */
+const PAYLOAD_FIELD_KEYS: Record<string, MessageKey> = {
+  conv_title: 'notify.field.conv',
+  old_title: 'notify.field.oldTitle',
+  new_title: 'notify.field.newTitle',
+  title: 'notify.field.title',
+  name: 'notify.field.title',
+  meeting_title: 'notify.field.meeting',
+  task_title: 'notify.field.task',
+  file_name: 'notify.field.file',
+  deep_link: 'notify.field.link',
+  link: 'notify.field.link',
+  url: 'notify.field.link',
+  start_at: 'notify.field.startTime',
+  end_at: 'notify.field.endTime',
+  time: 'notify.field.time',
+  scheduled_at: 'notify.field.time',
+  due_at: 'notify.field.time',
+  reason: 'notify.field.reason',
+  status: 'notify.field.status',
+  actor_name: 'notify.field.actor',
+  requester_name: 'notify.field.requester',
+  target_name: 'notify.field.target',
+  added_names: 'notify.field.added',
+  owner_name: 'notify.field.owner',
+  announcement: 'notify.field.announcement',
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const KEY_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)+$/i;
+
+function categoryIcon(category: string | undefined): string {
+  return CATEGORY_ICONS[category || 'system'] ?? 'bell';
+}
+
+function looksLikeKey(value: string): boolean {
+  return KEY_RE.test(value.trim());
+}
 
 function fmtTime(
   ms: number,
@@ -44,11 +103,94 @@ function fmtTime(
 }
 
 function notificationTitle(item: NotificationItem, fallback: string): string {
-  return item.title?.trim() || item.title_key || categoryLabel(item.category) || fallback;
+  const title = item.title?.trim();
+  if (title) return title;
+  const key = item.title_key?.trim();
+  if (key && !looksLikeKey(key)) return key;
+  return categoryLabel(item.category) || fallback;
 }
 
 function notificationBody(item: NotificationItem): string {
-  return item.body?.trim() || item.body_key || '';
+  const body = item.body?.trim();
+  if (body) return body;
+  const key = item.body_key?.trim();
+  return key && !looksLikeKey(key) ? key : '';
+}
+
+interface InfoEntry {
+  label: string;
+  value: string;
+  href?: string;
+}
+
+/** 把通知 payload 转成人类可读的信息项，跳过内部 ID 与空值，不直接展示 JSON */
+function readablePayload(
+  item: NotificationItem,
+  t: (key: MessageKey, vars?: Record<string, string | number>) => string,
+  formatDateTime: (value: number, options?: Intl.DateTimeFormatOptions) => string,
+): InfoEntry[] {
+  const payload = (item.payload ?? {}) as Record<string, unknown>;
+  const out: InfoEntry[] = [];
+  for (const [key, raw] of Object.entries(payload)) {
+    if (HIDDEN_PAYLOAD_KEYS.has(key)) continue;
+    const labelKey = PAYLOAD_FIELD_KEYS[key];
+    if (!labelKey) continue;
+    const isDateKey = /(^|_)(at|time|date)$/i.test(key);
+    let value = '';
+    if (typeof raw === 'string') {
+      const text = raw.trim();
+      if (!text || UUID_RE.test(text)) continue;
+      if (isDateKey) {
+        const ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
+        value = Number.isFinite(ms) && ms > 0
+          ? formatDateTime(ms, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+          : text;
+      } else {
+        value = text;
+      }
+    } else if (typeof raw === 'number') {
+      if (!Number.isFinite(raw)) continue;
+      value = isDateKey
+        ? formatDateTime(raw, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+        : String(raw);
+    } else if (Array.isArray(raw)) {
+      const parts = raw
+        .filter((v): v is string => typeof v === 'string' && !!v.trim() && !UUID_RE.test(v.trim()))
+        .map((v) => v.trim());
+      if (!parts.length) continue;
+      value = parts.join(t('notify.nameSeparator'));
+    } else {
+      continue;
+    }
+    const href = (key === 'deep_link' || key === 'link' || key === 'url') && /^https?:\/\//i.test(value)
+      ? value
+      : undefined;
+    out.push({ label: t(labelKey), value, href });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function Switch({
+  checked,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  onChange: (value: boolean) => void;
+  label: string;
+}) {
+  return (
+    <span className="nc-switch">
+      <input
+        type="checkbox"
+        aria-label={label}
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+      <span className="nc-switch-track" />
+    </span>
+  );
 }
 
 export default function NotificationCenter({ onClose }: { onClose: () => void }) {
@@ -69,6 +211,26 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
   const [prefsMsg, setPrefsMsg] = useState<{ key?: MessageKey; text?: string } | null>(null);
 
   useEffect(() => subscribeNotificationCenter(() => setCenter(getNotificationCenterState())), []);
+
+  // 打开通知中心立即补拉最新通知，并在停留期间定时同步
+  useEffect(() => {
+    void pullNow();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void pullNow();
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (annDetail) setAnnDetail(null);
+      else if (detail) setDetail(null);
+      else onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [annDetail, detail, onClose]);
 
   const loadAnns = useCallback(async () => {
     setAnnLoading(true);
@@ -105,6 +267,10 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
   const minSeq = useMemo(
     () => (center.items.length ? Math.min(...center.items.map((it) => it.seq)) : 0),
     [center.items],
+  );
+  const detailInfo = useMemo(
+    () => (detail ? readablePayload(detail, t, formatDateTime) : []),
+    [detail, t, formatDateTime],
   );
 
   const openNotification = async (item: NotificationItem) => {
@@ -149,76 +315,59 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
     return keys;
   }, [prefs.categories]);
 
+  const tabs: { id: Tab; label: string; icon: string; badge?: number }[] = [
+    { id: 'notifications', label: t('notify.tab.notifications'), icon: 'bell', badge: center.unread },
+    { id: 'announcements', label: t('notify.tab.announcements'), icon: 'inbox' },
+    { id: 'prefs', label: t('notify.tab.prefs'), icon: 'sliders' },
+  ];
+
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label={t('shell.notificationCenter')}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 1200,
-        background: 'rgba(0,0,0,.35)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
+      className="nc-mask"
       onClick={onClose}
     >
-      <div
-        style={{
-          width: 720,
-          maxWidth: '94vw',
-          height: '78vh',
-          background: 'var(--panel, #fff)',
-          color: 'var(--text, #222)',
-          borderRadius: 12,
-          boxShadow: '0 12px 48px rgba(0,0,0,.25)',
-          display: 'flex',
-          flexDirection: 'column',
-          overflow: 'hidden',
-          position: 'relative',
-        }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-            padding: '12px 16px',
-            borderBottom: '1px solid var(--line, #eee)',
-          }}
-        >
-          <Icon name="bell" size="sm" />
-          <div style={{ fontWeight: 600, flex: 1 }}>{t('shell.notificationCenter')}</div>
-          {(['notifications', 'announcements', 'prefs'] as Tab[]).map((tabId) => (
-            <button
-              key={tabId}
-              type="button"
-              className={`btn sm ${tab === tabId ? '' : 'ghost'}`}
-              onClick={() => setTab(tabId)}
-            >
-              {tabId === 'notifications' ? t('notify.tab.notifications') : tabId === 'announcements' ? t('notify.tab.announcements') : t('notify.tab.prefs')}
+      <div className="nc-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="nc-header">
+          <div className="nc-header-top">
+            <div className="nc-brand">
+              <span className="nc-brand-ico"><Icon name="bell" size="sm" /></span>
+              <div>
+                <h2>{t('shell.notificationCenter')}</h2>
+                <p>{t('notify.subtitle')}</p>
+              </div>
+            </div>
+            <button type="button" className="nc-close" onClick={onClose} title={t('shell.close')}>
+              <Icon name="close" size="sm" />
             </button>
-          ))}
-          <button type="button" className="btn ghost sm" onClick={onClose} title={t('shell.close')}>
-            <Icon name="close" size="sm" />
-          </button>
+          </div>
+          <div className="nc-tabs" role="tablist">
+            {tabs.map((tabItem) => (
+              <button
+                key={tabItem.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === tabItem.id}
+                className={`nc-tab${tab === tabItem.id ? ' active' : ''}`}
+                onClick={() => setTab(tabItem.id)}
+              >
+                <Icon name={tabItem.icon} size="xs" />
+                <span>{tabItem.label}</span>
+                {!!tabItem.badge && tabItem.badge > 0 && (
+                  <em>{tabItem.badge > 99 ? '99+' : tabItem.badge}</em>
+                )}
+              </button>
+            ))}
+          </div>
         </div>
 
         {tab === 'notifications' && (
-          <>
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '8px 16px',
-                borderBottom: '1px solid var(--line, #eee)',
-              }}
-            >
-              <span style={{ fontSize: 12, opacity: 0.7 }}>{t('notify.unreadCount', { count: center.unread })}</span>
-              <label style={{ fontSize: 12, display: 'flex', gap: 4, alignItems: 'center' }}>
+          <div className="nc-pane">
+            <div className="nc-toolbar">
+              <span className="nc-stat">{t('notify.unreadCount', { count: center.unread })}</span>
+              <label className="nc-filter">
                 <input
                   type="checkbox"
                   checked={onlyUnread}
@@ -226,10 +375,10 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                 />
                 {t('notify.onlyUnread')}
               </label>
-              <div style={{ flex: 1 }} />
+              <div className="nc-toolbar-spacer" />
               <button
                 type="button"
-                className="btn ghost sm"
+                className="nc-btn ghost"
                 onClick={() => void pullNow()}
                 disabled={center.loading}
               >
@@ -237,93 +386,70 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
               </button>
               <button
                 type="button"
-                className="btn sm"
+                className="nc-btn primary"
                 onClick={() => void markAllReadNow()}
                 disabled={center.unread === 0}
               >
                 {t('notify.markAllRead')}
               </button>
             </div>
-            {center.error && (
-              <div style={{ padding: '6px 16px', color: '#ff4d4f', fontSize: 12 }}>
-                {center.error}
-              </div>
-            )}
-            <div style={{ flex: 1, overflow: 'auto', padding: 8 }}>
-              {visible.length === 0 && (
-                <div style={{ padding: 32, textAlign: 'center', opacity: 0.55 }}>
-                  {center.loading ? t('common.loading') : t('notify.emptyNotifications')}
+            {center.error && <div className="nc-error">{center.error}</div>}
+            <div className="nc-scroll">
+              {visible.length === 0 ? (
+                <div className="nc-empty">
+                  <span className="nc-empty-ico"><Icon name="bell" /></span>
+                  <span>{center.loading ? t('common.loading') : t('notify.emptyNotifications')}</span>
+                </div>
+              ) : (
+                <div className="nc-list">
+                  {visible.map((item) => {
+                    const cat = item.category || 'system';
+                    const body = notificationBody(item);
+                    return (
+                      <article
+                        key={item.notification_id}
+                        className={`nc-item${item.read_at ? '' : ' unread'}`}
+                        onClick={() => void openNotification(item)}
+                      >
+                        <span className={`nc-cat-icon cat-${cat}`}>
+                          <Icon name={categoryIcon(cat)} size="sm" />
+                        </span>
+                        <div className="nc-item-main">
+                          <div className="nc-item-top">
+                            <span className="nc-item-title">
+                              {notificationTitle(item, t('notify.fallbackTitle'))}
+                            </span>
+                            {!item.read_at && <span className="nc-unread-dot" />}
+                          </div>
+                          {body && <p className="nc-item-body">{body}</p>}
+                          <div className="nc-item-foot">
+                            <span className="nc-cat-chip">{categoryLabel(cat)}</span>
+                            <span className="nc-item-time">
+                              {fmtTime(item.created_at, formatDateTime)}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="nc-item-del"
+                          title={t('notify.delete')}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void deleteNotificationById(item.notification_id);
+                          }}
+                        >
+                          <Icon name="close" size="xs" />
+                        </button>
+                      </article>
+                    );
+                  })}
                 </div>
               )}
-              {visible.map((item) => (
-                <div
-                  key={item.notification_id}
-                  onClick={() => void openNotification(item)}
-                  style={{
-                    display: 'flex',
-                    gap: 10,
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    cursor: 'pointer',
-                    background: item.read_at ? 'transparent' : 'rgba(79,140,255,.08)',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: '50%',
-                      marginTop: 6,
-                      background: item.read_at ? 'transparent' : '#4f8cff',
-                      flexShrink: 0,
-                    }}
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      <span style={{ fontWeight: item.read_at ? 400 : 600 }}>
-                        {notificationTitle(item, t('notify.fallbackTitle'))}
-                      </span>
-                      <span style={{ fontSize: 11, opacity: 0.55 }}>
-                        {categoryLabel(item.category)}
-                      </span>
-                      <span style={{ flex: 1 }} />
-                      <span style={{ fontSize: 11, opacity: 0.55 }}>
-                        {fmtTime(item.created_at, formatDateTime)}
-                      </span>
-                    </div>
-                    {notificationBody(item) && (
-                      <div
-                        style={{
-                          fontSize: 13,
-                          opacity: 0.78,
-                          marginTop: 2,
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                      >
-                        {notificationBody(item)}
-                      </div>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn ghost sm"
-                    title={t('notify.delete')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void deleteNotificationById(item.notification_id);
-                    }}
-                  >
-                    <Icon name="close" size="xs" />
-                  </button>
-                </div>
-              ))}
               {minSeq > 1 && (
-                <div style={{ textAlign: 'center', padding: 8 }}>
+                <div className="nc-load-more">
                   <button
                     type="button"
-                    className="btn ghost sm"
+                    className="nc-btn ghost"
                     disabled={loadingOlder}
                     onClick={async () => {
                       setLoadingOlder(true);
@@ -339,126 +465,172 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                 </div>
               )}
             </div>
-          </>
+          </div>
         )}
 
         {tab === 'announcements' && (
-          <div style={{ flex: 1, overflow: 'auto', padding: 8 }}>
-            {annLoading && <div style={{ padding: 24, textAlign: 'center' }}>{t('common.loading')}</div>}
-            {!annLoading && anns.length === 0 && (
-              <div style={{ padding: 32, textAlign: 'center', opacity: 0.55 }}>{t('notify.emptyAnnouncements')}</div>
-            )}
-            {anns.map((ann) => (
-              <div
-                key={`${ann.announcement_id}-${ann.version}`}
-                onClick={() => void openAnnouncement(ann)}
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: 8,
-                  cursor: 'pointer',
-                  border: '1px solid var(--line, #eee)',
-                  marginBottom: 8,
-                  background: ann.read_at ? 'transparent' : 'rgba(79,140,255,.06)',
-                }}
-              >
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                  <Icon name="bell" size="xs" />
-                  <span style={{ fontWeight: 600 }}>{ann.title}</span>
-                  {ann.priority >= 2 && (
-                    <span style={{ fontSize: 11, color: '#ff4d4f' }}>{t('notify.urgent')}</span>
-                  )}
-                  <span style={{ flex: 1 }} />
-                  <span style={{ fontSize: 11, opacity: 0.55 }}>
-                    {fmtTime(ann.created_at, formatDateTime)}
-                  </span>
-                </div>
-                <div style={{ fontSize: 13, opacity: 0.75, marginTop: 4 }}>{ann.body}</div>
+          <div className="nc-scroll">
+            {annLoading ? (
+              <div className="nc-empty"><span>{t('common.loading')}</span></div>
+            ) : anns.length === 0 ? (
+              <div className="nc-empty">
+                <span className="nc-empty-ico"><Icon name="inbox" /></span>
+                <span>{t('notify.emptyAnnouncements')}</span>
               </div>
-            ))}
+            ) : (
+              <div className="nc-anns">
+                {anns.map((ann) => (
+                  <article
+                    key={`${ann.announcement_id}-${ann.version}`}
+                    className={`nc-ann${ann.read_at ? '' : ' unread'}`}
+                    onClick={() => void openAnnouncement(ann)}
+                  >
+                    <span className="nc-cat-icon cat-announcement">
+                      <Icon name="bell" size="sm" />
+                    </span>
+                    <div className="nc-ann-main">
+                      <div className="nc-ann-top">
+                        <span className="nc-ann-title">{ann.title}</span>
+                        {ann.priority >= 2 && (
+                          <span className="nc-badge-urgent">{t('notify.urgent')}</span>
+                        )}
+                        <span className="nc-ann-time">
+                          {fmtTime(ann.created_at, formatDateTime)}
+                        </span>
+                      </div>
+                      {ann.body && <p className="nc-ann-body">{ann.body}</p>}
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'prefs' && (
-          <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
+          <div className="nc-prefs">
             {prefsLoading ? (
-              <div>{t('notify.loadingPrefs')}</div>
+              <div className="nc-empty"><span>{t('notify.loadingPrefs')}</span></div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontWeight: 600 }}>{t('notify.categories')}</div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                  {categories.map((key) => (
-                    <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                      <input
-                        type="checkbox"
-                        checked={prefs.categories[key] !== false}
-                        onChange={(e) =>
-                          setPrefs({
-                            ...prefs,
-                            categories: { ...prefs.categories, [key]: e.target.checked },
-                          })
-                        }
-                      />
-                      {categoryLabel(key)}
-                    </label>
-                  ))}
+              <>
+                <div className="nc-pref-grid">
+                  <section className="nc-card">
+                    <header className="nc-card-head">
+                      <span className="nc-card-ico"><Icon name="bell" size="sm" /></span>
+                      <div>
+                        <h3>{t('notify.categories')}</h3>
+                        <p>{t('notify.categoriesDesc')}</p>
+                      </div>
+                    </header>
+                    <div className="nc-pref-list">
+                      {categories.map((key) => (
+                        <label key={key} className="nc-pref-row">
+                          <span className={`nc-cat-icon sm cat-${key}`}>
+                            <Icon name={categoryIcon(key)} size="xs" />
+                          </span>
+                          <span className="nc-pref-label">{categoryLabel(key)}</span>
+                          <Switch
+                            label={categoryLabel(key)}
+                            checked={prefs.categories[key] !== false}
+                            onChange={(checked) =>
+                              setPrefs({
+                                ...prefs,
+                                categories: { ...prefs.categories, [key]: checked },
+                              })
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </section>
+
+                  <div className="nc-pref-col">
+                    <section className="nc-card">
+                      <header className="nc-card-head">
+                        <span className="nc-card-ico"><Icon name="clock" size="sm" /></span>
+                        <div>
+                          <h3>{t('notify.quietHours')}</h3>
+                          <p>{t('notify.quietHoursEnable')}</p>
+                        </div>
+                        <Switch
+                          label={t('notify.quietHoursEnable')}
+                          checked={prefs.quiet_hours.enabled}
+                          onChange={(checked) =>
+                            setPrefs({
+                              ...prefs,
+                              quiet_hours: { ...prefs.quiet_hours, enabled: checked },
+                            })
+                          }
+                        />
+                      </header>
+                      <div className={`nc-time-range${prefs.quiet_hours.enabled ? '' : ' disabled'}`}>
+                        <input
+                          type="time"
+                          className="nc-time"
+                          aria-label={t('notify.quietHours')}
+                          value={prefs.quiet_hours.start}
+                          onChange={(e) =>
+                            setPrefs({
+                              ...prefs,
+                              quiet_hours: { ...prefs.quiet_hours, start: e.target.value },
+                            })
+                          }
+                        />
+                        <span className="nc-time-sep">{t('notify.quietHoursTo')}</span>
+                        <input
+                          type="time"
+                          className="nc-time"
+                          aria-label={t('notify.quietHours')}
+                          value={prefs.quiet_hours.end}
+                          onChange={(e) =>
+                            setPrefs({
+                              ...prefs,
+                              quiet_hours: { ...prefs.quiet_hours, end: e.target.value },
+                            })
+                          }
+                        />
+                      </div>
+                    </section>
+
+                    <section className="nc-card">
+                      <header className="nc-card-head">
+                        <span className="nc-card-ico"><Icon name="volume" size="sm" /></span>
+                        <div>
+                          <h3>{t('notify.channels')}</h3>
+                        </div>
+                      </header>
+                      <div className="nc-pref-list">
+                        <label className="nc-pref-row">
+                          <span className="nc-cat-icon sm cat-system">
+                            <Icon name="bell" size="xs" />
+                          </span>
+                          <span className="nc-pref-label">{t('notify.desktop')}</span>
+                          <Switch
+                            label={t('notify.desktop')}
+                            checked={prefs.desktop}
+                            onChange={(checked) => setPrefs({ ...prefs, desktop: checked })}
+                          />
+                        </label>
+                        <label className="nc-pref-row">
+                          <span className="nc-cat-icon sm cat-system">
+                            <Icon name="volume" size="xs" />
+                          </span>
+                          <span className="nc-pref-label">{t('notify.sound')}</span>
+                          <Switch
+                            label={t('notify.sound')}
+                            checked={prefs.sound}
+                            onChange={(checked) => setPrefs({ ...prefs, sound: checked })}
+                          />
+                        </label>
+                      </div>
+                    </section>
+                  </div>
                 </div>
-                <div style={{ fontWeight: 600, marginTop: 6 }}>{t('notify.quietHours')}</div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={prefs.quiet_hours.enabled}
-                    onChange={(e) =>
-                      setPrefs({
-                        ...prefs,
-                        quiet_hours: { ...prefs.quiet_hours, enabled: e.target.checked },
-                      })
-                    }
-                  />
-                  {t('notify.quietHoursEnable')}
-                </label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="time"
-                    value={prefs.quiet_hours.start}
-                    onChange={(e) =>
-                      setPrefs({
-                        ...prefs,
-                        quiet_hours: { ...prefs.quiet_hours, start: e.target.value },
-                      })
-                    }
-                  />
-                  <span>{t('notify.quietHoursTo')}</span>
-                  <input
-                    type="time"
-                    value={prefs.quiet_hours.end}
-                    onChange={(e) =>
-                      setPrefs({
-                        ...prefs,
-                        quiet_hours: { ...prefs.quiet_hours, end: e.target.value },
-                      })
-                    }
-                  />
-                </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={prefs.desktop}
-                    onChange={(e) => setPrefs({ ...prefs, desktop: e.target.checked })}
-                  />
-                  {t('notify.desktop')}
-                </label>
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={prefs.sound}
-                    onChange={(e) => setPrefs({ ...prefs, sound: e.target.checked })}
-                  />
-                  {t('notify.sound')}
-                </label>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
+
+                <div className="nc-pref-foot">
                   <button
                     type="button"
-                    className="btn sm"
+                    className="nc-btn primary"
                     disabled={prefsSaving}
                     onClick={() => void savePrefs()}
                   >
@@ -466,76 +638,90 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                   </button>
                   <button
                     type="button"
-                    className="btn ghost sm"
+                    className="nc-btn ghost"
                     onClick={async () => {
                       try {
                         await registerCurrentDevice();
                         setPrefsMsg({ key: 'notify.deviceRegistered' });
                       } catch (err) {
-                        setPrefsMsg({ key: 'notify.deviceRegisterFailed', text: err instanceof Error ? err.message : undefined });
+                        setPrefsMsg({
+                          key: 'notify.deviceRegisterFailed',
+                          text: err instanceof Error ? err.message : undefined,
+                        });
                       }
                     }}
                   >
                     {t('notify.registerDevice')}
                   </button>
                   {prefsMsg && (
-                    <span style={{ fontSize: 12, opacity: 0.75 }}>
+                    <span
+                      className={`nc-msg${
+                        prefsMsg.key === 'notify.saveFailed' ||
+                        prefsMsg.key === 'notify.deviceRegisterFailed'
+                          ? ' err'
+                          : ''
+                      }`}
+                    >
                       {prefsMsg.text ?? (prefsMsg.key ? t(prefsMsg.key) : '')}
                     </span>
                   )}
                 </div>
-              </div>
+              </>
             )}
           </div>
         )}
 
         {detail && (
-          <div
-            style={{
-              position: 'absolute',
-              inset: 0,
-              background: 'rgba(0,0,0,.3)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            onClick={() => setDetail(null)}
-          >
-            <div
-              style={{
-                width: 460,
-                maxWidth: '88vw',
-                background: 'var(--panel, #fff)',
-                borderRadius: 10,
-                padding: 18,
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ fontWeight: 600, fontSize: 16 }}>{notificationTitle(detail, t('notify.fallbackTitle'))}</div>
-              <div style={{ fontSize: 12, opacity: 0.6, margin: '6px 0 12px' }}>
-                {categoryLabel(detail.category)} ·{' '}
-                {fmtTime(detail.created_at, formatDateTime)}
+          <div className="nc-detail-mask" onClick={() => setDetail(null)}>
+            <div className="nc-detail" onClick={(e) => e.stopPropagation()}>
+              <div className="nc-detail-head">
+                <span className={`nc-cat-icon lg cat-${detail.category || 'system'}`}>
+                  <Icon name={categoryIcon(detail.category)} />
+                </span>
+                <div className="nc-detail-heading">
+                  <div className="nc-detail-title">
+                    {notificationTitle(detail, t('notify.fallbackTitle'))}
+                  </div>
+                  <div className="nc-detail-meta">
+                    <span className="nc-cat-chip">{categoryLabel(detail.category)}</span>
+                    <span>{fmtTime(detail.created_at, formatDateTime)}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="nc-close"
+                  onClick={() => setDetail(null)}
+                  title={t('shell.close')}
+                >
+                  <Icon name="close" size="sm" />
+                </button>
               </div>
-              <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
+              <div className="nc-detail-body">
                 {notificationBody(detail) || t('mail.noBody')}
               </div>
-              {Object.keys(detail.payload ?? {}).length > 0 && (
-                <pre
-                  style={{
-                    marginTop: 10,
-                    fontSize: 11,
-                    background: 'rgba(0,0,0,.05)',
-                    padding: 8,
-                    borderRadius: 6,
-                    overflow: 'auto',
-                    maxHeight: 140,
-                  }}
-                >
-                  {JSON.stringify(detail.payload, null, 2)}
-                </pre>
+              {detailInfo.length > 0 && (
+                <div className="nc-detail-info">
+                  <div className="nc-detail-info-title">{t('notify.relatedInfo')}</div>
+                  <dl>
+                    {detailInfo.map((entry, idx) => (
+                      <div className="nc-info-row" key={`${entry.label}-${idx}`}>
+                        <dt>{entry.label}</dt>
+                        <dd>
+                          {entry.href ? (
+                            <a href={entry.href} target="_blank" rel="noreferrer">
+                              {entry.value}
+                            </a>
+                          ) : (
+                            entry.value
+                          )}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
               )}
-              <div style={{ textAlign: 'right', marginTop: 12 }}>
-                <button type="button" className="btn sm" onClick={() => setDetail(null)}>
+              <div className="nc-detail-foot">
+                <button type="button" className="nc-btn primary" onClick={() => setDetail(null)}>
                   {t('shell.close')}
                 </button>
               </div>
@@ -544,39 +730,48 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
         )}
 
         {annDetail && (
-          <div
-            style={{
-              position: 'absolute',
-              inset: 0,
-              background: 'rgba(0,0,0,.3)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-            onClick={() => setAnnDetail(null)}
-          >
-            <div
-              style={{
-                width: 500,
-                maxWidth: '88vw',
-                background: 'var(--panel, #fff)',
-                borderRadius: 10,
-                padding: 18,
-              }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div style={{ fontWeight: 600, fontSize: 16 }}>{annDetail.title}</div>
-              <div style={{ fontSize: 12, opacity: 0.6, margin: '6px 0 12px' }}>
-                {t('notify.systemAnnouncementTime', { time: fmtTime(annDetail.created_at, formatDateTime) })}
+          <div className="nc-detail-mask" onClick={() => setAnnDetail(null)}>
+            <div className="nc-detail" onClick={(e) => e.stopPropagation()}>
+              <div className="nc-detail-head">
+                <span className="nc-cat-icon lg cat-announcement">
+                  <Icon name="bell" />
+                </span>
+                <div className="nc-detail-heading">
+                  <div className="nc-detail-title">{annDetail.title}</div>
+                  <div className="nc-detail-meta">
+                    {annDetail.priority >= 2 && (
+                      <span className="nc-badge-urgent">{t('notify.urgent')}</span>
+                    )}
+                    <span>
+                      {t('notify.systemAnnouncementTime', {
+                        time: fmtTime(annDetail.created_at, formatDateTime),
+                      })}
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="nc-close"
+                  onClick={() => setAnnDetail(null)}
+                  title={t('shell.close')}
+                >
+                  <Icon name="close" size="sm" />
+                </button>
               </div>
-              <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{annDetail.body}</div>
+              <div className="nc-detail-body">{annDetail.body}</div>
               {typeof annDetail.payload?.deep_link === 'string' && (
-                <div style={{ marginTop: 10, fontSize: 12, opacity: 0.75 }}>
-                  {t('notify.relatedLink', { link: annDetail.payload.deep_link })}
+                <div className="nc-ann-link">
+                  {/^https?:\/\//i.test(annDetail.payload.deep_link) ? (
+                    <a href={annDetail.payload.deep_link} target="_blank" rel="noreferrer">
+                      {t('notify.relatedLink', { link: annDetail.payload.deep_link })}
+                    </a>
+                  ) : (
+                    t('notify.relatedLink', { link: annDetail.payload.deep_link })
+                  )}
                 </div>
               )}
-              <div style={{ textAlign: 'right', marginTop: 12 }}>
-                <button type="button" className="btn sm" onClick={() => setAnnDetail(null)}>
+              <div className="nc-detail-foot">
+                <button type="button" className="nc-btn primary" onClick={() => setAnnDetail(null)}>
                   {t('shell.close')}
                 </button>
               </div>

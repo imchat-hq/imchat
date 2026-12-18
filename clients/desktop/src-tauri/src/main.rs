@@ -1235,7 +1235,7 @@ fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
 async fn probe_server(url: String) -> Result<bool, String> {
     let base = url.trim().trim_end_matches('/').to_string();
     if base.is_empty() {
-        return Ok(false);
+        return Err("服务器地址不能为空".into());
     }
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -1246,11 +1246,18 @@ async fn probe_server(url: String) -> Result<bool, String> {
         Ok(resp) => {
             let ok = resp.status().is_success();
             tracing::debug!(url = %base, status = %resp.status(), ok, "服务端连通性探测");
-            Ok(ok)
+            if ok {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "服务器无响应（/healthz 返回 HTTP {}）",
+                    resp.status().as_u16()
+                ))
+            }
         }
         Err(e) => {
             tracing::warn!(url = %base, err = %e, "服务端连通性探测失败");
-            Ok(false)
+            Err(format!("无法连接服务器：{e}"))
         }
     }
 }

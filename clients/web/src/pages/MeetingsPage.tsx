@@ -41,6 +41,12 @@ const VIEWS: { id: ViewId; labelKey: MessageKey }[] = [
 ];
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
+
+/** 解析 YYYY-MM-DD 为本地日期（避免 new Date('YYYY-MM-DD') 按 UTC 解析造成偏移） */
+const parseYmd = (value: string): Date => {
+  const [y, m, d] = value.split('-').map(Number);
+  return new Date(y || 1970, (m || 1) - 1, d || 1);
+};
 const startOfDay = (ts: number) => {
   const d = new Date(ts);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
@@ -98,6 +104,8 @@ export default function MeetingsPage() {
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [notice, setNotice] = useState('');
   const [detailOpen, setDetailOpen] = useState(false);
+  const [cancelTarget, setCancelTarget] = useState<Meeting | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const noticeTimer = useRef<number | undefined>(undefined);
 
   const flash = useCallback((message: string) => {
@@ -126,7 +134,32 @@ export default function MeetingsPage() {
     void load();
   }, [load]);
 
-  // 打开预约弹窗时按需加载同事列表；失败仅影响参与人选择
+  // 页面加载即拉取最新用户目录：会议中保存的是邀请时的头像/昵称快照，
+  // 展示时按用户目录动态覆盖，避免用户改头像后会议列表仍显示历史头像
+  useEffect(() => {
+    let active = true;
+    const refreshDirectory = () => {
+      if (document.visibilityState === 'hidden') return;
+      listUsers()
+        .then((list) => {
+          if (active) setUsers(list);
+        })
+        .catch(() => {
+          /* 失败时保留会议快照头像 */
+        });
+    };
+    refreshDirectory();
+    // 停留在会议页期间同事修改头像：切回窗口时自动刷新目录
+    window.addEventListener('focus', refreshDirectory);
+    document.addEventListener('visibilitychange', refreshDirectory);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refreshDirectory);
+      document.removeEventListener('visibilitychange', refreshDirectory);
+    };
+  }, []);
+
+  // 打开预约弹窗时若目录尚未加载，再按需重试
   useEffect(() => {
     if (!createOpen || users.length) return;
     listUsers()
@@ -134,21 +167,45 @@ export default function MeetingsPage() {
       .catch(() => setUsers([]));
   }, [createOpen, users.length]);
 
+  const userMap = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
+
+  const meetingsFresh = useMemo(
+    () =>
+      meetings.map((m) => {
+        const refresh = (p: MeetingPerson): MeetingPerson => {
+          const u = userMap.get(p.user_id);
+          if (!u) return p;
+          return {
+            ...p,
+            name: u.display_name || u.username,
+            avatar: u.avatar || undefined,
+            color: u.avatar_color || undefined,
+          };
+        };
+        return {
+          ...m,
+          organizer: refresh(m.organizer),
+          participants: m.participants.map(refresh),
+        };
+      }),
+    [meetings, userMap],
+  );
+
   const counts = useMemo(() => {
     const mine = (m: Meeting) => m.organizer.user_id === meId;
     const joined = (m: Meeting) => m.participants.some((p) => p.user_id === meId);
-    const phases = new Map(meetings.map((m) => [m.id, meetingPhase(m)]));
+    const phases = new Map(meetingsFresh.map((m) => [m.id, meetingPhase(m)]));
     const phase = (m: Meeting) => phases.get(m.id) ?? 'upcoming';
     return {
-      upcoming: meetings.filter((m) => {
+      upcoming: meetingsFresh.filter((m) => {
         const p = phase(m);
         return p === 'upcoming' || p === 'ongoing';
       }).length,
-      mine: meetings.filter((m) => mine(m) && phase(m) !== 'cancelled').length,
-      joined: meetings.filter((m) => joined(m) && !mine(m) && phase(m) !== 'cancelled').length,
-      ended: meetings.filter((m) => phase(m) === 'ended').length,
+      mine: meetingsFresh.filter((m) => mine(m) && phase(m) !== 'cancelled').length,
+      joined: meetingsFresh.filter((m) => joined(m) && !mine(m) && phase(m) !== 'cancelled').length,
+      ended: meetingsFresh.filter((m) => phase(m) === 'ended').length,
     };
-  }, [meetings, meId]);
+  }, [meetingsFresh, meId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -157,7 +214,7 @@ export default function MeetingsPage() {
       m.title.toLowerCase().includes(q) ||
       personName(m.organizer, meId, meName).toLowerCase().includes(q);
 
-    const list = meetings.filter((m) => {
+    const list = meetingsFresh.filter((m) => {
       const phase = meetingPhase(m);
       if (!matches(m)) return false;
       if (view === 'upcoming') return phase === 'upcoming' || phase === 'ongoing';
@@ -171,7 +228,7 @@ export default function MeetingsPage() {
     return list.sort((a, b) =>
       view === 'ended' ? b.start_at - a.start_at : a.start_at - b.start_at,
     );
-  }, [meetings, meId, meName, query, view]);
+  }, [meetingsFresh, meId, meName, query, view]);
 
   // 当前选中项被筛掉时，自动选中列表第一条
   useEffect(() => {
@@ -265,16 +322,25 @@ export default function MeetingsPage() {
     }
   };
 
-  const handleCancel = async (meeting: Meeting) => {
-    if (!window.confirm(t('meeting.confirm.cancelMeeting', { title: meeting.title }))) return;
+  const handleCancel = (meeting: Meeting) => {
+    // 不用 window.confirm：桌面端 WebView 不弹系统确认框，取消操作会无反应
+    setCancelTarget(meeting);
+  };
+
+  const confirmCancel = async () => {
+    if (!cancelTarget || cancelling) return;
+    setCancelling(true);
     try {
-      await cancelMeeting(meId, meeting.id);
+      await cancelMeeting(meId, cancelTarget.id);
       setMeetings((prev) =>
-        prev.map((m) => (m.id === meeting.id ? { ...m, status: 'cancelled' } : m)),
+        prev.map((m) => (m.id === cancelTarget.id ? { ...m, status: 'cancelled' } : m)),
       );
       flash(t('meeting.notice.cancelled'));
+      setCancelTarget(null);
     } catch (e) {
       flash(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCancelling(false);
     }
   };
 
@@ -641,6 +707,47 @@ export default function MeetingsPage() {
           onCreated={handleCreated}
         />
       )}
+
+      {cancelTarget && (
+        <div
+          className="modal-mask"
+          onClick={() => {
+            if (!cancelling) setCancelTarget(null);
+          }}
+        >
+          <div
+            className="modal meeting-confirm"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('meeting.action.cancelMeeting')}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="meeting-confirm-icon">
+              <Icon name="video" size="lg" />
+            </div>
+            <h3>{t('meeting.action.cancelMeeting')}</h3>
+            <p>{t('meeting.confirm.cancelMeeting', { title: cancelTarget.title })}</p>
+            <div className="meeting-confirm-actions">
+              <button
+                type="button"
+                className="btn ghost"
+                disabled={cancelling}
+                onClick={() => setCancelTarget(null)}
+              >
+                {t('meeting.action.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn meeting-confirm-danger"
+                disabled={cancelling}
+                onClick={() => void confirmCancel()}
+              >
+                {cancelling ? t('common.loading') : t('meeting.action.cancelMeeting')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -659,7 +766,7 @@ function CreateMeetingModal({
   onClose: () => void;
   onCreated: (meeting: Meeting) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const defaultStart = useMemo(() => {
     const d = new Date(Date.now() + 60 * 60 * 1000);
     d.setMinutes(Math.ceil(d.getMinutes() / 15) * 15, 0, 0);
@@ -673,6 +780,12 @@ function CreateMeetingModal({
   const [time, setTime] = useState(
     `${pad2(defaultStart.getHours())}:${pad2(defaultStart.getMinutes())}`,
   );
+  // 自定义日期/时间选择器：桌面端 WKWebView 不渲染原生 date/time 的图标与选择面板
+  const [picker, setPicker] = useState<'date' | 'time' | null>(null);
+  const [viewMonth, setViewMonth] = useState(() => {
+    const d = parseYmd(date);
+    return new Date(d.getFullYear(), d.getMonth(), 1);
+  });
   const [duration, setDuration] = useState(60);
   const [locationType, setLocationType] = useState<'online' | 'offline'>('online');
   const [location, setLocation] = useState('');
@@ -681,6 +794,60 @@ function CreateMeetingModal({
   const [userQuery, setUserQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [formError, setFormError] = useState('');
+
+  const [timeHour, timeMinute] = time.split(':').map(Number);
+  const todayStr = (() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+  })();
+  const weekdays = useMemo(
+    () =>
+      Array.from({ length: 7 }, (_, i) =>
+        new Intl.DateTimeFormat(locale, { weekday: 'narrow' }).format(new Date(2024, 0, 1 + i)),
+      ),
+    [locale],
+  );
+  const calCells = useMemo(() => {
+    const year = viewMonth.getFullYear();
+    const month = viewMonth.getMonth();
+    const offset = (new Date(year, month, 1).getDay() + 6) % 7; // 周一开头
+    const days = new Date(year, month + 1, 0).getDate();
+    const cells: (string | null)[] = Array.from({ length: offset }, () => null);
+    for (let d = 1; d <= days; d++) {
+      cells.push(`${year}-${pad2(month + 1)}-${pad2(d)}`);
+    }
+    while (cells.length % 7 !== 0) cells.push(null);
+    return cells;
+  }, [viewMonth]);
+  const minuteOptions = useMemo(() => {
+    const set = new Set<number>();
+    for (let m = 0; m < 60; m += 5) set.add(m);
+    if (Number.isFinite(timeMinute)) set.add(timeMinute);
+    return [...set].sort((a, b) => a - b);
+  }, [timeMinute]);
+  const monthLabel = new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'long',
+  }).format(viewMonth);
+
+  const openDatePicker = () => {
+    if (picker === 'date') {
+      setPicker(null);
+      return;
+    }
+    const d = parseYmd(date);
+    setViewMonth(new Date(d.getFullYear(), d.getMonth(), 1));
+    setPicker('date');
+  };
+  const chooseDate = (value: string) => {
+    setDate(value);
+    setPicker(null);
+  };
+  const shiftMonth = (delta: number) => {
+    setViewMonth((prev) => new Date(prev.getFullYear(), prev.getMonth() + delta, 1));
+  };
+  const setHour = (hour: number) => setTime(`${pad2(hour)}:${pad2(timeMinute || 0)}`);
+  const setMinute = (minute: number) => setTime(`${pad2(timeHour || 0)}:${pad2(minute)}`);
 
   const candidates = useMemo(() => {
     const q = userQuery.trim().toLowerCase();
@@ -747,6 +914,9 @@ function CreateMeetingModal({
             <Icon name="close" size="sm" />
           </button>
         </div>
+        {picker && (
+          <div className="meeting-picker-backdrop" onClick={() => setPicker(null)} />
+        )}
         <div className="meeting-form">
           <label className="meeting-field">
             <span>{t('meeting.form.title')}</span>
@@ -759,14 +929,111 @@ function CreateMeetingModal({
             />
           </label>
           <div className="meeting-field-row">
-            <label className="meeting-field">
+            <div className="meeting-field meeting-datetime-field">
               <span>{t('meeting.form.date')}</span>
-              <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
-            </label>
-            <label className="meeting-field">
+              <button
+                type="button"
+                className={`meeting-picker-trigger${picker === 'date' ? ' open' : ''}`}
+                onClick={openDatePicker}
+                aria-haspopup="dialog"
+                aria-expanded={picker === 'date'}
+              >
+                <span>{date.split('-').join('/')}</span>
+                <Icon name="calendar" size="sm" />
+              </button>
+              {picker === 'date' && (
+                <div className="meeting-pop meeting-cal" role="dialog">
+                  <div className="meeting-cal-head">
+                    <button
+                      type="button"
+                      onClick={() => shiftMonth(-1)}
+                      aria-label={t('meeting.picker.prevMonth')}
+                    >
+                      ‹
+                    </button>
+                    <span>{monthLabel}</span>
+                    <button
+                      type="button"
+                      onClick={() => shiftMonth(1)}
+                      aria-label={t('meeting.picker.nextMonth')}
+                    >
+                      ›
+                    </button>
+                  </div>
+                  <div className="meeting-cal-week">
+                    {weekdays.map((w, i) => (
+                      <span key={i}>{w}</span>
+                    ))}
+                  </div>
+                  <div className="meeting-cal-grid">
+                    {calCells.map((cell, i) =>
+                      cell ? (
+                        <button
+                          type="button"
+                          key={cell}
+                          className={`meeting-cal-day${cell === date ? ' sel' : ''}${cell === todayStr ? ' today' : ''}`}
+                          onClick={() => chooseDate(cell)}
+                        >
+                          {Number(cell.slice(8))}
+                        </button>
+                      ) : (
+                        <span key={`blank-${i}`} />
+                      ),
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="meeting-field meeting-datetime-field">
               <span>{t('meeting.form.startTime')}</span>
-              <input type="time" value={time} onChange={(e) => setTime(e.target.value)} />
-            </label>
+              <button
+                type="button"
+                className={`meeting-picker-trigger${picker === 'time' ? ' open' : ''}`}
+                onClick={() => setPicker(picker === 'time' ? null : 'time')}
+                aria-haspopup="dialog"
+                aria-expanded={picker === 'time'}
+              >
+                <span>{time}</span>
+                <Icon name="clock" size="sm" />
+              </button>
+              {picker === 'time' && (
+                <div className="meeting-pop meeting-time-pop" role="dialog">
+                  <div className="meeting-time-grid hours">
+                    {Array.from({ length: 24 }, (_, h) => (
+                      <button
+                        type="button"
+                        key={h}
+                        className={`meeting-time-cell${h === timeHour ? ' sel' : ''}`}
+                        onClick={() => setHour(h)}
+                      >
+                        {pad2(h)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="meeting-time-grid mins">
+                    {minuteOptions.map((m) => (
+                      <button
+                        type="button"
+                        key={m}
+                        className={`meeting-time-cell${m === timeMinute ? ' sel' : ''}`}
+                        onClick={() => setMinute(m)}
+                      >
+                        {pad2(m)}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="meeting-time-foot">
+                    <button
+                      type="button"
+                      className="btn primary meeting-time-done"
+                      onClick={() => setPicker(null)}
+                    >
+                      {t('meeting.picker.done')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
             <label className="meeting-field">
               <span>{t('meeting.form.duration')}</span>
               <select value={duration} onChange={(e) => setDuration(Number(e.target.value))}>

@@ -22,7 +22,7 @@ export function isMacDesktopShell(): boolean {
 }
 
 /** macOS：内嵌在左侧栏顶部的红绿灯，兼作窗口拖拽区 */
-export function MacTrafficLights() {
+export function MacTrafficLights({ onClose }: { onClose?: () => void }) {
   const { t } = useI18n();
   if (!isMacDesktopShell()) return null;
   function onDoubleClick(event: MouseEvent<HTMLDivElement>) {
@@ -35,7 +35,7 @@ export function MacTrafficLights() {
         className="titlebar-light close"
         title={t('login.window.close')}
         aria-label={t('login.window.close')}
-        onClick={windowClose}
+        onClick={onClose ?? windowClose}
       >
         <span>×</span>
       </button>
@@ -59,7 +59,13 @@ export function MacTrafficLights() {
   );
 }
 
-export default function TitleBar({ title }: { title: string }) {
+export default function TitleBar({
+  title,
+  onClose,
+}: {
+  title: string;
+  onClose?: () => void;
+}) {
   const { t } = useI18n();
   if (!isDesktopShell() || isMac) return null;
 
@@ -105,7 +111,7 @@ export default function TitleBar({ title }: { title: string }) {
           className="titlebar-win-btn close"
           title={t('login.window.close')}
           aria-label={t('login.window.close')}
-          onClick={windowClose}
+          onClick={onClose ?? windowClose}
         >
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
         </button>

@@ -125,6 +125,9 @@ export const meetingsZh = {
   // 预约表单
   'meeting.form.title': '会议主题',
   'meeting.form.titlePlaceholder': '例如：产品需求评审',
+  'meeting.picker.prevMonth': '上个月',
+  'meeting.picker.nextMonth': '下个月',
+  'meeting.picker.done': '确定',
   'meeting.form.date': '日期',
   'meeting.form.startTime': '开始时间',
   'meeting.form.duration': '时长',
@@ -459,6 +462,9 @@ export const meetingsEn: Record<keyof typeof meetingsZh, string> = {
   // Booking form
   'meeting.form.title': 'Meeting title',
   'meeting.form.titlePlaceholder': 'e.g. Product requirements review',
+  'meeting.picker.prevMonth': 'Previous month',
+  'meeting.picker.nextMonth': 'Next month',
+  'meeting.picker.done': 'Done',
   'meeting.form.date': 'Date',
   'meeting.form.startTime': 'Start time',
   'meeting.form.duration': 'Duration',
