@@ -3,6 +3,7 @@ import { api, sessionGeneration } from './client';
 import { markRead } from './im';
 import { sendImFrame, subscribeImFrames, subscribeImOpen } from './imSocket';
 import { openOutbox } from './outboxStore';
+import { msg } from '../i18n/core';
 
 type Entry = { message: ChatMessage; attempts: number; due: number };
 const listeners = new Set<() => void>();
@@ -62,7 +63,7 @@ function createQueue(user: string) {
       });
       if (!active() || entries.get(id) !== entry) return;
       if (saved.sender_id !== user || saved.client_msg_id !== id || saved.conv_id !== m.conv_id || !saved.msg_id) {
-        throw new Error('消息确认不匹配');
+        throw new Error(msg('chat.error.ackMismatch'));
       }
       confirmed?.(saved);
       ack(id, m.conv_id);

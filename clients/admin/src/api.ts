@@ -1,4 +1,5 @@
 // 管理后台 API 客户端：独立 token 存储（与员工端隔离），统一错误处理。
+import { msg } from './i18n/core';
 
 /**
  * 审计 S5：管理端登录态由服务端 HttpOnly + SameSite=Strict Cookie 承载，
@@ -579,7 +580,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     if (!location.pathname.endsWith('/login')) {
       location.replace(`${import.meta.env.BASE_URL}login`);
     }
-    throw Object.assign(new Error('会话已过期，请重新登录'), { code: 1005 });
+    throw Object.assign(new Error(msg('api.sessionExpired')), { code: 1005 });
   }
   const text = await resp.text();
   let body: unknown = null;
@@ -589,10 +590,11 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     body = null;
   }
   if (!resp.ok) {
-    const msg =
-      (body as { message?: string } | null)?.message ?? `请求失败（HTTP ${resp.status}）`;
+    const message =
+      (body as { message?: string } | null)?.message ??
+      msg('api.requestFailed', { status: resp.status });
     const code = (body as { code?: number } | null)?.code ?? resp.status;
-    throw Object.assign(new Error(msg), { code, body });
+    throw Object.assign(new Error(message), { code, body });
   }
   return body as T;
 }
@@ -618,6 +620,23 @@ export async function login(username: string, password: string, totpCode?: strin
 
 export function me(): Promise<MeInfo> {
   return api<MeInfo>('/api/v1/me');
+}
+
+/** 读取当前管理员个人偏好（服务端按账号存储） */
+export async function getPreferences(keys: string[]): Promise<Record<string, unknown>> {
+  const query = encodeURIComponent(keys.join(','));
+  const res = await api<{ values?: Record<string, unknown> }>(
+    `/api/v1/me/preferences?keys=${query}`,
+  );
+  return res?.values ?? {};
+}
+
+/** 写入当前管理员单条个人偏好；成功 204 */
+export function savePreference(key: string, value: unknown): Promise<void> {
+  return api<void>('/api/v1/me/preferences', {
+    method: 'PUT',
+    body: JSON.stringify({ key, value }),
+  });
 }
 
 export function systemOverview(): Promise<SystemOverview> {

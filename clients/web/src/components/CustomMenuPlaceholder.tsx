@@ -6,8 +6,10 @@ import { useEffect, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import ModulePlaceholder from './ModulePlaceholder';
 import { fetchModules } from '../api/modules';
+import { useI18n } from '../i18n';
 
 export default function CustomMenuPlaceholder() {
+  const { t } = useI18n();
   const { pathname } = useLocation();
   const [mod, setMod] = useState<{ label: string; icon: string; description: string } | null>(
     null,
@@ -27,13 +29,10 @@ export default function CustomMenuPlaceholder() {
 
   return (
     <ModulePlaceholder
-      title={mod?.label ?? '功能页面'}
+      title={mod?.label ?? t('ui.modulePageTitle')}
       iconName={mod?.icon ?? 'toolbox'}
-      desc={
-        mod?.description ||
-        '该功能入口由管理后台「菜单管理」配置，前端功能页面将在后续版本实现。'
-      }
-      features={['菜单入口与图标由管理员在后台配置', '前端功能页面开发中']}
+      desc={mod?.description || t('ui.customMenuDesc')}
+      features={[t('ui.customMenuFeature1'), t('ui.customMenuFeature2')]}
     />
   );
 }

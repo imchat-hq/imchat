@@ -220,8 +220,9 @@ services:
         condition: service_healthy
       seed:
         condition: service_completed_successfully
+    # 管理后台不直接暴露公网：仅绑定宿主机回环，需通过 SSH 隧道 / VPN / 内网反代访问
     ports:
-      - "8090:8090"
+      - "127.0.0.1:8090:8090"
 
   config-service:
     <<: *service

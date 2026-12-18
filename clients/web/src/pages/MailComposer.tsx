@@ -4,6 +4,7 @@ import { uploadAttachment as uploadMailAttachment } from '../api/mail';
 import { listUsers } from '../api/users';
 import Icon from '../components/Icons';
 import RichTextEditor from '../components/RichTextEditor';
+import { useI18n, type MessageKey } from '../i18n';
 import type { UserSummary } from '../types';
 
 export interface DraftAttachment {
@@ -37,7 +38,12 @@ interface Props {
 }
 
 const addressPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const LABELS = ['工作', '重要', '跟进', '个人'];
+const LABELS: MessageKey[] = [
+  'mail.composeLabel.work',
+  'mail.composeLabel.important',
+  'mail.composeLabel.followup',
+  'mail.composeLabel.personal',
+];
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
@@ -46,6 +52,7 @@ function formatSize(bytes: number) {
 }
 
 export default function MailComposer({ draft, domain, signature, onSave, onDiscard, onSend }: Props) {
+  const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState<Draft>(() => ({
@@ -81,7 +88,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     const entry = contact ?? { addr: text.trim(), name: '' };
     if (!entry.addr) return;
     if (!addressPattern.test(entry.addr)) {
-      setError('请输入有效的邮箱地址，或选择通讯录联系人');
+      setError(t('mail.compose.invalidAddress'));
       return;
     }
     const list = value[field] ?? [];
@@ -90,7 +97,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
       return;
     }
     if (list.length >= 10) {
-      setError(`最多可填写 10 位${field === 'to' ? '收件人' : '抄送人'}`);
+      setError(t(field === 'to' ? 'mail.compose.maxTo' : 'mail.compose.maxCc'));
       return;
     }
     setValue(current => ({ ...current, [field]: [...(current[field] ?? []), entry] }));
@@ -106,17 +113,17 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     let next = value;
     if (address.trim()) {
       const raw = address.trim();
-      if (!addressPattern.test(raw)) { setError('请输入有效的邮箱地址，或选择通讯录联系人'); return; }
+      if (!addressPattern.test(raw)) { setError(t('mail.compose.invalidAddress')); return; }
       if (!next.to.some(item => item.addr === raw)) {
-        if (next.to.length >= 10) { setError('最多可填写 10 位收件人'); return; }
+        if (next.to.length >= 10) { setError(t('mail.compose.maxTo')); return; }
         next = { ...next, to: [...next.to, { addr: raw, name: '' }] };
       }
     }
     if (ccAddress.trim()) {
       const raw = ccAddress.trim();
-      if (!addressPattern.test(raw)) { setError('请输入有效的抄送邮箱地址'); return; }
+      if (!addressPattern.test(raw)) { setError(t('mail.compose.invalidCc')); return; }
       if (!(next.cc ?? []).some(item => item.addr === raw)) {
-        if ((next.cc ?? []).length >= 10) { setError('最多可填写 10 位抄送人'); return; }
+        if ((next.cc ?? []).length >= 10) { setError(t('mail.compose.maxCc')); return; }
         next = { ...next, cc: [...(next.cc ?? []), { addr: raw, name: '' }] };
       }
     }
@@ -132,16 +139,16 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     const updated = withPending();
     if (!updated) return;
     if (!updated.to.length || !updated.subject.trim()) {
-      setError('请填写收件人和邮件主题');
+      setError(t('mail.compose.needRecipientSubject'));
       return;
     }
     if (uploading) {
-      setError('附件还在上传，请稍候再发送');
+      setError(t('mail.compose.uploadingWait'));
       return;
     }
     const missing = (updated.attachments ?? []).filter(item => !item.file_id);
     if (missing.length) {
-      setError(`「${missing[0].name}」尚未上传成功，请移除后重新添加`);
+      setError(t('mail.compose.attachmentNotUploaded', { name: missing[0].name }));
       return;
     }
     setError('');
@@ -154,7 +161,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     try {
       await onSend({ ...updated, body, subject: updated.subject.trim() });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '发送失败');
+      setError(err instanceof Error ? err.message : t('mail.compose.sendFailed'));
       setSending(false);
     }
   }
@@ -163,7 +170,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     if (!files || files.length === 0) return;
     const room = 5 - (value.attachments?.length ?? 0);
     if (room <= 0) {
-      setError('最多可添加 5 个附件');
+      setError(t('mail.compose.maxAttachments'));
       return;
     }
     setError('');
@@ -174,11 +181,11 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
       let total = (value.attachments ?? []).reduce((sum, item) => sum + item.size, 0);
       for (const file of Array.from(files).slice(0, room)) {
         if (file.size > 10 * 1024 * 1024) {
-          setError(`「${file.name}」超过 10MB，未添加`);
+          setError(t('mail.compose.fileTooLarge', { name: file.name }));
           continue;
         }
         if (total + file.size > 20 * 1024 * 1024) {
-          setError(`附件合计不能超过 20MB，「${file.name}」未添加`);
+          setError(t('mail.compose.totalTooLarge', { name: file.name }));
           continue;
         }
         // 选完立刻传，拿到 file_id；发送时后端据此取字节，不把文件塞进邮件请求体
@@ -193,7 +200,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
         }));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '附件上传失败');
+      setError(err instanceof Error ? err.message : t('mail.compose.uploadFailed'));
     } finally {
       setUploading(false);
     }
@@ -215,7 +222,7 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
     return (value[field] ?? []).map(item => (
       <span key={item.addr} title={item.addr}>
         {item.name || item.addr}
-        <button className="maildesk-action" type="button" aria-label={`移除 ${item.addr}`}
+        <button className="maildesk-action" type="button" aria-label={t('mail.compose.removeRecipient', { addr: item.addr })}
           onClick={() => removeRecipient(field, item.addr)}>
           <Icon name="close" size="xs" />
         </button>
@@ -226,17 +233,17 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
   return <dialog ref={dialog} className="maildesk-compose" aria-labelledby="maildesk-compose-title"
     onCancel={event => { event.preventDefault(); if (!sending) save(); }}>
     <header>
-      <h2 id="maildesk-compose-title">{draft.subject ? '编辑邮件' : '新邮件'}</h2>
-      <button className="maildesk-action" type="button" aria-label="保存并关闭" disabled={sending} onClick={save}><Icon name="close" /></button>
+      <h2 id="maildesk-compose-title">{draft.subject ? t('mail.compose.editTitle') : t('mail.compose.newTitle')}</h2>
+      <button className="maildesk-action" type="button" aria-label={t('mail.compose.saveAndClose')} disabled={sending} onClick={save}><Icon name="close" /></button>
     </header>
     <form onSubmit={event => { event.preventDefault(); void send(); }}>
       <fieldset disabled={sending}>
         <div className="maildesk-compose-meta">
           <div className="maildesk-compose-field">
-            <label htmlFor="maildesk-recipient">收件人</label>
+            <label htmlFor="maildesk-recipient">{t('mail.compose.to')}</label>
             <div className="maildesk-recipients">
               {recipientChips('to')}
-              <input id="maildesk-recipient" autoFocus value={address} placeholder="输入姓名或邮箱，回车确认"
+              <input id="maildesk-recipient" autoFocus value={address} placeholder={t('mail.compose.toPlaceholder')}
                 onChange={event => { setAddress(event.target.value); setError(''); }}
                 onKeyDown={event => {
                   if (event.nativeEvent.isComposing || !['Enter', ',', '，'].includes(event.key)) return;
@@ -244,21 +251,21 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
                   if (term) addRecipient('to');
                 }} />
               <button type="button" className="maildesk-cc-toggle" onClick={() => setShowCc(current => !current)}>
-                {showCc ? '收起抄送' : '抄送'}
+                {showCc ? t('mail.compose.hideCc') : t('mail.compose.cc')}
               </button>
             </div>
           </div>
-          {suggestions.length > 0 && <ul className="maildesk-suggestions" aria-label="通讯录匹配">
+          {suggestions.length > 0 && <ul className="maildesk-suggestions" aria-label={t('mail.compose.contactsMatch')}>
             {suggestions.map(user => <li key={user.id}><button type="button"
               onClick={() => addRecipient('to', { name: user.display_name || user.username, addr: `${user.username}@${domain}` })}>
               {user.display_name || user.username} <small>{user.username}@{domain}</small>
             </button></li>)}
           </ul>}
           {showCc && <div className="maildesk-compose-field">
-            <label htmlFor="maildesk-cc">抄送</label>
+            <label htmlFor="maildesk-cc">{t('mail.compose.cc')}</label>
             <div className="maildesk-recipients">
               {recipientChips('cc')}
-              <input id="maildesk-cc" value={ccAddress} placeholder="输入抄送邮箱，回车确认"
+              <input id="maildesk-cc" value={ccAddress} placeholder={t('mail.compose.ccPlaceholder')}
                 onChange={event => { setCcAddress(event.target.value); setError(''); }}
                 onKeyDown={event => {
                   if (event.nativeEvent.isComposing || !['Enter', ',', '，'].includes(event.key)) return;
@@ -268,8 +275,8 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
             </div>
           </div>}
           <div className="maildesk-compose-field">
-            <label htmlFor="maildesk-subject">主题</label>
-            <input id="maildesk-subject" value={value.subject} placeholder="邮件主题" maxLength={200}
+            <label htmlFor="maildesk-subject">{t('mail.compose.subject')}</label>
+            <input id="maildesk-subject" value={value.subject} placeholder={t('mail.compose.subjectPlaceholder')} maxLength={200}
               onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }}
               onChange={event => setValue({ ...value, subject: event.target.value })} />
           </div>
@@ -278,20 +285,20 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
         <div className="maildesk-editor-wrap">
           <RichTextEditor
             initialText={draft.body}
-            placeholder="撰写邮件…"
-            ariaLabel="正文"
+            placeholder={t('mail.compose.bodyPlaceholder')}
+            ariaLabel={t('mail.compose.bodyAria')}
             disabled={sending}
             onChange={rich => setValue(current => ({ ...current, body: rich.text, bodyHtml: rich.html }))}
             onSubmit={() => void send()}
             tools={<>
-              <button type="button" className="maildesk-tool maildesk-tool-text" title="插入附件"
+              <button type="button" className="maildesk-tool maildesk-tool-text" title={t('mail.compose.insertAttachment')}
                 disabled={uploading || sending}
                 onMouseDown={event => event.preventDefault()} onClick={() => filePicker.current?.click()}>
-                <Icon name="clip" size="sm" />{uploading ? '上传中…' : '附件'}
+                <Icon name="clip" size="sm" />{uploading ? t('mail.compose.uploading') : t('mail.compose.attachment')}
               </button>
-              <button type="button" className={`maildesk-tool maildesk-tool-text${showLabels ? ' on' : ''}`} title="邮件标签"
+              <button type="button" className={`maildesk-tool maildesk-tool-text${showLabels ? ' on' : ''}`} title={t('mail.compose.mailLabels')}
                 onMouseDown={event => event.preventDefault()} onClick={() => setShowLabels(current => !current)}>
-                <Icon name="tag" size="sm" />标签
+                <Icon name="tag" size="sm" />{t('mail.compose.labels')}
               </button>
               <input ref={filePicker} type="file" multiple hidden
                 onChange={event => { attach(event.target.files); event.target.value = ''; }} />
@@ -300,18 +307,18 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
           <div className="maildesk-editor-signature">
             <strong>{signature.name}</strong>
             <span>{signature.addr}</span>
-            <small>此签名由发件人账号自动同步</small>
+            <small>{t('mail.compose.signatureHint')}</small>
           </div>
         </div>
 
         {showLabels && <div className="maildesk-label-picker">
           {LABELS.map(label => <button key={label} type="button" className={labels.includes(label) ? 'on' : ''}
-            onClick={() => toggleLabel(label)}>{label}</button>)}
+            onClick={() => toggleLabel(label)}>{t(label)}</button>)}
         </div>}
         {attachments.length > 0 && <div className="maildesk-attachments">
           {attachments.map((file, index) => <span key={`${file.name}-${index}`}>
             <Icon name="file" size="sm" />{file.name}<small>{formatSize(file.size)}</small>
-            <button className="maildesk-action" type="button" aria-label={`移除附件 ${file.name}`}
+            <button className="maildesk-action" type="button" aria-label={t('mail.compose.removeAttachment', { name: file.name })}
               onClick={() => setValue(current => ({
                 ...current,
                 attachments: (current.attachments ?? []).filter((_, position) => position !== index),
@@ -319,16 +326,16 @@ export default function MailComposer({ draft, domain, signature, onSave, onDisca
           </span>)}
         </div>}
         {labels.length > 0 && !showLabels && <div className="maildesk-compose-labels">
-          {labels.map(label => <span key={label}>{label}</span>)}
+          {labels.map(label => <span key={label}>{t(label as MessageKey)}</span>)}
         </div>}
       </fieldset>
       {error && <p role="alert" className="maildesk-error">{error}</p>}
       <footer>
-        <button className="maildesk-primary" disabled={sending}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
-        <button className="maildesk-secondary" type="button" disabled={sending} onClick={save}>保存草稿</button>
+        <button className="maildesk-primary" disabled={sending}><Icon name="send" size="sm" />{sending ? t('mail.sending') : t('mail.send')}</button>
+        <button className="maildesk-secondary" type="button" disabled={sending} onClick={save}>{t('mail.compose.saveDraft')}</button>
         <button className="maildesk-secondary maildesk-discard" type="button" disabled={sending} onClick={() => {
-          if (window.confirm('丢弃这封邮件？')) onDiscard();
-        }}>丢弃</button>
+          if (window.confirm(t('mail.compose.discardConfirm'))) onDiscard();
+        }}>{t('mail.compose.discard')}</button>
       </footer>
     </form>
   </dialog>;

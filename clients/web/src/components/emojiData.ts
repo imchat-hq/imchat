@@ -1,14 +1,15 @@
 /** 表情数据：静态表情分组 + 动态表情（CSS 动画） */
+import type { MessageKey } from '../i18n';
 
 export interface EmojiGroup {
-  title: string;
+  titleKey: MessageKey;
   items: string[];
 }
 
 /** 静态表情：按场景分组（面板 11 列网格，组内顺序即展示顺序） */
 export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
   {
-    title: '常用',
+    titleKey: 'chat.emoji.group.common',
     items: [
       '😀', '😃', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '🙃',
       '😉', '😌', '😍', '🥰', '😘', '😋', '😛', '😝', '😜', '🤪', '🤨', '🧐',
@@ -17,7 +18,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '手势',
+    titleKey: 'chat.emoji.group.gestures',
     items: [
       '👍', '👎', '👌', '✌️', '🤞', '🤟', '🤘', '🤙', '👈', '👉', '👆', '👇',
       '☝️', '👋', '🤚', '🖐️', '✋', '🖖', '🙏', '💪', '👏', '🙌', '🤝', '👐',
@@ -26,7 +27,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '心情',
+    titleKey: 'chat.emoji.group.mood',
     items: [
       '❤️', '🧡', '💛', '💚', '💙', '💜', '🖤', '🤍', '💔', '💕', '💞', '💓',
       '💗', '💖', '💘', '😢', '😭', '😤', '😠', '😡', '🤬', '😱', '😨', '🤗',
@@ -34,7 +35,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '人物',
+    titleKey: 'chat.emoji.group.people',
     items: [
       '👶', '🧒', '👦', '👧', '🧑', '👱', '👨', '🧔', '👩', '👵', '👴', '🧓',
       '👮', '🕵️', '💂', '👷', '🤴', '👸', '🧙', '🧑‍🚀', '👩‍💻', '👨‍💻', '🧑‍🍳',
@@ -42,7 +43,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '动物',
+    titleKey: 'chat.emoji.group.animals',
     items: [
       '🐶', '🐱', '🐭', '🐹', '🐰', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮',
       '🐷', '🐸', '🐵', '🦄', '🐝', '🦋', '🐔', '🐧', '🐦', '🐤', '🦆', '🦅',
@@ -50,7 +51,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '自然',
+    titleKey: 'chat.emoji.group.nature',
     items: [
       '🌵', '🌲', '🌳', '🌴', '🌱', '🌿', '☘️', '🍀', '🌾', '🌷', '🌺', '🌸',
       '🌼', '🌻', '🌞', '🌝', '🌙', '🌎', '🌍', '🌏', '🌟', '💫', '✨', '☄️',
@@ -59,7 +60,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '美食',
+    titleKey: 'chat.emoji.group.food',
     items: [
       '🍏', '🍐', '🍊', '🍋', '🍌', '🍉', '🍇', '🍓', '🫐', '🍈', '🍒', '🍑',
       '🥭', '🍍', '🥥', '🥝', '🍅', '🥑', '🥦', '🥒', '🌶️', '🌽', '🥕', '🍞',
@@ -68,11 +69,11 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '饮品',
+    titleKey: 'chat.emoji.group.drinks',
     items: ['☕️', '🍵', '🧃', '🥤', '🍶', '🍺', '🍻', '🥂', '🍷', '🥃', '🍸', '🍹', '🍾', '🧉'],
   },
   {
-    title: '活动',
+    titleKey: 'chat.emoji.group.activities',
     items: [
       '🎆', '🎇', '🧨', '🎈', '🎉', '🎊', '🎀', '🎁', '🎗️', '🎟️', '🎖️', '🏆',
       '🏅', '🥇', '🥈', '🥉', '⚽️', '⚾️', '🥎', '🏀', '🏐', '🏈', '🎾', '🥏',
@@ -82,7 +83,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '出行',
+    titleKey: 'chat.emoji.group.travel',
     items: [
       '🚗', '🚕', '🚙', '🚌', '🚎', '🚓', '🚑', '🚒', '🚐', '🚚', '🚛', '🚜',
       '🚲', '🛵', '🏍️', '🚨', '🚔', '🚘', '🚖', '🚡', '🚝', '🚄', '🚅', '🚂',
@@ -91,7 +92,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '地点',
+    titleKey: 'chat.emoji.group.places',
     items: [
       '🗺️', '🗿', '🗽', '🗼', '🏰', '🏯', '🏟️', '🎡', '🎢', '⛲️', '🏖️', '🏝️',
       '🏜️', '🌋', '🏔️', '🏕️', '🏠', '🏡', '🏢', '🏬', '🏥', '🏦', '🏨', '🏪',
@@ -99,7 +100,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '物品',
+    titleKey: 'chat.emoji.group.objects',
     items: [
       '📱', '💻', '⌨️', '🖥️', '🖨️', '🖱️', '💽', '💾', '💿', '📷', '📸', '📹',
       '🎥', '📞', '☎️', '📟', '📠', '📺', '📻', '🎙️', '⏰', '⌛️', '⏳', '📡',
@@ -110,7 +111,7 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
     ],
   },
   {
-    title: '符号',
+    titleKey: 'chat.emoji.group.symbols',
     items: [
       '✅', '❌', '❗️', '❓', '⚠️', '💯', '💠', '🔱', '📛', '🔰', '♻️', '✳️',
       '❇️', '™️', '©️', '®️', '➰', '➿', '🔚', '🔙', '🔛', '🔝', '🔜', '✔️',
@@ -124,80 +125,80 @@ export const STATIC_EMOJI_GROUPS: EmojiGroup[] = [
 /** 动态表情：气泡内渲染时套用 CSS 动画（anim 对应 styles.css 中的 .anim-*） */
 export interface AnimatedEmoji {
   char: string;
-  name: string;
+  nameKey: MessageKey;
   anim: string;
 }
 
 export const ANIMATED_EMOJIS: AnimatedEmoji[] = [
   // 庆祝 / 氛围
-  { char: '🎉', name: '庆祝', anim: 'party' },
-  { char: '🎊', name: '彩带', anim: 'confetti' },
-  { char: '🎈', name: '气球', anim: 'float' },
-  { char: '🎁', name: '礼物', anim: 'bounce' },
-  { char: '🎂', name: '生日', anim: 'party' },
-  { char: '🔥', name: '火焰', anim: 'fire' },
-  { char: '💥', name: '爆炸', anim: 'boom' },
-  { char: '⚡️', name: '闪电', anim: 'flash' },
-  { char: '🌈', name: '彩虹', anim: 'rainbow' },
-  { char: '⭐️', name: '闪耀', anim: 'twinkle' },
-  { char: '🚀', name: '起飞', anim: 'rocket' },
-  { char: '🏆', name: '奖杯', anim: 'shine' },
+  { char: '🎉', nameKey: 'chat.emoji.name.celebrate', anim: 'party' },
+  { char: '🎊', nameKey: 'chat.emoji.name.confetti', anim: 'confetti' },
+  { char: '🎈', nameKey: 'chat.emoji.name.balloon', anim: 'float' },
+  { char: '🎁', nameKey: 'chat.emoji.name.gift', anim: 'bounce' },
+  { char: '🎂', nameKey: 'chat.emoji.name.birthday', anim: 'party' },
+  { char: '🔥', nameKey: 'chat.emoji.name.fire', anim: 'fire' },
+  { char: '💥', nameKey: 'chat.emoji.name.boom', anim: 'boom' },
+  { char: '⚡️', nameKey: 'chat.emoji.name.lightning', anim: 'flash' },
+  { char: '🌈', nameKey: 'chat.emoji.name.rainbow', anim: 'rainbow' },
+  { char: '⭐️', nameKey: 'chat.emoji.name.sparkle', anim: 'twinkle' },
+  { char: '🚀', nameKey: 'chat.emoji.name.rocket', anim: 'rocket' },
+  { char: '🏆', nameKey: 'chat.emoji.name.trophy', anim: 'shine' },
   // 表情
-  { char: '😂', name: '笑哭', anim: 'laugh' },
-  { char: '😆', name: '偷笑', anim: 'laugh' },
-  { char: '🤣', name: '笑翻', anim: 'shake' },
-  { char: '😍', name: '心动', anim: 'heart-eyes' },
-  { char: '🥰', name: '幸福', anim: 'pulse' },
-  { char: '🤩', name: '星星眼', anim: 'twinkle' },
-  { char: '😘', name: '飞吻', anim: 'beat' },
-  { char: '😎', name: '墨镜', anim: 'glow' },
-  { char: '😭', name: '大哭', anim: 'jello' },
-  { char: '😡', name: '生气', anim: 'wobble' },
-  { char: '😱', name: '惊恐', anim: 'shake' },
-  { char: '🤯', name: '炸裂', anim: 'boom' },
-  { char: '🥳', name: '派对', anim: 'bounce' },
+  { char: '😂', nameKey: 'chat.emoji.name.laughCry', anim: 'laugh' },
+  { char: '😆', nameKey: 'chat.emoji.name.giggle', anim: 'laugh' },
+  { char: '🤣', nameKey: 'chat.emoji.name.rofl', anim: 'shake' },
+  { char: '😍', nameKey: 'chat.emoji.name.heartEyes', anim: 'heart-eyes' },
+  { char: '🥰', nameKey: 'chat.emoji.name.blissful', anim: 'pulse' },
+  { char: '🤩', nameKey: 'chat.emoji.name.starStruck', anim: 'twinkle' },
+  { char: '😘', nameKey: 'chat.emoji.name.kiss', anim: 'beat' },
+  { char: '😎', nameKey: 'chat.emoji.name.cool', anim: 'glow' },
+  { char: '😭', nameKey: 'chat.emoji.name.sob', anim: 'jello' },
+  { char: '😡', nameKey: 'chat.emoji.name.angry', anim: 'wobble' },
+  { char: '😱', nameKey: 'chat.emoji.name.shocked', anim: 'shake' },
+  { char: '🤯', nameKey: 'chat.emoji.name.mindBlown', anim: 'boom' },
+  { char: '🥳', nameKey: 'chat.emoji.name.party', anim: 'bounce' },
   // 手势 / 人物
-  { char: '👏', name: '鼓掌', anim: 'clap' },
-  { char: '👋', name: '招手', anim: 'swing' },
-  { char: '👍', name: '点赞', anim: 'bounce' },
-  { char: '👎', name: '踩', anim: 'flip' },
-  { char: '💪', name: '加油', anim: 'pulse' },
-  { char: '🙏', name: '拜托', anim: 'pulse' },
-  { char: '🤝', name: '握手', anim: 'wobble' },
-  { char: '🫶', name: '比心', anim: 'beat' },
-  { char: '💃', name: '跳舞', anim: 'dance' },
+  { char: '👏', nameKey: 'chat.emoji.name.clap', anim: 'clap' },
+  { char: '👋', nameKey: 'chat.emoji.name.wave', anim: 'swing' },
+  { char: '👍', nameKey: 'chat.emoji.name.thumbsUp', anim: 'bounce' },
+  { char: '👎', nameKey: 'chat.emoji.name.thumbsDown', anim: 'flip' },
+  { char: '💪', nameKey: 'chat.emoji.name.cheer', anim: 'pulse' },
+  { char: '🙏', nameKey: 'chat.emoji.name.please', anim: 'pulse' },
+  { char: '🤝', nameKey: 'chat.emoji.name.handshake', anim: 'wobble' },
+  { char: '🫶', nameKey: 'chat.emoji.name.fingerHeart', anim: 'beat' },
+  { char: '💃', nameKey: 'chat.emoji.name.dance', anim: 'dance' },
   // 心情
-  { char: '❤️', name: '心跳', anim: 'beat' },
-  { char: '💖', name: '心动', anim: 'beat' },
-  { char: '🌹', name: '玫瑰', anim: 'glow' },
-  { char: '🌸', name: '樱花', anim: 'float' },
+  { char: '❤️', nameKey: 'chat.emoji.name.heartbeat', anim: 'beat' },
+  { char: '💖', nameKey: 'chat.emoji.name.lovestruck', anim: 'beat' },
+  { char: '🌹', nameKey: 'chat.emoji.name.rose', anim: 'glow' },
+  { char: '🌸', nameKey: 'chat.emoji.name.cherryBlossom', anim: 'float' },
   // 动物
-  { char: '🐶', name: '小狗', anim: 'wobble' },
-  { char: '🐱', name: '小猫', anim: 'pulse' },
-  { char: '🐰', name: '兔子', anim: 'bounce' },
-  { char: '🐼', name: '熊猫', anim: 'drift' },
-  { char: '🦄', name: '独角兽', anim: 'float' },
-  { char: '🐝', name: '蜜蜂', anim: 'drift' },
-  { char: '🦋', name: '蝴蝶', anim: 'float' },
+  { char: '🐶', nameKey: 'chat.emoji.name.dog', anim: 'wobble' },
+  { char: '🐱', nameKey: 'chat.emoji.name.cat', anim: 'pulse' },
+  { char: '🐰', nameKey: 'chat.emoji.name.rabbit', anim: 'bounce' },
+  { char: '🐼', nameKey: 'chat.emoji.name.panda', anim: 'drift' },
+  { char: '🦄', nameKey: 'chat.emoji.name.unicorn', anim: 'float' },
+  { char: '🐝', nameKey: 'chat.emoji.name.bee', anim: 'drift' },
+  { char: '🦋', nameKey: 'chat.emoji.name.butterfly', anim: 'float' },
   // 自然
-  { char: '🌞', name: '太阳', anim: 'spin' },
-  { char: '🌙', name: '月亮', anim: 'drift' },
-  { char: '🍀', name: '幸运', anim: 'drift' },
+  { char: '🌞', nameKey: 'chat.emoji.name.sun', anim: 'spin' },
+  { char: '🌙', nameKey: 'chat.emoji.name.moon', anim: 'drift' },
+  { char: '🍀', nameKey: 'chat.emoji.name.lucky', anim: 'drift' },
   // 生活
-  { char: '💰', name: '发财', anim: 'glow' },
-  { char: '🍺', name: '干杯', anim: 'clap' },
-  { char: '☕️', name: '咖啡', anim: 'pulse' },
-  { char: '🍕', name: '披萨', anim: 'wobble' },
-  { char: '⚽️', name: '足球', anim: 'spin' },
-  { char: '🏀', name: '篮球', anim: 'bounce' },
-  { char: '🎯', name: '中靶', anim: 'pulse' },
-  { char: '🎮', name: '游戏', anim: 'shake' },
-  { char: '🎸', name: '吉他', anim: 'swing' },
-  { char: '🎧', name: '音乐', anim: 'pulse' },
-  { char: '💡', name: '灵感', anim: 'glow' },
-  { char: '✅', name: '完成', anim: 'bounce' },
-  { char: '❌', name: '不行', anim: 'flip' },
-  { char: '❓', name: '疑问', anim: 'wobble' },
+  { char: '💰', nameKey: 'chat.emoji.name.rich', anim: 'glow' },
+  { char: '🍺', nameKey: 'chat.emoji.name.cheers', anim: 'clap' },
+  { char: '☕️', nameKey: 'chat.emoji.name.coffee', anim: 'pulse' },
+  { char: '🍕', nameKey: 'chat.emoji.name.pizza', anim: 'wobble' },
+  { char: '⚽️', nameKey: 'chat.emoji.name.soccer', anim: 'spin' },
+  { char: '🏀', nameKey: 'chat.emoji.name.basketball', anim: 'bounce' },
+  { char: '🎯', nameKey: 'chat.emoji.name.bullseye', anim: 'pulse' },
+  { char: '🎮', nameKey: 'chat.emoji.name.game', anim: 'shake' },
+  { char: '🎸', nameKey: 'chat.emoji.name.guitar', anim: 'swing' },
+  { char: '🎧', nameKey: 'chat.emoji.name.music', anim: 'pulse' },
+  { char: '💡', nameKey: 'chat.emoji.name.idea', anim: 'glow' },
+  { char: '✅', nameKey: 'chat.emoji.name.done', anim: 'bounce' },
+  { char: '❌', nameKey: 'chat.emoji.name.nope', anim: 'flip' },
+  { char: '❓', nameKey: 'chat.emoji.name.question', anim: 'wobble' },
 ];
 
 /** 字符 → 动画名（消息渲染用） */

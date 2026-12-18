@@ -24,30 +24,37 @@ import {
   type LdapSyncStatus,
   type LdapTestResult,
 } from '../api';
+import { useI18n, type MessageKey } from '../i18n';
 
-const PROVIDERS: { id: LdapProvider; icon: string; name: string; desc: string }[] = [
+const PROVIDERS: {
+  id: LdapProvider;
+  icon: string;
+  nameKey: MessageKey;
+  descKey: MessageKey;
+}[] = [
   {
     id: 'mock',
     icon: '🗂',
-    name: '内置演示目录',
-    desc: '开发联调用，内置演示账号，无需服务器配置',
+    nameKey: 'ldap.provider.mock.name',
+    descKey: 'ldap.provider.mock.desc',
   },
   {
     id: 'ldap',
     icon: '🔐',
-    name: 'LDAP',
-    desc: 'Active Directory / OpenLDAP 等企业目录，绑定 + 搜索校验',
+    nameKey: 'ldap.provider.ldap.name',
+    descKey: 'ldap.provider.ldap.desc',
   },
   {
     id: 'oidc',
     icon: '🌐',
-    name: 'OIDC',
-    desc: '待接入',
+    nameKey: 'ldap.provider.oidc.name',
+    descKey: 'ldap.provider.oidc.desc',
   },
 ];
 
 /** LDAP/企业目录服务配置：目录类型 + 连接参数 + 连通测试 */
 export default function LdapPage() {
+  const { t, locale } = useI18n();
   const [cfg, setCfg] = useState<LdapConfigView | null>(null);
   const [pass, setPass] = useState('');
   const [error, setError] = useState('');
@@ -62,8 +69,8 @@ export default function LdapPage() {
   useEffect(() => {
     getLdap()
       .then(setCfg)
-      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
-  }, []);
+      .catch((e) => setError(e instanceof Error ? e.message : t('ldap.error.loadFailed')));
+  }, [t]);
 
   useEffect(() => {
     let mounted = true;
@@ -78,7 +85,7 @@ export default function LdapPage() {
           setSyncError('');
         }
       } catch (e) {
-        if (mounted) setSyncError(e instanceof Error ? e.message : '无法读取同步状态');
+        if (mounted) setSyncError(e instanceof Error ? e.message : t('ldap.error.syncStatus'));
       } finally {
         pending = false;
       }
@@ -89,7 +96,7 @@ export default function LdapPage() {
       mounted = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [t]);
 
   async function syncNow() {
     setSubmittingSync(true);
@@ -97,9 +104,9 @@ export default function LdapPage() {
     setNotice('');
     try {
       await triggerLdapSync();
-      setNotice('已发送同步请求，运行结果将在下方更新');
+      setNotice(t('ldap.notice.syncSent'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '无法触发同步');
+      setError(e instanceof Error ? e.message : t('ldap.error.syncTrigger'));
     } finally {
       setSubmittingSync(false);
     }
@@ -131,9 +138,9 @@ export default function LdapPage() {
       setCfg(next);
       setPass('');
       setTestResult(null);
-      setNotice('配置已保存');
+      setNotice(t('ldap.notice.saved'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
+      setError(e instanceof Error ? e.message : t('ldap.error.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -146,31 +153,27 @@ export default function LdapPage() {
     try {
       setTestResult(await testLdap());
     } catch (e) {
-      setError(e instanceof Error ? e.message : '测试失败');
+      setError(e instanceof Error ? e.message : t('ldap.error.testFailed'));
     } finally {
       setTesting(false);
     }
   }
 
   if (error && !cfg) return <div className="page-error">{error}</div>;
-  if (!cfg) return <div className="page-center">加载中…</div>;
+  if (!cfg) return <div className="page-center">{t('ldap.loading')}</div>;
 
   const real = cfg.provider !== 'mock';
 
   return (
     <div>
-      <h2 className="page-title">LDAP 服务配置</h2>
-      <p className="page-desc">
-        配置 LDAP/AD 的连接参数、登录搜索和人员同步范围。
-      </p>
+      <h2 className="page-title">{t('ldap.title')}</h2>
+      <p className="page-desc">{t('ldap.desc.lead')}</p>
       {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
       {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
 
       {/* ---------- 目录服务类型 ---------- */}
-      <Card title="目录服务类型" style={{ marginBottom: 16 }}>
-        <div className="section-desc">
-          认证服务通过启动配置启用 LDAP。这里维护目录连接参数。
-        </div>
+      <Card title={t('ldap.provider.title')} style={{ marginBottom: 16 }}>
+        <div className="section-desc">{t('ldap.provider.desc')}</div>
         <Radio.Group
           value={cfg.provider}
           onChange={(e) => patch({ provider: e.target.value as LdapProvider })}
@@ -193,8 +196,8 @@ export default function LdapPage() {
                   }}
                 >
                   <div className="pc-icon">{p.icon}</div>
-                  <div className="pc-name">{p.name}</div>
-                  <div className="pc-desc">{p.desc}</div>
+                  <div className="pc-name">{t(p.nameKey)}</div>
+                  <div className="pc-desc">{t(p.descKey)}</div>
                 </Radio>
               </Col>
             ))}
@@ -206,35 +209,33 @@ export default function LdapPage() {
             type="info"
             showIcon
             style={{ marginTop: 14 }}
-            title="当前使用内置演示目录"
-            description="演示目录用于开发联调。生产部署请配置企业目录和只读绑定账号。"
+            title={t('ldap.mock.title')}
+            description={t('ldap.mock.desc')}
           />
         )}
       </Card>
 
       {/* ---------- 连接参数（真实目录） ---------- */}
       {real && (
-        <Card title="连接参数" style={{ marginBottom: 16 }}>
+        <Card title={t('ldap.conn.title')} style={{ marginBottom: 16 }}>
           <div className="section-desc">
-            生产环境要求使用 <span className="mono">ldaps://</span>
-            （TLS 加密，默认 636 端口）。
+            {t('ldap.conn.descLead')}
+            <span className="mono">ldaps://</span>
+            {t('ldap.conn.descTail')}
           </div>
 
           <Form layout="vertical">
-            <Form.Item
-              label="服务器地址"
-              extra="缺省端口：ldap 389 / ldaps 636；「测试连接」将校验此地址的网络可达性"
-            >
+            <Form.Item label={t('ldap.conn.url.label')} extra={t('ldap.conn.url.extra')}>
               <Input
                 value={cfg.url}
-                placeholder="ldap://10.0.0.10:389 或 ldaps://dc.corp.example:636"
+                placeholder={t('ldap.conn.url.placeholder')}
                 onChange={(e) => patch({ url: e.target.value })}
               />
             </Form.Item>
 
             <Row gutter={16}>
               <Col xs={24} lg={12}>
-                <Form.Item label="搜索基准 DN（Base DN）" extra="用户搜索的根节点">
+                <Form.Item label={t('ldap.conn.baseDn.label')} extra={t('ldap.conn.baseDn.extra')}>
                   <Input
                     className="mono"
                     value={cfg.base_dn}
@@ -244,7 +245,7 @@ export default function LdapPage() {
                 </Form.Item>
               </Col>
               <Col xs={24} lg={12}>
-                <Form.Item label="绑定账号（只读 DN）" extra="用于搜索目录账号的专用只读账号">
+                <Form.Item label={t('ldap.conn.bindDn.label')} extra={t('ldap.conn.bindDn.extra')}>
                   <Input
                     className="mono"
                     value={cfg.bind_dn}
@@ -258,32 +259,37 @@ export default function LdapPage() {
             <Form.Item
               label={
                 <span>
-                  绑定密码
+                  {t('ldap.conn.bindPass.label')}
                   {cfg.bind_pass_set && (
                     <Tag color="success" style={{ marginLeft: 8 }}>
-                      已设置
+                      {t('ldap.conn.bindPass.set')}
                     </Tag>
                   )}
                 </span>
               }
-              extra="生产环境通过 EIM_LDAP_BIND_PASSWORD 注入，开发环境可在此填写"
+              extra={t('ldap.conn.bindPass.extra')}
             >
               <Input
                 type="password"
                 value={pass}
-                placeholder={cfg.bind_pass_set ? '留空则保持不变' : '请输入绑定密码'}
+                placeholder={
+                  cfg.bind_pass_set
+                    ? t('ldap.conn.bindPass.placeholderSet')
+                    : t('ldap.conn.bindPass.placeholderEmpty')
+                }
                 autoComplete="new-password"
                 onChange={(e) => setPass(e.target.value)}
               />
             </Form.Item>
 
             <Form.Item
-              label="用户过滤器模板"
+              label={t('ldap.conn.userFilter.label')}
               extra={
                 <>
-                  {'{username}'} 为登录名占位符。AD 常用{' '}
-                  <span className="mono">(sAMAccountName={'{username}'})</span>，OpenLDAP
-                  常用 <span className="mono">(uid={'{username}'})</span>
+                  {t('ldap.conn.userFilter.extraLead')}
+                  <span className="mono">(sAMAccountName={'{username}'})</span>
+                  {t('ldap.conn.userFilter.extraMid')}
+                  <span className="mono">(uid={'{username}'})</span>
                 </>
               }
             >
@@ -295,16 +301,22 @@ export default function LdapPage() {
               />
             </Form.Item>
 
-            <Form.Item label="目录标识" extra="留空时使用 Base DN。已同步的目录应保持同一标识。">
+            <Form.Item
+              label={t('ldap.conn.directoryId.label')}
+              extra={t('ldap.conn.directoryId.extra')}
+            >
               <Input value={cfg.directory_id} onChange={(e) => patch({ directory_id: e.target.value })} />
             </Form.Item>
-            <Form.Item label="人员范围过滤器" extra="留空时按登录模板派生。填写后，登录与同步均遵守此范围。">
+            <Form.Item
+              label={t('ldap.conn.directoryFilter.label')}
+              extra={t('ldap.conn.directoryFilter.extra')}
+            >
               <Input value={cfg.directory_filter} onChange={(e) => patch({ directory_filter: e.target.value })} />
             </Form.Item>
 
             <Row gutter={16}>
               <Col xs={24} lg={12}>
-                <Form.Item label="连接超时（秒）" extra="1~30 秒，默认 5">
+                <Form.Item label={t('ldap.conn.timeout.label')} extra={t('ldap.conn.timeout.extra')}>
                   <InputNumber
                     min={1}
                     max={30}
@@ -323,11 +335,9 @@ export default function LdapPage() {
       <Card>
         <Row justify="space-between" align="middle" gutter={[12, 12]}>
           <Col flex="auto">
-            <div className="form-label">连通测试</div>
+            <div className="form-label">{t('ldap.test.title')}</div>
             <div className="form-sub">
-              {real
-                ? '检查已保存地址的 TCP 端口。账号绑定和人员搜索结果可在目录同步中查看。'
-                : '演示目录无需连接测试'}
+              {real ? t('ldap.test.desc') : t('ldap.test.descMock')}
             </div>
           </Col>
           <Col>
@@ -336,12 +346,12 @@ export default function LdapPage() {
                 onClick={runTest}
                 loading={testing}
                 disabled={real && !cfg.url}
-                title={real && !cfg.url ? '请先在上方填写服务器地址' : undefined}
+                title={real && !cfg.url ? t('ldap.test.needUrl') : undefined}
               >
-                {testing ? '测试中…' : '测试连接'}
+                {testing ? t('ldap.testing') : t('ldap.test.button')}
               </Button>
               <Button type="primary" onClick={save} loading={busy}>
-                {busy ? '保存中…' : '保存配置'}
+                {busy ? t('ldap.saving') : t('ldap.save')}
               </Button>
             </Space>
           </Col>
@@ -355,33 +365,45 @@ export default function LdapPage() {
           />
         )}
       </Card>
-      <Card title="人员同步" style={{ marginTop: 16 }} extra={
+      <Card title={t('ldap.sync.title')} style={{ marginTop: 16 }} extra={
         <Button onClick={syncNow} disabled={!syncStatus?.enabled} loading={submittingSync}>
-          立即同步
+          {t('ldap.sync.now')}
         </Button>
       }>
         {syncError && <Alert type="warning" showIcon title={syncError} />}
         {syncStatus && (
           <Space orientation="vertical">
             <Tag color={syncStatus.enabled ? 'success' : 'default'}>
-              {syncStatus.enabled ? '认证服务已启用 LDAP' : '认证服务尚未启用 LDAP'}
+              {syncStatus.enabled ? t('ldap.sync.enabled') : t('ldap.sync.disabled')}
             </Tag>
             {syncStatus.report.error && <Alert type="error" showIcon title={syncStatus.report.error} />}
             {syncStatus.report.absence_paused && (
-              <Alert type="warning" showIcon title="同步结果中缺失人数异常，已暂停按缺失停用" />
+              <Alert type="warning" showIcon title={t('ldap.sync.absencePaused')} />
             )}
             {syncStatus.report.last_attempt_at && (
-              <div>最近尝试 {new Date(syncStatus.report.last_attempt_at * 1000).toLocaleString()}</div>
+              <div>
+                {t('ldap.sync.lastAttempt', {
+                  time: new Date(syncStatus.report.last_attempt_at * 1000).toLocaleString(locale),
+                })}
+              </div>
             )}
             {syncStatus.report.last_success_at ? (
               <>
-                <div>最近成功 {new Date(syncStatus.report.last_success_at * 1000).toLocaleString()}</div>
                 <div>
-                  读取 {syncStatus.report.seen} 人，写入 {syncStatus.report.applied} 人，
-                  冲突 {syncStatus.report.conflicts} 人，停用 {syncStatus.report.disabled} 人
+                  {t('ldap.sync.lastSuccess', {
+                    time: new Date(syncStatus.report.last_success_at * 1000).toLocaleString(locale),
+                  })}
+                </div>
+                <div>
+                  {t('ldap.sync.stats', {
+                    seen: syncStatus.report.seen,
+                    applied: syncStatus.report.applied,
+                    conflicts: syncStatus.report.conflicts,
+                    disabled: syncStatus.report.disabled,
+                  })}
                 </div>
               </>
-            ) : <div>暂无成功同步记录</div>}
+            ) : <div>{t('ldap.sync.noRecord')}</div>}
           </Space>
         )}
       </Card>

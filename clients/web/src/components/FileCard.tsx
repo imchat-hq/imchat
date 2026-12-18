@@ -21,6 +21,7 @@ import { fileIcon } from './fileIcon';
 import Icon from './Icons';
 import { ProgressRing } from './ProgressRing';
 import ImageViewerModal from './ImageViewerModal';
+import { useI18n } from '../i18n';
 
 export function FileCard({
   file,
@@ -33,6 +34,7 @@ export function FileCard({
   /** 自己发送的文件：显示「发送成功」+ 打开本地文件/位置 */
   isMine?: boolean;
 }) {
+  const { t } = useI18n();
   const isImage = file.mime.startsWith('image/');
   const desktop = isDesktopShell();
   const dl = useDownload(file.file_id);
@@ -51,13 +53,13 @@ export function FileCard({
       })
       .catch((e: unknown) => {
         if (!disposed) {
-          setThumbFailed(e instanceof Error ? e.message : '预览加载失败');
+          setThumbFailed(e instanceof Error ? e.message : t('files.previewLoadFailed'));
         }
       });
     return () => {
       disposed = true;
     };
-  }, [file.file_id, isImage]);
+  }, [file.file_id, isImage, t]);
 
   const resolveSentPath = async (): Promise<string | null> => {
     // 先重新定位：优先取最早的那份（通常是发送时选择的原文件，而不是后来下载的副本）
@@ -72,26 +74,26 @@ export function FileCard({
   const openSent = async () => {
     const path = await resolveSentPath();
     if (!path) {
-      window.alert('未找到本地原文件（可能已移动/重命名），请重新选择文件发送。');
+      window.alert(t('files.localFileMissing'));
       return;
     }
     try {
       await openDownloadedFile(path);
     } catch (e) {
-      window.alert(e instanceof Error ? e.message : '打开文件失败');
+      window.alert(e instanceof Error ? e.message : t('files.openFileFailed'));
     }
   };
 
   const revealSent = async () => {
     const path = await resolveSentPath();
     if (!path) {
-      window.alert('未找到本地原文件（可能已移动/重命名），请重新选择文件发送。');
+      window.alert(t('files.localFileMissing'));
       return;
     }
     try {
       await revealDownloadedFile(path);
     } catch (e) {
-      window.alert(e instanceof Error ? e.message : '打开文件位置失败');
+      window.alert(e instanceof Error ? e.message : t('files.openLocationFailed'));
     }
   };
 
@@ -104,12 +106,12 @@ export function FileCard({
               className="file-thumb"
               src={thumbUrl}
               alt={file.name}
-              title="点击查看 / 标注图片"
+              title={t('files.clickToViewAnnotate')}
               onClick={() => setViewerOpen(true)}
             />
           ) : (
             <div className="file-thumb placeholder">
-              {thumbFailed ?? '加载中…'}
+              {thumbFailed ?? t('common.loading')}
             </div>
           )}
           <div className="file-meta">
@@ -151,138 +153,146 @@ export function FileCard({
       <div className="file-foot">
         {isMine ? (
           <>
-            <span className="file-state done">发送成功</span>
+            <span className="file-state done">{t('files.sentSuccess')}</span>
             {desktop && (
               <div className="file-actions">
                 <button
                   type="button"
                   className="file-action"
-                  title={sentPath ? `打开文件（${sentPath}）` : '打开本地原文件'}
+                  title={
+                    sentPath
+                      ? t('files.openFileWithPath', { path: sentPath })
+                      : t('files.openLocalOriginal')
+                  }
                   onClick={() => void openSent()}
                 >
                   <Icon name="file" size="sm" />
-                  打开文件
+                  {t('files.openFile')}
                 </button>
                 <button
                   type="button"
                   className="file-action"
-                  title={sentPath ? `打开文件所在位置（${sentPath}）` : '打开本地文件位置'}
+                  title={
+                    sentPath
+                      ? t('files.openFileLocationWithPath', { path: sentPath })
+                      : t('files.openLocalLocation')
+                  }
                   onClick={() => void revealSent()}
                 >
                   <Icon name="folder" size="sm" />
-                  打开位置
+                  {t('files.openLocation')}
                 </button>
               </div>
             )}
           </>
         ) : !desktop ? (
           <>
-            <span className="file-state">未下载</span>
+            <span className="file-state">{t('files.notDownloaded')}</span>
             <button
               type="button"
               className="file-action"
               onClick={() => void downloadFile(file.file_id, file.name)}
             >
               <Icon name="download" size="sm" />
-              下载
+              {t('files.download')}
             </button>
           </>
         ) : dl.status === 'done' ? (
           <>
-            <span className="file-state done">已下载</span>
+            <span className="file-state done">{t('files.downloaded')}</span>
             <div className="file-actions">
               <button
                 type="button"
                 className="file-action"
-                title={`打开文件（${dl.path ?? ''}）`}
+                title={t('files.openFileWithPath', { path: dl.path ?? '' })}
                 onClick={() => void openDownloaded(file.file_id)}
               >
                 <Icon name="file" size="sm" />
-                打开文件
+                {t('files.openFile')}
               </button>
               <button
                 type="button"
                 className="file-action"
-                title="打开文件所在位置"
+                title={t('files.openFileLocationTitle')}
                 onClick={() => void revealDownloaded(file.file_id)}
               >
                 <Icon name="folder" size="sm" />
-                打开位置
+                {t('files.openLocation')}
               </button>
             </div>
           </>
         ) : dl.status === 'downloading' ? (
           <>
-            <span className="file-state">下载中</span>
+            <span className="file-state">{t('files.downloading')}</span>
             <div className="file-actions">
               <button
                 type="button"
                 className="file-action"
                 onClick={() => void pauseDownload(file.file_id)}
               >
-                暂停
+                {t('files.pause')}
               </button>
               <button
                 type="button"
                 className="file-action"
                 onClick={() => void cancelDownload(file.file_id)}
               >
-                取消
+                {t('files.cancel')}
               </button>
             </div>
           </>
         ) : dl.status === 'paused' ? (
           <>
-            <span className="file-state">已暂停</span>
+            <span className="file-state">{t('files.paused')}</span>
             <div className="file-actions">
               <button
                 type="button"
                 className="file-action"
                 onClick={() => void startDownload(file.file_id, file.name, true)}
               >
-                继续
+                {t('files.resume')}
               </button>
               <button
                 type="button"
                 className="file-action"
                 onClick={() => void cancelDownload(file.file_id)}
               >
-                取消
+                {t('files.cancel')}
               </button>
             </div>
           </>
         ) : dl.status === 'error' ? (
           <>
-            <span className="file-state err">下载失败</span>
+            <span className="file-state err">{t('files.downloadFailed')}</span>
             <div className="file-actions">
               <button
                 type="button"
                 className="file-action"
-                title={dl.error ?? '从已下载部分继续'}
+                title={dl.error ?? t('files.resumeFromPartial')}
                 onClick={() => void startDownload(file.file_id, file.name, true)}
               >
-                继续下载
+                {t('files.continueDownload')}
               </button>
               <button
                 type="button"
                 className="file-action"
-                title="删除部分文件并从头下载"
+                title={t('files.redownloadHint')}
                 onClick={() => void startDownload(file.file_id, file.name, false)}
               >
-                重新下载
+                {t('files.redownload')}
               </button>
             </div>
           </>
         ) : (
           <>
-            <span className="file-state">未下载</span>
+            <span className="file-state">{t('files.notDownloaded')}</span>
             <button
               type="button"
               className="file-action"
               onClick={() => void startDownload(file.file_id, file.name)}
             >
               <Icon name="download" size="sm" />
-              下载
+              {t('files.download')}
             </button>
           </>
         )}

@@ -3,6 +3,7 @@ import { Navigate, Route, Routes } from 'react-router-dom';
 import { me, MeInfo } from './api';
 import Layout from './components/Layout';
 import { IconSprite } from './components/Icons';
+import { useI18n } from './i18n';
 import LoginPage from './pages/LoginPage';
 import DashboardPage from './pages/DashboardPage';
 import UsersPage from './pages/UsersPage';
@@ -27,6 +28,7 @@ type GuardState =
 
 /** 管理员守卫：必须登录且拥有 admin 角色 */
 function AdminGuard({ children }: { children: (user: MeInfo) => ReactNode }) {
+  const { t } = useI18n();
   const [state, setState] = useState<GuardState>({ status: 'loading' });
 
   useEffect(() => {
@@ -50,7 +52,7 @@ function AdminGuard({ children }: { children: (user: MeInfo) => ReactNode }) {
   }, []);
 
   if (state.status === 'loading') {
-    return <div className="page-center">正在验证管理员身份…</div>;
+    return <div className="page-center">{t('admin.verifyLoading')}</div>;
   }
   if (state.status === 'denied') {
     return <Navigate to="/login" replace />;

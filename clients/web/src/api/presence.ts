@@ -1,9 +1,10 @@
 /** 在线状态：网关心跳表（每次请求自动续期当前用户），支持在线/忙碌/离开/会议中 */
 import { api } from './client';
+import { msg } from '../i18n/core';
 
 export type PresenceStatus = 'online' | 'busy' | 'away' | 'meeting';
 
-/** 状态展示文案（含离线） */
+/** 状态展示文案（含离线；静态中文兜底，界面展示请使用 presenceLabel） */
 export const PRESENCE_LABELS: Record<PresenceStatus | 'offline', string> = {
   online: '在线',
   busy: '忙碌',
@@ -12,8 +13,16 @@ export const PRESENCE_LABELS: Record<PresenceStatus | 'offline', string> = {
   offline: '离线',
 };
 
+const PRESENCE_KEYS: Record<PresenceStatus | 'offline', string> = {
+  online: 'presence.online',
+  busy: 'presence.busy',
+  away: 'presence.away',
+  meeting: 'presence.meeting',
+  offline: 'presence.offline',
+};
+
 export function presenceLabel(status?: PresenceStatus | null): string {
-  return status ? PRESENCE_LABELS[status] : PRESENCE_LABELS.offline;
+  return msg(PRESENCE_KEYS[status ?? 'offline']);
 }
 
 interface PresenceResponse {

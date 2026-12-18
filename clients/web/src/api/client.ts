@@ -9,6 +9,7 @@
  */
 import { scopedKey } from './sessionScope';
 import { ErrCode } from '../types';
+import { msg } from '../i18n/core';
 
 export const TOKEN_REFRESHED_EVENT = 'eim:token-refreshed';
 
@@ -85,7 +86,9 @@ async function refreshAccessToken(expectedAccess: string | null): Promise<string
         credentials: 'same-origin',
         body: '{}',
       });
-      if (resp.status >= 500) throw new ApiError('会话服务暂不可用，请稍后重试', 5003, 503);
+      if (resp.status >= 500) {
+        throw new ApiError(msg('contacts.api.sessionServiceUnavailable'), 5003, 503);
+      }
       if (!resp.ok) return null;
       const body = (await resp.json()) as { token?: string };
       if (!body.token || epoch !== sessionGeneration()) return null;
@@ -96,7 +99,7 @@ async function refreshAccessToken(expectedAccess: string | null): Promise<string
       return body.token;
     } catch (error) {
       if (error instanceof ApiError) throw error;
-      throw new ApiError('会话刷新暂时失败，请稍后重试', 5003, 503);
+      throw new ApiError(msg('contacts.api.sessionRefreshFailed'), 5003, 503);
     } finally {
       if (epoch === sessionGeneration()) refreshing = null;
     }
@@ -107,7 +110,9 @@ async function refreshAccessToken(expectedAccess: string | null): Promise<string
 export async function api<T>(path: string, init?: RequestInit, retried = false): Promise<T> {
   const epoch = sessionGeneration();
   const current = () => {
-    if (sessionGeneration() !== epoch || init?.signal?.aborted) throw new DOMException('会话已切换', 'AbortError');
+    if (sessionGeneration() !== epoch || init?.signal?.aborted) {
+      throw new DOMException(msg('contacts.api.sessionSwitched'), 'AbortError');
+    }
   };
   const token = getToken();
   // FormData 由浏览器自己带 boundary，不能强行指定 JSON
@@ -122,7 +127,7 @@ export async function api<T>(path: string, init?: RequestInit, retried = false):
   try {
     resp = await fetch(path, { ...init, headers });
   } catch (e) {
-    throw new ApiError('网络不可用（后端服务未启动？）', 0, 0);
+    throw new ApiError(msg('contacts.api.networkUnavailable'), 0, 0);
   }
 
   current();

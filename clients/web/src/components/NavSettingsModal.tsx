@@ -10,6 +10,7 @@ import type { NavItem } from '../config/nav';
 import type { NavPrefs } from '../config/navPrefs';
 import Icon from './Icons';
 import { Button, Dialog } from '../ui';
+import { NAV_LABEL_KEYS, useI18n } from '../i18n';
 
 interface Props {
   onClose: () => void;
@@ -20,34 +21,37 @@ interface Props {
 }
 
 export default function NavSettingsModal({ onClose, prefs, all, onToggle, onReset }: Props) {
+  const { t } = useI18n();
   return (
     <Dialog
       open
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title="导航设置"
+      title={t('shell.navSettings')}
       className="nav-settings-dialog"
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onReset}>
-            恢复默认
+            {t('settings.contacts.restore')}
           </Button>
           <Button variant="primary" size="sm" onClick={onClose}>
-            完成
+            {t('contacts.nav.done')}
           </Button>
         </>
       }
     >
         <div className="nav-settings-tip">
-          勾选要在左侧导航栏显示的模块，改动即时生效并保存在本机。
+          {t('contacts.nav.tip1')}
           <br />
-          导航顺序由管理员在后台「菜单管理」统一配置。
+          {t('contacts.nav.tip2')}
         </div>
 
         <div className="modal-list nav-settings-list">
           {all.map((item) => {
             const visible = !prefs.hidden.includes(item.id);
+            const labelKey = NAV_LABEL_KEYS[item.id];
+            const label = labelKey ? t(labelKey) : item.label;
             return (
               <div
                 className={`nav-set-row${visible ? '' : ' off'}`}
@@ -59,12 +63,14 @@ export default function NavSettingsModal({ onClose, prefs, all, onToggle, onRese
                 <span className="nav-set-icon">
                   <Icon name={item.icon} size="sm" />
                 </span>
-                <span className="nav-set-label">{item.label}</span>
-                {!item.ready && <span className="pill y">开发中</span>}
-                <span className="nav-set-state">{visible ? '显示' : '已隐藏'}</span>
+                <span className="nav-set-label">{label}</span>
+                {!item.ready && <span className="pill y">{t('ui.wip')}</span>}
+                <span className="nav-set-state">
+                  {visible ? t('common.show') : t('contacts.nav.hidden')}
+                </span>
                 <button
                   className={`nav-set-btn vis${visible ? ' on' : ''}`}
-                  title={visible ? '点击隐藏' : '点击显示'}
+                  title={visible ? t('contacts.nav.clickHide') : t('contacts.nav.clickShow')}
                   onClick={(e) => {
                     e.stopPropagation();
                     onToggle(item.id);

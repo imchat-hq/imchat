@@ -5,6 +5,7 @@
  * 与邮箱绑定一起放在「个人中心 → 邮件」标签，随该标签按需加载。
  */
 import { useState } from 'react';
+import { useI18n } from '../i18n';
 import { clearMailCache, mailCacheSupported } from '../api/mailCache';
 import {
   MAIL_POLL_OPTIONS,
@@ -18,23 +19,24 @@ import {
 } from '../alerts/mailPrefs';
 
 export default function MailNotifySettings() {
+  const { t } = useI18n();
   const [poll, setPoll] = useState(mailPollPref);
   const [notify, setNotify] = useState(mailNotifyEnabled);
   const [cacheOn, setCacheOn] = useState(mailCachePref);
-  const [cacheMsg, setCacheMsg] = useState('');
+  const [cacheCleared, setCacheCleared] = useState(false);
   const cacheUsable = mailCacheSupported();
 
   return (
     <>
     <div className="pcard" style={{ marginTop: 12 }}>
-      <div className="h">新邮件提醒</div>
+      <div className="h">{t('mail.notify.title')}</div>
       <p className="psub" style={{ marginBottom: 4 }}>
-        有新邮件时左侧「邮件」图标显示新邮件数，桌面端还会在屏幕右上角弹出提醒便利贴。检查只读取服务端已检测到的结果，不会连邮件服务器。
+        {t('mail.notify.desc')}
       </p>
       <label className="todo-pref-row">
         <span className="todo-pref-k">
-          检查频率
-          <small className="todo-pref-hint">服务端最多每 60 秒检测一次，设得比它更短不会更快收到</small>
+          {t('mail.notify.pollLabel')}
+          <small className="todo-pref-hint">{t('mail.notify.pollHint')}</small>
         </span>
         <select
           className="todo-pref-select"
@@ -47,16 +49,16 @@ export default function MailNotifySettings() {
         >
           {MAIL_POLL_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>
-              {option.label}
+              {t(option.labelKey)}
             </option>
           ))}
         </select>
       </label>
       <label className="todo-pref-row">
         <span className="todo-pref-k">
-          弹出提醒
+          {t('mail.notify.popupLabel')}
           <small className="todo-pref-hint">
-            桌面客户端在屏幕右上角弹便利贴，点击可打开邮件；浏览器为系统通知，需先在聊天页点铃铛授权
+            {t('mail.notify.popupHint')}
           </small>
         </span>
         <input
@@ -73,17 +75,16 @@ export default function MailNotifySettings() {
     </div>
 
     <div className="pcard" style={{ marginTop: 12 }}>
-      <div className="h">本机邮件缓存</div>
+      <div className="h">{t('mail.notify.cacheTitle')}</div>
       <p className="psub" style={{ marginBottom: 4 }}>
-        邮件列表和打开过的正文会加密后保存在本机：打开邮件页更快，断网时也能查看已缓存的邮件。
-        加密密钥只属于你的账号，换一个账号登录无法解开；附件不缓存。
+        {t('mail.notify.cacheDesc')}
       </p>
       <label className="todo-pref-row">
         <span className="todo-pref-k">
-          在本机缓存邮件
+          {t('mail.notify.cacheToggle')}
           {!cacheUsable && (
             <small className="todo-pref-hint">
-              当前通过非 HTTPS 地址访问，浏览器不提供加密能力，本机缓存不可用
+              {t('mail.notify.cacheUnsupported')}
             </small>
           )}
         </span>
@@ -99,7 +100,7 @@ export default function MailNotifySettings() {
         />
       </label>
       <div className="pf-foot">
-        <span className="pf-foot-hint">{cacheMsg || '最多占用 200 MB，退出登录时自动清空'}</span>
+        <span className="pf-foot-hint">{cacheCleared ? t('mail.notify.cacheCleared') : t('mail.notify.cacheLimit')}</span>
         <button
           type="button"
           className="btn ghost sm"
@@ -108,11 +109,11 @@ export default function MailNotifySettings() {
             // 清空后通知邮件页重新打开缓存，避免它继续拿着已关闭的连接
             void clearMailCache().then(() => {
               window.dispatchEvent(new Event(MAIL_PREFS_CHANGED_EVENT));
-              setCacheMsg('本机缓存已清空');
+              setCacheCleared(true);
             });
           }}
         >
-          清空缓存
+          {t('mail.notify.clearCache')}
         </button>
       </div>
     </div>

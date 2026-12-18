@@ -7,12 +7,15 @@ import { AuthProvider } from './auth/AuthContext';
 import { bindSessionScope } from './api/sessionScope';
 import { getServerState, isDesktopShell } from './api/tauriBridge';
 import { applyTheme, getTheme } from './theme';
+import { I18nProvider } from './i18n';
+import { detectLocale, getStoredLocale, setActiveLocale, translate } from './i18n/core';
 import { loadBrand } from './config/brand';
 import './ui/tokens.css';
 import './styles.css';
 
-// 启动即应用主题偏好（避免首屏闪烁）
+// 启动即应用主题与语言偏好（避免首屏闪烁；截图窗口不挂载 I18nProvider，也需 activeLocale）
 applyTheme(getTheme());
+setActiveLocale(detectLocale({ stored: getStoredLocale(), navigatorLanguage: navigator.language }));
 
 
 const isShotWindow = (window as unknown as { __EIM_SHOT__?: boolean }).__EIM_SHOT__ === true;
@@ -34,7 +37,8 @@ async function startApp() {
   if (isDesktopShell()) {
     const state = await getServerState();
     if (!state) {
-      root.render(<p>无法读取桌面服务器设置，请重新打开客户端。</p>);
+      const locale = detectLocale({ stored: getStoredLocale(), navigatorLanguage: navigator.language });
+      root.render(<p>{translate(locale, 'app.desktopServerError')}</p>);
       return;
     }
     bindSessionScope(state.session_scope);
@@ -46,9 +50,11 @@ async function startApp() {
     root.render(
       <React.StrictMode>
         <BrowserRouter>
-          <AuthProvider>
-            <App />
-          </AuthProvider>
+          <I18nProvider>
+            <AuthProvider>
+              <App />
+            </AuthProvider>
+          </I18nProvider>
         </BrowserRouter>
       </React.StrictMode>,
     );

@@ -4,8 +4,10 @@
  */
 import { useEffect, useState } from 'react';
 import { totpGenerate, totpSecondsRemaining } from '../auth/totp';
+import { useI18n } from '../i18n';
 
 export default function TotpLiveCode({ secret }: { secret: string }) {
+  const { t } = useI18n();
   const [code, setCode] = useState('------');
   const [remain, setRemain] = useState(30);
   const [error, setError] = useState<string | null>(null);
@@ -22,7 +24,7 @@ export default function TotpLiveCode({ secret }: { secret: string }) {
         }
       } catch {
         if (alive) {
-          setError('当前浏览器环境不支持 Web Crypto（需 localhost 或 HTTPS 访问）');
+          setError(t('contacts.totp.unsupported'));
           setCode('------');
         }
       }
@@ -33,16 +35,16 @@ export default function TotpLiveCode({ secret }: { secret: string }) {
       alive = false;
       window.clearInterval(id);
     };
-  }, [secret]);
+  }, [secret, t]);
 
   return (
     <div className="totp-code-block">
-      <div className="totp-label">当前验证码（本机实时生成，供与验证器 App 核对）</div>
+      <div className="totp-label">{t('contacts.totp.label')}</div>
       <div className="totp-code">{code}</div>
       <div className="totp-progress">
         <div className="totp-progress-bar" style={{ width: `${(remain / 30) * 100}%` }} />
       </div>
-      <div className="totp-remain">{remain} 秒后刷新</div>
+      <div className="totp-remain">{t('contacts.totp.refreshIn', { seconds: remain })}</div>
       {error && <div className="login-error totp-error">{error}</div>}
     </div>
   );

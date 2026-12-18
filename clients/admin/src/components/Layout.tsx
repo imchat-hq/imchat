@@ -1,32 +1,41 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { Button } from 'antd';
-import { logout, type MeInfo } from '../api';
+import { getPreferences, logout, savePreference, type MeInfo } from '../api';
 import Icon from './Icons';
+import {
+  LANGUAGE_PREF_KEY,
+  getStoredLocale,
+  normalizeLocale,
+  useI18n,
+  type Locale,
+  type MessageKey,
+} from '../i18n';
 
-const NAV_TOP = [
-  { to: '/', label: '监控面板', end: true, icon: 'dashboard' },
-  { to: '/users', label: '用户管理', end: false, icon: 'users' },
-  { to: '/organization', label: '组织架构', end: false, icon: 'sitemap' },
-  { to: '/roles', label: '角色管理', end: false, icon: 'user-check' },
-  { to: '/modules', label: '菜单管理', end: false, icon: 'layout' },
-  { to: '/services', label: '服务管理', end: false, icon: 'server' },
-  { to: '/announcements', label: '系统公告', end: false, icon: 'bell' },
+const NAV_TOP: ReadonlyArray<{ to: string; labelKey: MessageKey; end: boolean; icon: string }> = [
+  { to: '/', labelKey: 'nav.dashboard', end: true, icon: 'dashboard' },
+  { to: '/users', labelKey: 'nav.users', end: false, icon: 'users' },
+  { to: '/organization', labelKey: 'nav.organization', end: false, icon: 'sitemap' },
+  { to: '/roles', labelKey: 'nav.roles', end: false, icon: 'user-check' },
+  { to: '/modules', labelKey: 'nav.modules', end: false, icon: 'layout' },
+  { to: '/services', labelKey: 'nav.services', end: false, icon: 'server' },
+  { to: '/announcements', labelKey: 'nav.announcements', end: false, icon: 'bell' },
 ];
 
 /** 「服务配置」分组：邮件 / 动码令 / LDAP / 部署与总线 / 客户端品牌 */
-const NAV_CONFIG = [
-  { to: '/config/mail', label: '邮件服务', icon: 'mail' },
-  { to: '/config/security', label: '动码令服务', icon: 'shield' },
-  { to: '/config/ldap', label: 'LDAP 服务', icon: 'folder' },
-  { to: '/config/meet', label: '会议服务', icon: 'video' },
-  { to: '/config/file', label: '文件服务', icon: 'file' },
-  { to: '/config/deployment', label: '部署与总线', icon: 'split' },
-  { to: '/config/brand', label: '客户端配置', icon: 'palette' },
-  { to: '/config/config-center', label: '配置中心', icon: 'database' },
+const NAV_CONFIG: ReadonlyArray<{ to: string; labelKey: MessageKey; icon: string }> = [
+  { to: '/config/mail', labelKey: 'nav.mail', icon: 'mail' },
+  { to: '/config/security', labelKey: 'nav.security', icon: 'shield' },
+  { to: '/config/ldap', labelKey: 'nav.ldap', icon: 'folder' },
+  { to: '/config/meet', labelKey: 'nav.meet', icon: 'video' },
+  { to: '/config/file', labelKey: 'nav.file', icon: 'file' },
+  { to: '/config/deployment', labelKey: 'nav.deployment', icon: 'split' },
+  { to: '/config/brand', labelKey: 'nav.brand', icon: 'palette' },
+  { to: '/config/config-center', labelKey: 'nav.configCenter', icon: 'database' },
 ];
 
 export default function Layout({ user }: { user: MeInfo }) {
+  const { t, locale, setLocale } = useI18n();
   const { pathname } = useLocation();
   const inConfig = pathname.startsWith('/config');
   // 初始展开状态跟随当前路由；用户手动开合后以手动状态为准
@@ -34,6 +43,35 @@ export default function Layout({ user }: { user: MeInfo }) {
   const [manual, setManual] = useState(false);
   const open = manual ? groupOpen : true;
   const initial = (user.username || '?').slice(0, 1).toUpperCase();
+
+  // 登录后读取服务端语言偏好（跨设备同步；服务端未设置时保留当前语言）
+  useEffect(() => {
+    let alive = true;
+    const startStored = getStoredLocale();
+    void getPreferences([LANGUAGE_PREF_KEY])
+      .then((values) => {
+        if (!alive) return;
+        // 请求期间用户已手动切换语言：以用户最新操作为准
+        if (getStoredLocale() !== startStored) return;
+        const next = normalizeLocale(values[LANGUAGE_PREF_KEY]);
+        if (next) setLocale(next);
+      })
+      .catch(() => {
+        /* 读取失败保持当前语言 */
+      });
+    return () => {
+      alive = false;
+    };
+  }, [setLocale]);
+
+  /** 切换语言：本地立即生效，并持久化到当前管理员账号的服务端偏好 */
+  const switchLanguage = () => {
+    const next: Locale = locale === 'zh-CN' ? 'en-US' : 'zh-CN';
+    setLocale(next);
+    void savePreference(LANGUAGE_PREF_KEY, next).catch(() => {
+      /* 本地已生效，服务端保存失败不影响当前会话 */
+    });
+  };
 
   return (
     <div className="admin-layout">
@@ -50,13 +88,13 @@ export default function Layout({ user }: { user: MeInfo }) {
             </svg>
           </span>
           <div className="admin-brand-text">
-            <div className="admin-brand-title">管理后台</div>
-            <div className="admin-brand-sub">企业通讯助手</div>
+            <div className="admin-brand-title">{t('admin.title')}</div>
+            <div className="admin-brand-sub">{t('admin.brandSub')}</div>
           </div>
         </div>
 
         <nav className="admin-nav">
-          <div className="admin-nav-label">总览</div>
+          <div className="admin-nav-label">{t('nav.overview')}</div>
           {NAV_TOP.map((n) => (
             <NavLink
               key={n.to}
@@ -67,7 +105,7 @@ export default function Layout({ user }: { user: MeInfo }) {
               <span className="admin-nav-icon">
                 <Icon name={n.icon} />
               </span>
-              {n.label}
+              {t(n.labelKey)}
             </NavLink>
           ))}
 
@@ -83,7 +121,7 @@ export default function Layout({ user }: { user: MeInfo }) {
             <span className="admin-nav-icon">
               <Icon name="gear" />
             </span>
-            服务配置
+            {t('nav.config')}
             <span className={`nav-caret${open ? ' up' : ''}`}>
               <Icon name="chevron" size="sm" />
             </span>
@@ -101,11 +139,19 @@ export default function Layout({ user }: { user: MeInfo }) {
                   <span className="admin-nav-icon">
                     <Icon name={n.icon} size="sm" />
                   </span>
-                  {n.label}
+                  {t(n.labelKey)}
                 </NavLink>
               ))}
             </div>
           )}
+          <button
+            type="button"
+            className="admin-nav-item"
+            style={{ marginTop: 'auto' }}
+            onClick={switchLanguage}
+          >
+            {t('admin.language')} · {t('admin.switchLanguage')}
+          </button>
         </nav>
 
         <div className="admin-side-foot">
@@ -117,7 +163,7 @@ export default function Layout({ user }: { user: MeInfo }) {
             </div>
           </div>
           <Button size="small" onClick={logout} className="admin-logout">
-            退出登录
+            {t('admin.logout')}
           </Button>
         </div>
       </aside>

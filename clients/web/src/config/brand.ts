@@ -5,6 +5,7 @@
  * 拉取失败时保持内置默认品牌，不影响登录与使用。
  */
 import { useSyncExternalStore } from 'react';
+import { msg } from '../i18n/core';
 
 export interface BrandConfig {
   app_name: string;
@@ -14,7 +15,9 @@ export interface BrandConfig {
 }
 
 export const DEFAULT_BRAND: BrandConfig = {
-  app_name: '企业通讯助手',
+  get app_name() {
+    return msg('shell.appName');
+  },
   company_name: '',
   logo: null,
 };

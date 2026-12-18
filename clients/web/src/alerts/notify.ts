@@ -13,8 +13,9 @@
 
 import { getBrand, subscribeBrand } from '../config/brand';
 import { isDesktopShell, showNativeNotification } from '../api/tauriBridge';
+import { msg } from '../i18n/core';
 
-const baseTitle = () => getBrand().app_name || document.title || '企业通讯助手';
+const baseTitle = () => getBrand().app_name || document.title || msg('shell.appName');
 
 /* ===== 标题栏闪烁 ===== */
 let titleTimer: number | null = null;

@@ -7,6 +7,7 @@
  * - 心跳 25s、75s 无帧主动断开重连，指数退避 + 抖动
  */
 import { getToken, sessionGeneration, wsTicketUrl } from './client';
+import { msg } from '../i18n/core';
 import type { WsFrame } from '../types';
 
 export type ImSocketStatus = 'connecting' | 'open' | 'reconnecting';
@@ -92,7 +93,7 @@ function fallbackNotify(frame: WsFrame) {
   const text = typeof frame.payload?.text === 'string' ? frame.payload.text.trim() : '';
   if (!text) return;
   try {
-    new Notification('新消息', { body: text.slice(0, 80), tag: frame.conv_id });
+    new Notification(msg('chat.newMessage'), { body: text.slice(0, 80), tag: frame.conv_id });
   } catch {
     /* 通知失败不影响消息通道 */
   }

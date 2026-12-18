@@ -7,6 +7,7 @@
  */
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import Icon from './Icons';
+import { useI18n } from '../i18n';
 import { Dialog } from '../ui';
 
 interface Props {
@@ -30,6 +31,7 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 4;
 
 export default function ImageViewerModal({ src, name, onClose, onSend }: Props) {
+  const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -61,7 +63,7 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
       setLoaded(true);
     };
     img.onerror = () => {
-      if (alive) setError('图片加载失败');
+      if (alive) setError(t('chat.image.loadFailed'));
     };
     img.src = src;
     return () => {
@@ -69,7 +71,7 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
       img.onload = null;
       img.onerror = null;
     };
-  }, [src]);
+  }, [src, t]);
 
   // 适应窗口的初始缩放
   useEffect(() => {
@@ -305,7 +307,7 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${name.replace(/\.[^.]+$/, '')}-标注.png`;
+      a.download = t('chat.image.annotatedFile', { name: name.replace(/\.[^.]+$/, '') });
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -346,18 +348,18 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
           <div className="iv-zoom">
             <button
               type="button"
-              aria-label="缩小"
+              aria-label={t('chat.image.zoomOut')}
               onClick={() => setZoom((z) => Math.max(MIN_ZOOM, z / 1.25))}
             >−</button>
             <span>{zoomPct}%</span>
             <button
               type="button"
-              aria-label="放大"
+              aria-label={t('chat.image.zoomIn')}
               onClick={() => setZoom((z) => Math.min(MAX_ZOOM, z * 1.25))}
             >+</button>
-            <button type="button" className="wide" onClick={() => setZoom(1)}>适应</button>
+            <button type="button" className="wide" onClick={() => setZoom(1)}>{t('chat.image.fit')}</button>
           </div>
-          <button type="button" className="iv-close" onClick={onClose} aria-label="关闭">
+          <button type="button" className="iv-close" onClick={onClose} aria-label={t('chat.action.close')}>
             <Icon name="close" size="sm" />
           </button>
         </header>
@@ -366,7 +368,7 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
           {error ? (
             <div className="iv-error">{error}</div>
           ) : !loaded ? (
-            <div className="iv-error">图片加载中…</div>
+            <div className="iv-error">{t('chat.image.loading')}</div>
           ) : (
             <canvas
               ref={canvasRef}
@@ -381,64 +383,64 @@ export default function ImageViewerModal({ src, name, onClose, onSend }: Props) 
         </div>
 
         <footer className="iv-tools">
-          <div className="iv-toolgroup" role="group" aria-label="标注工具">
+          <div className="iv-toolgroup" role="group" aria-label={t('chat.image.toolsAria')}>
             <button type="button" className={tool === 'brush' ? 'on' : ''} onClick={() => setTool('brush')}>
-              <Icon name="edit" size="sm" />画笔
+              <Icon name="edit" size="sm" />{t('chat.image.brush')}
             </button>
             <button type="button" className={tool === 'rect' ? 'on' : ''} onClick={() => setTool('rect')}>
-              <span className="iv-rect-ico" aria-hidden="true" />矩形
+              <span className="iv-rect-ico" aria-hidden="true" />{t('chat.image.rect')}
             </button>
             <button type="button" className={tool === 'arrow' ? 'on' : ''} onClick={() => setTool('arrow')}>
-              <span className="iv-arrow-ico" aria-hidden="true">↗</span>箭头
+              <span className="iv-arrow-ico" aria-hidden="true">↗</span>{t('chat.image.arrow')}
             </button>
             <button type="button" className={tool === 'number' ? 'on' : ''} onClick={() => setTool('number')}>
-              <span className="iv-num-ico" aria-hidden="true">1</span>序号
+              <span className="iv-num-ico" aria-hidden="true">1</span>{t('chat.image.number')}
             </button>
           </div>
 
-          <div className="iv-colors" role="group" aria-label="画笔颜色">
+          <div className="iv-colors" role="group" aria-label={t('chat.image.colorsAria')}>
             {COLORS.map((c) => (
               <button
                 key={c}
                 type="button"
                 className={color === c ? 'on' : ''}
                 style={{ background: c }}
-                aria-label={`颜色 ${c}`}
+                aria-label={t('chat.image.colorLabel', { color: c })}
                 onClick={() => setColor(c)}
               />
             ))}
           </div>
 
           <label className="iv-width">
-            线宽
-            <select value={line} onChange={(e) => setLine(Number(e.target.value))} aria-label="线宽">
-              <option value={2}>细</option>
-              <option value={4}>中</option>
-              <option value={8}>粗</option>
+            {t('chat.image.lineWidth')}
+            <select value={line} onChange={(e) => setLine(Number(e.target.value))} aria-label={t('chat.image.lineWidth')}>
+              <option value={2}>{t('chat.image.thin')}</option>
+              <option value={4}>{t('chat.image.medium')}</option>
+              <option value={8}>{t('chat.image.thick')}</option>
             </select>
           </label>
 
           <div className="iv-actions">
             <button type="button" disabled={!shapes.length} onClick={() => setShapes((prev) => prev.slice(0, -1))}>
-              撤销
+              {t('chat.action.undo')}
             </button>
             <button type="button" disabled={!shapes.length} onClick={() => setShapes([])}>
-              清空
+              {t('chat.action.clear')}
             </button>
             <button type="button" disabled={!loaded} onClick={() => void copy()}>
-              {copyState === 'ok' ? '已拷贝' : copyState === 'error' ? '复制失败' : '拷贝'}
+              {copyState === 'ok' ? t('chat.image.copied') : copyState === 'error' ? t('chat.image.copyFailed') : t('chat.image.copy')}
             </button>
             <button type="button" className={onSend ? '' : 'primary'} disabled={!loaded} onClick={save}>
-              保存图片
+              {t('chat.image.save')}
             </button>
             {onSend && (
               <button type="button" className="primary" disabled={!loaded || sending} onClick={() => void send()}>
-                {sending ? '处理中…' : '确认'}
+                {sending ? t('chat.image.processing') : t('chat.action.confirm')}
               </button>
             )}
           </div>
         </footer>
-        <div className="iv-hint">拖动图片可直接标注（画笔 / 矩形 / 箭头），序号工具点击即可编号；Ctrl / ⌘ + 滚轮缩放；Esc 关闭。</div>
+        <div className="iv-hint">{t('chat.image.hint')}</div>
     </Dialog>
   );
 }

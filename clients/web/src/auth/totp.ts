@@ -5,6 +5,8 @@
  * 依赖 crypto.subtle —— 需要安全上下文（localhost / https）。
  */
 
+import { msg } from '../i18n/core';
+
 const B32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
 /** base32 解码（RFC 4648，忽略大小写与填充符）
@@ -16,7 +18,7 @@ export function base32Decode(input: string) {
   const out: number[] = [];
   for (const ch of clean) {
     const idx = B32_ALPHABET.indexOf(ch);
-    if (idx < 0) throw new Error(`非法 base32 字符: ${ch}`);
+    if (idx < 0) throw new Error(msg('contacts.totp.invalidBase32', { char: ch }));
     value = (value << 5) | idx;
     bits += 5;
     if (bits >= 8) {

@@ -14,6 +14,7 @@ import { Button } from '../ui';
 import Icon from './Icons';
 import { avColor } from './avatarColor';
 import { usePresence } from './PresenceProvider';
+import { useI18n, type MessageKey, type TranslateParams } from '../i18n';
 import type { ProfileView, UserSummary } from '../types';
 
 interface Props {
@@ -27,8 +28,12 @@ interface Props {
 
 type LoadState = 'loading' | 'ok' | 'error';
 
-function genderLabel(g: string): string {
-  return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
+function genderLabel(g: string, t: (key: MessageKey, params?: TranslateParams) => string): string {
+  return g === 'male'
+    ? t('contacts.gender.male')
+    : g === 'female'
+      ? t('contacts.gender.female')
+      : t('shell.notSet');
 }
 
 // ==================== 全局资料卡状态 ====================
@@ -103,6 +108,7 @@ function cachedCard(id: string): ProfileView | null {
 
 export default function UserProfileModal({ user, status, onClose, onMessage }: Props) {
   const { me } = useAuth();
+  const { t } = useI18n();
   const isSelf = user.id === me?.user_id;
   const [profile, setProfile] = useState<ProfileView | null>(() => cachedCard(user.id));
   const [state, setState] = useState<LoadState>(() => (cachedCard(user.id) ? 'ok' : 'loading'));
@@ -145,23 +151,23 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
   const fields = useMemo(() => {
     if (!profile) return [];
     return [
-      { label: '部门', value: user.department || '未设置' },
-      { label: '职务', value: user.title || '未设置' },
-      { label: '性别', value: genderLabel(profile.gender) },
-      { label: '手机号', value: profile.phone || '未设置' },
+      { label: t('shell.department'), value: user.department || t('shell.notSet') },
+      { label: t('contacts.jobTitle'), value: user.title || t('shell.notSet') },
+      { label: t('contacts.gender'), value: genderLabel(profile.gender, t) },
+      { label: t('contacts.mobilePhone'), value: profile.phone || t('shell.notSet') },
       {
-        label: '座机',
-        value: profile.landline || '未设置',
+        label: t('contacts.landline'),
+        value: profile.landline || t('shell.notSet'),
         href: profile.landline ? `tel:${profile.landline.replace(/[^\d+]/g, '')}` : undefined,
       },
       {
-        label: '邮箱',
-        value: profile.email || '未设置',
+        label: t('shell.email'),
+        value: profile.email || t('shell.notSet'),
         href: profile.email ? `mailto:${profile.email}` : undefined,
       },
-      { label: '生日', value: profile.birthday || '未设置' },
+      { label: t('contacts.birthday'), value: profile.birthday || t('shell.notSet') },
     ];
-  }, [profile, user]);
+  }, [profile, user, t]);
 
   return (
     <div className="ucm-overlay" onClick={onClose} role="presentation">
@@ -169,10 +175,10 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
         className="ucm-card"
         role="dialog"
         aria-modal="true"
-        aria-label="个人资料"
+        aria-label={t('contacts.profileDialogAria')}
         onClick={(e) => e.stopPropagation()}
       >
-        <button type="button" className="ui-dialog__close" onClick={onClose} aria-label="关闭">
+        <button type="button" className="ui-dialog__close" onClick={onClose} aria-label={t('ui.close')}>
           ×
         </button>
         <div className="ucm-hero">
@@ -186,15 +192,15 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
           <div className="ucm-id">
             <div className="ucm-name">{user.display_name}</div>
             <div className="ucm-sub">
-              {user.username} · {user.department || '未设置部门'}
+              {user.username} · {user.department || t('shell.departmentNotSet')}
             </div>
             {user.title && <div className="ucm-sub">{user.title}</div>}
             <span className="ucm-pill">{presenceLabel(status)}</span>
           </div>
         </div>
         <div className="ucm-body">
-          {state === 'loading' && <div className="ucm-note">资料加载中…</div>}
-          {state === 'error' && <div className="ucm-note">资料加载失败，请稍后重试</div>}
+          {state === 'loading' && <div className="ucm-note">{t('contacts.profileLoading')}</div>}
+          {state === 'error' && <div className="ucm-note">{t('contacts.profileLoadFailed')}</div>}
           {state === 'ok' && profile && (
             <>
               <div className="ucm-rows">
@@ -206,15 +212,13 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
                 ))}
                 {profile.bio && (
                   <div className="ucm-row">
-                    <span>签名</span>
+                    <span>{t('shell.bio')}</span>
                     <b>{profile.bio}</b>
                   </div>
                 )}
               </div>
               <p className="ucm-note">
-                {isSelf
-                  ? '这是你自己的资料，可在系统设置中修改。'
-                  : '手机号与生日已掩码；座机、邮箱对同事可见，便于工作协同。'}
+                {isSelf ? t('contacts.selfProfileNote') : t('contacts.profileMaskNote')}
               </p>
             </>
           )}
@@ -222,11 +226,11 @@ export default function UserProfileModal({ user, status, onClose, onMessage }: P
         <div className="ui-dialog__footer">
           {!isSelf && onMessage && (
             <Button variant="primary" size="sm" onClick={() => onMessage(user)}>
-              <Icon name="msg" size="sm" /> 发消息
+              <Icon name="msg" size="sm" /> {t('contacts.sendMessage')}
             </Button>
           )}
           <Button variant="secondary" size="sm" onClick={onClose}>
-            关闭
+            {t('ui.close')}
           </Button>
         </div>
       </div>

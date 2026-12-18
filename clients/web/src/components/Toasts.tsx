@@ -6,6 +6,7 @@
  */
 import Icon from './Icons';
 import { avColor } from './Shell';
+import { useI18n } from '../i18n';
 
 export interface ToastItem {
   id: string;
@@ -26,32 +27,33 @@ export default function ToastStack({
   onOpen: (convId: string) => void;
   onDismiss: (id: string) => void;
 }) {
+  const { t: translate } = useI18n();
   if (items.length === 0) return null;
   return (
     <div className="toast-stack">
-      {items.map((t) => (
+      {items.map((item) => (
         <div
-          key={t.id}
-          className={`toast${t.shake ? ' shake' : ''}`}
-          onClick={() => onOpen(t.convId)}
-          title="打开会话"
+          key={item.id}
+          className={`toast${item.shake ? ' shake' : ''}`}
+          onClick={() => onOpen(item.convId)}
+          title={translate('contacts.toast.openConversation')}
         >
-          <div className="av sm" style={{ background: avColor(t.name) }}>
-            {t.name.charAt(0)}
+          <div className="av sm" style={{ background: avColor(item.name) }}>
+            {item.name.charAt(0)}
           </div>
           <div className="toast-main">
             <div className="toast-name">
-              <Icon name={t.shake ? 'vibrate' : 'msg'} size="xs" />
-              {t.name}
+              <Icon name={item.shake ? 'vibrate' : 'msg'} size="xs" />
+              {item.name}
             </div>
-            <div className="toast-text">{t.text}</div>
+            <div className="toast-text">{item.text}</div>
           </div>
           <button
             className="toast-close"
-            title="关闭"
+            title={translate('ui.close')}
             onClick={(e) => {
               e.stopPropagation();
-              onDismiss(t.id);
+              onDismiss(item.id);
             }}
           >
             <Icon name="close" size="xs" />

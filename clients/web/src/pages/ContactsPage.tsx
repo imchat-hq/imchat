@@ -54,7 +54,10 @@ import { presenceLabel } from '../api/presence';
 import Avatar from '../components/Avatar';
 import { Button, ContextMenu, copyText, Dialog, useContextMenu } from '../ui';
 import type { ContextMenuItem } from '../ui';
+import { useI18n, type MessageKey, type TranslateParams } from '../i18n';
 import type { Conversation, ProfileView, UserSummary } from '../types';
+
+type Translate = (key: MessageKey, params?: TranslateParams) => string;
 
 const INDEX_LETTERS = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ', '#'];
 const DEPT_MEMBER_LIMIT = 200;
@@ -74,8 +77,12 @@ function initialOf(name: string): string {
   }
 }
 
-function genderLabel(g: string): string {
-  return g === 'male' ? '男' : g === 'female' ? '女' : '未设置';
+function genderLabel(g: string, t: Translate): string {
+  return g === 'male'
+    ? t('contacts.gender.male')
+    : g === 'female'
+      ? t('contacts.gender.female')
+      : t('shell.notSet');
 }
 
 /** 资料卡部门展示：优先完整路径，路径层级以 " / " 分隔 */
@@ -90,8 +97,8 @@ function departmentLabel(u: UserSummary): string {
 }
 
 /** 群聊名称：空标题回退为「未命名群聊」 */
-function convTitle(c: Conversation): string {
-  return (c.title || '').trim() || '未命名群聊';
+function convTitle(c: Conversation, t: Translate): string {
+  return (c.title || '').trim() || t('contacts.unnamedGroup');
 }
 
 /** 时间戳 → YYYY-MM-DD */
@@ -123,6 +130,7 @@ function DepartmentTree({
   onToggle: (id: string) => void;
   onSelect: (node: DepartmentNode) => void;
 }) {
+  const { t } = useI18n();
   return (
     <>
       {nodes.map((node) => {
@@ -134,14 +142,17 @@ function DepartmentTree({
             <div
               className={`ct-dept-row${selectedId === node.id ? ' on' : ''}`}
               style={{ paddingLeft: 10 + depth * 14 + (hasChildren ? 0 : 22) }}
-              title={`直属 ${node.member_count} 人 · 含子部门 ${node.total_member_count} 人`}
+              title={t('contacts.deptCountTooltip', {
+                direct: node.member_count,
+                total: node.total_member_count,
+              })}
               onClick={() => onSelect(node)}
             >
               {hasChildren && (
                 <button
                   type="button"
                   className="ct-dept-toggle"
-                  aria-label={isOpen ? '收起子部门' : '展开子部门'}
+                  aria-label={isOpen ? t('contacts.deptCollapse') : t('contacts.deptExpand')}
                   aria-expanded={isOpen}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -174,6 +185,7 @@ function DepartmentTree({
 
 export default function ContactsPage() {
   const { me } = useAuth();
+  const { t } = useI18n();
   const navigate = useNavigate();
   const { statuses, isOnline } = usePresence();
   const [users, setUsers] = useState<UserSummary[]>([]);
@@ -254,7 +266,7 @@ export default function ContactsPage() {
         if (alive) setUsers(us);
       })
       .catch((e) => {
-        if (alive) setNotice(e instanceof Error ? e.message : '加载通讯录失败');
+        if (alive) setNotice(e instanceof Error ? e.message : t('contacts.loadFailed'));
       });
     return () => {
       alive = false;
@@ -274,14 +286,14 @@ export default function ContactsPage() {
         if (nodes.length > 0) setSelectedDept((cur) => cur ?? nodes[0]);
         if (nodes.length === 0) {
           setView('alpha');
-          setNotice('暂无组织架构数据，已切换到字母索引');
+          setNotice(t('contacts.orgEmptySwitched'));
         }
       })
       .catch(() => {
         if (!alive) return;
         setTree([]);
         setView('alpha');
-        setNotice('组织架构加载失败，已切换到字母索引');
+        setNotice(t('contacts.orgLoadFailedSwitched'));
       })
       .finally(() => {
         if (alive) setTreeLoading(false);
@@ -318,7 +330,7 @@ export default function ContactsPage() {
         deptMembersRef.current = [];
         setDeptMembers([]);
         setDeptMembersTotal(0);
-        setNotice('部门成员加载失败');
+        setNotice(t('contacts.deptMembersLoadFailed'));
       })
       .finally(() => {
         if (alive) setDeptMembersLoading(false);
@@ -351,7 +363,7 @@ export default function ContactsPage() {
         setDeptMembers(merged);
         setDeptMembersTotal(res?.total ?? deptMembersTotal);
       })
-      .catch(() => setNotice('部门成员加载失败'))
+      .catch(() => setNotice(t('contacts.deptMembersLoadFailed')))
       .finally(() => {
         deptLoadingMoreRef.current = false;
         setDeptMembersLoadingMore(false);
@@ -463,7 +475,7 @@ export default function ContactsPage() {
         if (!alive) return;
         setGroupMembers([]);
         setGroupMembersTotal(0);
-        setNotice('分组成员加载失败');
+        setNotice(t('contacts.groupMembersLoadFailed'));
       })
       .finally(() => {
         if (alive) setGroupMembersLoading(false);
@@ -586,24 +598,24 @@ export default function ContactsPage() {
   const chatView = selectedChat !== null;
   const searchTotal = groups.reduce((n, [, list]) => n + list.length, 0);
   const middleTitle = searching
-    ? '搜索结果'
+    ? t('contacts.searchResults')
     : selectedChat
-      ? convTitle(selectedChat)
+      ? convTitle(selectedChat, t)
       : selectedGroup
         ? selectedGroup.name
         : view === 'alpha'
-          ? '全部同事'
-          : selectedDept?.name ?? '通讯录';
+          ? t('contacts.allColleagues')
+          : selectedDept?.name ?? t('nav.contacts');
   const middleCount = searching
-    ? `${searchTotal} 人`
+    ? t('contacts.peopleCount', { count: searchTotal })
     : selectedChat
-      ? `${selectedChat.members.length} 人`
+      ? t('contacts.peopleCount', { count: selectedChat.members.length })
       : selectedGroup
-        ? `${groupMembersTotal} 人`
+        ? t('contacts.peopleCount', { count: groupMembersTotal })
         : view === 'alpha'
-          ? `${searchTotal} 人`
+          ? t('contacts.peopleCount', { count: searchTotal })
           : selectedDept
-            ? `${deptMembersTotal} 人`
+            ? t('contacts.peopleCount', { count: deptMembersTotal })
             : '';
   const selectedDeptText = selected ? departmentLabel(selected) : '';
   const visibleDeptMembers = useMemo(
@@ -654,7 +666,7 @@ export default function ContactsPage() {
     } catch {
       setSectionOrder(previous);
       writeLocalContactsSectionOrder(uid, previous);
-      showToast('区块顺序保存失败');
+      showToast(t('contacts.sectionOrderSaveFailed'));
     }
   };
 
@@ -726,7 +738,7 @@ export default function ContactsPage() {
       <div
         className="ct-section-head"
         draggable
-        title="拖动调整区块顺序"
+        title={t('contacts.dragSectionHint')}
         onDragStart={(e) => startSectionDrag(e, id)}
         onDragEnd={endSectionDrag}
       >
@@ -799,11 +811,11 @@ export default function ContactsPage() {
     if (!groupFormOpen || groupSaving) return;
     const name = groupFormName.trim();
     if (!name) {
-      setGroupFormErr('请输入分组名称');
+      setGroupFormErr(t('contacts.groupNameRequired'));
       return;
     }
     if ([...name].length > 20) {
-      setGroupFormErr('分组名称最多 20 个字');
+      setGroupFormErr(t('contacts.groupNameTooLong'));
       return;
     }
     setGroupSaving(true);
@@ -822,9 +834,9 @@ export default function ContactsPage() {
       setGroupFormOpen(null);
       setGroupFormTarget(null);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : '保存分组失败';
-      setGroupFormErr(msg);
-      showToast(msg);
+      const errMsg = e instanceof Error ? e.message : t('contacts.groupSaveFailed');
+      setGroupFormErr(errMsg);
+      showToast(errMsg);
     } finally {
       setGroupSaving(false);
     }
@@ -840,7 +852,7 @@ export default function ContactsPage() {
       setDeleteTarget(null);
       void refreshGroups();
     } catch (e) {
-      showToast(e instanceof Error ? e.message : '删除分组失败');
+      showToast(e instanceof Error ? e.message : t('contacts.deleteGroupFailed'));
     } finally {
       setDeleting(false);
     }
@@ -867,9 +879,9 @@ export default function ContactsPage() {
         if (users.length === 0) setUsers(all);
       }
     } catch (e) {
-      const msg = e instanceof Error ? e.message : '成员加载失败';
-      setMemberErr(msg);
-      showToast(msg);
+      const errMsg = e instanceof Error ? e.message : t('contacts.membersLoadFailed');
+      setMemberErr(errMsg);
+      showToast(errMsg);
     } finally {
       setMemberLoading(false);
     }
@@ -896,9 +908,9 @@ export default function ContactsPage() {
       setMemberQuery('');
       void refreshGroups();
     } catch (e) {
-      const msg = e instanceof Error ? e.message : '保存成员失败';
-      setMemberErr(msg);
-      showToast(msg);
+      const errMsg = e instanceof Error ? e.message : t('contacts.membersSaveFailed');
+      setMemberErr(errMsg);
+      showToast(errMsg);
     } finally {
       setMemberSaving(false);
     }
@@ -914,7 +926,7 @@ export default function ContactsPage() {
       setGroupMembersTotal((prev) => Math.max(0, prev - 1));
       void refreshGroups();
     } catch (e) {
-      showToast(e instanceof Error ? e.message : '移除成员失败');
+      showToast(e instanceof Error ? e.message : t('contacts.memberRemoveFailed'));
     } finally {
       setGroupMemberBusy(false);
     }
@@ -923,7 +935,7 @@ export default function ContactsPage() {
   /** 发起私聊 → 创建/复用会话 → 跳转聊天页并打开 */
   const startDm = async (peer: UserSummary) => {
     if (peer.id === me?.user_id) {
-      setNotice('不能给自己发消息');
+      setNotice(t('contacts.cannotMessageSelf'));
       return;
     }
     setBusyId(peer.id);
@@ -931,7 +943,7 @@ export default function ContactsPage() {
       const conv = await createDm(peer.id);
       navigate(`/chat?conv=${conv.id}`);
     } catch (e) {
-      setNotice(e instanceof Error ? e.message : '创建会话失败');
+      setNotice(e instanceof Error ? e.message : t('contacts.createConversationFailed'));
     } finally {
       setBusyId(null);
     }
@@ -947,21 +959,27 @@ export default function ContactsPage() {
     const items: ContextMenuItem[] = [
       {
         id: 'dm',
-        label: '发消息',
+        label: t('contacts.sendMessage'),
         disabled: self || busyId === u.id,
         onSelect: () => void startDm(u),
       },
       {
         id: 'copy-username',
-        label: '复制账号',
-        onSelect: () => void copyText(u.username).then((ok) => showToast(ok ? '已复制账号' : '复制失败')),
+        label: t('contacts.copyAccount'),
+        onSelect: () =>
+          void copyText(u.username).then((ok) =>
+            showToast(ok ? t('contacts.accountCopied') : t('contacts.copyFailed')),
+          ),
       },
     ];
     if (email) {
       items.push({
         id: 'copy-email',
-        label: '复制邮箱',
-        onSelect: () => void copyText(email).then((ok) => showToast(ok ? '已复制邮箱' : '复制失败')),
+        label: t('contacts.copyEmail'),
+        onSelect: () =>
+          void copyText(email).then((ok) =>
+            showToast(ok ? t('contacts.emailCopied') : t('contacts.copyFailed')),
+          ),
       });
     }
     openMenu(event, items);
@@ -977,7 +995,7 @@ export default function ContactsPage() {
       <div
         key={u.id}
         className={`ct-row${selected?.id === u.id ? ' on' : ''}`}
-        title="双击发起私聊"
+        title={t('contacts.doubleClickToChat')}
         onClick={() => setSelected(u)}
         onDoubleClick={() => startDm(u)}
         onContextMenu={(e) => openUserMenu(e, u)}
@@ -998,7 +1016,7 @@ export default function ContactsPage() {
           <button
             type="button"
             className="ct-row-remove"
-            title="从分组移除"
+            title={t('contacts.removeFromGroup')}
             disabled={groupMemberBusy}
             onClick={(e) => {
               e.stopPropagation();
@@ -1006,7 +1024,7 @@ export default function ContactsPage() {
             }}
             onDoubleClick={(e) => e.stopPropagation()}
           >
-            移除
+            {t('ui.remove')}
           </button>
         )}
       </div>
@@ -1032,7 +1050,7 @@ export default function ContactsPage() {
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索姓名 / 账号 / 部门"
+              placeholder={t('contacts.searchPlaceholder')}
             />
           </div>
         </div>
@@ -1042,12 +1060,14 @@ export default function ContactsPage() {
             if (id === 'departments') {
               return renderSection(
                 id,
-                '组织架构',
+                t('contacts.sections.departments'),
                 null,
                 <>
-                  {treeLoading && <div className="ct-dept-empty">组织架构加载中…</div>}
+                  {treeLoading && (
+                    <div className="ct-dept-empty">{t('contacts.orgLoading')}</div>
+                  )}
                   {!treeLoading && tree.length === 0 && (
-                    <div className="ct-dept-empty">暂无组织架构</div>
+                    <div className="ct-dept-empty">{t('contacts.orgEmpty')}</div>
                   )}
                   {tree.length > 0 && (
                     <div className="ct-tree">
@@ -1076,29 +1096,34 @@ export default function ContactsPage() {
             if (id === 'groups') {
               return renderSection(
                 id,
-                '我的分组',
+                t('contacts.sections.groups'),
                 <button
                   type="button"
                   className="ct-section-add"
-                  title="新建分组"
-                  aria-label="新建分组"
+                  title={t('contacts.newGroup')}
+                  aria-label={t('contacts.newGroup')}
                   onClick={openCreateGroup}
                 >
                   <Icon name="plus" size="xs" />
                 </button>,
                 <>
-                  {groupsLoading && <div className="ct-dept-empty">分组加载中…</div>}
+                  {groupsLoading && (
+                    <div className="ct-dept-empty">{t('contacts.groupsLoading')}</div>
+                  )}
                   {!groupsLoading && groupsError && (
-                    <div className="ct-group-empty">分组加载失败，请稍后刷新</div>
+                    <div className="ct-group-empty">{t('contacts.groupsLoadFailed')}</div>
                   )}
                   {!groupsLoading && !groupsError && contactGroups.length === 0 && (
-                    <div className="ct-group-empty">还没有分组，点击＋新建</div>
+                    <div className="ct-group-empty">{t('contacts.groupsEmpty')}</div>
                   )}
                   {contactGroups.map((g) => (
                     <div
                       key={g.id}
                       className={`ct-group-row${selectedGroup?.id === g.id ? ' on' : ''}`}
-                      title={`${g.name} · ${g.member_count ?? 0} 人`}
+                      title={t('contacts.rowMemberCount', {
+                        name: g.name,
+                        count: g.member_count ?? 0,
+                      })}
                       onClick={() => selectGroup(g)}
                     >
                       <Icon name="tag" size="sm" className="ct-group-icon" />
@@ -1107,8 +1132,8 @@ export default function ContactsPage() {
                       <div className="ct-group-actions">
                         <button
                           type="button"
-                          title="重命名"
-                          aria-label={`重命名分组 ${g.name}`}
+                          title={t('contacts.rename')}
+                          aria-label={t('contacts.renameGroupAria', { name: g.name })}
                           onClick={(e) => {
                             e.stopPropagation();
                             openRenameGroup(g);
@@ -1119,8 +1144,8 @@ export default function ContactsPage() {
                         <button
                           type="button"
                           className="danger"
-                          title="删除"
-                          aria-label={`删除分组 ${g.name}`}
+                          title={t('ui.delete')}
+                          aria-label={t('contacts.deleteGroupAria', { name: g.name })}
                           onClick={(e) => {
                             e.stopPropagation();
                             setDeleteTarget(g);
@@ -1138,21 +1163,23 @@ export default function ContactsPage() {
             // 群聊：我所在的群，失败仅提示，不影响其它区块
             return renderSection(
               id,
-              '群聊',
+              t('contacts.sections.chats'),
               <span className="ct-section-count">{groupChats.length}</span>,
               <>
-                {groupChatsLoading && <div className="ct-dept-empty">群聊加载中…</div>}
+                {groupChatsLoading && (
+                  <div className="ct-dept-empty">{t('contacts.chatsLoading')}</div>
+                )}
                 {!groupChatsLoading && groupChatsError && (
-                  <div className="ct-group-empty">群聊加载失败</div>
+                  <div className="ct-group-empty">{t('contacts.chatsLoadFailed')}</div>
                 )}
                 {!groupChatsLoading && !groupChatsError && groupChats.length === 0 && (
-                  <div className="ct-group-empty">还没有群聊</div>
+                  <div className="ct-group-empty">{t('contacts.chatsEmpty')}</div>
                 )}
                 {!groupChatsLoading &&
                   !groupChatsError &&
                   groupChats.length > 0 &&
                   visibleChats.length === 0 && (
-                    <div className="ct-group-empty">没有匹配的群聊</div>
+                    <div className="ct-group-empty">{t('contacts.chatsNoMatch')}</div>
                   )}
                 {!groupChatsLoading &&
                   !groupChatsError &&
@@ -1162,11 +1189,14 @@ export default function ContactsPage() {
                       className={`ct-group-row ct-chat-row${
                         selectedChat?.id === c.id ? ' on' : ''
                       }`}
-                      title={`${convTitle(c)} · ${c.members.length} 人`}
+                      title={t('contacts.rowMemberCount', {
+                        name: convTitle(c, t),
+                        count: c.members.length,
+                      })}
                       onClick={() => selectChat(c)}
                     >
                       <Icon name="users" size="sm" className="ct-group-icon" />
-                      <span className="ct-group-name">{convTitle(c)}</span>
+                      <span className="ct-group-name">{convTitle(c, t)}</span>
                       <span className="ct-group-count">{c.members.length}</span>
                     </div>
                   ))}
@@ -1183,7 +1213,7 @@ export default function ContactsPage() {
             <span className="ct-mid-title">{middleTitle}</span>
             <span className="ct-mid-count">{middleCount}</span>
           </div>
-          <div className="ct-view-switch" role="tablist" aria-label="通讯录视图">
+          <div className="ct-view-switch" role="tablist" aria-label={t('contacts.viewSwitchAria')}>
             <button
               type="button"
               role="tab"
@@ -1195,7 +1225,7 @@ export default function ContactsPage() {
                 setView('org');
               }}
             >
-              部门
+              {t('contacts.tabDepartments')}
             </button>
             <button
               type="button"
@@ -1208,41 +1238,45 @@ export default function ContactsPage() {
                 setView('alpha');
               }}
             >
-              全部
+              {t('contacts.tabAll')}
             </button>
           </div>
         </header>
         {selectedChat && !searching && (
           <div className="ct-mid-sub">
             <span>
-              群聊 · {selectedChat.members.length} 人 · 创建于{' '}
-              {convDate(selectedChat.created_at)}
+              {t('contacts.chatMeta', {
+                count: selectedChat.members.length,
+                date: convDate(selectedChat.created_at),
+              })}
             </span>
           </div>
         )}
         {groupView && !searching && (
           <div className="ct-mid-sub">
-            <span>个人分组 · 仅自己可见</span>
+            <span>{t('contacts.groupMeta')}</span>
             <button
               type="button"
               className="btn sm ct-add-member"
               onClick={() => void openMemberModal()}
             >
               <Icon name="plus" size="xs" />
-              添加成员
+              {t('contacts.addMembers')}
             </button>
           </div>
         )}
         {!groupView && view === 'org' && !searching && selectedDept && (
           <div className="ct-mid-sub">
-            <span>含子部门 {selectedDept.total_member_count} 人</span>
+            <span>
+              {t('contacts.withSubDeptsCount', { count: selectedDept.total_member_count })}
+            </span>
             <label className="ct-dept-recursive">
               <input
                 type="checkbox"
                 checked={recursive}
                 onChange={(e) => setRecursive(e.target.checked)}
               />
-              包含子部门
+              {t('contacts.includeSubDepts')}
             </label>
           </div>
         )}
@@ -1258,20 +1292,22 @@ export default function ContactsPage() {
         >
           {searching ? (
             <>
-              {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
+              {groups.length === 0 && (
+                <div className="modal-empty">{t('contacts.noMatchingColleague')}</div>
+              )}
               {groupList}
             </>
           ) : selectedChat ? (
             chatMembers.length === 0 ? (
-              <div className="ct-dept-empty">该群暂无可见成员</div>
+              <div className="ct-dept-empty">{t('contacts.chatNoVisibleMembers')}</div>
             ) : (
               chatMembers.map((u) => renderUserRow(u))
             )
           ) : groupView ? (
             groupMembersLoading ? (
-              <div className="ct-dept-empty">成员加载中…</div>
+              <div className="ct-dept-empty">{t('contacts.membersLoading')}</div>
             ) : groupMembers.length === 0 ? (
-              <div className="ct-dept-empty">该分组暂无成员，点击「＋ 添加成员」</div>
+              <div className="ct-dept-empty">{t('contacts.groupEmptyHint')}</div>
             ) : (
               groupMembers.map((u) =>
                 renderUserRow(u, { onRemove: () => void removeGroupMember(u) }),
@@ -1279,29 +1315,34 @@ export default function ContactsPage() {
             )
           ) : view === 'alpha' ? (
             <>
-              {groups.length === 0 && <div className="modal-empty">没有匹配的同事</div>}
+              {groups.length === 0 && (
+                <div className="modal-empty">{t('contacts.noMatchingColleague')}</div>
+              )}
               {groupList}
             </>
           ) : !selectedDept ? (
-            <div className="modal-empty">选择左侧部门查看成员</div>
+            <div className="modal-empty">{t('contacts.selectDeptHint')}</div>
           ) : deptMembersLoading ? (
-            <div className="ct-dept-empty">成员加载中…</div>
+            <div className="ct-dept-empty">{t('contacts.membersLoading')}</div>
           ) : visibleDeptMembers.length === 0 ? (
-            <div className="ct-dept-empty">该部门暂无成员</div>
+            <div className="ct-dept-empty">{t('contacts.deptNoMembers')}</div>
           ) : (
             <>
               {visibleDeptMembers.map((u) => renderUserRow(u))}
               {deptMembers.length < deptMembersTotal && (
                 <div className="ct-dept-empty">
                   {deptMembersLoadingMore ? (
-                    '加载中…'
+                    t('common.loading')
                   ) : (
                     <button
                       type="button"
                       className="btn sm"
                       onClick={() => loadMoreDeptMembers()}
                     >
-                      加载更多（{deptMembers.length}/{deptMembersTotal}）
+                      {t('contacts.loadMore', {
+                        loaded: deptMembers.length,
+                        total: deptMembersTotal,
+                      })}
                     </button>
                   )}
                 </div>
@@ -1310,7 +1351,7 @@ export default function ContactsPage() {
           )}
         </div>
         {!groupView && !chatView && view === 'alpha' && !searching && (
-          <div className="ct-index" aria-label="快速索引">
+          <div className="ct-index" aria-label={t('contacts.quickIndexAria')}>
             {INDEX_LETTERS.map((l) => (
               <button
                 key={l}
@@ -1334,34 +1375,42 @@ export default function ContactsPage() {
           <div className="ct-card ct-group-card">
             <div className="ct-card-head ct-group-card-head">
               <Avatar
-                name={convTitle(selectedChat)}
+                name={convTitle(selectedChat, t)}
                 color={avColor(selectedChat.id)}
                 size={72}
                 className="ct-card-av"
               />
               <div className="ct-card-id">
-                <div className="ct-card-name">{convTitle(selectedChat)}</div>
-                <div className="ct-card-line">群聊 · {selectedChat.members.length} 人</div>
+                <div className="ct-card-name">{convTitle(selectedChat, t)}</div>
                 <div className="ct-card-line">
-                  创建于 {convDate(selectedChat.created_at)}
+                  {t('contacts.chatMemberLine', { count: selectedChat.members.length })}
+                </div>
+                <div className="ct-card-line">
+                  {t('contacts.createdAt', { date: convDate(selectedChat.created_at) })}
                 </div>
               </div>
             </div>
 
             <div className="pcard ct-info">
               <div className="ct-info-row">
-                <span>成员</span>
-                <b>{selectedChat.members.length} 人</b>
+                <span>{t('contacts.members')}</span>
+                <b>
+                  {t('contacts.peopleCount', { count: selectedChat.members.length })}
+                </b>
               </div>
               <div className="ct-info-row">
-                <span>创建时间</span>
-                <b>{convDate(selectedChat.created_at) || '未知'}</b>
+                <span>{t('contacts.createdTime')}</span>
+                <b>
+                  {convDate(selectedChat.created_at) || t('contacts.unknown')}
+                </b>
               </div>
               <div className="ct-group-members">
-                <span>成员</span>
+                <span>{t('contacts.members')}</span>
                 <div className="ct-group-avs">
                   {chatMembers.length === 0 && (
-                    <b className="ct-group-members-empty">暂无可见成员</b>
+                    <b className="ct-group-members-empty">
+                      {t('contacts.noVisibleMembers')}
+                    </b>
                   )}
                   {chatMembers.slice(0, 8).map((u) => (
                     <span key={u.id} className="ct-group-av-item" title={u.display_name}>
@@ -1383,15 +1432,15 @@ export default function ContactsPage() {
                 onClick={() => navigate(`/chat?conv=${selectedChat.id}`)}
               >
                 <Icon name="msg" size="sm" />
-                发消息
+                {t('contacts.sendMessage')}
               </button>
             </div>
           </div>
         ) : !selected ? (
           <div className="ct-detail-empty">
             <Icon name="users" size="lg" />
-            <p>选择同事查看资料</p>
-            <span>双击列表行可直接发起私聊</span>
+            <p>{t('contacts.selectColleagueHint')}</p>
+            <span>{t('contacts.doubleClickHint')}</span>
           </div>
         ) : (
           <div className="ct-card" onContextMenu={(e) => openUserMenu(e, selected)}>
@@ -1407,74 +1456,76 @@ export default function ContactsPage() {
               />
               <div className="ct-card-id">
                 <div className="ct-card-name">{selected.display_name}</div>
-                <div className="ct-card-line">账号：{selected.username}</div>
+                <div className="ct-card-line">
+                  {t('contacts.accountLine', { account: selected.username })}
+                </div>
                 <div className={`ct-status${isOnline(selected.id) ? ' on' : ''}`}>
                   <i />
                   {presenceLabel(statuses[selected.id])}
                 </div>
                 {(detailState === 'ok' || detailState === 'card') && profile && (
-                  <div className="ct-card-line">性别：{genderLabel(profile.gender)}</div>
+                  <div className="ct-card-line">
+                    {t('contacts.genderLine', { gender: genderLabel(profile.gender, t) })}
+                  </div>
                 )}
               </div>
             </div>
 
             <div className="pcard ct-info">
               <div className="ct-info-row">
-                <span>账号</span>
+                <span>{t('shell.account')}</span>
                 <b>{selected.username}</b>
               </div>
               {selectedDeptText && (
                 <div className="ct-info-row">
-                  <span>部门</span>
+                  <span>{t('shell.department')}</span>
                   <b>{selectedDeptText}</b>
                 </div>
               )}
               {selected.title && (
                 <div className="ct-info-row">
-                  <span>职务</span>
+                  <span>{t('contacts.jobTitle')}</span>
                   <b>{selected.title}</b>
                 </div>
               )}
               {(detailState === 'ok' || detailState === 'card') && profile && (
                 <>
                   <div className="ct-info-row">
-                    <span>性别</span>
-                    <b>{genderLabel(profile.gender)}</b>
+                    <span>{t('contacts.gender')}</span>
+                    <b>{genderLabel(profile.gender, t)}</b>
                   </div>
                   <div className="ct-info-row">
-                    <span>生日</span>
-                    <b>{profile.birthday || '未设置'}</b>
+                    <span>{t('contacts.birthday')}</span>
+                    <b>{profile.birthday || t('shell.notSet')}</b>
                   </div>
                   <div className="ct-info-row">
-                    <span>手机号</span>
-                    <b>{profile.phone || '未设置'}</b>
+                    <span>{t('contacts.mobilePhone')}</span>
+                    <b>{profile.phone || t('shell.notSet')}</b>
                   </div>
                   <div className="ct-info-row">
-                    <span>座机号</span>
-                    <b>{profile.landline || '未设置'}</b>
+                    <span>{t('contacts.landlineNumber')}</span>
+                    <b>{profile.landline || t('shell.notSet')}</b>
                   </div>
                   <div className="ct-info-row">
-                    <span>邮箱</span>
-                    <b>{profile.email || '未设置'}</b>
+                    <span>{t('shell.email')}</span>
+                    <b>{profile.email || t('shell.notSet')}</b>
                   </div>
                 </>
               )}
               {(detailState === 'ok' || detailState === 'card') && profile?.bio ? (
                 <div className="ct-info-row ct-info-bio">
-                  <span>签名</span>
+                  <span>{t('shell.bio')}</span>
                   <b>{profile.bio}</b>
                 </div>
               ) : null}
               {detailState === 'card' && (
-                <div className="ct-info-note">
-                  手机号与生日已掩码；座机、邮箱对同事可见，便于工作协同
-                </div>
+                <div className="ct-info-note">{t('contacts.cardMaskNote')}</div>
               )}
               {detailState === 'loading' && (
-                <div className="ct-info-note">资料加载中…</div>
+                <div className="ct-info-note">{t('contacts.profileLoading')}</div>
               )}
               {detailState === 'forbidden' && (
-                <div className="ct-info-note">资料加载失败，请稍后重试</div>
+                <div className="ct-info-note">{t('contacts.profileLoadFailed')}</div>
               )}
             </div>
 
@@ -1486,13 +1537,21 @@ export default function ContactsPage() {
                 disabled={busyId === selected.id}
               >
                 <Icon name="msg" size="sm" />
-                {busyId === selected.id ? '创建中…' : '消息'}
+                {busyId === selected.id ? t('contacts.creating') : t('nav.chat')}
               </button>
-              <button className="btn ghost" disabled title="语音通话（M3 开放）">
-                <Icon name="phone" size="sm" /> 语音通话
+              <button
+                className="btn ghost"
+                disabled
+                title={t('contacts.voiceCallLocked')}
+              >
+                <Icon name="phone" size="sm" /> {t('contacts.voiceCall')}
               </button>
-              <button className="btn ghost" disabled title="视频通话（M3 开放）">
-                <Icon name="video" size="sm" /> 视频通话
+              <button
+                className="btn ghost"
+                disabled
+                title={t('contacts.videoCallLocked')}
+              >
+                <Icon name="video" size="sm" /> {t('contacts.videoCall')}
               </button>
             </div>
           </div>
@@ -1505,12 +1564,14 @@ export default function ContactsPage() {
         onOpenChange={(open) => {
           if (!open) closeGroupForm();
         }}
-        title={groupFormOpen === 'rename' ? '重命名分组' : '新建分组'}
+        title={
+          groupFormOpen === 'rename' ? t('contacts.renameGroup') : t('contacts.newGroup')
+        }
         className="ct-group-dialog"
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={closeGroupForm} disabled={groupSaving}>
-              取消
+              {t('ui.cancel')}
             </Button>
             <Button
               variant="primary"
@@ -1518,20 +1579,20 @@ export default function ContactsPage() {
               onClick={() => void submitGroupForm()}
               loading={groupSaving}
             >
-              确定
+              {t('ui.confirm')}
             </Button>
           </>
         }
       >
         <label className="ct-form-label" htmlFor="ct-group-name">
-          分组名称
+          {t('contacts.groupName')}
         </label>
         <input
           id="ct-group-name"
           className="ct-form-input"
           value={groupFormName}
           maxLength={20}
-          placeholder="1–20 个字"
+          placeholder={t('contacts.groupNamePlaceholder')}
           autoFocus
           onChange={(e) => {
             setGroupFormName(e.target.value);
@@ -1550,7 +1611,7 @@ export default function ContactsPage() {
         onOpenChange={(open) => {
           if (!open && !deleting) setDeleteTarget(null);
         }}
-        title="删除分组"
+        title={t('contacts.deleteGroup')}
         className="ct-group-dialog"
         footer={
           <>
@@ -1560,7 +1621,7 @@ export default function ContactsPage() {
               onClick={() => setDeleteTarget(null)}
               disabled={deleting}
             >
-              取消
+              {t('ui.cancel')}
             </Button>
             <Button
               variant="danger"
@@ -1568,13 +1629,13 @@ export default function ContactsPage() {
               onClick={() => void confirmDeleteGroup()}
               loading={deleting}
             >
-              删除
+              {t('ui.delete')}
             </Button>
           </>
         }
       >
         <p className="ct-confirm-text">
-          确定删除分组「{deleteTarget?.name ?? ''}」吗？组内成员不会被删除。
+          {t('contacts.deleteGroupConfirm', { name: deleteTarget?.name ?? '' })}
         </p>
       </Dialog>
 
@@ -1588,18 +1649,20 @@ export default function ContactsPage() {
             setMemberErr('');
           }
         }}
-        title="添加成员"
+        title={t('contacts.addMembers')}
         className="ct-member-dialog"
         footer={
           <>
-            <span className="ct-member-count">已选 {memberSel.size} 人</span>
+            <span className="ct-member-count">
+              {t('contacts.selectedCount', { count: memberSel.size })}
+            </span>
             <Button
               variant="secondary"
               size="sm"
               onClick={() => setMemberModalOpen(false)}
               disabled={memberSaving}
             >
-              取消
+              {t('ui.cancel')}
             </Button>
             <Button
               variant="primary"
@@ -1608,7 +1671,7 @@ export default function ContactsPage() {
               loading={memberSaving}
               disabled={memberLoading}
             >
-              保存
+              {t('ui.save')}
             </Button>
           </>
         }
@@ -1616,16 +1679,16 @@ export default function ContactsPage() {
         <input
           className="modal-search ct-member-search"
           value={memberQuery}
-          placeholder="搜索姓名 / 账号 / 部门"
+          placeholder={t('contacts.searchPlaceholder')}
           disabled={memberLoading}
           onChange={(e) => setMemberQuery(e.target.value)}
         />
         {memberErr && <div className="ct-form-err">{memberErr}</div>}
         <div className="modal-list ct-member-list">
           {memberLoading ? (
-            <div className="modal-empty">成员加载中…</div>
+            <div className="modal-empty">{t('contacts.membersLoading')}</div>
           ) : memberFiltered.length === 0 ? (
-            <div className="modal-empty">没有匹配的同事</div>
+            <div className="modal-empty">{t('contacts.noMatchingColleague')}</div>
           ) : (
             memberFiltered.map((u) => {
               const on = memberSel.has(u.id);

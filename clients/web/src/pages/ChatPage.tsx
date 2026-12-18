@@ -35,6 +35,12 @@ import { createMessageSync, mergeMessages } from '../api/messageSync';
 import { confirmMessage, enqueue, onConfirmed, onPendingChange, pendingFor, reportRead, retryMessage } from '../api/outbox';
 import { getToken } from '../api/client';
 import {
+  useI18n,
+  msg,
+  getActiveLocale,
+  formatDateTime as formatDateTimeCore,
+} from '../i18n';
+import {
   imSocketStatus,
   subscribeImFrames,
   subscribeImOpen,
@@ -205,8 +211,10 @@ function fmtConvTime(ts: number): string {
   const now = new Date();
   const diff = dayDiff(ts, now);
   if (diff === 0) return fmtClock(ts);
-  if (diff === 1) return '昨天';
-  if (diff > 1 && diff < 7) return `周${'日一二三四五六'[d.getDay()]}`;
+  if (diff === 1) return msg('chat.time.yesterday');
+  if (diff > 1 && diff < 7) {
+    return formatDateTimeCore(getActiveLocale(), ts, { weekday: 'short' });
+  }
   if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1}/${d.getDate()}`;
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
@@ -217,33 +225,51 @@ function fmtMsgTime(ts: number): string {
   const now = new Date();
   const diff = dayDiff(ts, now);
   const hm = fmtClock(ts);
-  if (diff === 0) return `今天 ${hm}`;
-  if (diff === 1) return `昨天 ${hm}`;
-  if (diff > 1 && diff < 7) return `周${'日一二三四五六'[d.getDay()]} ${hm}`;
-  if (d.getFullYear() === now.getFullYear()) {
-    return `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  if (diff === 0) return msg('chat.time.todayTime', { time: hm });
+  if (diff === 1) return msg('chat.time.yesterdayTime', { time: hm });
+  if (diff > 1 && diff < 7) {
+    return msg('chat.time.weekdayTime', {
+      weekday: formatDateTimeCore(getActiveLocale(), ts, { weekday: 'short' }),
+      time: hm,
+    });
   }
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
+  if (d.getFullYear() === now.getFullYear()) {
+    return msg('chat.time.monthDayTime', {
+      month: d.getMonth() + 1,
+      day: d.getDate(),
+      time: hm,
+    });
+  }
+  return msg('chat.time.fullDateTime', {
+    year: d.getFullYear(),
+    month: d.getMonth() + 1,
+    day: d.getDate(),
+    time: hm,
+  });
 }
 
 function errMessage(e: unknown): string {
-  return e instanceof Error ? e.message : '操作失败';
+  return e instanceof Error ? e.message : msg('chat.error.actionFailed');
 }
 
 /** 会话列表预览文本：文字消息 → 文本；文件消息 → [文件] 文件名 */
 function previewOf(payload: MsgPayload): string {
-  if (payload.recall) return '撤回了一条消息';
-  if (payload.meeting_invite) return `[会议邀请] ${payload.meeting_invite.title}`;
+  if (payload.recall) return msg('chat.msg.recalled');
+  if (payload.meeting_invite) {
+    return msg('chat.msg.meetingInvite', { title: payload.meeting_invite.title });
+  }
   if (payload.text) return payload.text.replace(/[\r\n\t]+/g, ' '); // 列表单行预览：换行折叠
-  if (payload.file) return `[文件] ${payload.file.name}`;
-  return '[消息]';
+  if (payload.file) return msg('chat.msg.file', { name: payload.file.name });
+  return msg('chat.msg.generic');
 }
 
 /** 消息可复制/可引用的纯文本内容 */
 function messageText(m: ChatMessage): string {
   if (m.payload.text) return m.payload.text;
   if (m.payload.file) return m.payload.file.name;
-  if (m.payload.meeting_invite) return `[会议邀请] ${m.payload.meeting_invite.title}`;
+  if (m.payload.meeting_invite) {
+    return msg('chat.msg.meetingInvite', { title: m.payload.meeting_invite.title });
+  }
   return '';
 }
 
@@ -252,8 +278,9 @@ const RECALL_WINDOW_MS = 2 * 60 * 1000;
 
 /** 气泡顶部：转发来源标记 */
 function BubbleForward({ payload }: { payload: MsgPayload }) {
+  const { t } = useI18n();
   if (!payload.forward) return null;
-  return <div className="bub-forward">转发自 {payload.forward.name}</div>;
+  return <div className="bub-forward">{t('chat.forward.from', { name: payload.forward.name })}</div>;
 }
 
 /** 气泡底部：引用内容（群聊时姓名在上、内容在下） */
@@ -276,6 +303,7 @@ interface PendingFile {
 
 /** 桌面壳：会话列表头 / 聊天顶栏按住可拖动窗口（交互控件除外） */
 export default function ChatPage() {
+  const { t, locale } = useI18n();
   const { me } = useAuth();
   const meId = me?.user_id ?? '';
   const myProfile = useMyProfile(); // 自己消息的头像/昵称（个人中心保存后即时同步）
@@ -450,7 +478,7 @@ export default function ChatPage() {
   }), [meId]);
   /** 会话元信息解析器（applyFrame 定义在前，用 ref 桥接）：提醒/气泡显示名 + 是否群聊 */
   const convMetaResolver = useRef<(convId: string) => { name: string; isGroup: boolean }>(
-    () => ({ name: '新消息', isGroup: false }),
+    () => ({ name: t('chat.newMessage'), isGroup: false }),
   );
   /** refreshConvs 桥接（applyFrame 定义在前，system_notice 触发刷新用，避免 TDZ） */
   const refreshConvsRef = useRef<() => Promise<void>>(async () => undefined);
@@ -638,18 +666,24 @@ export default function ChatPage() {
       if (!isEcho && fresh && !isRecall) {
         const meta = convMetaResolver.current(convId);
         const peerName = meta.name;
-        const shakeText = meta.isGroup ? '抖了抖群 🫨' : '抖了抖你 🫨';
+        const shakeText = meta.isGroup ? t('chat.notify.shakeGroup') : t('chat.notify.shakeYou');
         const hidden = document.hidden;
         const otherConv = convId !== activeRef.current;
         if (hidden) {
-          flashTitle(isShake ? (meta.isGroup ? `${peerName} 抖了抖群` : `${peerName} 抖了抖你`) : `来自 ${peerName} 的新消息`);
+          flashTitle(
+            isShake
+              ? meta.isGroup
+                ? t('chat.notify.titleShakeGroup', { name: peerName })
+                : t('chat.notify.titleShakeYou', { name: peerName })
+              : t('chat.notify.titleNewMessage', { name: peerName }),
+          );
         }
         if (notifyOn && (hidden || otherConv)) {
           playAlert(isShake ? 'shake' : 'msg');
           if (isShake) {
             showDesktopNotification(peerName, shakeText, `shake-${convId}`);
           } else {
-            const text = typeof shakePayload.text === 'string' ? shakePayload.text : '[消息]';
+            const text = typeof shakePayload.text === 'string' ? shakePayload.text : t('chat.msg.generic');
             showDesktopNotification(peerName, text.slice(0, 80), `msg-${convId}`);
           }
         }
@@ -658,7 +692,7 @@ export default function ChatPage() {
             ? shakeText
             : typeof shakePayload.text === 'string'
               ? shakePayload.text.slice(0, 40)
-              : '[消息]';
+              : t('chat.msg.generic');
           pushToast({ convId, name: peerName, text: preview, shake: isShake });
         }
       }
@@ -681,7 +715,7 @@ export default function ChatPage() {
         ),
       );
     },
-    [meId, notifyOn, pushToast, triggerEmojiBurst],
+    [meId, notifyOn, pushToast, triggerEmojiBurst, t],
   );
 
   const applyFrameRef = useRef(applyFrame);
@@ -751,7 +785,7 @@ export default function ChatPage() {
     const offStatus = subscribeImStatus((s) => setWsStatus(s));
     const offFrames = subscribeImFrames((frame) => {
       if (frame.msg_type === 'error') {
-        setNotice((frame.payload as { message?: string })?.message ?? '服务端错误');
+        setNotice((frame.payload as { message?: string })?.message ?? t('chat.error.server'));
         return;
       }
       applyFrameRef.current(frame);
@@ -767,7 +801,7 @@ export default function ChatPage() {
       offFrames();
       offOpen();
     };
-  }, [me, refreshConvs]);
+  }, [me, refreshConvs, t]);
 
   // Pub/Sub 丢掉最后一条时不会再出现序号跳跃，定期只查会话摘要，不刷新通讯录。
   useEffect(() => {
@@ -1200,9 +1234,9 @@ export default function ChatPage() {
 
   /** 消息发送者显示名（引用/转发标签用） */
   const msgSenderName = (m: ChatMessage): string => {
-    if (m.sender_id === meId) return '我';
+    if (m.sender_id === meId) return t('chat.sender.me');
     const u = contactMap.get(m.sender_id);
-    return u ? u.display_name || u.username : activePeer?.display_name || '同事';
+    return u ? u.display_name || u.username : activePeer?.display_name || t('chat.sender.colleague');
   };
 
   /** 引用一条消息：显示在输入框上方，随下一条文本一起发送 */
@@ -1211,7 +1245,7 @@ export default function ChatPage() {
     setQuote({
       msg_id: m.msg_id,
       name: msgSenderName(m),
-      text: (messageText(m) || '[消息]').slice(0, 120),
+      text: (messageText(m) || t('chat.msg.generic')).slice(0, 120),
     });
     inputRef.current?.focus();
   };
@@ -1221,14 +1255,14 @@ export default function ChatPage() {
     setMsgMenu(null);
     const text = messageText(m);
     if (!text) {
-      setNotice('该消息无可复制内容');
+      setNotice(t('chat.error.noCopyable'));
       return;
     }
     try {
       await navigator.clipboard.writeText(text);
-      setNotice('已复制到剪贴板');
+      setNotice(t('chat.notice.copied'));
     } catch {
-      setNotice('复制失败，请手动选择文本复制');
+      setNotice(t('chat.error.copyFailed'));
     }
   };
 
@@ -1264,7 +1298,7 @@ export default function ChatPage() {
       forward: { name: msgSenderName(forwardMsg), ts: forwardMsg.ts },
     };
     if (!payload.text && !payload.file && !payload.meeting_invite) {
-      setNotice('该消息暂不支持转发');
+      setNotice(t('chat.error.forwardUnsupported'));
       return;
     }
     setForwarding(true);
@@ -1273,9 +1307,9 @@ export default function ChatPage() {
       if (!await enqueue({
         msg_id: 'tmp-' + id, client_msg_id: id, sender_id: meId,
         conv_id: conv.id, ts: Date.now(), payload, pending: true, seq: 0,
-      })) throw new Error('无法保存待转发消息');
+      })) throw new Error(t('chat.error.saveForward'));
       setForwardMsg(null);
-      setNotice(`已加入待发队列，目标「${convName(conv)}」`);
+      setNotice(t('chat.notice.forwardQueued', { name: convName(conv) }));
     } catch (e) {
       setNotice(errMessage(e));
     } finally {
@@ -1479,7 +1513,7 @@ export default function ChatPage() {
         pending: true,
       };
       if (!await enqueue(local)) {
-        setNotice('无法保存待发消息，请检查浏览器存储权限和剩余空间');
+        setNotice(t('chat.error.savePending'));
         return false;
       }
       setPreviews(prev => ({
@@ -1489,12 +1523,12 @@ export default function ChatPage() {
       if (burst) triggerEmojiBurst(burst.char, burst.anim);
       return true;
     },
-    [activeId, me, triggerEmojiBurst],
+    [activeId, me, triggerEmojiBurst, t],
   );
 
   const startDm = async (peer: UserSummary) => {
     if (peer.id === meId) {
-      setNotice('不能给自己发消息');
+      setNotice(t('chat.error.cannotDmSelf'));
       return;
     }
     try {
@@ -1668,7 +1702,11 @@ export default function ChatPage() {
         if (activeId) localStorage.setItem('eim-shot-conv', activeId);
         await openShotOverlay(activeId ?? undefined, getToken() ?? undefined, hideWindow);
       } catch (e) {
-        setNotice(`截图失败：${e instanceof Error ? e.message : String(e)}`);
+        setNotice(
+          t('chat.error.screenshotFailedWith', {
+            message: e instanceof Error ? e.message : String(e),
+          }),
+        );
       }
       return;
     }
@@ -1676,8 +1714,8 @@ export default function ChatPage() {
     if (!navigator.mediaDevices?.getDisplayMedia) {
       setNotice(
         isDesktopShell()
-          ? '当前系统不支持截图，请手动粘贴图片（Ctrl/Cmd+V）'
-          : '当前浏览器不支持截图（需 Chrome/Edge，且页面为 localhost 或 HTTPS）',
+          ? t('chat.error.screenshotUnsupported')
+          : t('chat.error.screenshotBrowserUnsupported'),
       );
       return;
     }
@@ -1702,15 +1740,18 @@ export default function ChatPage() {
       stream.getTracks().forEach((t) => t.stop());
       canvas.toBlob((blob) => {
         if (!blob) {
-          setNotice('截图失败');
+          setNotice(t('chat.error.screenshotFailed'));
           return;
         }
-        setShotPick({ url: URL.createObjectURL(blob), name: `截图-${stamp}.png` });
+        setShotPick({
+          url: URL.createObjectURL(blob),
+          name: t('chat.screenshot.fileName', { stamp }),
+        });
       }, 'image/png');
     } catch {
       /* 用户取消选屏，静默 */
     }
-  }, [sendFile, activeId]);
+  }, [sendFile, activeId, t]);
 
   // Ctrl+V 粘贴剪贴板图片/文件直接发送（FR-FILE-02）
   useEffect(() => {
@@ -1727,7 +1768,7 @@ export default function ChatPage() {
         const named =
           file.name && file.name !== 'image.png'
             ? file
-            : new File([file], `粘贴图片-${Date.now()}.png`, {
+            : new File([file], t('chat.pasteImageName', { ts: Date.now() }), {
                 type: file.type || 'image/png',
               });
         if (named.type.startsWith('image/')) addPending(named);
@@ -1737,7 +1778,7 @@ export default function ChatPage() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [activeId, sendFile]);
+  }, [activeId, sendFile, t]);
 
   const contactMap = useMemo(
     () => new Map(contacts.map((c) => [c.id, c])),
@@ -1760,11 +1801,11 @@ export default function ChatPage() {
       if (peer) return peer.display_name || peer.username;
       if (conv.kind === 'dm') {
         // 成员只有自己：历史遗留的“自己与自己”的单聊，避免显示会话 id
-        return conv.members.every((m) => m === meId) ? '我自己' : '未知用户';
+        return conv.members.every((m) => m === meId) ? t('chat.selfChat') : t('chat.sender.unknownUser');
       }
-      return conv.kind === 'group' ? '未命名群聊' : '未知会话';
+      return conv.kind === 'group' ? t('chat.unnamedGroup') : t('chat.unknownConv');
     },
-    [peerOf, meId],
+    [peerOf, meId, t],
   );
 
   // 提醒/气泡的会话元信息解析（applyFrame 通过 convMetaResolver ref 调用）
@@ -1773,9 +1814,9 @@ export default function ChatPage() {
       const conv = convs.find((c) => c.id === convId);
       return conv
         ? { name: convName(conv), isGroup: conv.kind === 'group' }
-        : { name: '新消息', isGroup: false };
+        : { name: t('chat.newMessage'), isGroup: false };
     };
-  }, [convs, convName]);
+  }, [convs, convName, t]);
 
   /** 铃铛开关：首次点击请求桌面通知权限（必须用户手势）；已授权则切换开关 */
   const toggleNotify = async () => {
@@ -1791,13 +1832,13 @@ export default function ChatPage() {
       playAlert('msg');
       showDesktopNotification(
         getBrand().app_name,
-        '桌面通知已开启：新消息/抖一抖会提醒，点击通知可把窗口带到最前',
+        t('chat.notice.notifyOn'),
         'perm-test',
       );
     } else if (perm === 'denied') {
-      setNotice('浏览器已拒绝通知权限，请在地址栏站点设置中手动开启');
+      setNotice(t('chat.notice.notifyDenied'));
     } else {
-      setNotice('未授予通知权限');
+      setNotice(t('chat.notice.notifyNotGranted'));
     }
   };
 
@@ -1877,7 +1918,7 @@ export default function ChatPage() {
   /** 退出群聊：确认后调用后端移除成员，成功后从本地列表移除并处理选中态 */
   const leaveGroupNow = async (conv: Conversation) => {
     setConvMenu(null);
-    if (!window.confirm('确定退出该群聊？')) return;
+    if (!window.confirm(t('chat.confirm.leaveGroup'))) return;
     try {
       await leaveGroup(conv.id);
       setConvs((prev) => prev.filter((c) => c.id !== conv.id));
@@ -1948,7 +1989,7 @@ export default function ChatPage() {
   /** 群成员（含自己）：自己置顶，在线优先，其余按姓名排序 */
   const activeMembers = useMemo(() => {
     if (!activeConv) return [];
-    const collator = new Intl.Collator('zh-CN', { sensitivity: 'base' });
+    const collator = new Intl.Collator(locale, { sensitivity: 'base' });
     return activeConv.members
       .map((id) => contactMap.get(id))
       .filter((u): u is UserSummary => Boolean(u))
@@ -1960,7 +2001,7 @@ export default function ChatPage() {
         if (ao !== bo) return ao - bo;
         return collator.compare(a.display_name, b.display_name);
       });
-  }, [activeConv, contactMap, meId, online]);
+  }, [activeConv, contactMap, meId, online, locale]);
 
   const activeOnlineCount = activeMembers.filter((u) => online.has(u.id)).length;
   /** @ 提及候选：当前会话成员（排除自己），按输入过滤 */
@@ -2000,10 +2041,10 @@ export default function ChatPage() {
 
   /** 抖一抖：窗口抖动动画 + 向当前会话发送 shake 消息 */
   const triggerShake = useCallback(async () => {
-    if (!activeConv || !await sendPayload({ shake: true, text: '[抖一抖]' })) return;
+    if (!activeConv || !await sendPayload({ shake: true, text: t('chat.msg.shake') })) return;
     setShaking(true);
     window.setTimeout(() => setShaking(false), 600);
-  }, [activeConv, sendPayload]);
+  }, [activeConv, sendPayload, t]);
 
 
 
@@ -2058,7 +2099,7 @@ export default function ChatPage() {
           {node.children.length > 0 ? (
             <button
               className="gm-side-toggle"
-              title={open ? '收起' : '展开'}
+              title={open ? t('chat.action.collapse') : t('chat.action.expand')}
               onClick={(e) => {
                 e.stopPropagation();
                 setOpenDepts((prev) => {
@@ -2086,15 +2127,15 @@ export default function ChatPage() {
   // 注意：这是消息通道（WebSocket）连接状态，不是对方在线状态，避免与人员在线状态混淆
   const wsBadge =
     wsStatus === 'open'
-      ? { cls: 'open', text: '已连接' }
+      ? { cls: 'open', text: t('chat.ws.connected') }
       : wsStatus === 'connecting'
-        ? { cls: 'connecting', text: '连接中' }
-        : { cls: 'reconnecting', text: '重连中…' };
+        ? { cls: 'connecting', text: t('chat.ws.connecting') }
+        : { cls: 'reconnecting', text: t('chat.ws.reconnecting') };
 
   if (loading) {
     return (
       <div className="chat-layout">
-        <div className="page-loading">加载会话…</div>
+        <div className="page-loading">{t('chat.loadingConvs')}</div>
       </div>
     );
   }
@@ -2108,7 +2149,7 @@ export default function ChatPage() {
     const isGroup = activeConv?.kind === 'group';
     const senderLabel = (id: string): string => {
       const u = contactMap.get(id);
-      return u ? u.display_name || u.username : '同事';
+      return u ? u.display_name || u.username : t('chat.sender.colleague');
     };
     // 被撤回的原消息不再渲染，只保留一条「撤回提示」
     const recalled = new Set<string>();
@@ -2135,7 +2176,9 @@ export default function ChatPage() {
         prevDay = new Date(m.ts).toDateString();
         nodes.push(
           <div key={m.msg_id} className="sysmsg recall-msg">
-            {m.sender_id === meId ? '你' : senderLabel(m.sender_id)} 撤回了一条消息
+            {t('chat.msg.recalledBy', {
+              name: m.sender_id === meId ? t('chat.sender.you') : senderLabel(m.sender_id),
+            })}
           </div>,
         );
         continue;
@@ -2143,17 +2186,21 @@ export default function ChatPage() {
       const mine = m.sender_id === meId;
       if (m.failed && m.client_msg_id) {
         nodes.push(<div className="sysmsg" key={'retry-' + m.msg_id}>
-          <button type="button" onClick={() => retryMessage(m.client_msg_id!)}>发送失败，点击重试</button>
+          <button type="button" onClick={() => retryMessage(m.client_msg_id!)}>{t('chat.msg.retry')}</button>
         </div>);
       }
       if (m.payload.shake === true) {
         prevTs = m.ts;
         prevDay = new Date(m.ts).toDateString();
+        const peerDisplay =
+          activePeer?.display_name ?? (activeConv ? convName(activeConv) : t('chat.peerFallback'));
         const text = isGroup
-          ? `${mine ? '你' : senderLabel(m.sender_id)} 抖了抖群`
+          ? t('chat.shake.group', {
+              name: mine ? t('chat.sender.you') : senderLabel(m.sender_id),
+            })
           : mine
-            ? `你 抖了抖 ${activePeer?.display_name ?? (activeConv ? convName(activeConv) : '对方')}`
-            : `${activePeer?.display_name ?? (activeConv ? convName(activeConv) : '对方')} 抖了抖你`;
+            ? t('chat.shake.dmMine', { name: peerDisplay })
+            : t('chat.shake.dmToMe', { name: peerDisplay });
         nodes.push(
           <div key={m.msg_id} className="sysmsg shake-msg">
             {text}
@@ -2183,7 +2230,7 @@ export default function ChatPage() {
           ? {
               id: meId,
               username: me?.username ?? '',
-              display_name: myProfile?.display_name || me?.username || '我',
+              display_name: myProfile?.display_name || me?.username || t('chat.sender.me'),
               department: me?.department ?? '',
               avatar: myProfile?.avatar || '',
               avatar_color: myProfile?.avatar_color || '',
@@ -2206,7 +2253,7 @@ export default function ChatPage() {
           }}
         >
           <Avatar
-            name={mine ? myProfile?.display_name || me?.username || '我' : othersAv}
+            name={mine ? myProfile?.display_name || me?.username || t('chat.sender.me') : othersAv}
             avatar={
               mine
                 ? myProfile?.avatar || ''
@@ -2234,7 +2281,7 @@ export default function ChatPage() {
                   ) : m.payload.meeting_invite ? (
                     <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                   ) : (
-                    <MessageText text={m.payload.text ?? '[不支持的消息]'} members={activeMembers} meId={meId} />
+                    <MessageText text={m.payload.text ?? t('chat.msg.unsupported')} members={activeMembers} meId={meId} />
                   )}
                 </div>
               </div>
@@ -2254,7 +2301,7 @@ export default function ChatPage() {
                 ) : m.payload.meeting_invite ? (
                   <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                 ) : (
-                  <MessageText text={m.payload.text ?? '[不支持的消息]'} members={activeMembers} meId={meId} />
+                  <MessageText text={m.payload.text ?? t('chat.msg.unsupported')} members={activeMembers} meId={meId} />
                 )}
               </div>
             </div>
@@ -2267,7 +2314,9 @@ export default function ChatPage() {
               if (readers <= 0) return null;
               return (
                 <div className="msg-read-state">
-                  {activeConv.kind === 'group' ? `${readers}人已读` : '已读'}
+                  {activeConv.kind === 'group'
+                    ? t('chat.msg.readBy', { count: readers })
+                    : t('chat.msg.read')}
                 </div>
               );
             })()}
@@ -2313,17 +2362,17 @@ export default function ChatPage() {
             <input
               value={convQuery}
               onChange={(e) => setConvQuery(e.target.value)}
-              placeholder="搜索联系人 / 会话"
+              placeholder={t('chat.search.convPlaceholder')}
             />
           </div>
-          <button className="plus" onClick={openGroupDialog} title="创建群聊">
+          <button className="plus" onClick={openGroupDialog} title={t('chat.action.createGroup')}>
             <Icon name="plus" size="sm" />
           </button>
         </div>
         <div className="conv-scroll">
           {filteredConvs.length === 0 && (
             <div className="conv-empty">
-              {sortedConvs.length === 0 ? '还没有会话\n点右上「＋」创建群聊' : '没有匹配的会话'}
+              {sortedConvs.length === 0 ? t('chat.conv.empty') : t('chat.conv.noMatch')}
             </div>
           )}
           {filteredConvs.map((conv) => {
@@ -2383,16 +2432,19 @@ export default function ChatPage() {
                     {pv
                       ? pv.text
                       : isGroup
-                        ? `${conv.members.length} 名成员 · ${groupOnline} 在线`
+                        ? t('chat.conv.membersOnline', {
+                            members: conv.members.length,
+                            online: groupOnline,
+                          })
                         : peer
                           ? `${peer.department}`
-                          : '暂无消息'}
+                          : t('chat.conv.noMessages')}
                   </div>
                 </div>
                 <div className="right">
                   <button
                     className={`pin-btn${isPinned ? ' on' : ''}`}
-                    title={isPinned ? '取消置顶' : '置顶会话'}
+                    title={isPinned ? t('chat.conv.unpin') : t('chat.conv.pin')}
                     onClick={(e) => {
                       e.stopPropagation();
                       togglePin(conv.id);
@@ -2413,8 +2465,8 @@ export default function ChatPage() {
         className="conv-resizer"
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整会话列表宽度"
-        title="拖动调整列表宽度"
+        aria-label={t('chat.conv.resizeAria')}
+        title={t('chat.conv.resizeTitle')}
         onPointerDown={startConvResize}
       />
 
@@ -2445,7 +2497,7 @@ export default function ChatPage() {
         {dragOver && (
           <div className="drop-overlay">
             <Icon name="clip" />
-            <div>释放发送文件到「{activeConv ? convName(activeConv) : ''}」</div>
+            <div>{t('chat.dropTo', { name: activeConv ? convName(activeConv) : '' })}</div>
           </div>
         )}
         {notice && <div className="chat-notice">{notice}</div>}
@@ -2457,7 +2509,7 @@ export default function ChatPage() {
                 onClick={
                   activeConv.kind === 'group' ? () => setShowInfo(true) : undefined
                 }
-                title={activeConv.kind === 'group' ? '查看群聊信息与成员' : undefined}
+                title={activeConv.kind === 'group' ? t('chat.top.groupInfoTitle') : undefined}
               >
                 <span>{convName(activeConv)}</span>
                 {activePeer && (
@@ -2474,7 +2526,7 @@ export default function ChatPage() {
                 {activeConv.kind === 'chat' && activePeer && (
                   <span
                     className={`conn ${statuses[activePeer.id] ?? 'offline'}`}
-                    title={`对方当前：${presenceLabel(statuses[activePeer.id])}`}
+                    title={t('chat.top.peerStatusTitle', { status: presenceLabel(statuses[activePeer.id]) })}
                   >
                     <span className="dot" />
                     {presenceLabel(statuses[activePeer.id])}
@@ -2482,7 +2534,7 @@ export default function ChatPage() {
                 )}
                 {/* 消息通道：仅异常（连接中/重连中）时提示，正常时保持界面干净 */}
                 {wsStatus !== 'open' && (
-                  <span className={`conn ${wsBadge.cls}`} title="消息通道连接状态">
+                  <span className={`conn ${wsBadge.cls}`} title={t('chat.top.wsTitle')}>
                     <span className="dot" />
                     {wsBadge.text}
                   </span>
@@ -2491,7 +2543,7 @@ export default function ChatPage() {
               <div className="ops">
                 <span
                   className="ops-btn"
-                  title="查看历史消息"
+                  title={t('chat.top.historyTitle')}
                   onClick={() => setShowHistory(true)}
                 >
                   <Icon name="clock" size="sm" />
@@ -2501,8 +2553,8 @@ export default function ChatPage() {
                   style={convNotifyLevel === 'muted' ? { color: 'var(--accent2)' } : undefined}
                   title={
                     convNotifyLevel === 'muted'
-                      ? '当前会话已免打扰（点击恢复通知）'
-                      : '当前会话开启免打扰'
+                      ? t('chat.top.muteTitleMuted')
+                      : t('chat.top.muteTitle')
                   }
                   onClick={async () => {
                     const next: NotifyLevelValue =
@@ -2510,7 +2562,7 @@ export default function ChatPage() {
                     try {
                       await setConversationNotifyPref(activeConv.id, next);
                       setConvNotifyLevel(next);
-                      setNotice(next === 'muted' ? '已开启会话免打扰' : '已恢复会话通知');
+                      setNotice(next === 'muted' ? t('chat.notice.muted') : t('chat.notice.unmuted'));
                     } catch (err) {
                       setNotice(errMessage(err));
                     }
@@ -2523,25 +2575,25 @@ export default function ChatPage() {
                   style={notifyOn ? { color: 'var(--accent2)' } : undefined}
                   title={
                     notifyOn
-                      ? '桌面通知 + 提示音已开启（点击关闭）'
-                      : '开启桌面通知与提示音（窗口提醒；浏览器无法强行置顶窗口，点击通知可置顶）'
+                      ? t('chat.top.notifyOnTitle')
+                      : t('chat.top.notifyOffTitle')
                   }
                   onClick={toggleNotify}
                 >
                   <Icon name={notifyOn ? 'bell' : 'bell-off'} size="sm" />
                 </span>
-                <span className="ops-btn soon" title="语音通话（M3 开放）"><Icon name="phone" size="sm" /></span>
-                <span className="ops-btn soon" title="发起会议（M3 开放）"><Icon name="video" size="sm" /></span>
+                <span className="ops-btn soon" title={t('chat.top.voiceSoon')}><Icon name="phone" size="sm" /></span>
+                <span className="ops-btn soon" title={t('chat.top.videoSoon')}><Icon name="video" size="sm" /></span>
                 {activeConv.kind === 'group' ? (
                   <span
                     className="ops-btn"
-                    title="群聊信息"
+                    title={t('chat.top.groupInfo')}
                     onClick={() => setShowInfo((v) => !v)}
                   >
                     <Icon name="dots" size="sm" />
                   </span>
                 ) : (
-                  <span className="ops-btn soon" title="会话设置（M2 开放）"><Icon name="dots" size="sm" /></span>
+                  <span className="ops-btn soon" title={t('chat.top.convSettingsSoon')}><Icon name="dots" size="sm" /></span>
                 )}
               </div>
             </div>
@@ -2558,13 +2610,13 @@ export default function ChatPage() {
               const admins = activeConv.admins ?? [];
               const isAdmin = admins.includes(meId);
               const canEditGroup = isOwner || isAdmin;
-              const roleBadge = isOwner ? '群主' : isAdmin ? '管理员' : '成员';
+              const roleBadge = isOwner ? t('chat.role.owner') : isAdmin ? t('chat.role.admin') : t('chat.role.member');
               return (
               <>
                 <div className="ci-mask" onClick={() => setShowInfo(false)} />
                 <aside
                   className="conv-info"
-                  aria-label="群聊信息"
+                  aria-label={t('chat.top.groupInfo')}
                   onContextMenu={(e) => openGroupMenu(e, null)}
                 >
                 <div className="ci-body">
@@ -2579,16 +2631,16 @@ export default function ChatPage() {
                       <form
                         onSubmit={async (e) => {
                           e.preventDefault();
-                          const t = editTitleValue.trim();
-                          if (!t) return;
+                          const nextTitle = editTitleValue.trim();
+                          if (!nextTitle) return;
                           try {
-                            await renameGroup(activeConv.id, t);
+                            await renameGroup(activeConv.id, nextTitle);
                             // 本地乐观更新
                             setConvs((prev) => prev.map((c) =>
-                              c.id === activeConv.id ? { ...c, title: t } : c,
+                              c.id === activeConv.id ? { ...c, title: nextTitle } : c,
                             ));
                             setEditingTitle(false);
-                            setNotice('群名已更新');
+                            setNotice(t('chat.notice.groupRenamed'));
                           } catch (err) {
                             setNotice(errMessage(err));
                           }
@@ -2609,20 +2661,20 @@ export default function ChatPage() {
                             color: 'var(--text)',
                           }}
                         />
-                        <Button type="submit" size="sm" variant="primary">保存</Button>
+                        <Button type="submit" size="sm" variant="primary">{t('chat.action.save')}</Button>
                         <Button
                           size="sm"
                           variant="ghost"
                           type="button"
                           onClick={() => setEditingTitle(false)}
-                        >取消</Button>
+                        >{t('chat.action.cancel')}</Button>
                       </form>
                     ) : (
                       <div className="ci-name" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                         {convName(activeConv)}
                         {canEditGroup && (
                           <button
-                            title="编辑群名"
+                            title={t('chat.info.editTitle')}
                             style={{ background: 'transparent', border: 'none', cursor: 'pointer', opacity: 0.6 }}
                             onClick={() => {
                               setEditTitleValue(convName(activeConv));
@@ -2635,10 +2687,20 @@ export default function ChatPage() {
                       </div>
                     )}
                     <div className="ci-sub">
-                      {roleBadge} · {activeMembers.length} 名成员 · {activeOnlineCount} 人在线
+                      {t('chat.info.roleMembers', {
+                        role: roleBadge,
+                        members: activeMembers.length,
+                        online: activeOnlineCount,
+                      })}
                     </div>
                     <div className="ci-sub">
-                      创建于 {new Date(activeConv.created_at).toLocaleDateString('zh-CN')}
+                      {t('chat.info.createdAt', {
+                        date: formatDateTimeCore(getActiveLocale(), activeConv.created_at, {
+                          year: 'numeric',
+                          month: 'short',
+                          day: 'numeric',
+                        }),
+                      })}
                     </div>
                   </div>
 
@@ -2646,7 +2708,7 @@ export default function ChatPage() {
                   <div className="ci-announce">
                     <div className="ci-announce-head">
                       <Icon name="bell" size="xs" />
-                      <span>群公告</span>
+                      <span>{t('chat.info.announcement')}</span>
                       {canEditGroup && !editingAnnouncement && (
                         <button
                           type="button"
@@ -2657,7 +2719,7 @@ export default function ChatPage() {
                           }}
                         >
                           <Icon name="edit" size="xs" />
-                          {activeConv.announcement ? '编辑' : '添加'}
+                          {activeConv.announcement ? t('chat.action.edit') : t('chat.action.add')}
                         </button>
                       )}
                     </div>
@@ -2673,7 +2735,7 @@ export default function ChatPage() {
                               c.id === activeConv.id ? { ...c, announcement: val } : c,
                             ));
                             setEditingAnnouncement(false);
-                            setNotice('公告已更新');
+                            setNotice(t('chat.notice.announcementUpdated'));
                           } catch (err) {
                             setNotice(errMessage(err));
                           }
@@ -2685,19 +2747,19 @@ export default function ChatPage() {
                           onChange={(e) => setEditAnnouncementValue(e.target.value)}
                           maxLength={500}
                           rows={3}
-                          placeholder="输入群公告，最多 500 字"
+                          placeholder={t('chat.info.announcementPlaceholder')}
                         />
                         <div className="ci-announce-actions">
                           <Button size="sm" variant="ghost" type="button"
-                            onClick={() => setEditingAnnouncement(false)}>取消</Button>
-                          <Button size="sm" variant="primary" type="submit">保存</Button>
+                            onClick={() => setEditingAnnouncement(false)}>{t('chat.action.cancel')}</Button>
+                          <Button size="sm" variant="primary" type="submit">{t('chat.action.save')}</Button>
                         </div>
                       </form>
                     ) : activeConv.announcement ? (
                       <div className="ci-announce-text">{activeConv.announcement}</div>
                     ) : (
                       <div className="ci-announce-empty">
-                        {canEditGroup ? '暂无公告，点击右上角「添加」' : '暂无公告'}
+                        {canEditGroup ? t('chat.info.noAnnouncementCanEdit') : t('chat.info.noAnnouncement')}
                       </div>
                     )}
                   </div>
@@ -2708,27 +2770,30 @@ export default function ChatPage() {
                       <input
                         value={infoQuery}
                         onChange={(e) => setInfoQuery(e.target.value)}
-                        placeholder="搜索群成员"
+                        placeholder={t('chat.info.searchMembers')}
                       />
                     </div>
                     {canEditGroup && (
                       <button
                         type="button"
                         className="ci-invite-btn"
-                        title="邀请成员入群"
+                        title={t('chat.info.inviteTitle')}
                         onClick={() => openInviteDialog()}
                       >
                         <Icon name="plus" size="xs" />
-                        邀请
+                        {t('chat.info.inviteButton')}
                       </button>
                     )}
                   </div>
                   <div className="ci-section">
-                    <span>群成员</span>
+                    <span>{t('chat.info.members')}</span>
                     <small>
                       {infoQuery.trim()
-                        ? `${shownMembers.length} 人匹配`
-                        : `${activeOnlineCount}/${activeMembers.length} 在线`}
+                        ? t('chat.info.membersMatch', { count: shownMembers.length })
+                        : t('chat.info.membersOnline', {
+                            online: activeOnlineCount,
+                            total: activeMembers.length,
+                          })}
                     </small>
                   </div>
                   <div className="ci-members">
@@ -2743,7 +2808,7 @@ export default function ChatPage() {
                           className="ci-member"
                           onClick={() => openProfileCard(u)}
                           onContextMenu={(e) => openGroupMenu(e, u)}
-                          title={`${u.display_name}（右键管理）`}
+                          title={t('chat.info.memberRightClick', { name: u.display_name })}
                         >
                           <Avatar
                             name={u.display_name}
@@ -2755,10 +2820,10 @@ export default function ChatPage() {
                           <div className="ci-m-main">
                             <div className="ci-m-name">
                               {u.display_name}
-                              {isMe && <span className="ci-me">我</span>}
-                              {targetIsOwner && <span className="ci-role ci-role--owner">群主</span>}
+                              {isMe && <span className="ci-me">{t('chat.info.me')}</span>}
+                              {targetIsOwner && <span className="ci-role ci-role--owner">{t('chat.role.owner')}</span>}
                               {!targetIsOwner && targetIsAdmin && (
-                                <span className="ci-role ci-role--admin">管理员</span>
+                                <span className="ci-role ci-role--admin">{t('chat.role.admin')}</span>
                               )}
                             </div>
                             <div className="ci-m-sub">
@@ -2772,7 +2837,7 @@ export default function ChatPage() {
                     })}
                     {shownMembers.length === 0 && (
                       <div className="modal-empty">
-                        {activeMembers.length === 0 ? '成员信息加载中…' : '没有匹配的成员'}
+                        {activeMembers.length === 0 ? t('chat.info.membersLoading') : t('chat.info.noMatchingMembers')}
                       </div>
                     )}
                   </div>
@@ -2794,8 +2859,8 @@ export default function ChatPage() {
               <div className="modal-mask" onClick={close}>
                 <div className="modal group-modal" onClick={(e) => e.stopPropagation()}>
                   <div className="modal-header">
-                    <span>邀请成员 · {convName(activeConv)}</span>
-                    <button onClick={close} title="关闭">
+                    <span>{t('chat.invite.title', { name: convName(activeConv) })}</span>
+                    <button onClick={close} title={t('chat.action.close')}>
                       <Icon name="close" size="sm" />
                     </button>
                   </div>
@@ -2809,7 +2874,7 @@ export default function ChatPage() {
                             setGroupSide('all');
                           }}
                         >
-                          组织架构
+                          {t('chat.group.orgTab')}
                         </button>
                         <button
                           className={groupTab === 'group' ? 'on' : ''}
@@ -2818,7 +2883,7 @@ export default function ChatPage() {
                             setGroupSide('all');
                           }}
                         >
-                          我的分组
+                          {t('chat.group.myGroupsTab')}
                         </button>
                       </div>
                       <div className="gm-side-scroll">
@@ -2838,11 +2903,11 @@ export default function ChatPage() {
                             >
                               <span className="gm-side-toggle" />
                               <Icon name="users" size="xs" className="gm-side-ico" />
-                              <span className="gm-side-name">全部同事</span>
+                              <span className="gm-side-name">{t('chat.group.allColleagues')}</span>
                               <span className="gm-side-count">{Math.max(0, contacts.length - 1)}</span>
                             </div>
                             {deptTree.map((node) => renderDeptRow(node, 0))}
-                            {deptTree.length === 0 && <div className="gm-side-empty">暂无部门数据</div>}
+                            {deptTree.length === 0 && <div className="gm-side-empty">{t('chat.group.noDeptData')}</div>}
                           </>
                         ) : (
                           <>
@@ -2869,7 +2934,7 @@ export default function ChatPage() {
                               </div>
                             ))}
                             {myGroups.length === 0 && (
-                              <div className="gm-side-empty">还没有分组，可在通讯录里创建</div>
+                              <div className="gm-side-empty">{t('chat.group.noGroups')}</div>
                             )}
                           </>
                         )}
@@ -2879,7 +2944,7 @@ export default function ChatPage() {
                     <div className="gm-main">
                       <input
                         className="modal-search gm-search"
-                        placeholder="搜索姓名 / 账号 / 部门"
+                        placeholder={t('chat.group.searchPlaceholder')}
                         value={contactQuery}
                         onChange={(e) => setContactQuery(e.target.value)}
                         autoFocus
@@ -2890,7 +2955,7 @@ export default function ChatPage() {
                             const u = contacts.find((x) => x.id === id);
                             if (!u) return null;
                             return (
-                              <button key={id} className="gm-chip" title="移出" onClick={() => toggleGroupPick(id)}>
+                              <button key={id} className="gm-chip" title={t('chat.group.removeChip')} onClick={() => toggleGroupPick(id)}>
                                 <span
                                   className="gm-chip-av"
                                   style={{ background: u.avatar_color || avColor(u.username) }}
@@ -2908,10 +2973,10 @@ export default function ChatPage() {
                         {candidates.length === 0 && (
                           <div className="modal-empty">
                             {sideLoading
-                              ? '加载中…'
+                              ? t('common.loading')
                               : groupTab === 'group' && groupSide === 'all' && !contactQuery.trim()
-                                ? '从左侧选择一个分组，或用上方搜索找人'
-                                : '没有可邀请的同事'}
+                                ? t('chat.group.pickGroupHint')
+                                : t('chat.invite.noCandidates')}
                           </div>
                         )}
                         {candidates.map((c) => {
@@ -2941,7 +3006,7 @@ export default function ChatPage() {
                         })}
                       </div>
                       <div className="modal-foot gm-foot">
-                        <span className="gm-hint">已选 {groupSel.size} 人</span>
+                        <span className="gm-hint">{t('chat.group.selectedCount', { count: groupSel.size })}</span>
                         <button
                           className="primary"
                           disabled={groupSel.size === 0 || inviting}
@@ -2956,7 +3021,11 @@ export default function ChatPage() {
                                   : c,
                               ));
                               close();
-                              setNotice(res.added.length > 0 ? `已邀请 ${res.added.length} 人` : '这些人已在群里');
+                              setNotice(
+                                res.added.length > 0
+                                  ? t('chat.notice.invited', { count: res.added.length })
+                                  : t('chat.notice.alreadyInGroup'),
+                              );
                             } catch (err) {
                               setNotice(errMessage(err));
                             } finally {
@@ -2964,7 +3033,7 @@ export default function ChatPage() {
                             }
                           }}
                         >
-                          确认邀请（{groupSel.size} 人）
+                          {t('chat.invite.confirmButton', { count: groupSel.size })}
                         </button>
                       </div>
                     </div>
@@ -2991,14 +3060,14 @@ export default function ChatPage() {
                   }}
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <div style={{ fontWeight: 600 }}>转让群主 · {convName(activeConv)}</div>
+                  <div style={{ fontWeight: 600 }}>{t('chat.transfer.title', { name: convName(activeConv) })}</div>
                   <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                    选择一位成员作为新群主，转让后你将自动降级为管理员。
+                    {t('chat.transfer.desc')}
                   </div>
                   <div style={{ overflowY: 'auto', maxHeight: '42vh', border: '1px solid var(--line)', borderRadius: 8 }}>
                     {activeMembers.filter((u) => u.id !== meId).length === 0 ? (
                       <div style={{ padding: 20, textAlign: 'center', color: 'var(--muted)', fontSize: 12 }}>
-                        群里没有其他成员
+                        {t('chat.transfer.noOtherMembers')}
                       </div>
                     ) : activeMembers.filter((u) => u.id !== meId).map((u) => (
                       <button
@@ -3007,7 +3076,7 @@ export default function ChatPage() {
                         className="ci-member"
                         style={{ width: '100%', border: 'none', background: 'transparent', cursor: 'pointer', textAlign: 'left' }}
                         onClick={async () => {
-                          if (!confirm(`确定将群主转让给 ${u.display_name}？转让后你将自动降级为管理员。`)) return;
+                          if (!confirm(t('chat.confirm.transferOwner', { name: u.display_name }))) return;
                           try {
                             await transferOwner(activeConv.id, u.id);
                             const currentAdmins = activeConv.admins ?? [];
@@ -3020,7 +3089,7 @@ export default function ChatPage() {
                                 : c,
                             ));
                             setTransferPickOpen(false);
-                            setNotice('群主已转让');
+                            setNotice(t('chat.notice.ownerTransferred'));
                           } catch (err) {
                             setNotice(errMessage(err));
                           }
@@ -3040,7 +3109,7 @@ export default function ChatPage() {
                     ))}
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                    <Button size="sm" variant="ghost" onClick={() => setTransferPickOpen(false)}>取消</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setTransferPickOpen(false)}>{t('chat.action.cancel')}</Button>
                   </div>
                 </div>
               </div>
@@ -3050,15 +3119,15 @@ export default function ChatPage() {
               {hasMore && (
                 <div className="load-more">
                   <button onClick={loadMore} disabled={loadingMore}>
-                    {loadingMore ? '加载中…' : '加载更早的消息'}
+                    {loadingMore ? t('common.loading') : t('chat.msgs.loadEarlier')}
                   </button>
                 </div>
               )}
               {messages.length === 0 && !hasMore && (
                 <div className="msgs-empty">
                   <Icon name="msg" />
-                  <div>暂无消息，发送第一条吧</div>
-                  {wsStatus !== 'open' && <div style={{ fontSize: 11 }}>（连接未就绪）</div>}
+                  <div>{t('chat.msgs.empty')}</div>
+                  {wsStatus !== 'open' && <div style={{ fontSize: 11 }}>{t('chat.msgs.notConnected')}</div>}
                 </div>
               )}
               {renderMessages()}
@@ -3066,7 +3135,7 @@ export default function ChatPage() {
               {uploads.map((u) => (
                 <div className="msg me upload-msg" key={u.id}>
                   <Avatar
-                    name={myProfile?.display_name || me?.username || '我'}
+                    name={myProfile?.display_name || me?.username || t('chat.sender.me')}
                     avatar={myProfile?.avatar || ''}
                     color={myProfile?.avatar_color || avColor(me?.username ?? 'me')}
                   />
@@ -3096,12 +3165,18 @@ export default function ChatPage() {
                       </div>
                       <div className="uc-sub">
                         {u.error
-                          ? `${u.stage === 'send' ? '发送失败' : '上传失败'}：${u.error}`
+                          ? t('chat.upload.errorWith', {
+                              prefix:
+                                u.stage === 'send'
+                                  ? t('chat.upload.sendFailed')
+                                  : t('chat.upload.uploadFailed'),
+                              error: u.error,
+                            })
                           : u.stage === 'send'
-                            ? '正在发送文件消息…'
+                            ? t('chat.upload.sending')
                             : u.phase === 'assembling'
-                              ? '服务端合并 / 校验中…'
-                              : '上传中'}
+                              ? t('chat.upload.assembling')
+                              : t('chat.upload.uploading')}
                       </div>
                       {(u.error || u.stage === 'upload') && (
                         <div className="upload-msg-actions">
@@ -3112,14 +3187,14 @@ export default function ChatPage() {
                                 className="file-action"
                                 onClick={() => retryUpload(u.id)}
                               >
-                                重试
+                                {t('chat.action.retry')}
                               </button>
                               <button
                                 type="button"
                                 className="file-action"
                                 onClick={() => dismissUpload(u.id)}
                               >
-                                移除
+                                {t('chat.action.remove')}
                               </button>
                             </>
                           ) : (
@@ -3128,7 +3203,7 @@ export default function ChatPage() {
                               className="file-action"
                               onClick={() => cancelUpload(u.id)}
                             >
-                              取消
+                              {t('chat.action.cancel')}
                             </button>
                           )}
                         </div>
@@ -3143,7 +3218,7 @@ export default function ChatPage() {
                   className="jump-latest-btn"
                   onClick={() => void returnToLatest()}
                 >
-                  回到最新消息
+                  {t('chat.jumpLatest')}
                 </button>
               )}
             </div>
@@ -3153,7 +3228,7 @@ export default function ChatPage() {
               <input ref={fileInputRef} type="file" hidden onChange={onFilePicked} />
               <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={onFilePicked} />
               {pending.length > 0 && (
-                <div className="pending-files" aria-label="待发送图片">
+                <div className="pending-files" aria-label={t('chat.composer.pendingAria')}>
                   {pending.map((p) => (
                     <div className="pending-file" key={p.id}>
                       <img src={p.url} alt={p.file.name} />
@@ -3164,8 +3239,8 @@ export default function ChatPage() {
                       <button
                         type="button"
                         onClick={() => removePending(p.id)}
-                        title="移除附件"
-                        aria-label="移除附件"
+                        title={t('chat.composer.removeAttachment')}
+                        aria-label={t('chat.composer.removeAttachment')}
                       >
                         <Icon name="close" size="xs" />
                       </button>
@@ -3176,7 +3251,7 @@ export default function ChatPage() {
               {/* 消息区与发送框之间的分界线：按住上下拖动调整发送框高度 */}
               <div
                 className="composer-grip"
-                title="按住上下拖动调整发送框高度 · 双击恢复默认"
+                title={t('chat.composer.gripTitle')}
                 onPointerDown={onGripDown}
                 onDoubleClick={resetComposerHeight}
               />
@@ -3189,16 +3264,16 @@ export default function ChatPage() {
                   }}
                   onPick={insertEmoji}
                 />
-                <button type="button" className="tbtn" title="发送文件" onClick={() => fileInputRef.current?.click()}>
+                <button type="button" className="tbtn" title={t('chat.composer.sendFile')} onClick={() => fileInputRef.current?.click()}>
                   <Icon name="clip" size="sm" />
                 </button>
-                <button type="button" className="tbtn" title="发送图片" onClick={() => imageInputRef.current?.click()}>
+                <button type="button" className="tbtn" title={t('chat.composer.sendImage')} onClick={() => imageInputRef.current?.click()}>
                   <Icon name="image" size="sm" />
                 </button>
                 <button
                   type="button"
                   className="tbtn"
-                  title="截图（默认隐藏窗口；右键选择截图方式）"
+                  title={t('chat.composer.screenshotTitle')}
                   onClick={() => void takeScreenshot(true)}
                   onContextMenu={(e) => {
                     if (!isDesktopShell()) return;
@@ -3208,13 +3283,13 @@ export default function ChatPage() {
                 >
                   <Icon name="scissors" size="sm" />
                 </button>
-                <button type="button" className="tbtn soon" title="邀请音视频（M3 开放）">
+                <button type="button" className="tbtn soon" title={t('chat.composer.videoSoon')}>
                   <Icon name="video" size="sm" />
                 </button>
                 <button
                   type="button"
                   className={`tbtn${mention ? ' on' : ''}`}
-                  title="@提及成员"
+                  title={t('chat.composer.mention')}
                   onClick={openMentionPicker}
                 >
                   <Icon name="at" size="sm" />
@@ -3223,7 +3298,7 @@ export default function ChatPage() {
                   type="button"
                   className="tbtn soon"
                   style={{ color: 'var(--purple)' }}
-                  title="@AI 助手提问（M2 开放）"
+                  title={t('chat.composer.aiSoon')}
                   onClick={() => navigate('/ai')}
                 >
                   <Icon name="ai" size="sm" />
@@ -3231,12 +3306,12 @@ export default function ChatPage() {
                 <button
                   type="button"
                   className="tbtn shake-btn"
-                  title="抖一抖"
+                  title={t('chat.composer.shake')}
                   onClick={triggerShake}
                 >
                   <Icon name="vibrate" size="sm" />
                 </button>
-                <span className="hint">@AI 助手可直接提问（M2）</span>
+                <span className="hint">{t('chat.composer.aiHint')}</span>
               </div>
               {mention && mentionCandidates.length > 0 && (
                 <MentionPicker
@@ -3257,8 +3332,8 @@ export default function ChatPage() {
                     <button
                       type="button"
                       onClick={() => setQuote(null)}
-                      title="取消引用"
-                      aria-label="取消引用"
+                      title={t('chat.composer.cancelQuote')}
+                      aria-label={t('chat.composer.cancelQuote')}
                     >
                       <Icon name="close" size="xs" />
                     </button>
@@ -3273,9 +3348,9 @@ export default function ChatPage() {
                   placeholder={
                     wsStatus === 'open'
                       ? pending.length > 0
-                        ? '可补充说明，Enter 发送'
-                        : '输入消息，Enter 发送，Shift+Enter 换行'
-                      : '连接中…'
+                        ? t('chat.composer.placeholderPending')
+                        : t('chat.composer.placeholder')
+                      : t('chat.composer.connecting')
                   }
                   disabled={wsStatus !== 'open'}
                   maxLength={2000}
@@ -3287,7 +3362,7 @@ export default function ChatPage() {
                   disabled={(!draft.trim() && pending.length === 0) || wsStatus !== 'open'}
                 >
                   <Icon name="send" size="xs" />
-                  发送
+                  {t('chat.composer.send')}
                 </button>
                 </div>
               </div>
@@ -3299,7 +3374,7 @@ export default function ChatPage() {
             <div className="logo-big">
               <Icon name="msg" />
             </div>
-            <p>选择左侧会话，点右上「＋」可创建群聊；找人私聊请到通讯录双击同事</p>
+            <p>{t('chat.hero')}</p>
           </div>
         )}
       </div>
@@ -3309,21 +3384,21 @@ export default function ChatPage() {
         <div className="modal-mask" onClick={() => setShowContacts(false)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>发起私聊</span>
-              <button onClick={() => setShowContacts(false)} title="关闭">
+              <span>{t('chat.contacts.title')}</span>
+              <button onClick={() => setShowContacts(false)} title={t('chat.action.close')}>
                 <Icon name="close" size="sm" />
               </button>
             </div>
             <input
               className="modal-search"
-              placeholder="搜索姓名 / 账号 / 部门"
+              placeholder={t('chat.group.searchPlaceholder')}
               value={contactQuery}
               onChange={(e) => setContactQuery(e.target.value)}
               autoFocus
             />
             <div className="modal-list">
               {filteredContacts.length === 0 && (
-                <div className="modal-empty">没有匹配的同事</div>
+                <div className="modal-empty">{t('chat.people.noMatching')}</div>
               )}
               {filteredContacts.map((c) => (
                 <button key={c.id} className="modal-item" onClick={() => startDm(c)}>
@@ -3353,8 +3428,8 @@ export default function ChatPage() {
         <div className="modal-mask" onClick={() => setShowGroup(false)}>
           <div className="modal group-modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <span>创建群聊</span>
-              <button onClick={() => setShowGroup(false)} title="关闭">
+              <span>{t('chat.action.createGroup')}</span>
+              <button onClick={() => setShowGroup(false)} title={t('chat.action.close')}>
                 <Icon name="close" size="sm" />
               </button>
             </div>
@@ -3368,7 +3443,7 @@ export default function ChatPage() {
                       setGroupSide('all');
                     }}
                   >
-                    组织架构
+                    {t('chat.group.orgTab')}
                   </button>
                   <button
                     className={groupTab === 'group' ? 'on' : ''}
@@ -3377,7 +3452,7 @@ export default function ChatPage() {
                       setGroupSide('all');
                     }}
                   >
-                    我的分组
+                    {t('chat.group.myGroupsTab')}
                   </button>
                 </div>
                 <div className="gm-side-scroll">
@@ -3397,11 +3472,11 @@ export default function ChatPage() {
                       >
                         <span className="gm-side-toggle" />
                         <Icon name="users" size="xs" className="gm-side-ico" />
-                        <span className="gm-side-name">全部同事</span>
+                        <span className="gm-side-name">{t('chat.group.allColleagues')}</span>
                         <span className="gm-side-count">{Math.max(0, contacts.length - 1)}</span>
                       </div>
                       {deptTree.map((node) => renderDeptRow(node, 0))}
-                      {deptTree.length === 0 && <div className="gm-side-empty">暂无部门数据</div>}
+                      {deptTree.length === 0 && <div className="gm-side-empty">{t('chat.group.noDeptData')}</div>}
                     </>
                   ) : (
                     <>
@@ -3428,7 +3503,7 @@ export default function ChatPage() {
                         </div>
                       ))}
                       {myGroups.length === 0 && (
-                        <div className="gm-side-empty">还没有分组，可在通讯录里创建</div>
+                        <div className="gm-side-empty">{t('chat.group.noGroups')}</div>
                       )}
                     </>
                   )}
@@ -3438,7 +3513,7 @@ export default function ChatPage() {
               <div className="gm-main">
                 <input
                   className="gm-title"
-                  placeholder="群名称（必填，最多 64 字）"
+                  placeholder={t('chat.group.titlePlaceholder')}
                   value={groupTitle}
                   onChange={(e) => setGroupTitle(e.target.value)}
                   maxLength={64}
@@ -3446,7 +3521,7 @@ export default function ChatPage() {
                 />
                 <input
                   className="modal-search gm-search"
-                  placeholder="搜索姓名 / 账号 / 部门"
+                  placeholder={t('chat.group.searchPlaceholder')}
                   value={contactQuery}
                   onChange={(e) => setContactQuery(e.target.value)}
                 />
@@ -3456,7 +3531,7 @@ export default function ChatPage() {
                       const u = contacts.find((x) => x.id === id);
                       if (!u) return null;
                       return (
-                        <button key={id} className="gm-chip" title="移出" onClick={() => toggleGroupPick(id)}>
+                        <button key={id} className="gm-chip" title={t('chat.group.removeChip')} onClick={() => toggleGroupPick(id)}>
                           <span
                             className="gm-chip-av"
                             style={{ background: u.avatar_color || avColor(u.username) }}
@@ -3474,10 +3549,10 @@ export default function ChatPage() {
                   {groupContacts.length === 0 && (
                     <div className="modal-empty">
                       {sideLoading
-                        ? '加载中…'
+                        ? t('common.loading')
                         : groupTab === 'group' && groupSide === 'all' && !contactQuery.trim()
-                          ? '从左侧选择一个分组，或用上方搜索找人'
-                          : '没有匹配的同事'}
+                          ? t('chat.group.pickGroupHint')
+                          : t('chat.people.noMatching')}
                     </div>
                   )}
                   {groupContacts.map((c) => {
@@ -3507,13 +3582,13 @@ export default function ChatPage() {
                   })}
                 </div>
                 <div className="modal-foot gm-foot">
-                  <span className="gm-hint">已选 {groupSel.size} 人</span>
+                  <span className="gm-hint">{t('chat.group.selectedCount', { count: groupSel.size })}</span>
                   <button
                     className="primary"
                     disabled={!groupTitle.trim() || groupSel.size === 0}
                     onClick={createGroupNow}
                   >
-                    创建群聊（{groupSel.size + 1} 人）
+                    {t('chat.group.createButton', { count: groupSel.size + 1 })}
                   </button>
                 </div>
               </div>
@@ -3533,11 +3608,11 @@ export default function ChatPage() {
           onOpenChange={(open) => {
             if (!open) setShotMenu(false);
           }}
-          title="截图方式"
+          title={t('chat.shotMode.title')}
           className="shot-mode-dialog"
           footer={
             <Button variant="secondary" size="sm" onClick={() => setShotMenu(false)}>
-              取消
+              {t('chat.action.cancel')}
             </Button>
           }
         >
@@ -3549,8 +3624,8 @@ export default function ChatPage() {
                 void takeScreenshot(true);
               }}
             >
-              <span>隐藏当前窗口截图</span>
-              <small>截图里不会出现聊天窗口（推荐）</small>
+              <span>{t('chat.shotMode.hide')}</span>
+              <small>{t('chat.shotMode.hideHint')}</small>
             </button>
             <button
               className="modal-item"
@@ -3559,8 +3634,8 @@ export default function ChatPage() {
                 void takeScreenshot(false);
               }}
             >
-              <span>直接截图</span>
-              <small>保留当前窗口画面</small>
+              <span>{t('chat.shotMode.direct')}</span>
+              <small>{t('chat.shotMode.directHint')}</small>
             </button>
           </div>
         </Dialog>
@@ -3618,7 +3693,7 @@ export default function ChatPage() {
         if (member) {
           items.push({
             key: 'profile',
-            label: '查看资料',
+            label: t('chat.menu.viewProfile'),
             onSelect: () => openProfileCard(member),
           });
           if (member.id !== meId) {
@@ -3626,7 +3701,7 @@ export default function ChatPage() {
             const targetIsAdmin = admins.includes(member.id);
             items.push({
               key: 'dm',
-              label: '发私信',
+              label: t('chat.menu.dm'),
               onSelect: () => {
                 setShowInfo(false);
                 void startDm(member);
@@ -3635,7 +3710,7 @@ export default function ChatPage() {
             if (!targetIsOwner && isOwner) {
               items.push({
                 key: 'admin',
-                label: targetIsAdmin ? '取消管理员' : '设为管理员',
+                label: targetIsAdmin ? t('chat.menu.removeAdmin') : t('chat.menu.setAdmin'),
                 onSelect: () => {
                   void (async () => {
                     try {
@@ -3646,7 +3721,7 @@ export default function ChatPage() {
                       setConvs((prev) => prev.map((c) =>
                         c.id === activeConv.id ? { ...c, admins: nextAdmins } : c,
                       ));
-                      setNotice(targetIsAdmin ? '已取消管理员' : '已设为管理员');
+                      setNotice(targetIsAdmin ? t('chat.notice.adminRemoved') : t('chat.notice.adminAdded'));
                     } catch (err) {
                       setNotice(errMessage(err));
                     }
@@ -3657,11 +3732,11 @@ export default function ChatPage() {
             if (!targetIsOwner && (isOwner || (isAdmin && !targetIsAdmin))) {
               items.push({
                 key: 'remove',
-                label: '移出群聊',
+                label: t('chat.menu.removeFromGroup'),
                 danger: true,
                 onSelect: () => {
                   void (async () => {
-                    if (!confirm(`确定将 ${member.display_name} 移出群聊？`)) return;
+                    if (!confirm(t('chat.confirm.removeMember', { name: member.display_name }))) return;
                     try {
                       await removeGroupMember(activeConv.id, member.id);
                       setConvs((prev) => prev.map((c) => {
@@ -3672,7 +3747,7 @@ export default function ChatPage() {
                           admins: (c.admins ?? []).filter((id) => id !== member.id),
                         };
                       }));
-                      setNotice(`已移除 ${member.display_name}`);
+                      setNotice(t('chat.notice.memberRemoved', { name: member.display_name }));
                     } catch (err) {
                       setNotice(errMessage(err));
                     }
@@ -3683,10 +3758,10 @@ export default function ChatPage() {
             if (isOwner) {
               items.push({
                 key: 'transfer',
-                label: '转让群主',
+                label: t('chat.menu.transferOwner'),
                 onSelect: () => {
                   void (async () => {
-                    if (!confirm(`确定将群主转让给 ${member.display_name}？转让后你将自动降级为管理员。`)) return;
+                    if (!confirm(t('chat.confirm.transferOwner', { name: member.display_name }))) return;
                     try {
                       await transferOwner(activeConv.id, member.id);
                       const nextAdmins = admins.includes(meId) ? admins : [...admins, meId];
@@ -3695,7 +3770,7 @@ export default function ChatPage() {
                           ? { ...c, owner: member.id, admins: nextAdmins }
                           : c,
                       ));
-                      setNotice('群主已转让');
+                      setNotice(t('chat.notice.ownerTransferred'));
                     } catch (err) {
                       setNotice(errMessage(err));
                     }
@@ -3708,7 +3783,7 @@ export default function ChatPage() {
           if (canEditGroup) {
             items.push({
               key: 'title',
-              label: '修改群名',
+              label: t('chat.menu.editGroupName'),
               onSelect: () => {
                 setEditTitleValue(convName(activeConv));
                 setEditingTitle(true);
@@ -3716,7 +3791,9 @@ export default function ChatPage() {
             });
             items.push({
               key: 'announce',
-              label: activeConv.announcement ? '编辑群公告' : '发布群公告',
+              label: activeConv.announcement
+                ? t('chat.menu.editAnnouncement')
+                : t('chat.menu.publishAnnouncement'),
               onSelect: () => {
                 setEditAnnouncementValue(activeConv.announcement ?? '');
                 setEditingAnnouncement(true);
@@ -3724,20 +3801,20 @@ export default function ChatPage() {
             });
             items.push({
               key: 'invite',
-              label: '邀请成员',
+              label: t('chat.menu.inviteMembers'),
               onSelect: () => openInviteDialog(),
             });
           }
           if (isOwner) {
             items.push({
               key: 'transfer',
-              label: '转让群主',
+              label: t('chat.menu.transferOwner'),
               onSelect: () => setTransferPickOpen(true),
             });
           }
           items.push({
             key: 'leave',
-            label: '退出群聊',
+            label: t('chat.menu.leaveGroup'),
             danger: true,
             onSelect: () => {
               setShowInfo(false);
@@ -3797,7 +3874,7 @@ export default function ChatPage() {
                     setShowInfo(true);
                   }}
                 >
-                  群聊信息
+                  {t('chat.top.groupInfo')}
                 </button>
                 {canManage && (
                   <button
@@ -3809,7 +3886,7 @@ export default function ChatPage() {
                       openInviteDialog();
                     }}
                   >
-                    邀请好友入群
+                    {t('chat.menu.inviteFriends')}
                   </button>
                 )}
                 {canManage && (
@@ -3825,7 +3902,7 @@ export default function ChatPage() {
                         setShowInfo(true);
                       }}
                     >
-                      修改群名
+                      {t('chat.menu.editGroupName')}
                     </button>
                     <button
                       className="conv-menu-item"
@@ -3838,7 +3915,7 @@ export default function ChatPage() {
                         setShowInfo(true);
                       }}
                     >
-                      {c.announcement ? '编辑群公告' : '发布群公告'}
+                      {c.announcement ? t('chat.menu.editAnnouncement') : t('chat.menu.publishAnnouncement')}
                     </button>
                   </>
                 )}
@@ -3852,7 +3929,7 @@ export default function ChatPage() {
                       setTransferPickOpen(true);
                     }}
                   >
-                    转让群主
+                    {t('chat.menu.transferOwner')}
                   </button>
                 )}
                 <button
@@ -3864,21 +3941,21 @@ export default function ChatPage() {
                     togglePin(id);
                   }}
                 >
-                  {pinnedIds.includes(convMenu.conv.id) ? '取消置顶' : '置顶群聊'}
+                  {pinnedIds.includes(convMenu.conv.id) ? t('chat.conv.unpin') : t('chat.menu.pinGroup')}
                 </button>
                 <button
                   className="conv-menu-item danger"
                   role="menuitem"
                   onClick={() => hideConv(convMenu.conv.id)}
                 >
-                  删除群聊
+                  {t('chat.menu.deleteGroup')}
                 </button>
                 <button
                   className="conv-menu-item danger"
                   role="menuitem"
                   onClick={() => void leaveGroupNow(convMenu.conv)}
                 >
-                  退出群聊
+                  {t('chat.menu.leaveGroup')}
                 </button>
               </>
               );
@@ -3893,14 +3970,14 @@ export default function ChatPage() {
                     togglePin(id);
                   }}
                 >
-                  {pinnedIds.includes(convMenu.conv.id) ? '取消置顶' : '置顶用户'}
+                  {pinnedIds.includes(convMenu.conv.id) ? t('chat.conv.unpin') : t('chat.menu.pinUser')}
                 </button>
                 <button
                   className="conv-menu-item danger"
                   role="menuitem"
                   onClick={() => hideConv(convMenu.conv.id)}
                 >
-                  删除聊天
+                  {t('chat.menu.deleteChat')}
                 </button>
               </>
             )}
@@ -3922,14 +3999,14 @@ export default function ChatPage() {
               role="menuitem"
               onClick={() => beginQuote(msgMenu.msg)}
             >
-              引用
+              {t('chat.action.quote')}
             </button>
             <button
               className="conv-menu-item"
               role="menuitem"
               onClick={() => void copyMsg(msgMenu.msg)}
             >
-              复制
+              {t('chat.action.copy')}
             </button>
             <button
               className="conv-menu-item"
@@ -3939,7 +4016,7 @@ export default function ChatPage() {
                 setMsgMenu(null);
               }}
             >
-              转发
+              {t('chat.action.forward')}
             </button>
             {msgMenu.msg.sender_id === meId &&
               !msgMenu.msg.pending &&
@@ -3949,7 +4026,7 @@ export default function ChatPage() {
                   role="menuitem"
                   onClick={() => void recallMsg(msgMenu.msg)}
                 >
-                  撤回
+                  {t('chat.action.recall')}
                 </button>
               )}
           </div>
@@ -3963,7 +4040,7 @@ export default function ChatPage() {
           title={convName(activeConv)}
           members={activeMembers}
           meId={meId}
-          meName={myProfile?.display_name || me?.username || '我'}
+          meName={myProfile?.display_name || me?.username || t('chat.sender.me')}
           meAvatar={myProfile?.avatar || ''}
           meColor={myProfile?.avatar_color || avColor(me?.username ?? 'me')}
           onClose={() => setShowHistory(false)}
@@ -3976,13 +4053,13 @@ export default function ChatPage() {
         <div className="modal-mask" onClick={() => !forwarding && setForwardMsg(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>转发到</h3>
-              <button onClick={() => setForwardMsg(null)} aria-label="关闭">
+              <h3>{t('chat.forward.title')}</h3>
+              <button onClick={() => setForwardMsg(null)} aria-label={t('chat.action.close')}>
                 <Icon name="close" size="sm" />
               </button>
             </div>
             <div className="modal-list">
-              {sortedConvs.length === 0 && <div className="modal-empty">暂无会话</div>}
+              {sortedConvs.length === 0 && <div className="modal-empty">{t('chat.forward.noConvs')}</div>}
               {sortedConvs.map((c) => {
                 const peer = peerOf(c);
                 return (
@@ -4009,7 +4086,7 @@ export default function ChatPage() {
                     )}
                     <div className="mi-main">
                       <div className="mi-name">{convName(c)}</div>
-                      <div className="mi-sub">{c.kind === 'group' ? '群聊' : '单聊'}</div>
+                      <div className="mi-sub">{c.kind === 'group' ? t('chat.conv.kindGroup') : t('chat.conv.kindDm')}</div>
                     </div>
                     <Icon name="send" size="sm" />
                   </button>

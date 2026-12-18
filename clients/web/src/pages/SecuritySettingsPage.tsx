@@ -16,9 +16,11 @@ import { changePassword, totpBind, totpConfirm } from '../api/auth';
 import { formatSecret } from '../auth/totp';
 import Icon from '../components/Icons';
 import { QRCodeSVG } from '@rc-component/qrcode';
+import { useI18n } from '../i18n';
 import type { TotpSetupResponse } from '../types';
 
 export default function SecuritySettingsPage({ embedded = false }: { embedded?: boolean }) {
+  const { t } = useI18n();
   const { clearMfaBindPrompt, logout } = useAuth();
   const navigate = useNavigate();
   const [setup, setSetup] = useState<TotpSetupResponse | null>(null);
@@ -47,7 +49,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
       setConfirmed(false);
       setCode('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '生成绑定信息失败');
+      setError(err instanceof Error ? err.message : t('settings.security.totp.generateFailed'));
     } finally {
       setBusy(false);
     }
@@ -56,7 +58,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
   const confirm = async () => {
     if (busy) return;
     if (!/^\d{6}$/.test(code.trim())) {
-      setError('请输入手机验证器上的 6 位数字');
+      setError(t('settings.security.totp.codeRequired'));
       return;
     }
     setError(null);
@@ -68,7 +70,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
       setCode('');
       clearMfaBindPrompt();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '验证码校验失败');
+      setError(err instanceof Error ? err.message : t('settings.security.totp.verifyFailed'));
     } finally {
       setBusy(false);
     }
@@ -78,26 +80,26 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
     if (pwdBusy) return;
     setPwdError(null);
     if (newPwd.length < 8 || newPwd.length > 64) {
-      setPwdError('新密码需 8~64 字符');
+      setPwdError(t('settings.security.password.length'));
       return;
     }
     if (newPwd !== newPwdConfirm) {
-      setPwdError('两次输入的新密码不一致');
+      setPwdError(t('settings.security.password.mismatch'));
       return;
     }
     if (newPwd === oldPwd) {
-      setPwdError('新密码不能与原密码相同');
+      setPwdError(t('settings.security.password.sameAsOld'));
       return;
     }
     setPwdBusy(true);
     try {
       await changePassword(oldPwd, newPwd);
       // 服务端会吊销所有现有会话：清理本地登录态并回到登录页
-      sessionStorage.setItem('eim_login_notice', '密码已修改，请使用新密码重新登录');
+      sessionStorage.setItem('eim_login_notice', t('settings.security.password.changedNotice'));
       logout();
       navigate('/login', { replace: true });
     } catch (err) {
-      setPwdError(err instanceof Error ? err.message : '修改密码失败');
+      setPwdError(err instanceof Error ? err.message : t('settings.security.password.changeFailed'));
     } finally {
       setPwdBusy(false);
     }
@@ -109,7 +111,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
       setCopied(what);
       window.setTimeout(() => setCopied(null), 2000);
     } catch {
-      setError('复制失败（浏览器权限限制），请手动选择复制');
+      setError(t('settings.security.copyFailed'));
     }
   };
 
@@ -118,41 +120,44 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
       {!embedded && (
         <>
           <div className="ph">
-            <Icon name="shield" /> 安全设置
+            <Icon name="shield" /> {t('settings.security.title')}
           </div>
-          <div className="psub">账户安全与双因素认证（动码令）管理</div>
+          <div className="psub">{t('settings.security.subtitle')}</div>
         </>
       )}
 
       <div className="pcard security-wrap">
         <div className="h">
-          <span>动码令（TOTP 双因素认证）</span>
+          <span>{t('settings.security.totp.title')}</span>
           <span className="pill b">MFA</span>
         </div>
         <p className="security-note" style={{ marginTop: 0 }}>
-          动码令由管理员统一启用。启用后，登录除账号密码外还需输入手机验证器生成的
-          6 位动态码（30 秒刷新）。绑定信息只展示一次，请立即用手机验证器扫码或手工录入。
+          {t('settings.security.totp.desc')}
         </p>
 
         {!confirmed && (
           <div style={{ marginTop: 12 }}>
-            <div role="group" aria-label="绑定方式" style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+            <div role="group" aria-label={t('settings.security.totp.bindMethodAria')} style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
               <button type="button" className={manual ? 'btn ghost' : 'btn'} disabled={busy} aria-pressed={!manual} onClick={() => setManual(false)}>
-                扫码绑定
+                {t('settings.security.totp.scanBind')}
               </button>
               <button type="button" className={manual ? 'btn' : 'btn ghost'} disabled={busy} aria-pressed={manual} onClick={() => setManual(true)}>
-                手动录入
+                {t('settings.security.totp.manualEntry')}
               </button>
             </div>
             {!setup && (
               <>
                 <p className="security-note">
-                  {manual ? '在手机验证器中选择手动添加，准备输入密钥。' : '打开手机验证器，选择添加账号，再扫描下方生成的二维码。'}
+                  {manual ? t('settings.security.totp.manualHint') : t('settings.security.totp.scanHint')}
                 </p>
-                <p className="security-note"><b>生成后旧密钥立即失效。</b>若已绑定，请确认需要重新绑定。</p>
+                <p className="security-note"><b>{t('settings.security.totp.regenerateWarn')}</b>{t('settings.security.totp.rebindConfirm')}</p>
                 {error && <div className="login-error">{error}</div>}
                 <button type="button" className="btn block" onClick={() => void startBind()} disabled={busy}>
-                  {busy ? '生成中…' : manual ? '生成手动录入密钥' : '生成绑定二维码'}
+                  {busy
+                    ? t('settings.security.totp.generating')
+                    : manual
+                      ? t('settings.security.totp.generateManual')
+                      : t('settings.security.totp.generateQr')}
                 </button>
               </>
             )}
@@ -163,25 +168,29 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
           <div style={{ marginTop: 12 }}>
             {manual ? (
               <>
-                <p className="security-note">在验证器中选择手动添加，类型选「基于时间」，输入下方密钥。</p>
+                <p className="security-note">{t('settings.security.totp.manualSetupHint')}</p>
                 <div className="totp-field">
-                  <span className="totp-field-label">密钥（Base32，可手工录入）</span>
+                  <span className="totp-field-label">{t('settings.security.totp.secretLabel')}</span>
                   <div className="totp-secret">
                     <code>{formatSecret(setup.secret)}</code>
                     <button className="btn ghost sm" onClick={() => copy(setup.secret, 'secret')}>
                       <Icon name="copy" size="xs" />
-                      {copied === 'secret' ? '已复制' : '复制'}
+                      {copied === 'secret'
+                        ? t('settings.security.copied')
+                        : t('settings.security.copy')}
                     </button>
                   </div>
                 </div>
 
                 <div className="totp-field">
-                  <span className="totp-field-label">otpauth URI（可导入验证器）</span>
+                  <span className="totp-field-label">{t('settings.security.totp.uriLabel')}</span>
                   <div className="totp-secret">
                     <code style={{ fontSize: 10 }}>{setup.otpauth_uri}</code>
                     <button className="btn ghost sm" onClick={() => copy(setup.otpauth_uri, 'uri')}>
                       <Icon name="copy" size="xs" />
-                      {copied === 'uri' ? '已复制' : '复制'}
+                      {copied === 'uri'
+                        ? t('settings.security.copied')
+                        : t('settings.security.copy')}
                     </button>
                   </div>
                 </div>
@@ -189,11 +198,11 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
             ) : (
               <div style={{ textAlign: 'center' }}>
                 <QRCodeSVG value={setup.otpauth_uri} size={208} marginSize={4} level="M"
-                  title="动码令绑定二维码" style={{ maxWidth: '100%', height: 'auto' }} />
-                <p className="security-note">打开 LazyCoffee 等验证器，选择添加账号并扫描二维码。</p>
+                  title={t('settings.security.totp.qrTitle')} style={{ maxWidth: '100%', height: 'auto' }} />
+                <p className="security-note">{t('settings.security.totp.qrHint')}</p>
               </div>
             )}
-            <p className="security-note">二维码和密钥都能生成动态口令，请勿分享或截图。切换方式不会更换密钥。</p>
+            <p className="security-note">{t('settings.security.totp.secretWarn')}</p>
 
             {error && <div className="login-error">{error}</div>}
 
@@ -202,22 +211,22 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
               <input
                 value={code}
                 onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                placeholder="输入手机验证器上的 6 位验证码"
+                placeholder={t('settings.security.totp.codePlaceholder')}
                 inputMode="numeric"
                 autoComplete="one-time-code"
               />
             </label>
             <button className="btn block" onClick={() => void confirm()} disabled={busy}>
-              {busy ? '校验中…' : '确认绑定'}
+              {busy ? t('settings.security.totp.verifying') : t('settings.security.totp.confirmBind')}
             </button>
             <div className="security-bound-actions">
               <button className="btn ghost sm" onClick={() => setSetup(null)} disabled={busy}>
-                关闭绑定信息
+                {t('settings.security.totp.closeSetup')}
               </button>
               <button className="btn ghost sm" onClick={() => {
-                if (window.confirm('重新生成会让当前二维码和密钥立即失效，确定继续？')) void startBind();
+                if (window.confirm(t('settings.security.totp.regenerateConfirm'))) void startBind();
               }} disabled={busy}>
-                重新生成
+                {t('settings.security.totp.regenerate')}
               </button>
             </div>
           </div>
@@ -226,10 +235,10 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
         {confirmed && (
           <div style={{ marginTop: 12 }}>
             <div className="form-notice" style={{ marginBottom: 8 }}>
-              ✅ 动码令绑定成功：下次登录需要输入手机验证器上的 6 位动态码。
+              {t('settings.security.totp.success')}
             </div>
             <button className="btn ghost sm" onClick={() => setConfirmed(false)} disabled={busy}>
-              重新绑定
+              {t('settings.security.totp.rebind')}
             </button>
           </div>
         )}
@@ -237,12 +246,11 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
 
       <div className="pcard security-wrap" style={{ marginTop: 16 }}>
         <div className="h">
-          <span>修改密码</span>
-          <span className="pill b">安全</span>
+          <span>{t('settings.security.password.title')}</span>
+          <span className="pill b">{t('settings.security.password.badge')}</span>
         </div>
         <p className="security-note" style={{ marginTop: 0 }}>
-          仅本地账号支持在此修改密码；企业目录（LDAP）账号请在企业目录中修改，忘记密码请联系管理员重置。
-          修改成功后当前及所有已登录会话将失效，需使用新密码重新登录。
+          {t('settings.security.password.desc')}
         </p>
         <form
           onSubmit={(e) => {
@@ -256,7 +264,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
               type="password"
               value={oldPwd}
               onChange={(e) => setOldPwd(e.target.value)}
-              placeholder="原密码"
+              placeholder={t('settings.security.password.oldPlaceholder')}
               autoComplete="current-password"
               required
             />
@@ -267,7 +275,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
               type="password"
               value={newPwd}
               onChange={(e) => setNewPwd(e.target.value)}
-              placeholder="新密码（8-64 位）"
+              placeholder={t('settings.security.password.newPlaceholder')}
               autoComplete="new-password"
               required
               minLength={8}
@@ -280,7 +288,7 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
               type="password"
               value={newPwdConfirm}
               onChange={(e) => setNewPwdConfirm(e.target.value)}
-              placeholder="确认新密码"
+              placeholder={t('settings.security.password.confirmPlaceholder')}
               autoComplete="new-password"
               required
               minLength={8}
@@ -289,7 +297,9 @@ export default function SecuritySettingsPage({ embedded = false }: { embedded?: 
           </label>
           {pwdError && <div className="login-error">{pwdError}</div>}
           <button type="submit" className="btn block" disabled={pwdBusy}>
-            {pwdBusy ? '提交中…' : '修改密码'}
+            {pwdBusy
+              ? t('settings.security.password.submitting')
+              : t('settings.security.password.title')}
           </button>
         </form>
       </div>

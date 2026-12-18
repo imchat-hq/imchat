@@ -14,6 +14,7 @@ import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
 import MeetingRecords from './MeetingRecords';
 import { listUsers } from '../api/users';
+import { useI18n, type MessageKey } from '../i18n';
 import {
   cancelMeeting,
   createMeeting,
@@ -32,59 +33,18 @@ import './meetings.css';
 
 type ViewId = 'upcoming' | 'mine' | 'joined' | 'ended';
 
-const VIEWS: { id: ViewId; label: string }[] = [
-  { id: 'upcoming', label: '即将开始' },
-  { id: 'mine', label: '我发起的' },
-  { id: 'joined', label: '我参与的' },
-  { id: 'ended', label: '已结束' },
+const VIEWS: { id: ViewId; labelKey: MessageKey }[] = [
+  { id: 'upcoming', labelKey: 'meeting.phase.upcoming' },
+  { id: 'mine', labelKey: 'meeting.view.mine' },
+  { id: 'joined', labelKey: 'meeting.view.joined' },
+  { id: 'ended', labelKey: 'meeting.phase.ended' },
 ];
-
-const timeFmt = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-const dayFmt = new Intl.DateTimeFormat('zh-CN', {
-  month: 'long',
-  day: 'numeric',
-  weekday: 'short',
-});
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
 const startOfDay = (ts: number) => {
   const d = new Date(ts);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 };
-
-/** 日期分组标题：今天 / 明天 / 9月12日 周五 */
-function dayLabel(ts: number): string {
-  const today = startOfDay(Date.now());
-  const target = startOfDay(ts);
-  if (target === today) return '今天';
-  if (target === today + 86_400_000) return '明天';
-  if (target === today - 86_400_000) return '昨天';
-  return dayFmt.format(ts);
-}
-
-/** 时段：09:00 - 10:00；跨天补“次日” */
-function timeRange(m: Meeting): string {
-  const start = timeFmt.format(m.start_at);
-  const end = timeFmt.format(m.end_at);
-  const cross = startOfDay(m.start_at) !== startOfDay(m.end_at);
-  return `${start} - ${cross ? '次日 ' : ''}${end}`;
-}
-
-function durationText(m: Meeting): string {
-  const minutes = Math.max(1, Math.round((m.end_at - m.start_at) / 60_000));
-  if (minutes < 60) return `${minutes} 分钟`;
-  const h = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest ? `${h} 小时 ${rest} 分` : `${h} 小时`;
-}
-
-function dateTimeText(m: Meeting): string {
-  return `${dayFmt.format(m.start_at)} ${timeRange(m)}`;
-}
 
 function personName(person: MeetingPerson, meId: string, meName: string): string {
   return person.user_id === meId ? meName : person.name;
@@ -96,8 +56,35 @@ function phaseClass(phase: MeetingPhase): string {
 
 export default function MeetingsPage() {
   const { me } = useAuth();
+  const { t, formatDateTime } = useI18n();
   const meId = me?.user_id ?? '';
-  const meName = me?.username ?? '我';
+  const meName = me?.username ?? t('meeting.me');
+  const dayLabel = (ts: number): string => {
+    const today = startOfDay(Date.now());
+    const target = startOfDay(ts);
+    if (target === today) return t('meeting.day.today');
+    if (target === today + 86_400_000) return t('meeting.day.tomorrow');
+    if (target === today - 86_400_000) return t('meeting.day.yesterday');
+    return formatDateTime(ts, { month: 'long', day: 'numeric', weekday: 'short' });
+  };
+  const timeRange = (m: Meeting): string => {
+    const start = formatDateTime(m.start_at, { hour: '2-digit', minute: '2-digit', hour12: false });
+    const end = formatDateTime(m.end_at, { hour: '2-digit', minute: '2-digit', hour12: false });
+    const cross = startOfDay(m.start_at) !== startOfDay(m.end_at);
+    return cross
+      ? t('meeting.time.rangeNextDay', { start, end })
+      : `${start} - ${end}`;
+  };
+  const durationText = (m: Meeting): string => {
+    const minutes = Math.max(1, Math.round((m.end_at - m.start_at) / 60_000));
+    if (minutes < 60) return t('meeting.duration.minutes', { minutes });
+    const h = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return rest
+      ? t('meeting.duration.hoursMinutes', { hours: h, minutes: rest })
+      : t('meeting.duration.hours', { hours: h });
+  };
+  const dateTimeText = (m: Meeting): string => `${dayLabel(m.start_at)} ${timeRange(m)}`;
 
   const [meetings, setMeetings] = useState<Meeting[]>([]);
   const [loading, setLoading] = useState(true);
@@ -211,7 +198,7 @@ export default function MeetingsPage() {
       else map.push({ label, items: [meeting] });
     }
     return map;
-  }, [filtered]);
+  }, [filtered, t, formatDateTime]);
 
   const select = (id: string) => {
     setSelectedId(id);
@@ -228,10 +215,10 @@ export default function MeetingsPage() {
     setSelectedId(meeting.id);
     setCreateOpen(false);
     setDetailOpen(true);
-    flash('会议已预约');
+    flash(t('meeting.notice.booked'));
     // 向被邀请人发送 IM 邀请卡片（失败不阻断预约）
     void sendMeetingInvites(meeting).then((sent) => {
-      if (sent > 0) flash(`会议已预约，已向 ${sent} 位参会人发送邀请`);
+      if (sent > 0) flash(t('meeting.notice.bookedWithInvites', { count: sent }));
     });
   };
 
@@ -240,7 +227,7 @@ export default function MeetingsPage() {
     try {
       const updated = await rsvpMeeting(meeting.id, status);
       setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-      flash(status === 'accepted' ? '已接受会议邀请' : '已拒绝会议邀请');
+      flash(status === 'accepted' ? t('meeting.notice.accepted') : t('meeting.notice.declined'));
     } catch (e) {
       flash(e instanceof Error ? e.message : String(e));
     }
@@ -260,7 +247,7 @@ export default function MeetingsPage() {
       const now = Date.now();
       const created = await createMeeting({
         organizer: { user_id: meId, name: meName },
-        title: '即时会议',
+        title: t('meeting.instant.title'),
         agenda: '',
         start_at: now,
         end_at: now + 60 * 60_000,
@@ -279,13 +266,13 @@ export default function MeetingsPage() {
   };
 
   const handleCancel = async (meeting: Meeting) => {
-    if (!window.confirm(`确定取消会议「${meeting.title}」？`)) return;
+    if (!window.confirm(t('meeting.confirm.cancelMeeting', { title: meeting.title }))) return;
     try {
       await cancelMeeting(meId, meeting.id);
       setMeetings((prev) =>
         prev.map((m) => (m.id === meeting.id ? { ...m, status: 'cancelled' } : m)),
       );
-      flash('会议已取消');
+      flash(t('meeting.notice.cancelled'));
     } catch (e) {
       flash(e instanceof Error ? e.message : String(e));
     }
@@ -293,20 +280,26 @@ export default function MeetingsPage() {
 
   const copyInvite = async (meeting: Meeting) => {
     const text = [
-      `会议：${meeting.title}`,
-      `时间：${dateTimeText(meeting)}`,
-      `${meeting.location_type === 'online' ? '会议号' : '会议室'}：${meeting.location}`,
-      `组织者：${personName(meeting.organizer, meId, meName)}`,
-      `参与人：${meeting.participants.map((p) => personName(p, meId, meName)).join('、')}`,
-      meeting.agenda ? `议程：${meeting.agenda}` : '',
+      t('meeting.copy.title', { title: meeting.title }),
+      t('meeting.copy.time', { time: dateTimeText(meeting) }),
+      meeting.location_type === 'online'
+        ? t('meeting.copy.meetingNo', { value: meeting.location })
+        : t('meeting.copy.room', { value: meeting.location }),
+      t('meeting.copy.organizer', { name: personName(meeting.organizer, meId, meName) }),
+      t('meeting.copy.participants', {
+        names: meeting.participants
+          .map((p) => personName(p, meId, meName))
+          .join(t('meeting.listSeparator')),
+      }),
+      meeting.agenda ? t('meeting.copy.agenda', { agenda: meeting.agenda }) : '',
     ]
       .filter(Boolean)
       .join('\n');
     try {
       await navigator.clipboard.writeText(text);
-      flash('邀请信息已复制');
+      flash(t('meeting.notice.inviteCopied'));
     } catch {
-      flash('复制失败，请手动选择邀请信息');
+      flash(t('meeting.notice.copyFailedSelect'));
     }
   };
 
@@ -318,8 +311,8 @@ export default function MeetingsPage() {
     <div className="meeting-desk">
       <PageHeader
         icon="video"
-        title="会议"
-        subtitle="预约、查看和进入企业会议"
+        title={t('meeting.page.title')}
+        subtitle={t('meeting.page.subtitle')}
         actions={
           mode === 'list' ? (
             <>
@@ -330,18 +323,18 @@ export default function MeetingsPage() {
                 disabled={starting}
               >
                 <Icon name="video" size="sm" />
-                {starting ? '正在创建…' : '开始会议'}
+                {starting ? t('meeting.action.creating') : t('meeting.action.start')}
               </button>
               <button type="button" className="btn" onClick={openCreate}>
                 <Icon name="plus" size="sm" />
-                预约会议
+                {t('meeting.action.book')}
               </button>
             </>
           ) : null
         }
       />
 
-      <div className="meeting-tabs" role="tablist" aria-label="会议视图">
+      <div className="meeting-tabs" role="tablist" aria-label={t('meeting.aria.views')}>
         <button
           type="button"
           role="tab"
@@ -352,7 +345,7 @@ export default function MeetingsPage() {
             setDetailOpen(false);
           }}
         >
-          我的会议
+          {t('meeting.tab.my')}
         </button>
         <button
           type="button"
@@ -364,14 +357,14 @@ export default function MeetingsPage() {
             setDetailOpen(false);
           }}
         >
-          会议记录
-          <span className="meeting-tab-tag">AI 纪要</span>
+          {t('meeting.tab.records')}
+          <span className="meeting-tab-tag">{t('meeting.tag.aiMinutes')}</span>
         </button>
       </div>
 
       {mode === 'list' && (
         <div className="meeting-toolbar">
-        <div className="meeting-views" role="tablist" aria-label="会议筛选">
+        <div className="meeting-views" role="tablist" aria-label={t('meeting.aria.filters')}>
           {VIEWS.map((item) => (
             <button
               key={item.id}
@@ -384,7 +377,7 @@ export default function MeetingsPage() {
                 setDetailOpen(false);
               }}
             >
-              {item.label}
+              {t(item.labelKey)}
               <span className="meeting-view-count">{counts[item.id]}</span>
             </button>
           ))}
@@ -394,8 +387,8 @@ export default function MeetingsPage() {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会议或组织者"
-            aria-label="搜索会议或组织者"
+            placeholder={t('meeting.search.meetings')}
+            aria-label={t('meeting.search.meetings')}
           />
         </label>
         </div>
@@ -405,7 +398,7 @@ export default function MeetingsPage() {
         <div className="meeting-notice" role="status">
           <Icon name="check-circle" size="sm" />
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice('')} aria-label="关闭提示">
+          <button type="button" onClick={() => setNotice('')} aria-label={t('meeting.aria.closeNotice')}>
             <Icon name="close" size="xs" />
           </button>
         </div>
@@ -414,22 +407,22 @@ export default function MeetingsPage() {
         <div className="meeting-error" role="alert">
           <span>{error}</span>
           <button type="button" className="btn ghost sm" onClick={() => void load()}>
-            重试
+            {t('meeting.action.retry')}
           </button>
         </div>
       )}
 
       {mode === 'list' ? (
         <div className={`meeting-body${detailOpen ? ' detail-open' : ''}`}>
-        <section className="meeting-list" aria-label="会议列表">
+        <section className="meeting-list" aria-label={t('meeting.aria.list')}>
           {loading ? (
-            <div className="meeting-empty">正在加载会议…</div>
+            <div className="meeting-empty">{t('meeting.loading')}</div>
           ) : groups.length === 0 ? (
             <div className="meeting-empty">
               <Icon name="calendar" size="lg" />
-              <p>{query.trim() ? '没有匹配的会议' : '当前分类下暂无会议'}</p>
+              <p>{query.trim() ? t('meeting.empty.noMatch') : t('meeting.empty.none')}</p>
               <button type="button" className="btn ghost sm" onClick={openCreate}>
-                预约会议
+                {t('meeting.action.book')}
               </button>
             </div>
           ) : (
@@ -446,7 +439,13 @@ export default function MeetingsPage() {
                       onClick={() => select(meeting.id)}
                     >
                       <div className="meeting-card-time">
-                        <b>{timeFmt.format(meeting.start_at)}</b>
+                        <b>
+                          {formatDateTime(meeting.start_at, {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            hour12: false,
+                          })}
+                        </b>
                         <span>{durationText(meeting)}</span>
                       </div>
                       <div className="meeting-card-main">
@@ -462,9 +461,15 @@ export default function MeetingsPage() {
                           />
                           <span>{personName(meeting.organizer, meId, meName)}</span>
                           <span className="dot">·</span>
-                          <span>{meeting.participants.length} 人</span>
+                          <span>
+                            {t('meeting.participantsCount', { count: meeting.participants.length })}
+                          </span>
                           <span className="dot">·</span>
-                          <span>{meeting.location_type === 'online' ? '线上' : meeting.location}</span>
+                          <span>
+                            {meeting.location_type === 'online'
+                              ? t('meeting.location.online')
+                              : meeting.location}
+                          </span>
                         </div>
                       </div>
                       <span className={phaseClass(phase)}>{phaseLabel(phase)}</span>
@@ -476,7 +481,7 @@ export default function MeetingsPage() {
           )}
         </section>
 
-        <aside className="meeting-detail" aria-label="会议详情">
+        <aside className="meeting-detail" aria-label={t('meeting.aria.detail')}>
           {selected ? (
             <>
               <div className="meeting-detail-head">
@@ -484,10 +489,10 @@ export default function MeetingsPage() {
                   type="button"
                   className="meeting-detail-back"
                   onClick={() => setDetailOpen(false)}
-                  aria-label="返回列表"
+                  aria-label={t('meeting.aria.backToList')}
                 >
                   <Icon name="chevron-left" size="sm" />
-                  返回
+                  {t('meeting.action.back')}
                 </button>
                 <span className={phaseClass(meetingPhase(selected))}>
                   {phaseLabel(meetingPhase(selected))}
@@ -505,10 +510,14 @@ export default function MeetingsPage() {
                 <div className="meeting-detail-row">
                   <Icon name="video" size="sm" />
                   <div>
-                    <b>{selected.location_type === 'online' ? '线上会议' : '线下会议'}</b>
+                    <b>
+                      {selected.location_type === 'online'
+                        ? t('meeting.location.onlineMeeting')
+                        : t('meeting.location.offlineMeeting')}
+                    </b>
                     <span>
                       {selected.location_type === 'online'
-                        ? `会议号 ${selected.location}`
+                        ? t('meeting.meetingNoValue', { value: selected.location })
                         : selected.location}
                     </span>
                   </div>
@@ -516,14 +525,16 @@ export default function MeetingsPage() {
                 <div className="meeting-detail-row">
                   <Icon name="user" size="sm" />
                   <div>
-                    <b>组织者</b>
+                    <b>{t('meeting.organizer')}</b>
                     <span>{personName(selected.organizer, meId, meName)}</span>
                   </div>
                 </div>
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">参与人（{selected.participants.length}）</div>
+                <div className="meeting-detail-label">
+                  {t('meeting.participantsLabel', { count: selected.participants.length })}
+                </div>
                 <div className="meeting-people">
                   {selected.participants.map((person) => (
                     <div className="meeting-person" key={person.user_id}>
@@ -535,10 +546,10 @@ export default function MeetingsPage() {
                       />
                       <span>{personName(person, meId, meName)}</span>
                       {person.status === 'pending' && (
-                        <em className="meeting-rsvp pending">待确认</em>
+                        <em className="meeting-rsvp pending">{t('meeting.rsvp.pending')}</em>
                       )}
                       {person.status === 'declined' && (
-                        <em className="meeting-rsvp declined">已拒绝</em>
+                        <em className="meeting-rsvp declined">{t('meeting.rsvp.declined')}</em>
                       )}
                     </div>
                   ))}
@@ -546,8 +557,8 @@ export default function MeetingsPage() {
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">议程</div>
-                <p className="meeting-agenda">{selected.agenda || '暂无议程说明'}</p>
+                <div className="meeting-detail-label">{t('meeting.agenda')}</div>
+                <p className="meeting-agenda">{selected.agenda || t('meeting.empty.noAgenda')}</p>
               </div>
 
               <div className="meeting-detail-actions">
@@ -562,12 +573,12 @@ export default function MeetingsPage() {
                   }
                   title={
                     !selectedIsOrganizer && selectedRsvp !== 'accepted'
-                      ? '请先接受会议邀请'
+                      ? t('meeting.hint.acceptFirst')
                       : undefined
                   }
                 >
                   <Icon name="video" size="sm" />
-                  加入会议
+                  {t('meeting.action.join')}
                 </button>
                 {!selectedIsOrganizer &&
                   selected.status === 'scheduled' &&
@@ -579,7 +590,7 @@ export default function MeetingsPage() {
                         className="btn"
                         onClick={() => void respondInvite(selected, 'accepted')}
                       >
-                        接受邀请
+                        {t('meeting.action.acceptInvite')}
                       </button>
                       {selectedRsvp === 'pending' && (
                         <button
@@ -587,14 +598,14 @@ export default function MeetingsPage() {
                           className="btn ghost"
                           onClick={() => void respondInvite(selected, 'declined')}
                         >
-                          拒绝
+                          {t('meeting.action.decline')}
                         </button>
                       )}
                     </>
                   )}
                 <button type="button" className="btn ghost" onClick={() => void copyInvite(selected)}>
                   <Icon name="copy" size="sm" />
-                  复制邀请
+                  {t('meeting.action.copyInvite')}
                 </button>
                 {selected.organizer.user_id === meId &&
                   meetingPhase(selected) !== 'ended' &&
@@ -604,7 +615,7 @@ export default function MeetingsPage() {
                       className="btn ghost danger"
                       onClick={() => void handleCancel(selected)}
                     >
-                      取消会议
+                      {t('meeting.action.cancelMeeting')}
                     </button>
                   )}
               </div>
@@ -612,7 +623,7 @@ export default function MeetingsPage() {
           ) : (
             <div className="meeting-empty">
               <Icon name="video" size="lg" />
-              <p>选择左侧会议查看详情</p>
+              <p>{t('meeting.empty.selectDetail')}</p>
             </div>
           )}
         </aside>
@@ -648,6 +659,7 @@ function CreateMeetingModal({
   onClose: () => void;
   onCreated: (meeting: Meeting) => void;
 }) {
+  const { t } = useI18n();
   const defaultStart = useMemo(() => {
     const d = new Date(Date.now() + 60 * 60 * 1000);
     d.setMinutes(Math.ceil(d.getMinutes() / 15) * 15, 0, 0);
@@ -695,11 +707,11 @@ function CreateMeetingModal({
     setFormError('');
     const startAt = new Date(`${date}T${time}:00`).getTime();
     if (!Number.isFinite(startAt)) {
-      setFormError('请选择有效的日期和时间');
+      setFormError(t('meeting.form.error.invalidDateTime'));
       return;
     }
     if (!title.trim()) {
-      setFormError('请填写会议主题');
+      setFormError(t('meeting.error.titleRequired'));
       return;
     }
     setBusy(true);
@@ -730,37 +742,37 @@ function CreateMeetingModal({
     <div className="modal-mask" onClick={onClose}>
       <div className="modal meeting-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <span>预约会议</span>
-          <button type="button" onClick={onClose} aria-label="关闭">
+          <span>{t('meeting.action.book')}</span>
+          <button type="button" onClick={onClose} aria-label={t('meeting.aria.close')}>
             <Icon name="close" size="sm" />
           </button>
         </div>
         <div className="meeting-form">
           <label className="meeting-field">
-            <span>会议主题</span>
+            <span>{t('meeting.form.title')}</span>
             <input
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="例如：产品需求评审"
+              placeholder={t('meeting.form.titlePlaceholder')}
               maxLength={60}
               autoFocus
             />
           </label>
           <div className="meeting-field-row">
             <label className="meeting-field">
-              <span>日期</span>
+              <span>{t('meeting.form.date')}</span>
               <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
             </label>
             <label className="meeting-field">
-              <span>开始时间</span>
+              <span>{t('meeting.form.startTime')}</span>
               <input type="time" value={time} onChange={(e) => setTime(e.target.value)} />
             </label>
             <label className="meeting-field">
-              <span>时长</span>
+              <span>{t('meeting.form.duration')}</span>
               <select value={duration} onChange={(e) => setDuration(Number(e.target.value))}>
                 {[30, 45, 60, 90, 120].map((m) => (
                   <option key={m} value={m}>
-                    {m} 分钟
+                    {t('meeting.duration.minutes', { minutes: m })}
                   </option>
                 ))}
               </select>
@@ -768,37 +780,45 @@ function CreateMeetingModal({
           </div>
           <div className="meeting-field-row">
             <label className="meeting-field">
-              <span>会议方式</span>
+              <span>{t('meeting.form.mode')}</span>
               <select
                 value={locationType}
                 onChange={(e) => setLocationType(e.target.value as 'online' | 'offline')}
               >
-                <option value="online">线上会议</option>
-                <option value="offline">线下会议室</option>
+                <option value="online">{t('meeting.location.onlineMeeting')}</option>
+                <option value="offline">{t('meeting.form.offlineRoom')}</option>
               </select>
             </label>
             <label className="meeting-field grow">
-              <span>{locationType === 'online' ? '会议号（可留空）' : '会议室'}</span>
+              <span>
+                {locationType === 'online'
+                  ? t('meeting.form.meetingNo')
+                  : t('meeting.form.room')}
+              </span>
               <input
                 value={location}
                 onChange={(e) => setLocation(e.target.value)}
-                placeholder={locationType === 'online' ? '留空自动生成' : '例如：3F 会议室 A'}
+                placeholder={
+                  locationType === 'online'
+                    ? t('meeting.form.meetingNoPlaceholder')
+                    : t('meeting.form.roomPlaceholder')
+                }
                 maxLength={40}
               />
             </label>
           </div>
 
           <div className="meeting-field">
-            <span>参与人（已选 {picked.size}）</span>
+            <span>{t('meeting.form.participantsSelected', { count: picked.size })}</span>
             <input
               className="meeting-picker-search"
               value={userQuery}
               onChange={(e) => setUserQuery(e.target.value)}
-              placeholder="搜索姓名 / 部门"
+              placeholder={t('meeting.form.searchUsers')}
             />
             <div className="meeting-picker">
               {candidates.length === 0 ? (
-                <div className="meeting-picker-empty">没有可选的同事</div>
+                <div className="meeting-picker-empty">{t('meeting.form.noUsers')}</div>
               ) : (
                 candidates.map((user) => {
                   const on = picked.has(user.id);
@@ -828,13 +848,13 @@ function CreateMeetingModal({
           </div>
 
           <label className="meeting-field">
-            <span>议程（可选）</span>
+            <span>{t('meeting.form.agenda')}</span>
             <textarea
               value={agenda}
               onChange={(e) => setAgenda(e.target.value)}
               rows={3}
               maxLength={300}
-              placeholder="会议目标、讨论要点…"
+              placeholder={t('meeting.form.agendaPlaceholder')}
             />
           </label>
 
@@ -842,10 +862,10 @@ function CreateMeetingModal({
         </div>
         <div className="modal-foot meeting-form-foot">
           <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
-            取消
+            {t('meeting.action.cancel')}
           </button>
           <button type="button" className="btn" onClick={() => void submit()} disabled={busy}>
-            {busy ? '预约中…' : '确认预约'}
+            {busy ? t('meeting.action.booking') : t('meeting.action.confirmBook')}
           </button>
         </div>
       </div>

@@ -8,35 +8,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import { listRecords, type MeetingRecord } from '../api/meetingRecords';
-
-const timeFmt = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-const dayFmt = new Intl.DateTimeFormat('zh-CN', {
-  month: 'long',
-  day: 'numeric',
-  weekday: 'short',
-});
+import { useI18n } from '../i18n';
 
 const startOfDay = (ts: number) => {
   const d = new Date(ts);
   return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 };
-
-function dayLabel(ts: number): string {
-  const today = startOfDay(Date.now());
-  const target = startOfDay(ts);
-  if (target === today) return '今天';
-  if (target === today - 86_400_000) return '昨天';
-  return dayFmt.format(ts);
-}
-
-function durationText(record: MeetingRecord): string {
-  const minutes = Math.max(1, Math.round((record.end_at - record.start_at) / 60_000));
-  return minutes < 60 ? `${minutes} 分钟` : `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
-}
 
 function offsetText(sec: number): string {
   const m = Math.floor(sec / 60);
@@ -49,6 +26,27 @@ function personName(person: { user_id: string; name: string }, meId: string, meN
 }
 
 export default function MeetingRecords({ meId, meName }: { meId: string; meName: string }) {
+  const { t, formatDateTime } = useI18n();
+  const dayText = (ts: number) =>
+    formatDateTime(ts, { month: 'long', day: 'numeric', weekday: 'short' });
+  const timeText = (ts: number) =>
+    formatDateTime(ts, { hour: '2-digit', minute: '2-digit', hour12: false });
+  const dayLabel = (ts: number): string => {
+    const today = startOfDay(Date.now());
+    const target = startOfDay(ts);
+    if (target === today) return t('meeting.day.today');
+    if (target === today - 86_400_000) return t('meeting.day.yesterday');
+    return dayText(ts);
+  };
+  const durationText = (record: MeetingRecord): string => {
+    const minutes = Math.max(1, Math.round((record.end_at - record.start_at) / 60_000));
+    return minutes < 60
+      ? t('meeting.duration.minutes', { minutes })
+      : t('meeting.duration.hoursMinutes', {
+          hours: Math.floor(minutes / 60),
+          minutes: minutes % 60,
+        });
+  };
   const [records, setRecords] = useState<MeetingRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -114,39 +112,49 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
       else map.push({ label, items: [record] });
     }
     return map;
-  }, [filtered]);
+  }, [filtered, t, formatDateTime]);
 
   const copySummary = async (record: MeetingRecord) => {
     const text = [
-      `会议：${record.title}`,
-      `时间：${dayFmt.format(record.start_at)} ${timeFmt.format(record.start_at)}`,
-      `参与人：${record.participants.map((p) => personName(p, meId, meName)).join('、')}`,
+      t('meeting.copy.title', { title: record.title }),
+      t('meeting.copy.time', {
+        time: `${dayText(record.start_at)} ${timeText(record.start_at)}`,
+      }),
+      t('meeting.copy.participants', {
+        names: record.participants
+          .map((p) => personName(p, meId, meName))
+          .join(t('meeting.listSeparator')),
+      }),
       '',
-      '摘要：',
+      t('meeting.copy.summaryLabel'),
       record.summary,
       '',
-      '行动项：',
-      ...record.action_items.map((a) => `- ${a.text}（${a.owner}，${a.due}）`),
+      t('meeting.copy.actionItemsLabel'),
+      ...record.action_items.map((a) =>
+        t('meeting.records.copy.actionItem', { text: a.text, owner: a.owner, due: a.due }),
+      ),
     ].join('\n');
     try {
       await navigator.clipboard.writeText(text);
-      flash('会议纪要已复制');
+      flash(t('meeting.notice.summaryCopied'));
     } catch {
-      flash('复制失败，请手动选择内容');
+      flash(t('meeting.notice.copyFailedSelectContent'));
     }
   };
 
   return (
     <div className="meeting-records">
       <div className="meeting-toolbar">
-        <div className="meeting-records-count">共 {filtered.length} 条会议记录</div>
+        <div className="meeting-records-count">
+          {t('meeting.records.count', { count: filtered.length })}
+        </div>
         <label className="meeting-search">
           <Icon name="search" size="sm" />
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会议、参与人或摘要"
-            aria-label="搜索会议记录"
+            placeholder={t('meeting.records.searchPlaceholder')}
+            aria-label={t('meeting.records.searchAria')}
           />
         </label>
       </div>
@@ -155,7 +163,7 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
         <div className="meeting-notice" role="status">
           <Icon name="check-circle" size="sm" />
           <span>{notice}</span>
-          <button type="button" onClick={() => setNotice('')} aria-label="关闭提示">
+          <button type="button" onClick={() => setNotice('')} aria-label={t('meeting.aria.closeNotice')}>
             <Icon name="close" size="xs" />
           </button>
         </div>
@@ -164,19 +172,23 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
         <div className="meeting-error" role="alert">
           <span>{error}</span>
           <button type="button" className="btn ghost sm" onClick={() => void load()}>
-            重试
+            {t('meeting.action.retry')}
           </button>
         </div>
       )}
 
       <div className={`meeting-body${detailOpen ? ' detail-open' : ''}`}>
-        <section className="meeting-list" aria-label="会议记录列表">
+        <section className="meeting-list" aria-label={t('meeting.records.listAria')}>
           {loading ? (
-            <div className="meeting-empty">正在加载会议记录…</div>
+            <div className="meeting-empty">{t('meeting.loadingRecords')}</div>
           ) : groups.length === 0 ? (
             <div className="meeting-empty">
               <Icon name="file" size="lg" />
-              <p>{query.trim() ? '没有匹配的会议记录' : '暂无会议记录'}</p>
+              <p>
+                {query.trim()
+                  ? t('meeting.empty.noRecordMatch')
+                  : t('meeting.empty.noRecords')}
+              </p>
             </div>
           ) : (
             groups.map((group) => (
@@ -193,7 +205,7 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
                     }}
                   >
                     <div className="meeting-card-time">
-                      <b>{timeFmt.format(record.start_at)}</b>
+                      <b>{timeText(record.start_at)}</b>
                       <span>{durationText(record)}</span>
                     </div>
                     <div className="meeting-card-main">
@@ -207,12 +219,16 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
                         />
                         <span>{personName(record.organizer, meId, meName)}</span>
                         <span className="dot">·</span>
-                        <span>{record.participants.length} 人</span>
+                        <span>{t('meeting.participantsCount', { count: record.participants.length })}</span>
                         <span className="dot">·</span>
-                        <span>行动项 {record.action_items.length}</span>
+                        <span>
+                          {t('meeting.records.actionItemsCount', {
+                            count: record.action_items.length,
+                          })}
+                        </span>
                       </div>
                     </div>
-                    <span className="meeting-record-tag">AI 纪要</span>
+                    <span className="meeting-record-tag">{t('meeting.tag.aiMinutes')}</span>
                   </button>
                 ))}
               </div>
@@ -220,7 +236,7 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
           )}
         </section>
 
-        <aside className="meeting-detail" aria-label="会议记录详情">
+        <aside className="meeting-detail" aria-label={t('meeting.records.detailAria')}>
           {selected ? (
             <>
               <div className="meeting-detail-head">
@@ -228,12 +244,12 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
                   type="button"
                   className="meeting-detail-back"
                   onClick={() => setDetailOpen(false)}
-                  aria-label="返回列表"
+                  aria-label={t('meeting.aria.backToList')}
                 >
                   <Icon name="chevron-left" size="sm" />
-                  返回
+                  {t('meeting.action.back')}
                 </button>
-                <span className="meeting-record-tag">AI 纪要</span>
+                <span className="meeting-record-tag">{t('meeting.tag.aiMinutes')}</span>
               </div>
               <h2 className="meeting-detail-title">{selected.title}</h2>
               <div className="meeting-detail-rows">
@@ -242,21 +258,23 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
                   <div>
                     <b>{dayLabel(selected.start_at)}</b>
                     <span>
-                      {timeFmt.format(selected.start_at)} · {durationText(selected)}
+                      {timeText(selected.start_at)} · {durationText(selected)}
                     </span>
                   </div>
                 </div>
                 <div className="meeting-detail-row">
                   <Icon name="user" size="sm" />
                   <div>
-                    <b>组织者</b>
+                    <b>{t('meeting.organizer')}</b>
                     <span>{personName(selected.organizer, meId, meName)}</span>
                   </div>
                 </div>
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">参与人（{selected.participants.length}）</div>
+                <div className="meeting-detail-label">
+                  {t('meeting.participantsLabel', { count: selected.participants.length })}
+                </div>
                 <div className="meeting-people">
                   {selected.participants.map((person) => (
                     <div className="meeting-person" key={person.user_id}>
@@ -273,12 +291,12 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">会议摘要</div>
+                <div className="meeting-detail-label">{t('meeting.records.summary')}</div>
                 <p className="meeting-record-summary">{selected.summary}</p>
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">行动项</div>
+                <div className="meeting-detail-label">{t('meeting.records.actionItems')}</div>
                 <div className="meeting-action-list">
                   {selected.action_items.map((item) => (
                     <div className={`meeting-action-item${item.done ? ' done' : ''}`} key={item.id}>
@@ -286,8 +304,8 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
                       <div>
                         <p>{item.text}</p>
                         <span>
-                          {item.owner} · 截止 {item.due}
-                          {item.done ? ' · 已完成' : ''}
+                          {t('meeting.records.due', { owner: item.owner, due: item.due })}
+                          {item.done ? t('meeting.records.done') : ''}
                         </span>
                       </div>
                     </div>
@@ -296,7 +314,7 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
               </div>
 
               <div className="meeting-detail-section">
-                <div className="meeting-detail-label">转写片段</div>
+                <div className="meeting-detail-label">{t('meeting.records.transcript')}</div>
                 <div className="meeting-transcript">
                   {selected.transcript.map((line, index) => (
                     <div className="meeting-transcript-line" key={`${line.offset_sec}-${index}`}>
@@ -313,22 +331,22 @@ export default function MeetingRecords({ meId, meName }: { meId: string; meName:
               <div className="meeting-detail-actions">
                 <button type="button" className="btn" onClick={() => void copySummary(selected)}>
                   <Icon name="copy" size="sm" />
-                  复制纪要
+                  {t('meeting.action.copySummary')}
                 </button>
                 <button
                   type="button"
                   className="btn ghost"
-                  onClick={() => flash('导出功能将随录制能力一起接入')}
+                  onClick={() => flash(t('meeting.notice.exportSoon'))}
                 >
                   <Icon name="download" size="sm" />
-                  导出
+                  {t('meeting.action.export')}
                 </button>
               </div>
             </>
           ) : (
             <div className="meeting-empty">
               <Icon name="file" size="lg" />
-              <p>选择左侧记录查看纪要</p>
+              <p>{t('meeting.empty.selectRecord')}</p>
             </div>
           )}
         </aside>

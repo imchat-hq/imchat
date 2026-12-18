@@ -61,6 +61,8 @@ pub fn router(state: AdminState) -> Router {
     // 员工端会话（JWT）：身份回显 + 导航模块清单（网关 /api/v1/modules 代理到这里）
     let employee = Router::new()
         .route("/api/v1/me", get(me))
+        // 个人偏好（管理后台语言等）：透传 auth-service，按当前登录用户隔离
+        .route("/api/v1/me/preferences", any(crate::proxy::proxy_to_auth))
         .route("/api/v1/modules", get(list_modules))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

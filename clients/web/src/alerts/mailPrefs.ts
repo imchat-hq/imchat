@@ -10,6 +10,7 @@
 
 import { MAIL_POLL_SECS_KEY } from '../api/mail';
 import { MAIL_CACHE_PREF_KEY, mailCacheEnabled } from '../api/mailCache';
+import type { MessageKey } from '../i18n/messages';
 
 /** 有新邮件时是否弹系统通知 */
 export const MAIL_NOTIFY_KEY = 'eim.mail.notify';
@@ -18,13 +19,13 @@ export const MAIL_NOTIFY_KEY = 'eim.mail.notify';
 export const MAIL_PREFS_CHANGED_EVENT = 'eim:mail-prefs-changed';
 
 /** 检查频率选项（秒）；0 = 不自动检查，'' = 按运行环境取默认值 */
-export const MAIL_POLL_OPTIONS: { value: string; label: string }[] = [
-  { value: '', label: '自动（桌面端 30 秒 / 浏览器 60 秒）' },
-  { value: '15', label: '每 15 秒' },
-  { value: '30', label: '每 30 秒' },
-  { value: '60', label: '每 1 分钟' },
-  { value: '300', label: '每 5 分钟' },
-  { value: '0', label: '不自动检查' },
+export const MAIL_POLL_OPTIONS: { value: string; labelKey: MessageKey }[] = [
+  { value: '', labelKey: 'mail.poll.auto' },
+  { value: '15', labelKey: 'mail.poll.15s' },
+  { value: '30', labelKey: 'mail.poll.30s' },
+  { value: '60', labelKey: 'mail.poll.1m' },
+  { value: '300', labelKey: 'mail.poll.5m' },
+  { value: '0', labelKey: 'mail.poll.off' },
 ];
 
 /** 当前检查频率选项值；本机保存的不合法时按“自动”处理 */

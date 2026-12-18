@@ -1,4 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent, type ReactNode } from 'react';
+import { useI18n, type MessageKey } from '../i18n';
 import Icon from './Icons';
 
 /** 富文本内容：正文既要发纯文本（兼容纯邮件客户端），也要发 HTML（保留格式） */
@@ -7,13 +8,13 @@ export interface RichText {
   html: string;
 }
 
-const FONT_FAMILIES = [
-  ['default', '默认字体'],
-  ['"PingFang SC","Microsoft YaHei",sans-serif', '无衬线'],
-  ['"Songti SC","SimSun",serif', '宋体'],
-  ['"Heiti SC","SimHei",sans-serif', '黑体'],
-  ['Arial,Helvetica,sans-serif', 'Arial'],
-] as const;
+const FONT_FAMILIES: ReadonlyArray<readonly [string, MessageKey]> = [
+  ['default', 'chat.richText.font.default'],
+  ['"PingFang SC","Microsoft YaHei",sans-serif', 'chat.richText.font.sans'],
+  ['"Songti SC","SimSun",serif', 'chat.richText.font.songti'],
+  ['"Heiti SC","SimHei",sans-serif', 'chat.richText.font.heiti'],
+  ['Arial,Helvetica,sans-serif', 'chat.richText.font.arial'],
+];
 
 const FONT_SIZES = [
   ['2', '12px'],
@@ -47,9 +48,10 @@ interface Props {
  * HTML 给支持格式的客户端；只发 HTML 会被部分客户端判为垃圾邮件。
  */
 export default function RichTextEditor({
-  initialText = '', placeholder = '撰写…', ariaLabel = '正文',
+  initialText = '', placeholder, ariaLabel,
   disabled, compact, tools, onChange, onSubmit,
 }: Props) {
+  const { t } = useI18n();
   const editor = useRef<HTMLDivElement>(null);
   const touched = useRef(false);
   // 点工具栏按钮时浏览器会把焦点移出编辑区，选区随之失效；这里把最后的光标位置存下来
@@ -125,44 +127,44 @@ export default function RichTextEditor({
   }
 
   return <div className={`maildesk-editor${compact ? ' maildesk-editor-compact' : ''}`}>
-    <div className="maildesk-editor-toolbar" role="toolbar" aria-label="正文格式">
-      <select aria-label="字体" defaultValue="default" disabled={disabled} onChange={event => {
+    <div className="maildesk-editor-toolbar" role="toolbar" aria-label={t('chat.richText.toolbar')}>
+      <select aria-label={t('chat.richText.font')} defaultValue="default" disabled={disabled} onChange={event => {
         if (event.target.value !== 'default') format('fontName', event.target.value);
       }}>
-        {FONT_FAMILIES.map(([font, label]) => <option key={font} value={font}>{label}</option>)}
+        {FONT_FAMILIES.map(([font, labelKey]) => <option key={font} value={font}>{t(labelKey)}</option>)}
       </select>
-      <select aria-label="字号" defaultValue="3" disabled={disabled}
+      <select aria-label={t('chat.richText.fontSize')} defaultValue="3" disabled={disabled}
         onChange={event => format('fontSize', event.target.value)}>
         {FONT_SIZES.map(([size, label]) => <option key={size} value={size}>{label}</option>)}
       </select>
       <span className="maildesk-tool-divider" />
-      <button type="button" className="maildesk-tool bold" title="加粗" aria-label="加粗" disabled={disabled}
+      <button type="button" className="maildesk-tool bold" title={t('chat.richText.bold')} aria-label={t('chat.richText.bold')} disabled={disabled}
         onMouseDown={toolMouseDown('bold')}>B</button>
-      <button type="button" className="maildesk-tool italic" title="斜体" aria-label="斜体" disabled={disabled}
+      <button type="button" className="maildesk-tool italic" title={t('chat.richText.italic')} aria-label={t('chat.richText.italic')} disabled={disabled}
         onMouseDown={toolMouseDown('italic')}>I</button>
-      <button type="button" className="maildesk-tool underline" title="下划线" aria-label="下划线" disabled={disabled}
+      <button type="button" className="maildesk-tool underline" title={t('chat.richText.underline')} aria-label={t('chat.richText.underline')} disabled={disabled}
         onMouseDown={toolMouseDown('underline')}>U</button>
-      <button type="button" className="maildesk-tool strike" title="删除线" aria-label="删除线" disabled={disabled}
+      <button type="button" className="maildesk-tool strike" title={t('chat.richText.strike')} aria-label={t('chat.richText.strike')} disabled={disabled}
         onMouseDown={toolMouseDown('strikeThrough')}>S</button>
-      <button type="button" className="maildesk-tool" title="无序列表" aria-label="无序列表" disabled={disabled}
+      <button type="button" className="maildesk-tool" title={t('chat.richText.ul')} aria-label={t('chat.richText.ul')} disabled={disabled}
         onMouseDown={toolMouseDown('insertUnorderedList')}>•</button>
-      <button type="button" className="maildesk-tool" title="有序列表" aria-label="有序列表" disabled={disabled}
+      <button type="button" className="maildesk-tool" title={t('chat.richText.ol')} aria-label={t('chat.richText.ol')} disabled={disabled}
         onMouseDown={toolMouseDown('insertOrderedList')}>1.</button>
       <span className="maildesk-tool-divider" />
-      <div className="maildesk-colors" aria-label="文字颜色">
+      <div className="maildesk-colors" aria-label={t('chat.richText.textColor')}>
         {COLORS.map(color => <button key={color} type="button" className="maildesk-color" disabled={disabled}
-          style={{ background: color }} title={`文字颜色 ${color}`} aria-label={`文字颜色 ${color}`}
+          style={{ background: color }} title={t('chat.richText.textColorWithColor', { color })} aria-label={t('chat.richText.textColorWithColor', { color })}
           onMouseDown={toolMouseDown('foreColor', color)} />)}
       </div>
       <span className="maildesk-tool-divider" />
-      <button type="button" className="maildesk-tool" title="清除格式" aria-label="清除格式" disabled={disabled}
+      <button type="button" className="maildesk-tool" title={t('chat.richText.clearFormat')} aria-label={t('chat.richText.clearFormat')} disabled={disabled}
         onMouseDown={toolMouseDown('removeFormat')}>
         <Icon name="close" size="xs" />
       </button>
       {tools}
     </div>
     <div ref={editor} className="maildesk-editor-body" contentEditable={!disabled} suppressContentEditableWarning
-      role="textbox" aria-multiline="true" aria-label={ariaLabel} data-placeholder={placeholder}
+      role="textbox" aria-multiline="true" aria-label={ariaLabel ?? t('chat.richText.ariaLabel')} data-placeholder={placeholder ?? t('chat.richText.placeholder')}
       onInput={() => { touched.current = true; rememberSelection(); sync(); }}
       onKeyUp={rememberSelection} onMouseUp={rememberSelection} onBlur={rememberSelection}
       onKeyDown={onKeyDown} />

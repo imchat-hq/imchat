@@ -2,6 +2,7 @@
 import { createDm, sendMessage } from './im';
 import { isRemoteMeeting, type Meeting, type MeetingPerson } from './meetings';
 import type { MeetingInvitePayload } from '../types';
+import { msg } from '../i18n/core';
 
 export function invitePayload(meeting: Meeting): MeetingInvitePayload {
   return {
@@ -33,7 +34,7 @@ export async function sendMeetingInvites(
     try {
       const conv = await createDm(person.user_id);
       await sendMessage(conv.id, {
-        text: `邀请你参加「${meeting.title}」`,
+        text: msg('meeting.invite.message', { title: meeting.title }),
         meeting_invite: invite,
       });
       sent += 1;

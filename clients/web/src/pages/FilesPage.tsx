@@ -29,6 +29,7 @@ import PageHeader from '../components/PageHeader';
 import { ProgressRing } from '../components/ProgressRing';
 import { ContextMenu, copyText, useContextMenu } from '../ui';
 import type { ContextMenuItem } from '../ui';
+import { useI18n } from '../i18n';
 
 function fmtDate(ms: number): string {
   const d = new Date(ms);
@@ -42,7 +43,7 @@ function isImage(mime: string): boolean {
 
 function extOf(name: string): string {
   const i = name.lastIndexOf('.');
-  return i > 0 && i > name.length - 6 ? name.slice(i + 1).toUpperCase() : '文件';
+  return i > 0 && i > name.length - 6 ? name.slice(i + 1).toUpperCase() : '';
 }
 
 /** 按类型着色（对齐原型 fileicon：pdf 红 / 视频蓝 等） */
@@ -60,6 +61,7 @@ function extClass(name: string): string {
 
 /** 图片缩略图（挂载后按需拉取 objectURL；fetchFileUrl 内部按 file_id 缓存） */
 function Thumb({ meta }: { meta: FileMeta }) {
+  const { t } = useI18n();
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -73,7 +75,11 @@ function Thumb({ meta }: { meta: FileMeta }) {
     };
   }, [meta.file_id, meta.mime]);
   if (!isImage(meta.mime)) {
-    return <div className={`fl-ext ${extClass(meta.name)}`}>{extOf(meta.name)}</div>;
+    return (
+      <div className={`fl-ext ${extClass(meta.name)}`}>
+        {extOf(meta.name) || t('files.fileFallback')}
+      </div>
+    );
   }
   return url ? (
     <img className="fl-thumb" src={url} alt={meta.name} loading="lazy" />
@@ -86,6 +92,7 @@ function Thumb({ meta }: { meta: FileMeta }) {
 
 /** 预览大图（objectURL 按需加载，fetchFileUrl 内部缓存） */
 function PreviewImage({ meta }: { meta: FileMeta }) {
+  const { t } = useI18n();
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -93,14 +100,14 @@ function PreviewImage({ meta }: { meta: FileMeta }) {
     fetchFileUrl(meta.file_id, { maxBytes: PREVIEW_MAX_BYTES })
       .then((u) => alive && setUrl(u))
       .catch((e: unknown) => {
-        if (alive) setError(e instanceof Error ? e.message : '预览加载失败');
+        if (alive) setError(e instanceof Error ? e.message : t('files.previewLoadFailed'));
       });
     return () => {
       alive = false;
     };
-  }, [meta.file_id]);
+  }, [meta.file_id, t]);
   if (error) return <div className="td-empty">{error}</div>;
-  if (!url) return <div className="td-empty">预览加载中…</div>;
+  if (!url) return <div className="td-empty">{t('files.previewLoading')}</div>;
   return <img className="fl-preview-img" src={url} alt={meta.name} />;
 }
 
@@ -117,6 +124,7 @@ function DownloadControl({
   meta: FileMeta;
   onNotice: (kind: 'err' | 'ok', text: string) => void;
 }) {
+  const { t } = useI18n();
   const desktop = isDesktopShell();
   const dl = useDownload(meta.file_id);
   const [browserBusy, setBrowserBusy] = useState(false);
@@ -126,9 +134,10 @@ function DownloadControl({
   useEffect(() => {
     if (dl.status === lastStatus.current) return;
     lastStatus.current = dl.status;
-    if (dl.status === 'done' && dl.path) onNotice('ok', `已下载到：${dl.path}`);
+    if (dl.status === 'done' && dl.path)
+      onNotice('ok', t('files.downloadedTo', { path: dl.path }));
     if (dl.status === 'error' && dl.error) onNotice('err', dl.error);
-  }, [dl.status, dl.path, dl.error, onNotice]);
+  }, [dl.status, dl.path, dl.error, onNotice, t]);
 
   if (!desktop) {
     return (
@@ -138,11 +147,14 @@ function DownloadControl({
         onClick={() => {
           setBrowserBusy(true);
           downloadFile(meta.file_id, meta.name)
-            .catch((e) => onNotice('err', e instanceof Error ? e.message : '下载失败'))
+            .catch((e) =>
+              onNotice('err', e instanceof Error ? e.message : t('files.downloadFailed')),
+            )
             .finally(() => setBrowserBusy(false));
         }}
       >
-        <Icon name="download" size="xs" /> {browserBusy ? '下载中' : '下载'}
+        <Icon name="download" size="xs" />{' '}
+        {browserBusy ? t('files.downloading') : t('files.download')}
       </button>
     );
   }
@@ -156,66 +168,70 @@ function DownloadControl({
           className="btn ghost sm"
           onClick={() => void startDownload(meta.file_id, meta.name)}
         >
-          <Icon name="download" size="xs" /> 下载
+          <Icon name="download" size="xs" /> {t('files.download')}
         </button>
       )}
       {dl.status === 'downloading' && (
         <>
-          <span className="file-state">下载中</span>
+          <span className="file-state">{t('files.downloading')}</span>
           <button className="file-action" onClick={() => void pauseDownload(meta.file_id)}>
-            暂停
+            {t('files.pause')}
           </button>
           <button className="file-action" onClick={() => void cancelDownload(meta.file_id)}>
-            取消
+            {t('files.cancel')}
           </button>
         </>
       )}
       {dl.status === 'paused' && (
         <>
-          <span className="file-state">已暂停</span>
+          <span className="file-state">{t('files.paused')}</span>
           <button
             className="file-action"
             onClick={() => void startDownload(meta.file_id, meta.name, true)}
           >
-            继续
+            {t('files.resume')}
           </button>
           <button className="file-action" onClick={() => void cancelDownload(meta.file_id)}>
-            取消
+            {t('files.cancel')}
           </button>
         </>
       )}
       {dl.status === 'error' && (
         <>
           <span className="file-state err" title={dl.error}>
-            下载失败
+            {t('files.downloadFailed')}
           </span>
           <button
             className="file-action"
-            title={dl.error ?? '从已下载部分继续'}
+            title={dl.error ?? t('files.resumeFromPartial')}
             onClick={() => void startDownload(meta.file_id, meta.name, true)}
           >
-            重试
+            {t('files.retry')}
           </button>
         </>
       )}
       {dl.status === 'done' && (
         <>
           <span className="file-state done" title={dl.path}>
-            已下载
+            {t('files.downloaded')}
           </span>
           <button
             className="file-action"
-            title={dl.path ? `打开文件（${dl.path}）` : '打开文件'}
+            title={dl.path ? t('files.openFileWithPath', { path: dl.path }) : t('files.openFile')}
             onClick={() => void openDownloaded(meta.file_id)}
           >
-            <Icon name="file" size="xs" /> 打开
+            <Icon name="file" size="xs" /> {t('files.open')}
           </button>
           <button
             className="file-action"
-            title={dl.path ? `打开所在位置（${dl.path}）` : '打开文件位置'}
+            title={
+              dl.path
+                ? t('files.openLocationWithPath', { path: dl.path })
+                : t('files.openLocationTitle')
+            }
             onClick={() => void revealDownloaded(meta.file_id)}
           >
-            <Icon name="folder" size="xs" /> 位置
+            <Icon name="folder" size="xs" /> {t('files.location')}
           </button>
         </>
       )}
@@ -224,6 +240,7 @@ function DownloadControl({
 }
 
 export default function FilesPage() {
+  const { t, formatNumber } = useI18n();
   const [files, setFiles] = useState<FileMeta[]>([]);
   const [total, setTotal] = useState(0);
   const [query, setQuery] = useState('');
@@ -248,11 +265,11 @@ export default function FilesPage() {
       setFiles(res.files);
       setTotal(res.total);
     } catch (e) {
-      flash('err', e instanceof Error ? e.message : '加载文件列表失败');
+      flash('err', e instanceof Error ? e.message : t('files.loadListFailed'));
     } finally {
       setLoading(false);
     }
-  }, [query, flash]);
+  }, [query, flash, t]);
 
   useEffect(() => {
     void reload();
@@ -265,10 +282,10 @@ export default function FilesPage() {
     setUploading(0);
     try {
       await uploadFile(file, (pct) => setUploading(pct));
-      flash('ok', `已上传：${file.name}`);
+      flash('ok', t('files.uploaded', { name: file.name }));
       await reload();
     } catch (err) {
-      flash('err', err instanceof Error ? err.message : '上传失败');
+      flash('err', err instanceof Error ? err.message : t('files.uploadFailed'));
     } finally {
       setUploading(null);
     }
@@ -283,7 +300,7 @@ export default function FilesPage() {
     try {
       await downloadFile(m.file_id, m.name);
     } catch (e) {
-      flash('err', e instanceof Error ? e.message : '下载失败');
+      flash('err', e instanceof Error ? e.message : t('files.downloadFailed'));
     }
   };
 
@@ -294,13 +311,16 @@ export default function FilesPage() {
   const openFileMenu = (event: ReactMouseEvent, m: FileMeta) => {
     const items: ContextMenuItem[] = [];
     if (isImage(m.mime)) {
-      items.push({ id: 'preview', label: '预览图片', onSelect: () => setPreview(m) });
+      items.push({ id: 'preview', label: t('files.previewImage'), onSelect: () => setPreview(m) });
     }
-    items.push({ id: 'download', label: '下载', onSelect: () => void onDownload(m) });
+    items.push({ id: 'download', label: t('files.download'), onSelect: () => void onDownload(m) });
     items.push({
       id: 'copy-name',
-      label: '复制文件名',
-      onSelect: () => void copyText(m.name).then((ok) => flash(ok ? 'ok' : 'err', ok ? '已复制文件名' : '复制失败')),
+      label: t('files.copyFileName'),
+      onSelect: () =>
+        void copyText(m.name).then((ok) =>
+          flash(ok ? 'ok' : 'err', ok ? t('files.copiedFileName') : t('files.copyFailed')),
+        ),
     });
     openMenu(event, items);
   };
@@ -309,8 +329,8 @@ export default function FilesPage() {
     <div className="files-page">
       <PageHeader
         icon="folder"
-        title="文件"
-        subtitle={`我上传的文件 · 共 ${total} 个（聊天中收发的文件同样落库）`}
+        title={t('files.title')}
+        subtitle={t('files.subtitle', { total: formatNumber(total) })}
         actions={
           <div className="fl-head-actions">
             <form
@@ -325,7 +345,7 @@ export default function FilesPage() {
                 value={searchInput}
                 onChange={(e) => setSearchInput(e.target.value)}
                 onBlur={() => setQuery(searchInput.trim())}
-                placeholder="搜索文件名"
+                placeholder={t('files.searchPlaceholder')}
               />
             </form>
             <button
@@ -334,7 +354,9 @@ export default function FilesPage() {
               onClick={() => fileInputRef.current?.click()}
             >
               <Icon name="plus" size="xs" />
-              {uploading !== null ? `上传中 ${uploading}%` : '上传文件'}
+              {uploading !== null
+                ? t('files.uploadingPct', { pct: uploading })
+                : t('files.uploadFile')}
             </button>
             <input
               ref={fileInputRef}
@@ -354,11 +376,11 @@ export default function FilesPage() {
       )}
 
       <div className="pcard fl-listcard">
-        {loading && <div className="td-empty">加载中…</div>}
+        {loading && <div className="td-empty">{t('common.loading')}</div>}
         {!loading && files.length === 0 && (
           <div className="td-empty">
             <Icon name="folder" size="lg" />
-            <p>{query ? '没有匹配的文件' : '暂无文件，聊天中发送或点击「上传文件」'}</p>
+            <p>{query ? t('files.noMatch') : t('files.empty')}</p>
           </div>
         )}
         {!loading &&
@@ -367,7 +389,7 @@ export default function FilesPage() {
               onContextMenu={(event) => openFileMenu(event, m)}>
               <button
                 className="fl-thumb-btn"
-                title={isImage(m.mime) ? '预览' : '下载'}
+                title={isImage(m.mime) ? t('files.preview') : t('files.download')}
                 onClick={() => (isImage(m.mime) ? setPreview(m) : void onDownload(m))}
               >
                 <Thumb meta={m} />
@@ -378,7 +400,7 @@ export default function FilesPage() {
                 </div>
                 <div className="fl-meta">
                   {fmtSize(m.size)} · {fmtDate(m.created_at)}
-                  {isImage(m.mime) && <span className="pill g">图片</span>}
+                  {isImage(m.mime) && <span className="pill g">{t('files.image')}</span>}
                 </div>
               </div>
               <DownloadControl meta={m} onNotice={flash} />

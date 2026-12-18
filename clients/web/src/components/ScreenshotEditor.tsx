@@ -10,6 +10,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { setMainFullscreen } from '../api/tauriBridge';
+import { useI18n, type MessageKey } from '../i18n';
 
 type Tool =
   | 'rect'
@@ -37,15 +38,15 @@ interface Selection {
   h: number;
 }
 
-const TOOLS: Array<{ id: Tool; label: string; icon: string }> = [
-  { id: 'rect', label: '矩形', icon: '▭' },
-  { id: 'ellipse', label: '圈', icon: '◯' },
-  { id: 'arrow', label: '箭头', icon: '↗' },
-  { id: 'pen', label: '画笔', icon: '✎' },
-  { id: 'marker', label: '标记', icon: '▤' },
-  { id: 'mosaic', label: '马赛克', icon: '▦' },
-  { id: 'text', label: '文字', icon: 'T' },
-  { id: 'number', label: '序号', icon: '①' },
+const TOOLS: Array<{ id: Tool; labelKey: MessageKey; icon: string }> = [
+  { id: 'rect', labelKey: 'chat.image.rect', icon: '▭' },
+  { id: 'ellipse', labelKey: 'chat.screenshot.ellipse', icon: '◯' },
+  { id: 'arrow', labelKey: 'chat.image.arrow', icon: '↗' },
+  { id: 'pen', labelKey: 'chat.image.brush', icon: '✎' },
+  { id: 'marker', labelKey: 'chat.screenshot.marker', icon: '▤' },
+  { id: 'mosaic', labelKey: 'chat.screenshot.mosaic', icon: '▦' },
+  { id: 'text', labelKey: 'chat.screenshot.text', icon: 'T' },
+  { id: 'number', labelKey: 'chat.image.number', icon: '①' },
 ];
 
 const COLORS = ['#ef4444', '#f59e0b', '#22c55e', '#3b82f6', '#111827', '#ffffff'];
@@ -102,6 +103,7 @@ export default function ScreenshotEditor({
   closeOnSend?: boolean;
   onReady?: () => void;
 }) {
+  const { t } = useI18n();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -330,9 +332,9 @@ export default function ScreenshotEditor({
       ctx.fillStyle = 'rgba(255,255,255,.85)';
       ctx.font = '14px system-ui, sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText('拖拽鼠标选择截图区域', size.w / 2, size.h / 2);
+      ctx.fillText(t('chat.screenshot.dragHint'), size.w / 2, size.h / 2);
     }
-  }, [size, ready, selection, ops, liveOp, drawOp, drawAllOps]);
+  }, [size, ready, selection, ops, liveOp, drawOp, drawAllOps, t]);
 
   const point = (e: ReactPointerEvent<HTMLCanvasElement>) => {
     const rect = canvasRef.current!.getBoundingClientRect();
@@ -471,7 +473,7 @@ export default function ScreenshotEditor({
     try {
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
     } catch {
-      window.alert('复制失败：当前环境不支持剪贴板图片');
+      window.alert(t('chat.screenshot.copyFailed'));
     }
   };
 
@@ -527,7 +529,7 @@ export default function ScreenshotEditor({
           className="shot-text-input"
           autoFocus
           value={textEdit.value}
-          placeholder="输入文字"
+          placeholder={t('chat.screenshot.textPlaceholder')}
           style={{
             left: textEdit.x,
             top: textEdit.y,
@@ -551,15 +553,15 @@ export default function ScreenshotEditor({
       )}
       {toolbar && (
         <div className="shot-toolbar" style={{ left: toolbar.left, top: toolbar.top }}>
-          {TOOLS.map((t) => (
+          {TOOLS.map((item) => (
             <button
-              key={t.id}
+              key={item.id}
               type="button"
-              className={`shot-tool${tool === t.id ? ' active' : ''}`}
-              title={t.label}
-              onClick={() => setTool(t.id)}
+              className={`shot-tool${tool === item.id ? ' active' : ''}`}
+              title={t(item.labelKey)}
+              onClick={() => setTool(item.id)}
             >
-              <span className="shot-tool-icon">{t.icon}</span>
+              <span className="shot-tool-icon">{item.icon}</span>
             </button>
           ))}
           <span className="shot-sep" />
@@ -569,7 +571,7 @@ export default function ScreenshotEditor({
               type="button"
               className={`shot-color${color === c ? ' active' : ''}`}
               style={{ background: c }}
-              title="颜色"
+              title={t('chat.screenshot.color')}
               onClick={() => setColor(c)}
             />
           ))}
@@ -577,26 +579,26 @@ export default function ScreenshotEditor({
           <button
             type="button"
             className="shot-tool"
-            title="撤销"
+            title={t('chat.action.undo')}
             onClick={() => setOps((prev) => prev.slice(0, -1))}
           >
             ↶
           </button>
-          <button type="button" className="shot-tool" title="复制" onClick={() => void copy()}>
+          <button type="button" className="shot-tool" title={t('chat.screenshot.copy')} onClick={() => void copy()}>
             ⧉
           </button>
-          <button type="button" className="shot-tool" title="下载" onClick={() => void download()}>
+          <button type="button" className="shot-tool" title={t('chat.screenshot.download')} onClick={() => void download()}>
             ⤓
           </button>
           <button
             type="button"
             className="shot-tool primary"
-            title="发送"
+            title={t('chat.screenshot.send')}
             onClick={() => void send()}
           >
             ➤
           </button>
-          <button type="button" className="shot-tool danger" title="关闭" onClick={onClose}>
+          <button type="button" className="shot-tool danger" title={t('chat.action.close')} onClick={onClose}>
             ✕
           </button>
         </div>

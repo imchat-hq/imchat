@@ -16,6 +16,7 @@ import {
   pauseDownloadNative,
   revealDownloadedFile,
 } from './api/tauriBridge';
+import { msg } from './i18n/core';
 
 export type DownloadStatus = 'idle' | 'downloading' | 'paused' | 'done' | 'error';
 
@@ -158,7 +159,7 @@ export async function startDownload(
       const { url } = await getDownloadTicket(fileId);
       const absolute = new URL(url, window.location.origin).toString();
       const saved = await downloadFileNative(absolute, name, fileId, resume);
-      if (!saved) throw new Error('原生下载不可用或已中断');
+      if (!saved) throw new Error(msg('files.nativeDownloadUnavailable'));
       const st = await getDownloadStatus(fileId);
       if (st?.status === 'paused') {
         patch(fileId, { status: 'paused', path: saved, pct: st.pct, received: st.received, total: st.total });
@@ -173,7 +174,10 @@ export async function startDownload(
     }
   } catch (e) {
     if (entries.has(fileId)) {
-      patch(fileId, { status: 'error', error: e instanceof Error ? e.message : '下载失败' });
+      patch(fileId, {
+        status: 'error',
+        error: e instanceof Error ? e.message : msg('files.downloadFailed'),
+      });
     }
   }
 }
@@ -196,7 +200,7 @@ export async function openDownloaded(fileId: string): Promise<void> {
   try {
     await openDownloadedFile(entry.path);
   } catch (e) {
-    window.alert(e instanceof Error ? e.message : '打开文件失败');
+    window.alert(e instanceof Error ? e.message : msg('files.openFileFailed'));
   }
 }
 
@@ -207,6 +211,6 @@ export async function revealDownloaded(fileId: string): Promise<void> {
   try {
     await revealDownloadedFile(entry.path);
   } catch (e) {
-    window.alert(e instanceof Error ? e.message : '打开文件位置失败');
+    window.alert(e instanceof Error ? e.message : msg('files.openLocationFailed'));
   }
 }

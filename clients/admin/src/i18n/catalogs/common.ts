@@ -1,0 +1,88 @@
+/**
+ * 通用文案（管理后台外壳、登录页、导航）
+ */
+export const zh = {
+  'admin.title': '管理后台',
+  'admin.brandSub': '企业通讯助手',
+  'admin.verifyLoading': '正在验证管理员身份…',
+  'admin.language': '语言',
+  'admin.switchLanguage': 'English',
+  'admin.logout': '退出登录',
+
+  // 登录页
+  'login.sub': '企业通讯助手 · 仅限管理员',
+  'login.otpLabel': '输入验证器 App 中的动态口令',
+  'login.otpAria': '动态口令',
+  'login.username': '用户名',
+  'login.password': '密码',
+  'login.submit': '登 录',
+  'login.submitting': '登录中…',
+  'login.back': '← 返回账号密码登录',
+  'login.hint': '员工请使用员工端登录；本系统仅管理员可进入',
+  'login.foot': '安全 · 稳定 · 自主可控',
+  'login.error.notAdmin': '该账号没有管理权限（需要 admin 角色）',
+  'login.error.invalidOtp': '动态口令无效或已过期，请输入最新口令',
+  'login.error.failed': '登录失败',
+
+  // 侧栏导航
+  'nav.overview': '总览',
+  'nav.dashboard': '监控面板',
+  'nav.users': '用户管理',
+  'nav.organization': '组织架构',
+  'nav.roles': '角色管理',
+  'nav.modules': '菜单管理',
+  'nav.services': '服务管理',
+  'nav.announcements': '系统公告',
+  'nav.config': '服务配置',
+  'nav.mail': '邮件服务',
+  'nav.security': '动码令服务',
+  'nav.ldap': 'LDAP 服务',
+  'nav.meet': '会议服务',
+  'nav.file': '文件服务',
+  'nav.deployment': '部署与总线',
+  'nav.brand': '客户端配置',
+  'nav.configCenter': '配置中心',
+} as const;
+
+export const en: Record<keyof typeof zh, string> = {
+  'admin.title': 'Admin Console',
+  'admin.brandSub': 'Enterprise IM',
+  'admin.verifyLoading': 'Verifying administrator identity…',
+  'admin.language': 'Language',
+  'admin.switchLanguage': '中文',
+  'admin.logout': 'Sign out',
+
+  // Login
+  'login.sub': 'Enterprise IM · Administrators only',
+  'login.otpLabel': 'Enter the code from your authenticator app',
+  'login.otpAria': 'Verification code',
+  'login.username': 'Username',
+  'login.password': 'Password',
+  'login.submit': 'Sign in',
+  'login.submitting': 'Signing in…',
+  'login.back': '← Back to password login',
+  'login.hint': 'Employees should sign in with the employee client. This console is for administrators only.',
+  'login.foot': 'Secure · Stable · Self-hosted',
+  'login.error.notAdmin': 'This account has no admin privileges (admin role required)',
+  'login.error.invalidOtp': 'The verification code is invalid or expired. Enter the latest code.',
+  'login.error.failed': 'Login failed',
+
+  // Sidebar navigation
+  'nav.overview': 'Overview',
+  'nav.dashboard': 'Dashboard',
+  'nav.users': 'Users',
+  'nav.organization': 'Organization',
+  'nav.roles': 'Roles',
+  'nav.modules': 'Menus',
+  'nav.services': 'Services',
+  'nav.announcements': 'Announcements',
+  'nav.config': 'Service Config',
+  'nav.mail': 'Mail Service',
+  'nav.security': 'OTP Service',
+  'nav.ldap': 'LDAP Service',
+  'nav.meet': 'Meeting Service',
+  'nav.file': 'File Service',
+  'nav.deployment': 'Deployment & Bus',
+  'nav.brand': 'Client Config',
+  'nav.configCenter': 'Config Center',
+};

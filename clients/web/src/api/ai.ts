@@ -6,6 +6,7 @@
  */
 import type { AiAnswer, AiCitation, KbDoc } from '../types';
 import { ApiError, getToken, UNAUTHORIZED_EVENT } from './client';
+import { msg } from '../i18n/core';
 
 // ==================== 知识库管理 ====================
 
@@ -54,7 +55,7 @@ export function uploadKbDoc(
           const body = JSON.parse(xhr.responseText) as { document: KbDoc };
           resolve(body.document);
         } catch {
-          reject(new ApiError('上传响应解析失败', xhr.status, xhr.status));
+          reject(new ApiError(msg('ai.uploadResponseParseFailed'), xhr.status, xhr.status));
         }
         return;
       }
@@ -69,8 +70,8 @@ export function uploadKbDoc(
       }
       reject(new ApiError(message, code, xhr.status));
     };
-    xhr.onerror = () => reject(new ApiError('上传失败：网络错误', 0, 0));
-    xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+    xhr.onerror = () => reject(new ApiError(msg('ai.uploadNetworkError'), 0, 0));
+    xhr.onabort = () => reject(new ApiError(msg('ai.uploadCancelled'), 0, 0));
     xhr.send(fd);
   });
 }
@@ -105,7 +106,7 @@ export function askAi(question: string, h: AskHandlers): AbortController {
       });
     } catch (e) {
       if ((e as Error).name === 'AbortError') return;
-      h.onError?.('网络不可用（AI 服务未启动？）');
+      h.onError?.(msg('ai.networkUnavailable'));
       return;
     }
     if (!resp.ok) {
@@ -123,7 +124,7 @@ export function askAi(question: string, h: AskHandlers): AbortController {
       return;
     }
     if (!resp.body) {
-      h.onError?.('响应体为空');
+      h.onError?.(msg('ai.emptyResponse'));
       return;
     }
 
@@ -179,7 +180,7 @@ export function askAi(question: string, h: AskHandlers): AbortController {
               break;
             }
             case 'error': {
-              h.onError?.((data.message as string) ?? 'AI 服务错误');
+              h.onError?.((data.message as string) ?? msg('ai.serviceError'));
               break;
             }
             case 'done': {
@@ -205,5 +206,9 @@ function authError(resp: Response): ApiError {
   if (resp.status === 401) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
-  return new ApiError(`请求失败（HTTP ${resp.status}）`, resp.status, resp.status);
+  return new ApiError(
+    msg('ai.requestHttpFailed', { status: resp.status }),
+    resp.status,
+    resp.status,
+  );
 }

@@ -36,20 +36,21 @@ import {
   type DeptNode,
 } from '../components/departments';
 import { fmtTime } from '../components/monitor';
+import { useI18n, type MessageKey } from '../i18n';
 
-const ACTION_LABEL: Record<string, string> = {
-  create: '新建',
-  rename: '重命名',
-  move: '移动',
-  merge: '合并',
-  delete: '删除',
-  assign: '调整成员',
+const ACTION_LABEL_KEY: Record<string, MessageKey> = {
+  create: 'org.actionCreate',
+  rename: 'org.actionRename',
+  move: 'org.actionMove',
+  merge: 'org.actionMerge',
+  delete: 'org.actionDelete',
+  assign: 'org.actionAssign',
 };
 
-const STATUS_LABEL: Record<AdminUser['status'], string> = {
-  active: '正常',
-  disabled: '已停用',
-  pending: '待审核',
+const STATUS_LABEL_KEY: Record<AdminUser['status'], MessageKey> = {
+  active: 'org.statusActive',
+  disabled: 'org.statusDisabled',
+  pending: 'org.statusPending',
 };
 
 function initialOf(name: string): string {
@@ -114,16 +115,16 @@ function toSelectNodes(nodes: DeptNode[], paths: Map<string, string>): SelectTre
   });
 }
 
-function checkDeptName(raw: string): string | null {
+function checkDeptName(raw: string): MessageKey | null {
   const name = raw.trim();
-  if (!name) return '部门名称不能为空';
-  if (name.length > 32) return '部门名称长度需为 1–32 个字符';
-  if (/[\r\n]/.test(name)) return '部门名称不能包含换行';
+  if (!name) return 'org.deptNameEmpty';
+  if (name.length > 32) return 'org.deptNameTooLong';
+  if (/[\r\n]/.test(name)) return 'org.deptNameNewline';
   return null;
 }
 
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : '操作失败';
+function errText(e: unknown, fallback: string): string {
+  return e instanceof Error ? e.message : fallback;
 }
 
 /** 合并冲突：服务端 409 体的 conflicts 可能是字符串或对象 */
@@ -143,6 +144,7 @@ function conflictNames(e: unknown): string[] {
 
 /** 组织架构：部门树管理（新建/重命名/移动/合并/删除）+ 最近操作 */
 export default function OrganizationPage() {
+  const { t } = useI18n();
   const [departments, setDepartments] = useState<Department[] | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -178,7 +180,7 @@ export default function OrganizationPage() {
         return roots[0]?.id ?? null;
       });
     } catch (e) {
-      setError(errText(e));
+      setError(errText(e, t('org.operationFailed')));
     }
   }
 
@@ -188,7 +190,7 @@ export default function OrganizationPage() {
       setAuditError('');
     } catch (e) {
       setAudit([]);
-      setAuditError(errText(e));
+      setAuditError(errText(e, t('org.operationFailed')));
     }
   }
 
@@ -261,11 +263,13 @@ export default function OrganizationPage() {
         title: (
           <span className="org-tree-title">
             <span className="org-tree-name">{n.name}</span>
-            <span className="org-count">{n.total_member_count ?? n.member_count ?? 0} 人</span>
+            <span className="org-count">
+              {t('org.memberCount', { count: n.total_member_count ?? n.member_count ?? 0 })}
+            </span>
             <button
               type="button"
               className="org-add-btn"
-              title={`在「${n.name}」下新建子部门`}
+              title={t('org.addChildTitle', { name: n.name })}
               onClick={(e) => {
                 e.stopPropagation();
                 openCreate(n);
@@ -344,7 +348,7 @@ export default function OrganizationPage() {
     if (modal?.kind !== 'create' || busy) return;
     const nameErr = checkDeptName(form.name);
     if (nameErr) {
-      setModalError(nameErr);
+      setModalError(t(nameErr));
       return;
     }
     setBusy(true);
@@ -360,11 +364,11 @@ export default function OrganizationPage() {
         setExpandedKeys((prev) => Array.from(new Set([...prev, modal.parent!.id])));
       }
       setModal(null);
-      setNotice(`已创建部门「${created.name}」`);
+      setNotice(t('org.createdNotice', { name: created.name }));
       await reload(created.id);
       void loadAudit();
     } catch (e) {
-      setModalError(errText(e));
+      setModalError(errText(e, t('org.operationFailed')));
     } finally {
       setBusy(false);
     }
@@ -374,7 +378,7 @@ export default function OrganizationPage() {
     if (modal?.kind !== 'edit' || busy) return;
     const nameErr = checkDeptName(form.name);
     if (nameErr) {
-      setModalError(nameErr);
+      setModalError(t(nameErr));
       return;
     }
     setBusy(true);
@@ -387,11 +391,11 @@ export default function OrganizationPage() {
       });
       const id = modal.dept.id;
       setModal(null);
-      setNotice(`部门「${form.name.trim()}」已保存`);
+      setNotice(t('org.savedNotice', { name: form.name.trim() }));
       await reload(id);
       void loadAudit();
     } catch (e) {
-      setModalError(errText(e));
+      setModalError(errText(e, t('org.operationFailed')));
     } finally {
       setBusy(false);
     }
@@ -405,11 +409,11 @@ export default function OrganizationPage() {
       await moveDepartment(modal.dept.id, { parent_id: targetId ?? null });
       const id = modal.dept.id;
       setModal(null);
-      setNotice(`部门「${modal.dept.name}」已移动`);
+      setNotice(t('org.movedNotice', { name: modal.dept.name }));
       await reload(id);
       void loadAudit();
     } catch (e) {
-      setModalError(errText(e));
+      setModalError(errText(e, t('org.operationFailed')));
     } finally {
       setBusy(false);
     }
@@ -418,7 +422,7 @@ export default function OrganizationPage() {
   async function submitMerge() {
     if (modal?.kind !== 'merge' || busy) return;
     if (!targetId) {
-      setModalError('请选择目标部门');
+      setModalError(t('org.selectTargetRequired'));
       return;
     }
     setBusy(true);
@@ -428,11 +432,13 @@ export default function OrganizationPage() {
       await mergeDepartment(modal.dept.id, targetId);
       const target = targetId;
       setModal(null);
-      setNotice(`部门「${modal.dept.name}」已合并到「${paths.get(target) ?? target}」`);
+      setNotice(
+        t('org.mergedNotice', { name: modal.dept.name, target: paths.get(target) ?? target }),
+      );
       await reload(target);
       void loadAudit();
     } catch (e) {
-      setModalError(errText(e));
+      setModalError(errText(e, t('org.operationFailed')));
       setConflicts(conflictNames(e));
     } finally {
       setBusy(false);
@@ -440,23 +446,24 @@ export default function OrganizationPage() {
   }
 
   async function doDelete(dept: DeptNode) {
-    if (
-      !window.confirm(
-        `确认删除部门「${dept.name}」？仅空部门（无子部门、无成员）可直接删除；否则请先合并或迁移。`,
-      )
-    ) {
+    if (!window.confirm(t('org.deleteConfirm', { name: dept.name }))) {
       return;
     }
     setError('');
     setNotice('');
     try {
       await deleteDepartment(dept.id);
-      setNotice(`部门「${dept.name}」已删除`);
+      setNotice(t('org.deletedNotice', { name: dept.name }));
       await reload();
       void loadAudit();
     } catch (e) {
-      setError(errText(e));
+      setError(errText(e, t('org.operationFailed')));
     }
+  }
+
+  function actionLabel(action: string): string {
+    const key = ACTION_LABEL_KEY[action];
+    return key ? t(key) : action;
   }
 
   const managerField =
@@ -465,24 +472,24 @@ export default function OrganizationPage() {
         showSearch
         allowClear
         optionFilterProp="label"
-        placeholder="可选：选择负责人"
+        placeholder={t('org.managerSelectPlaceholder')}
         value={form.manager_user_id ?? undefined}
         onChange={(v?: string) => setForm({ ...form, manager_user_id: v ?? null })}
         options={users.map((u) => ({
           value: u.id,
-          label: `${u.display_name}（${u.username}）`,
+          label: t('org.userOptionLabel', { name: u.display_name, username: u.username }),
         }))}
       />
     ) : (
       <Input
-        placeholder="可选：负责人用户 UUID"
+        placeholder={t('org.managerUuidPlaceholder')}
         value={form.manager_user_id ?? ''}
         onChange={(e) => setForm({ ...form, manager_user_id: e.target.value.trim() || null })}
       />
     );
 
   if (departments === null && error) return <div className="page-error">{error}</div>;
-  if (departments === null) return <div className="page-center">加载中…</div>;
+  if (departments === null) return <div className="page-center">{t('org.loading')}</div>;
 
   const empty = departments.length === 0;
 
@@ -490,32 +497,30 @@ export default function OrganizationPage() {
     <div className="org-page page-fill">
       <div className="org-head">
         <div>
-          <h2 className="page-title">组织架构</h2>
-          <p className="page-desc">
-            维护多级部门树、负责人与排序；节点数字为含子部门的合计人数。删除仅限空部门。
-          </p>
+          <h2 className="page-title">{t('nav.organization')}</h2>
+          <p className="page-desc">{t('org.pageDesc')}</p>
         </div>
         <div className="org-head-side">
           <div className="org-stats">
             <div className="org-stat">
               <b>{departments.length}</b>
-              <span>部门</span>
+              <span>{t('org.statDepartments')}</span>
             </div>
             <div className="org-stat">
               <b>{memberTotal}</b>
-              <span>成员</span>
+              <span>{t('org.statMembers')}</span>
             </div>
             <div className="org-stat">
               <b>{maxDepth}</b>
-              <span>层级</span>
+              <span>{t('org.statLevels')}</span>
             </div>
           </div>
           <Space>
             <Button onClick={() => void reload()} disabled={empty}>
-              刷新
+              {t('org.refresh')}
             </Button>
             <Button type="primary" onClick={() => openCreate(null)}>
-              ＋ 新建根部门
+              {t('org.addRootDept')}
             </Button>
           </Space>
         </div>
@@ -525,9 +530,9 @@ export default function OrganizationPage() {
 
       {empty ? (
         <Card>
-          <Empty description="还没有部门。组织架构从根部门开始，可逐级添加子部门。">
+          <Empty description={t('org.emptyDesc')}>
             <Button type="primary" onClick={() => openCreate(null)}>
-              新建根部门
+              {t('org.createRootDept')}
             </Button>
           </Empty>
         </Card>
@@ -536,14 +541,14 @@ export default function OrganizationPage() {
           <Card className="org-pane">
             <Input
               allowClear
-              placeholder="搜索部门名称"
+              placeholder={t('org.searchPlaceholder')}
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               style={{ marginBottom: 10 }}
             />
             <div className="org-tree-scroll">
               {treeData.length === 0 ? (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有匹配的部门" />
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('org.noMatchingDept')} />
               ) : (
                 <Tree
                   blockNode
@@ -563,7 +568,7 @@ export default function OrganizationPage() {
           <Card className="org-pane org-pane--detail">
             {!selected ? (
               <div className="org-detail org-detail-empty">
-                <Empty description="选择左侧部门查看详情" />
+                <Empty description={t('org.selectDeptHint')} />
               </div>
             ) : (
               <div className="org-detail">
@@ -581,44 +586,44 @@ export default function OrganizationPage() {
                   </div>
                   <div className="org-detail-actions">
                     <Button size="small" type="primary" onClick={() => openCreate(selected)}>
-                      ＋ 子部门
+                      {t('org.addSubDept')}
                     </Button>
                     <Button size="small" onClick={() => openEdit(selected)}>
-                      编辑
+                      {t('org.edit')}
                     </Button>
                     <Button size="small" onClick={() => openMove(selected)}>
-                      移动
+                      {t('org.move')}
                     </Button>
                     <Button size="small" onClick={() => openMerge(selected)}>
-                      合并
+                      {t('org.merge')}
                     </Button>
                     <Button size="small" danger onClick={() => void doDelete(selected)}>
-                      删除
+                      {t('org.delete')}
                     </Button>
                   </div>
                 </div>
 
                 <div className="org-meta">
                   <div className="org-meta-item">
-                    <span>直属成员</span>
+                    <span>{t('org.directMembers')}</span>
                     <b>{selected.member_count ?? 0}</b>
                   </div>
                   <div className="org-meta-item">
-                    <span>含子部门成员</span>
+                    <span>{t('org.totalMembers')}</span>
                     <b>{selected.total_member_count ?? selected.member_count ?? 0}</b>
                   </div>
                   <div className="org-meta-item">
-                    <span>子部门</span>
+                    <span>{t('org.subDepartments')}</span>
                     <b>{selected.children.length}</b>
                   </div>
                   <div className="org-meta-item">
-                    <span>排序</span>
+                    <span>{t('org.sortOrder')}</span>
                     <b>{selected.sort_order ?? 0}</b>
                   </div>
                 </div>
 
                 <div className="org-manager">
-                  <span className="org-kv-label">负责人</span>
+                  <span className="org-kv-label">{t('org.managerLabel')}</span>
                   {manager ? (
                     <span className="org-manager-name">
                       <span className="org-member-avatar">
@@ -629,8 +634,10 @@ export default function OrganizationPage() {
                     </span>
                   ) : (
                     <span className="org-manager-none">
-                      未设置
-                      {selected.manager_user_id ? `（${selected.manager_user_id}）` : ''}
+                      {t('org.notSet')}
+                      {selected.manager_user_id
+                        ? t('org.managerIdSuffix', { id: selected.manager_user_id })
+                        : ''}
                     </span>
                   )}
                 </div>
@@ -638,12 +645,15 @@ export default function OrganizationPage() {
                 <div className="org-block">
                   <div className="org-block-head">
                     <span className="org-block-title">
-                      部门成员<span className="org-count">{members.length} 人</span>
+                      {t('org.deptMembers')}
+                      <span className="org-count">
+                        {t('org.memberCount', { count: members.length })}
+                      </span>
                     </span>
-                    <span className="cell-sub">成员归属在「用户管理」中调整</span>
+                    <span className="cell-sub">{t('org.membersManageHint')}</span>
                   </div>
                   {members.length === 0 ? (
-                    <div className="org-empty-line">该部门暂无直属成员。</div>
+                    <div className="org-empty-line">{t('org.noDirectMembers')}</div>
                   ) : (
                     <div className="org-member-list">
                       {members.map((u) => (
@@ -658,7 +668,7 @@ export default function OrganizationPage() {
                             <div className="org-member-sub mono">{u.username}</div>
                           </div>
                           <span className={`org-status ${u.status}`}>
-                            {STATUS_LABEL[u.status]}
+                            {t(STATUS_LABEL_KEY[u.status])}
                           </span>
                         </div>
                       ))}
@@ -668,18 +678,20 @@ export default function OrganizationPage() {
 
                 <div className="org-block">
                   <div className="org-block-head">
-                    <span className="org-block-title">最近操作</span>
+                    <span className="org-block-title">{t('org.recentActions')}</span>
                   </div>
-                  {auditError && <div className="cell-sub">审计不可用：{auditError}</div>}
+                  {auditError && (
+                    <div className="cell-sub">
+                      {t('org.auditUnavailable', { error: auditError })}
+                    </div>
+                  )}
                   {!auditError && audit.length === 0 && (
-                    <div className="org-empty-line">暂无记录</div>
+                    <div className="org-empty-line">{t('org.noRecords')}</div>
                   )}
                   {audit.slice(0, 8).map((a) => (
                     <div className="org-audit-item" key={a.id}>
                       <span>{fmtTime(a.created_at)}</span>
-                      <span className="org-audit-action">
-                        {ACTION_LABEL[a.action] ?? a.action}
-                      </span>
+                      <span className="org-audit-action">{actionLabel(a.action)}</span>
                       <span>{actorName(a.actor_id)}</span>
                       <span className="mono org-audit-target">
                         {a.target_id ? (paths.get(a.target_id) ?? a.target_id) : '—'}
@@ -697,33 +709,35 @@ export default function OrganizationPage() {
       {modal?.kind === 'create' && (
         <Modal
           title={
-            modal.parent ? `新建子部门 · ${modal.parent.name}` : '新建根部门'
+            modal.parent
+              ? t('org.createChildTitle', { name: modal.parent.name })
+              : t('org.createRootDept')
           }
           onClose={() => setModal(null)}
           footer={
             <Space>
               <Button onClick={() => setModal(null)} disabled={busy}>
-                取消
+                {t('org.cancel')}
               </Button>
               <Button type="primary" onClick={() => void submitCreate()} loading={busy}>
-                创建
+                {t('org.create')}
               </Button>
             </Space>
           }
         >
           {modalError && <div className="form-error">{modalError}</div>}
           <Form layout="vertical">
-            <Form.Item label="部门名称" required>
+            <Form.Item label={t('org.deptNameLabel')} required>
               <Input
                 autoFocus
                 maxLength={32}
                 showCount
-                placeholder="1–32 个字符"
+                placeholder={t('org.deptNamePlaceholder')}
                 value={form.name}
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
               />
             </Form.Item>
-            <Form.Item label="排序（数字小的在前）">
+            <Form.Item label={t('org.sortOrderLabel')}>
               <InputNumber
                 min={0}
                 max={99999}
@@ -733,33 +747,31 @@ export default function OrganizationPage() {
                 style={{ width: 160 }}
               />
             </Form.Item>
-            <Form.Item label="负责人（可选）">{managerField}</Form.Item>
+            <Form.Item label={t('org.managerOptionalLabel')}>{managerField}</Form.Item>
           </Form>
-          <div className="cell-sub">
-            同一父级下部门名称不能重复（忽略大小写）。创建后可在右侧继续添加子部门与调整成员。
-          </div>
+          <div className="cell-sub">{t('org.createHint')}</div>
         </Modal>
       )}
 
       {/* ==================== 编辑（重命名/排序/负责人） ==================== */}
       {modal?.kind === 'edit' && (
         <Modal
-          title={`编辑部门 · ${modal.dept.name}`}
+          title={t('org.editTitle', { name: modal.dept.name })}
           onClose={() => setModal(null)}
           footer={
             <Space>
               <Button onClick={() => setModal(null)} disabled={busy}>
-                取消
+                {t('org.cancel')}
               </Button>
               <Button type="primary" onClick={() => void submitEdit()} loading={busy}>
-                保存
+                {t('org.save')}
               </Button>
             </Space>
           }
         >
           {modalError && <div className="form-error">{modalError}</div>}
           <Form layout="vertical">
-            <Form.Item label="部门名称" required>
+            <Form.Item label={t('org.deptNameLabel')} required>
               <Input
                 autoFocus
                 maxLength={32}
@@ -768,7 +780,7 @@ export default function OrganizationPage() {
                 onChange={(e) => setForm({ ...form, name: e.target.value })}
               />
             </Form.Item>
-            <Form.Item label="排序（数字小的在前）">
+            <Form.Item label={t('org.sortOrderLabel')}>
               <InputNumber
                 min={0}
                 max={99999}
@@ -778,7 +790,7 @@ export default function OrganizationPage() {
                 style={{ width: 160 }}
               />
             </Form.Item>
-            <Form.Item label="负责人（可选）">{managerField}</Form.Item>
+            <Form.Item label={t('org.managerOptionalLabel')}>{managerField}</Form.Item>
           </Form>
         </Modal>
       )}
@@ -786,22 +798,22 @@ export default function OrganizationPage() {
       {/* ==================== 移动 ==================== */}
       {modal?.kind === 'move' && (
         <Modal
-          title={`移动部门 · ${modal.dept.name}`}
+          title={t('org.moveTitle', { name: modal.dept.name })}
           onClose={() => setModal(null)}
           footer={
             <Space>
               <Button onClick={() => setModal(null)} disabled={busy}>
-                取消
+                {t('org.cancel')}
               </Button>
               <Button type="primary" onClick={() => void submitMove()} loading={busy}>
-                移动
+                {t('org.move')}
               </Button>
             </Space>
           }
         >
           {modalError && <div className="form-error">{modalError}</div>}
           <Form layout="vertical">
-            <Form.Item label="目标父部门">
+            <Form.Item label={t('org.targetParentLabel')}>
               <TreeSelect
                 treeData={targetNodes}
                 value={targetId}
@@ -810,29 +822,27 @@ export default function OrganizationPage() {
                 showSearch
                 treeNodeFilterProp="title"
                 treeDefaultExpandAll
-                placeholder="不选择 = 移到顶层"
+                placeholder={t('org.targetParentPlaceholder')}
                 style={{ width: '100%' }}
               />
             </Form.Item>
           </Form>
-          <div className="cell-sub">
-            子树随部门一起迁移；不能移动到自身或自身子部门下，总层级不超过 8 层。
-          </div>
+          <div className="cell-sub">{t('org.moveHint')}</div>
         </Modal>
       )}
 
       {/* ==================== 合并 ==================== */}
       {modal?.kind === 'merge' && (
         <Modal
-          title={`合并部门 · ${modal.dept.name}`}
+          title={t('org.mergeTitle', { name: modal.dept.name })}
           onClose={() => setModal(null)}
           footer={
             <Space>
               <Button onClick={() => setModal(null)} disabled={busy}>
-                取消
+                {t('org.cancel')}
               </Button>
               <Button type="primary" onClick={() => void submitMerge()} loading={busy}>
-                确认合并
+                {t('org.confirmMerge')}
               </Button>
             </Space>
           }
@@ -840,7 +850,7 @@ export default function OrganizationPage() {
           {modalError && <div className="form-error">{modalError}</div>}
           {conflicts.length > 0 && (
             <div className="form-error">
-              目标部门下存在同名子部门，合并已整体取消，请先改名后重试：
+              {t('org.mergeConflict')}
               <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
                 {conflicts.map((c, i) => (
                   <li key={`${c}-${i}`}>{c}</li>
@@ -849,7 +859,7 @@ export default function OrganizationPage() {
             </div>
           )}
           <Form layout="vertical">
-            <Form.Item label="目标部门">
+            <Form.Item label={t('org.targetDeptLabel')}>
               <TreeSelect
                 treeData={targetNodes}
                 value={targetId}
@@ -857,14 +867,12 @@ export default function OrganizationPage() {
                 showSearch
                 treeNodeFilterProp="title"
                 treeDefaultExpandAll
-                placeholder="选择合并到的目标部门"
+                placeholder={t('org.targetDeptPlaceholder')}
                 style={{ width: '100%' }}
               />
             </Form.Item>
           </Form>
-          <div className="cell-sub">
-            合并后源部门的子部门与成员会迁移到目标部门，源部门将被删除，操作不可撤销。
-          </div>
+          <div className="cell-sub">{t('org.mergeHint')}</div>
         </Modal>
       )}
     </div>

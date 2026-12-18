@@ -18,6 +18,7 @@
 
 import { scopedKey } from './sessionScope';
 import { getCacheKey, type MailMessage, type MailSummary } from './mail';
+import { msg } from '../i18n/core';
 
 const DB_NAME = 'eim-mail-cache';
 const DB_VERSION = 1;
@@ -65,15 +66,15 @@ export function forgetMailCacheKey(userId?: string): void {
 function request<T>(r: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error ?? new Error('本机邮件缓存读写失败'));
+    r.onerror = () => reject(r.error ?? new Error(msg('mail.cache.readWriteFailed')));
   });
 }
 
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error('本机邮件缓存写入失败'));
-    tx.onabort = () => reject(tx.error ?? new Error('本机邮件缓存写入已中止'));
+    tx.onerror = () => reject(tx.error ?? new Error(msg('mail.cache.writeFailed')));
+    tx.onabort = () => reject(tx.error ?? new Error(msg('mail.cache.writeAborted')));
   });
 }
 

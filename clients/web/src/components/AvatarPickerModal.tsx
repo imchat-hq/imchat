@@ -9,6 +9,7 @@ import { useRef, useState, type DragEvent } from 'react';
 import Avatar from './Avatar';
 import { Button, Dialog } from '../ui';
 import { AV_COLORS } from './avatarColor';
+import { useI18n, type MessageKey } from '../i18n';
 
 export interface AvatarSelection {
   avatar: string;
@@ -25,17 +26,17 @@ interface Props {
 }
 
 const TABS = [
-  { id: 'color', label: '默认颜色' },
-  { id: 'anime', label: '动漫' },
-  { id: 'cute', label: '温柔可爱' },
-  { id: 'beauty', label: '美女' },
-  { id: 'glamour', label: '魅力' },
-  { id: 'handsome', label: '帅哥' },
-  { id: 'strong', label: '强壮' },
-  { id: 'scenery', label: '风景' },
-  { id: 'cartoon', label: '卡通' },
-  { id: 'upload', label: '上传' },
-] as const;
+  { id: 'color', labelKey: 'contacts.avatar.tab.color' },
+  { id: 'anime', labelKey: 'contacts.avatar.tab.anime' },
+  { id: 'cute', labelKey: 'contacts.avatar.tab.cute' },
+  { id: 'beauty', labelKey: 'contacts.avatar.tab.beauty' },
+  { id: 'glamour', labelKey: 'contacts.avatar.tab.glamour' },
+  { id: 'handsome', labelKey: 'contacts.avatar.tab.handsome' },
+  { id: 'strong', labelKey: 'contacts.avatar.tab.strong' },
+  { id: 'scenery', labelKey: 'contacts.avatar.tab.scenery' },
+  { id: 'cartoon', labelKey: 'contacts.avatar.tab.cartoon' },
+  { id: 'upload', labelKey: 'contacts.avatar.tab.upload' },
+] as const satisfies ReadonlyArray<{ id: string; labelKey: MessageKey }>;
 
 type TabId = (typeof TABS)[number]['id'];
 
@@ -58,6 +59,7 @@ const PRESETS: Record<string, string[]> = {
 const MAX_UPLOAD = 5 * 1024 * 1024; // 原始文件 ≤5MB（裁剪后 dataURL 远小于服务端上限）
 
 export default function AvatarPickerModal({ name, value, onApply, onClose }: Props) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<TabId>('color');
   const [draft, setDraft] = useState<AvatarSelection>(value);
   const [upload, setUpload] = useState<string | null>(null);
@@ -69,11 +71,11 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
     setErr('');
     if (!file) return;
     if (!file.type.startsWith('image/')) {
-      setErr('请选择图片文件（PNG / JPG / WebP 等）');
+      setErr(t('contacts.avatar.errImageType'));
       return;
     }
     if (file.size > MAX_UPLOAD) {
-      setErr('图片不能超过 5MB');
+      setErr(t('contacts.avatar.errTooLarge'));
       return;
     }
     const url = URL.createObjectURL(file);
@@ -91,14 +93,14 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
         setUpload(data);
         setDraft((d) => ({ ...d, avatar: data }));
       } catch {
-        setErr('图片处理失败，请换一张试试');
+        setErr(t('contacts.avatar.errProcess'));
       } finally {
         URL.revokeObjectURL(url);
       }
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      setErr('图片解析失败，请换一张试试');
+      setErr(t('contacts.avatar.errDecode'));
     };
     img.src = url;
   };
@@ -117,35 +119,35 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title="更换头像"
+      title={t('contacts.avatar.dialogTitle')}
       className="avpick-dialog"
       footer={
         <div className="avpick-foot">
           <div className="avpick-preview">
             <Avatar name={name} avatar={draft.avatar} color={draft.color || null} size={52} />
-            <span>预览</span>
+            <span>{t('ui.preview')}</span>
           </div>
           <div className="avpick-btns">
             <Button variant="secondary" size="sm" onClick={onClose}>
-              取消
+              {t('ui.cancel')}
             </Button>
             <Button variant="primary" size="sm" onClick={() => onApply(draft)}>
-              确定
+              {t('ui.confirm')}
             </Button>
           </div>
         </div>
       }
     >
         <div className="avpick-tabs" role="tablist">
-          {TABS.map((t) => (
+          {TABS.map((item) => (
             <button
-              key={t.id}
+              key={item.id}
               role="tab"
-              aria-selected={tab === t.id}
-              className={`avpick-tab${tab === t.id ? ' on' : ''}`}
-              onClick={() => setTab(t.id)}
+              aria-selected={tab === item.id}
+              className={`avpick-tab${tab === item.id ? ' on' : ''}`}
+              onClick={() => setTab(item.id)}
             >
-              {t.label}
+              {t(item.labelKey)}
             </button>
           ))}
         </div>
@@ -155,11 +157,11 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
             <div className="avpick-colors">
               <button
                 className={`avpick-color auto${colorOn('') ? ' on' : ''}`}
-                title="自动（按名字哈希取色，即当前默认）"
+                title={t('contacts.avatar.autoColorTitle')}
                 onClick={() => setDraft({ avatar: '', color: '' })}
               >
                 <Avatar name={name} size={46} />
-                <span>自动</span>
+                <span>{t('contacts.avatar.auto')}</span>
               </button>
               {AV_COLORS.map((c) => (
                 <button
@@ -192,10 +194,10 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
             <div className="avpick-upload">
               {upload ? (
                 <div className="avpick-up-preview">
-                  <img src={upload} alt="上传预览" />
+                  <img src={upload} alt={t('contacts.avatar.uploadPreviewAlt')} />
                   <div className="avpick-up-ops">
                     <button className="btn ghost sm" onClick={() => fileRef.current?.click()}>
-                      重新选择
+                      {t('contacts.avatar.reselect')}
                     </button>
                     <button
                       className="btn ghost sm"
@@ -204,7 +206,7 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
                         setDraft((d) => ({ ...d, avatar: '' }));
                       }}
                     >
-                      移除
+                      {t('ui.remove')}
                     </button>
                   </div>
                 </div>
@@ -216,8 +218,8 @@ export default function AvatarPickerModal({ name, value, onApply, onClose }: Pro
                   onDrop={onDrop}
                 >
                   <div className="ad-icon">🖼</div>
-                  <div className="ad-main">点击上传，或拖拽图片到此处</div>
-                  <div className="ad-hint">自动居中裁剪为 256×256，支持 PNG / JPG 等</div>
+                  <div className="ad-main">{t('contacts.avatar.dropHint')}</div>
+                  <div className="ad-hint">{t('contacts.avatar.dropSubhint')}</div>
                 </div>
               )}
               {err && <div className="avpick-err">{err}</div>}

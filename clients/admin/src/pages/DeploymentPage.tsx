@@ -14,6 +14,7 @@ import {
   Tag,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
+import { useI18n, type MessageKey } from '../i18n';
 import {
   getCapability,
   listServices,
@@ -30,42 +31,48 @@ import {
   type ServiceInstance,
 } from '../api';
 
-const MODES: { id: DeploymentMode; name: string; desc: string; requires: string }[] = [
+const MODES: {
+  id: DeploymentMode;
+  nameKey: MessageKey;
+  descKey: MessageKey;
+  requiresKey: MessageKey;
+}[] = [
   {
     id: 'standalone',
-    name: '单机',
-    desc: '1 个 im 节点 + 单库，进程内广播。开发与单机交付。',
-    requires: '无额外组件',
+    nameKey: 'deployment.mode.standalone.name',
+    descKey: 'deployment.mode.standalone.desc',
+    requiresKey: 'deployment.mode.standalone.requires',
   },
   {
     id: 'cluster',
-    name: '单机房多节点',
-    desc: '≥2 个 im 节点共享数据库，Redis Pub/Sub 跨节点广播。默认生产形态。',
-    requires: '共享 PG + Redis',
+    nameKey: 'deployment.mode.cluster.name',
+    descKey: 'deployment.mode.cluster.desc',
+    requiresKey: 'deployment.mode.cluster.requires',
   },
   {
     id: 'ha-pair',
-    name: '同城主备',
-    desc: '主备机房应用节点 + 备库 + VIP/DNS 切换，主备不双写。',
-    requires: 'cluster + 备机房 + 站点标识',
+    nameKey: 'deployment.mode.hapair.name',
+    descKey: 'deployment.mode.hapair.desc',
+    requiresKey: 'deployment.mode.hapair.requires',
   },
   {
     id: 'edge-core',
-    name: '边缘接入',
-    desc: '核心集群 + 远程边缘 WS 中继，适用于多办公点、WAN 延迟高。',
-    requires: 'cluster + 边缘节点（本期预留）',
+    nameKey: 'deployment.mode.edgecore.name',
+    descKey: 'deployment.mode.edgecore.desc',
+    requiresKey: 'deployment.mode.edgecore.requires',
   },
 ];
 
-const MODE_LABEL: Record<DeploymentMode, string> = {
-  standalone: '单机',
-  cluster: '单机房多节点',
-  'ha-pair': '同城主备',
-  'edge-core': '边缘接入',
+const MODE_LABEL_KEY: Record<DeploymentMode, MessageKey> = {
+  standalone: 'deployment.mode.standalone.name',
+  cluster: 'deployment.mode.cluster.name',
+  'ha-pair': 'deployment.mode.hapair.name',
+  'edge-core': 'deployment.mode.edgecore.name',
 };
 
 /** 部署与总线：部署模式（重启生效）+ 消息总线参数（热更新）+ Redis 节点登记 */
 export default function DeploymentPage() {
+  const { t } = useI18n();
   const [deployment, setDeployment] = useState<CapabilityConfig<DeploymentParams> | null>(null);
   const [bus, setBus] = useState<CapabilityConfig<BusParams> | null>(null);
   const [redisNodes, setRedisNodes] = useState<ServiceInstance[]>([]);
@@ -109,7 +116,7 @@ export default function DeploymentPage() {
       setRedisNodes(services.instances.filter((i) => i.kind === 'redis'));
       setError('');
     } catch (e) {
-      setError(e instanceof Error ? e.message : '加载失败');
+      setError(e instanceof Error ? e.message : t('deployment.loadFailed'));
     }
   }, []);
 
@@ -129,9 +136,9 @@ export default function DeploymentPage() {
       setDeployment(next);
       setMode(next.params.mode);
       setSiteId(next.params.site_id ?? '');
-      setNotice('部署模式已保存。拓扑变更需重启 im-service 生效。');
+      setNotice(t('deployment.deploymentSaved'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
+      setError(e instanceof Error ? e.message : t('deployment.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -156,9 +163,9 @@ export default function DeploymentPage() {
       setChannel(next.params.channel);
       setRedisUrl(next.params.redis_url);
       setAllowDegraded(next.params.allow_degraded);
-      setNotice('总线配置已保存，运行中的 im-service 将在数秒内热更新。');
+      setNotice(t('deployment.busSaved'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
+      setError(e instanceof Error ? e.message : t('deployment.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -171,7 +178,7 @@ export default function DeploymentPage() {
     try {
       setTestResult(await testBus());
     } catch (e) {
-      setError(e instanceof Error ? e.message : '测试失败');
+      setError(e instanceof Error ? e.message : t('deployment.testFailed'));
     } finally {
       setTesting(false);
     }
@@ -180,11 +187,11 @@ export default function DeploymentPage() {
   async function addRedisNode() {
     const url = newUrl.trim();
     if (!url) {
-      setError('请填写 Redis 地址');
+      setError(t('deployment.redisUrlRequired'));
       return;
     }
     if (!/^rediss?:\/\//.test(url)) {
-      setError('Redis 地址必须以 redis:// 或 rediss:// 开头');
+      setError(t('deployment.redisUrlInvalid'));
       return;
     }
     setBusy(true);
@@ -200,9 +207,9 @@ export default function DeploymentPage() {
       setRedisNodes(v.instances.filter((i) => i.kind === 'redis'));
       setNewUrl('');
       setNewLabel('');
-      setNotice('Redis 节点已登记');
+      setNotice(t('deployment.redisRegistered'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '登记失败');
+      setError(e instanceof Error ? e.message : t('deployment.registerFailed'));
     } finally {
       setBusy(false);
     }
@@ -215,63 +222,71 @@ export default function DeploymentPage() {
       setRedisNodes(v.instances.filter((i) => i.kind === 'redis'));
       setError('');
     } catch (e) {
-      setError(e instanceof Error ? e.message : '操作失败');
+      setError(e instanceof Error ? e.message : t('deployment.operationFailed'));
     } finally {
       setBusy(false);
     }
   }
 
   async function deleteNode(inst: ServiceInstance) {
-    if (!window.confirm(`删除 Redis 节点 ${inst.service} @ ${inst.url}？`)) return;
+    if (
+      !window.confirm(
+        t('deployment.deleteRedisConfirm', { service: inst.service, url: inst.url }),
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       const v = await removeService(inst.service, inst.url);
       setRedisNodes(v.instances.filter((i) => i.kind === 'redis'));
       setError('');
     } catch (e) {
-      setError(e instanceof Error ? e.message : '删除失败');
+      setError(e instanceof Error ? e.message : t('deployment.deleteFailed'));
     } finally {
       setBusy(false);
     }
   }
 
   if (error && !deployment && !bus) return <div className="page-error">{error}</div>;
-  if (!deployment || !bus) return <div className="page-center">加载中…</div>;
+  if (!deployment || !bus) return <div className="page-center">{t('deployment.loading')}</div>;
 
   const pubsubBlocked = busMode !== 'memory' && mode === 'standalone';
 
   const nodeColumns: ColumnsType<ServiceInstance> = [
     {
-      title: '服务',
+      title: t('deployment.colService'),
       width: 140,
       render: (_, inst) => <span className="mono">{inst.service}</span>,
     },
     {
-      title: '地址',
+      title: t('deployment.colAddress'),
       render: (_, inst) => <span className="mono">{inst.url}</span>,
     },
     {
-      title: '备注',
+      title: t('deployment.colNote'),
       width: 160,
       render: (_, inst) => inst.label ?? '—',
     },
     {
-      title: '状态',
+      title: t('deployment.colStatus'),
       width: 90,
       render: (_, inst) => (
-        <Tag color={inst.enabled ? 'green' : 'default'}>{inst.enabled ? '启用' : '停用'}</Tag>
+        <Tag color={inst.enabled ? 'green' : 'default'}>
+          {inst.enabled ? t('deployment.statusEnabled') : t('deployment.statusDisabled')}
+        </Tag>
       ),
     },
     {
-      title: '操作',
+      title: t('deployment.colActions'),
       width: 140,
       render: (_, inst) => (
         <Space size={0}>
           <Button type="link" size="small" disabled={busy} onClick={() => toggleNode(inst)}>
-            {inst.enabled ? '停用' : '启用'}
+            {inst.enabled ? t('deployment.actionDisable') : t('deployment.actionEnable')}
           </Button>
           <Button type="link" size="small" danger disabled={busy} onClick={() => deleteNode(inst)}>
-            删除
+            {t('deployment.delete')}
           </Button>
         </Space>
       ),
@@ -280,11 +295,8 @@ export default function DeploymentPage() {
 
   return (
     <div>
-      <h2 className="page-title">部署与总线</h2>
-      <p className="page-desc">
-        部署模式决定 im-service 的拓扑假设（重启生效）；消息总线负责多节点广播（热更新）。
-        默认单机 + 内存总线，不依赖任何新增基础设施。
-      </p>
+      <h2 className="page-title">{t('nav.deployment')}</h2>
+      <p className="page-desc">{t('deployment.pageDesc')}</p>
       {notice && (
         <Alert type="success" showIcon title={notice} style={{ marginBottom: 12 }} />
       )}
@@ -292,7 +304,7 @@ export default function DeploymentPage() {
 
       {/* ---------- 部署模式 ---------- */}
       <Card
-        title="部署模式"
+        title={t('deployment.deploymentMode')}
         extra={
           <Tag>
             v{deployment.version} · {deployment.updated_by}
@@ -301,7 +313,8 @@ export default function DeploymentPage() {
         style={{ marginBottom: 14 }}
       >
         <div className="section-desc">
-          拓扑变更需重启 im-service。当前：<b>{MODE_LABEL[deployment.params.mode]}</b>
+          {t('deployment.topologyDesc')}
+          <b>{t(MODE_LABEL_KEY[deployment.params.mode])}</b>
         </div>
 
         <div className="provider-cards">
@@ -317,10 +330,10 @@ export default function DeploymentPage() {
                 if (e.key === 'Enter' || e.key === ' ') setMode(m.id);
               }}
             >
-              <div className="pc-name">{m.name}</div>
-              <div className="pc-desc">{m.desc}</div>
+              <div className="pc-name">{t(m.nameKey)}</div>
+              <div className="pc-desc">{t(m.descKey)}</div>
               <div className="pc-desc mono" style={{ marginTop: 6 }}>
-                需要：{m.requires}
+                {t('deployment.requiresLabel', { requires: t(m.requiresKey) })}
               </div>
             </div>
           ))}
@@ -329,8 +342,8 @@ export default function DeploymentPage() {
         {(mode === 'ha-pair' || mode === 'edge-core') && (
           <Form layout="vertical" style={{ marginTop: 14 }}>
             <Form.Item
-              label="站点标识（site_id）"
-              extra="同城主备必填；用于节点归属与收敛展示"
+              label={t('deployment.siteIdLabel')}
+              extra={t('deployment.siteIdExtra')}
             >
               <Input
                 className="mono"
@@ -344,14 +357,14 @@ export default function DeploymentPage() {
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
           <Button type="primary" disabled={busy} onClick={saveDeployment}>
-            {busy ? '保存中…' : '保存部署模式'}
+            {busy ? t('deployment.saving') : t('deployment.saveDeployment')}
           </Button>
         </div>
       </Card>
 
       {/* ---------- 消息总线 ---------- */}
       <Card
-        title="消息总线"
+        title={t('deployment.messageBus')}
         extra={
           <Tag>
             v{bus.version} · {bus.updated_by}
@@ -359,33 +372,29 @@ export default function DeploymentPage() {
         }
         style={{ marginBottom: 14 }}
       >
-        <div className="section-desc">
-          多节点部署时，消息通过 Redis 投递到其他节点：pubsub 至多一次，stream 每个节点独立消费组、
-          未 ACK 可补消费（至少一次，客户端按 msg_id 去重）。未启用或 Redis 不可用时，
-          按「允许降级」继续本地广播，消息仍落库，客户端重连可补拉。
-        </div>
+        <div className="section-desc">{t('deployment.busDesc')}</div>
 
         <Form layout="vertical">
-          <Form.Item label="启用跨节点广播">
+          <Form.Item label={t('deployment.enableCrossNode')}>
             <Switch checked={busEnabled} onChange={(checked) => setBusEnabled(checked)} />
           </Form.Item>
 
           <Row gutter={16}>
             <Col xs={24} md={12}>
-              <Form.Item label="总线模式" extra="生产多节点推荐 pubsub（简单）或 stream（至少一次）">
+              <Form.Item label={t('deployment.busMode')} extra={t('deployment.busModeExtra')}>
                 <Select
                   value={busMode}
                   onChange={(value) => setBusMode(value as BusMode)}
                   options={[
-                    { value: 'memory', label: 'memory（进程内）' },
-                    { value: 'pubsub', label: 'pubsub（Redis 发布订阅）' },
-                    { value: 'stream', label: 'stream（Redis Stream）' },
+                    { value: 'memory', label: t('deployment.busModeMemory') },
+                    { value: 'pubsub', label: t('deployment.busModePubsub') },
+                    { value: 'stream', label: t('deployment.busModeStream') },
                   ]}
                 />
               </Form.Item>
             </Col>
             <Col xs={24} md={12}>
-              <Form.Item label="频道名" extra="所有 im-service 节点使用同一频道/Stream 名称">
+              <Form.Item label={t('deployment.channelLabel')} extra={t('deployment.channelExtra')}>
                 <Input
                   className="mono"
                   value={channel}
@@ -397,12 +406,8 @@ export default function DeploymentPage() {
           </Row>
 
           <Form.Item
-            label="Redis 地址"
-            extra={
-              <>
-                支持 {'${ENV}'} 环境变量插值；已保存的密码在界面以 *** 显示，留空回传不会覆盖原密码
-              </>
-            }
+            label={t('deployment.redisUrlLabel')}
+            extra={t('deployment.redisUrlExtra')}
           >
             <Input
               className="mono"
@@ -412,7 +417,7 @@ export default function DeploymentPage() {
             />
           </Form.Item>
 
-          <Form.Item label="Redis 不可用时允许降级为本地广播">
+          <Form.Item label={t('deployment.allowDegraded')}>
             <Switch checked={allowDegraded} onChange={(checked) => setAllowDegraded(checked)} />
           </Form.Item>
         </Form>
@@ -421,22 +426,22 @@ export default function DeploymentPage() {
           <Alert
             type="warning"
             showIcon
-            title="当前部署模式为「单机」，保存 pubsub/stream 会被拒绝：请先将部署模式切换为「单机房多节点」。"
+            title={t('deployment.pubsubBlocked')}
             style={{ marginTop: 12 }}
           />
         )}
 
         <div className="ldap-actions" style={{ marginTop: 16 }}>
           <div className="ldap-actions-main">
-            <div className="form-label">连通测试</div>
-            <div className="form-sub">对已保存的 Redis 地址做 TCP 连接 + PING 检测</div>
+            <div className="form-label">{t('deployment.connectivityTest')}</div>
+            <div className="form-sub">{t('deployment.connectivityTestDesc')}</div>
           </div>
           <Space className="ldap-actions-btns" size={10}>
             <Button disabled={testing} onClick={runTest}>
-              {testing ? '测试中…' : '测试连接'}
+              {testing ? t('deployment.testing') : t('deployment.testConnection')}
             </Button>
             <Button type="primary" disabled={busy} onClick={saveBus}>
-              {busy ? '保存中…' : '保存总线配置'}
+              {busy ? t('deployment.saving') : t('deployment.saveBus')}
             </Button>
           </Space>
         </div>
@@ -451,16 +456,14 @@ export default function DeploymentPage() {
       </Card>
 
       {/* ---------- Redis 节点登记 ---------- */}
-      <Card title="Redis 节点" style={{ marginBottom: 14 }}>
-        <div className="section-desc">
-          登记可用的 Redis 实例（kind=redis）。此类条目不参与网关 HTTP 轮询，仅用于总线配置与探活。
-        </div>
+      <Card title={t('deployment.redisNodes')} style={{ marginBottom: 14 }}>
+        <div className="section-desc">{t('deployment.redisNodesDesc')}</div>
 
         <Space wrap style={{ marginBottom: 12 }}>
           <Input
             value={newService}
             onChange={(e) => setNewService(e.target.value)}
-            placeholder="服务名（如 bus）"
+            placeholder={t('deployment.serviceNamePlaceholder')}
             style={{ width: 140 }}
           />
           <Input
@@ -473,11 +476,11 @@ export default function DeploymentPage() {
           <Input
             value={newLabel}
             onChange={(e) => setNewLabel(e.target.value)}
-            placeholder="备注（如：机房A）"
+            placeholder={t('deployment.notePlaceholder')}
             style={{ width: 160 }}
           />
           <Button type="primary" size="small" disabled={busy} onClick={addRedisNode}>
-            登记节点
+            {t('deployment.registerNode')}
           </Button>
         </Space>
 
@@ -487,14 +490,16 @@ export default function DeploymentPage() {
           columns={nodeColumns}
           pagination={false}
           size="middle"
-          locale={{ emptyText: '尚未登记 Redis 节点' }}
+          locale={{ emptyText: t('deployment.redisNodesEmpty') }}
         />
       </Card>
 
-      <Card title="节点收敛">
+      <Card title={t('deployment.convergence')}>
         <div className="section-desc">
-          im-service 上报的生效版本将显示在「服务管理」页；部署模式变更需重启节点，总线参数变更在数秒内生效。
-          当前配置版本：deployment v{deployment.version} / bus v{bus.version}。
+          {t('deployment.convergenceDesc', {
+            deployment: deployment.version,
+            bus: bus.version,
+          })}
         </div>
       </Card>
     </div>

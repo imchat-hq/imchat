@@ -9,6 +9,8 @@ import { api } from './client';
 import { getPreferences, savePreference } from './preferences';
 import { subscribeImFrames, subscribeImOpen } from './imSocket';
 import { isDesktopShell } from './tauriBridge';
+import { msg } from '../i18n/core';
+import type { MessageKey } from '../i18n/messages';
 import type {
   ConversationEventItem,
   ConversationEventsResponse,
@@ -34,6 +36,7 @@ const DEFAULT_PREFS: NotifyPrefs = {
   sound: true,
 };
 
+/** 通知类别 → 中文兜底（静态兼容，界面展示请使用 categoryLabel 或 CATEGORY_LABEL_KEYS） */
 export const CATEGORY_LABELS: Record<string, string> = {
   system: '系统通知',
   chat: '会话与群组',
@@ -43,6 +46,23 @@ export const CATEGORY_LABELS: Record<string, string> = {
   mail: '邮件提醒',
   todo: '待办提醒',
 };
+
+/** 通知类别 → 文案 key */
+export const CATEGORY_LABEL_KEYS: Record<string, MessageKey> = {
+  system: 'notify.category.system',
+  chat: 'notify.category.chat',
+  announcement: 'notify.category.announcement',
+  task: 'notify.category.task',
+  meeting: 'notify.category.meeting',
+  mail: 'notify.category.mail',
+  todo: 'notify.category.todo',
+};
+
+/** 通知类别的当前语言文案；未知类别保留原始类别标识 */
+export function categoryLabel(category: string): string {
+  const key = CATEGORY_LABEL_KEYS[category];
+  return key ? msg(key) : category;
+}
 
 // ==================== REST API ====================
 
@@ -388,7 +408,7 @@ async function pullOnce() {
     }
     await refreshUnread();
   } catch (err) {
-    setState({ error: err instanceof Error ? err.message : '通知同步失败' });
+    setState({ error: err instanceof Error ? err.message : msg('notify.syncFailed') });
   } finally {
     setState({ loading: false });
   }
@@ -504,43 +524,47 @@ export function formatConversationEvent(
   ev: ConversationEventItem,
   nameOf: (id: string) => string,
 ): string {
-  const actor = ev.actor_id ? nameOf(ev.actor_id) : '系统';
+  const actor = ev.actor_id ? nameOf(ev.actor_id) : msg('notify.actorSystem');
   const p = ev.payload ?? {};
   const names = (raw: unknown): string => {
     if (!Array.isArray(raw)) return '';
     return raw
       .map((id) => (typeof id === 'string' ? nameOf(id) : String(id)))
       .filter(Boolean)
-      .join('、');
+      .join(msg('notify.nameSeparator'));
   };
   const one = (key: string): string => {
     const v = p[key];
-    return typeof v === 'string' && v ? nameOf(v) : '某成员';
+    return typeof v === 'string' && v ? nameOf(v) : msg('notify.someMember');
   };
   switch (ev.event_type) {
     case 'conversation_created':
-      return `${actor} 创建了会话`;
+      return msg('notify.event.conversationCreated', { actor });
     case 'member_invited': {
       const added = names(p.added);
-      return added ? `${actor} 邀请 ${added} 加入了群聊` : `${actor} 邀请了新成员加入群聊`;
+      return added
+        ? msg('notify.event.memberInvited', { actor, added })
+        : msg('notify.event.memberInvitedUnknown', { actor });
     }
     case 'member_removed':
-      return `${actor} 将 ${one('target')} 移出了群聊`;
+      return msg('notify.event.memberRemoved', { actor, target: one('target') });
     case 'member_left':
-      return `${one('user_id')} 退出了群聊`;
+      return msg('notify.event.memberLeft', { user: one('user_id') });
     case 'group_renamed': {
-      const t = typeof p.new_title === 'string' ? p.new_title : '';
-      return t ? `${actor} 将群聊名称修改为「${t}」` : `${actor} 修改了群聊名称`;
+      const title = typeof p.new_title === 'string' ? p.new_title : '';
+      return title
+        ? msg('notify.event.groupRenamed', { actor, title })
+        : msg('notify.event.groupRenamedNoTitle', { actor });
     }
     case 'announcement_changed':
-      return `${actor} 更新了群公告`;
+      return msg('notify.event.announcementChanged', { actor });
     case 'owner_transferred':
-      return `${actor} 将群主转让给 ${one('new_owner')}`;
+      return msg('notify.event.ownerTransferred', { actor, owner: one('new_owner') });
     case 'admin_added':
-      return `${actor} 将 ${one('target')} 设为管理员`;
+      return msg('notify.event.adminAdded', { actor, target: one('target') });
     case 'admin_removed':
-      return `${actor} 取消了 ${one('target')} 的管理员身份`;
+      return msg('notify.event.adminRemoved', { actor, target: one('target') });
     default:
-      return '会话信息已更新';
+      return msg('notify.event.default');
   }
 }

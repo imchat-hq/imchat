@@ -12,6 +12,7 @@ import {
   windowStartDrag,
   windowToggleMaximize,
 } from '../api/tauriBridge';
+import { useI18n } from '../i18n';
 
 const isMac = typeof navigator !== 'undefined' && /Macintosh|Mac OS X/.test(navigator.userAgent);
 
@@ -22,6 +23,7 @@ export function isMacDesktopShell(): boolean {
 
 /** macOS：内嵌在左侧栏顶部的红绿灯，兼作窗口拖拽区 */
 export function MacTrafficLights() {
+  const { t } = useI18n();
   if (!isMacDesktopShell()) return null;
   function onDoubleClick(event: MouseEvent<HTMLDivElement>) {
     if ((event.target as HTMLElement).closest('button')) return;
@@ -29,13 +31,28 @@ export function MacTrafficLights() {
   }
   return (
     <div className="rail-titlebar" data-tauri-drag-region onDoubleClick={onDoubleClick}>
-      <button className="titlebar-light close" title="关闭" aria-label="关闭" onClick={windowClose}>
+      <button
+        className="titlebar-light close"
+        title={t('login.window.close')}
+        aria-label={t('login.window.close')}
+        onClick={windowClose}
+      >
         <span>×</span>
       </button>
-      <button className="titlebar-light min" title="最小化" aria-label="最小化" onClick={windowMinimize}>
+      <button
+        className="titlebar-light min"
+        title={t('login.window.minimize')}
+        aria-label={t('login.window.minimize')}
+        onClick={windowMinimize}
+      >
         <span>−</span>
       </button>
-      <button className="titlebar-light max" title="最大化" aria-label="最大化" onClick={windowToggleMaximize}>
+      <button
+        className="titlebar-light max"
+        title={t('login.window.maximize')}
+        aria-label={t('login.window.maximize')}
+        onClick={windowToggleMaximize}
+      >
         <span>＋</span>
       </button>
     </div>
@@ -43,6 +60,7 @@ export function MacTrafficLights() {
 }
 
 export default function TitleBar({ title }: { title: string }) {
+  const { t } = useI18n();
   if (!isDesktopShell() || isMac) return null;
 
   function onDoubleClick(event: MouseEvent<HTMLDivElement>) {
@@ -67,13 +85,28 @@ export default function TitleBar({ title }: { title: string }) {
     >
       <span className="titlebar-title">{title}</span>
       <div className="titlebar-controls">
-        <button className="titlebar-win-btn" title="最小化" aria-label="最小化" onClick={windowMinimize}>
+        <button
+          className="titlebar-win-btn"
+          title={t('login.window.minimize')}
+          aria-label={t('login.window.minimize')}
+          onClick={windowMinimize}
+        >
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
         </button>
-        <button className="titlebar-win-btn" title="最大化" aria-label="最大化" onClick={windowToggleMaximize}>
+        <button
+          className="titlebar-win-btn"
+          title={t('login.window.maximize')}
+          aria-label={t('login.window.maximize')}
+          onClick={windowToggleMaximize}
+        >
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1" /></svg>
         </button>
-        <button className="titlebar-win-btn close" title="关闭" aria-label="关闭" onClick={windowClose}>
+        <button
+          className="titlebar-win-btn close"
+          title={t('login.window.close')}
+          aria-label={t('login.window.close')}
+          onClick={windowClose}
+        >
           <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
         </button>
       </div>

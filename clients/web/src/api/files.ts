@@ -2,6 +2,7 @@
 import { api, ApiError, getToken } from './client';
 import { downloadFileNative, isDesktopShell } from './tauriBridge';
 import { sha256File } from './sha256';
+import { msg } from '../i18n/core';
 
 export interface FileMeta {
   file_id: string;
@@ -63,7 +64,7 @@ export async function uploadFile(
   if (cfg.direct_upload) {
     // 直传的对象键与秒传判定都依赖整文件哈希，先增量算完再预检
     const sha256 = await sha256File(file);
-    if (signal?.aborted) throw new ApiError('上传已取消', 0, 0);
+    if (signal?.aborted) throw new ApiError(msg('files.uploadCancelled'), 0, 0);
     const plan = await precheck(file, sha256, conversationId);
     if (plan.exists && plan.file_id) {
       return api<FileMeta>(`/api/v1/files/${plan.file_id}/meta`);
@@ -105,7 +106,7 @@ function uploadSingle(
         try {
           resolve(JSON.parse(xhr.responseText) as FileMeta);
         } catch {
-          reject(new ApiError('上传响应解析失败', xhr.status, xhr.status));
+          reject(new ApiError(msg('files.uploadResponseParseFailed'), xhr.status, xhr.status));
         }
         return;
       }
@@ -120,8 +121,8 @@ function uploadSingle(
       }
       reject(new ApiError(message, code, xhr.status));
     };
-    xhr.onerror = () => reject(new ApiError('上传失败：网络错误', 0, 0));
-    xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+    xhr.onerror = () => reject(new ApiError(msg('files.uploadNetworkError'), 0, 0));
+    xhr.onabort = () => reject(new ApiError(msg('files.uploadCancelled'), 0, 0));
     const onAbort = () => xhr.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
@@ -268,7 +269,7 @@ function putBlob(
         return;
       }
       let code = xhr.status;
-      let message = `直传失败（HTTP ${xhr.status}）`;
+      let message = msg('files.directUploadHttpFailed', { status: xhr.status });
       try {
         const body = JSON.parse(xhr.responseText) as { message?: string };
         if (body.message) message = body.message;
@@ -277,8 +278,8 @@ function putBlob(
       }
       reject(new ApiError(message, code, xhr.status));
     };
-    xhr.onerror = () => reject(new ApiError('直传失败：网络错误', 0, 0));
-    xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+    xhr.onerror = () => reject(new ApiError(msg('files.directUploadNetworkError'), 0, 0));
+    xhr.onabort = () => reject(new ApiError(msg('files.uploadCancelled'), 0, 0));
     const onAbort = () => xhr.abort();
     signal?.addEventListener('abort', onAbort, { once: true });
     xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
@@ -320,7 +321,7 @@ function runPool<T>(
       if (failed) return;
       if (signal?.aborted) {
         failed = true;
-        reject(new ApiError('上传已取消', 0, 0));
+        reject(new ApiError(msg('files.uploadCancelled'), 0, 0));
         return;
       }
       if (cursor >= items.length) {
@@ -337,7 +338,7 @@ function runPool<T>(
           })
           .catch((err: unknown) => {
             failed = true;
-            reject(err instanceof Error ? err : new ApiError('分片上传失败', 0, 0));
+            reject(err instanceof Error ? err : new ApiError(msg('files.chunkUploadFailed'), 0, 0));
           });
       }
     };
@@ -382,7 +383,7 @@ async function directParts(
       report();
     };
     let url = urls.get(index);
-    if (!url) throw new ApiError(`分片 ${index + 1} 缺少直传地址`, 0, 0);
+    if (!url) throw new ApiError(msg('files.chunkMissingUrl', { index: index + 1 }), 0, 0);
     try {
       await putBlob(url, blob, signal, track);
     } catch (err) {
@@ -417,17 +418,17 @@ async function finishUpload(
   const deadline = Date.now() + COMPLETE_TIMEOUT_MS;
   while (Date.now() < deadline) {
     const state = await getUploadView(uploadId);
-    if (!state) throw new ApiError('上传会话已失效，请重新上传', 3004, 410);
+    if (!state) throw new ApiError(msg('files.uploadSessionExpired'), 3004, 410);
     if (state.status === 'done' && state.file_id) {
       onProgress?.(100, 'assembling');
       return api<FileMeta>(`/api/v1/files/${state.file_id}/meta`);
     }
     if (state.status === 'failed') {
-      throw new ApiError(state.error ?? '文件收尾失败', 500, 500);
+      throw new ApiError(state.error ?? msg('files.finishUploadFailed'), 500, 500);
     }
     await new Promise((r) => setTimeout(r, COMPLETE_POLL_MS));
   }
-  throw new ApiError('文件收尾超时，请稍后在文件列表确认', 504, 504);
+  throw new ApiError(msg('files.finishUploadTimeout'), 504, 504);
 }
 
 async function uploadChunked(
@@ -531,7 +532,7 @@ async function uploadChunked(
               return;
             }
             let code = xhr.status;
-            let message = `分片 ${index + 1} 上传失败（HTTP ${xhr.status}）`;
+            let message = msg('files.chunkUploadHttpFailed', { index: index + 1, status: xhr.status });
             try {
               const body = JSON.parse(xhr.responseText) as { code?: number; message?: string };
               if (typeof body.code === 'number') code = body.code;
@@ -541,8 +542,8 @@ async function uploadChunked(
             }
             reject(new ApiError(message, code, xhr.status));
           };
-          xhr.onerror = () => reject(new ApiError('分片上传失败：网络错误', 0, 0));
-          xhr.onabort = () => reject(new ApiError('上传已取消', 0, 0));
+          xhr.onerror = () => reject(new ApiError(msg('files.chunkUploadNetworkError'), 0, 0));
+          xhr.onabort = () => reject(new ApiError(msg('files.uploadCancelled'), 0, 0));
           const onAbort = () => xhr.abort();
           signal?.addEventListener('abort', onAbort, { once: true });
           xhr.onloadend = () => signal?.removeEventListener('abort', onAbort);
@@ -557,7 +558,7 @@ async function uploadChunked(
       if (failed) return;
       if (signal?.aborted) {
         failed = true;
-        reject(new ApiError('上传已取消', 0, 0));
+        reject(new ApiError(msg('files.uploadCancelled'), 0, 0));
         return;
       }
       if (cursor >= pending.length) {
@@ -574,14 +575,14 @@ async function uploadChunked(
           })
           .catch((err) => {
             failed = true;
-            reject(err instanceof Error ? err : new ApiError('分片上传失败', 0, 0));
+            reject(err instanceof Error ? err : new ApiError(msg('files.chunkUploadFailed'), 0, 0));
           });
       }
     };
     pump();
   });
 
-  if (signal?.aborted) throw new ApiError('上传已取消', 0, 0);
+  if (signal?.aborted) throw new ApiError(msg('files.uploadCancelled'), 0, 0);
   // 5. 触发合并并轮询结果（202 → assembling → done/failed）
   const meta = await finishUpload(uploadId, onProgress);
   localStorage.removeItem(key);
@@ -605,13 +606,17 @@ export async function fetchFileUrl(
     headers: token ? { authorization: `Bearer ${token}` } : {},
   });
   if (!resp.ok) {
-    throw new ApiError(`文件下载失败（HTTP ${resp.status}）`, resp.status, resp.status);
+    throw new ApiError(
+      msg('files.downloadHttpFailed', { status: resp.status }),
+      resp.status,
+      resp.status,
+    );
   }
   // 预览限额：先看 Content-Length，超限不读取响应体（M5）
   if (opts?.maxBytes) {
     const len = Number(resp.headers.get('content-length'));
     if (Number.isFinite(len) && len > opts.maxBytes) {
-      throw new ApiError('文件过大，请下载后查看', 413, 413);
+      throw new ApiError(msg('files.tooLargeForPreview'), 413, 413);
     }
   }
   const blob = await resp.blob();
@@ -677,7 +682,7 @@ export async function downloadFile(fileId: string, name: string): Promise<void> 
     const absolute = new URL(url, window.location.origin).toString();
     const saved = await downloadFileNative(absolute, name);
     if (saved) {
-      window.alert(`文件已下载到：\n${saved}`);
+      window.alert(msg('files.downloadedToAlert', { path: saved }));
       return;
     }
   }

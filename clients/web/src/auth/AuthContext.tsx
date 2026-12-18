@@ -34,6 +34,7 @@ import { clearUploads } from '../uploadStore';
 import { startQueue, stopQueue } from '../api/outbox';
 import { setImSelfId, startImSocket, stopImSocket } from '../api/imSocket';
 import type { MeInfo } from '../types';
+import { msg } from '../i18n/core';
 
 /** 绑定提醒状态：null = 无需绑定；number = 剩余提醒次数（0 表示再登录将被强制） */
 const BIND_KEY = 'eim_mfa_bind_remaining';
@@ -215,6 +216,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
 export function useAuth(): AuthContextValue {
   const ctx = useContext(AuthContext);
-  if (!ctx) throw new Error('useAuth 必须在 AuthProvider 内使用');
+  if (!ctx) throw new Error(msg('contacts.auth.providerRequired'));
   return ctx;
 }

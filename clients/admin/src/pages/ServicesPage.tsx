@@ -15,24 +15,29 @@ import {
   type SystemOverview,
 } from '../api';
 import { fmtBytes, fmtPct, fmtTime, fmtUptime, Gauge, StatusDot } from '../components/monitor';
+import { useI18n, type MessageKey } from '../i18n';
 
 const REFRESH_MS = 10000;
 
 /** 实例类型：与后端 common::runtime_config::ServiceKind 对应 */
-const KIND_OPTIONS: { id: ServiceKind; label: string; hint: string }[] = [
-  { id: 'http', label: '应用服务（HTTP）', hint: '网关参与轮询路由，监控采集 /api/v1/system/stats' },
-  { id: 'sfu', label: '音视频 SFU', hint: 'LiveKit 等媒体节点（不参与 HTTP 路由）' },
-  { id: 'rtmp', label: '流媒体推流', hint: 'RTMP 推流节点（预留）' },
-  { id: 'asr-worker', label: 'ASR 转写节点', hint: '会议记录语音转写（预留）' },
-  { id: 'redis', label: 'Redis / 消息总线', hint: 'redis://host:port/db（网关不路由）' },
+const KIND_OPTIONS: { id: ServiceKind; labelKey: MessageKey; hintKey: MessageKey }[] = [
+  { id: 'http', labelKey: 'services.kind.http', hintKey: 'services.kind.httpHint' },
+  { id: 'sfu', labelKey: 'services.kind.sfu', hintKey: 'services.kind.sfuHint' },
+  { id: 'rtmp', labelKey: 'services.kind.rtmp', hintKey: 'services.kind.rtmpHint' },
+  {
+    id: 'asr-worker',
+    labelKey: 'services.kind.asrWorker',
+    hintKey: 'services.kind.asrWorkerHint',
+  },
+  { id: 'redis', labelKey: 'services.kind.redis', hintKey: 'services.kind.redisHint' },
 ];
 
-const KIND_LABEL: Record<ServiceKind, string> = {
-  http: '应用服务（HTTP）',
-  sfu: '音视频 SFU',
-  rtmp: '流媒体推流',
-  'asr-worker': 'ASR 转写节点',
-  redis: 'Redis / 消息总线',
+const KIND_LABEL_KEY: Record<ServiceKind, MessageKey> = {
+  http: 'services.kind.http',
+  sfu: 'services.kind.sfu',
+  rtmp: 'services.kind.rtmp',
+  'asr-worker': 'services.kind.asrWorker',
+  redis: 'services.kind.redis',
 };
 
 /** 分组顺序 = 后端监控排序（http → sfu → rtmp → asr → redis） */
@@ -56,6 +61,7 @@ type RegistryRow =
 
 /** 服务管理：实例注册表（按类型分组）+ 与注册表同源的运行状态 */
 export default function ServicesPage() {
+  const { t } = useI18n();
   const [data, setData] = useState<SystemOverview | null>(null);
   const [error, setError] = useState('');
   const [stale, setStale] = useState(false);
@@ -84,10 +90,10 @@ export default function ServicesPage() {
       setError('');
       setStale(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '采集失败');
+      setError(e instanceof Error ? e.message : t('services.error.collectFailed'));
       setStale(true);
     }
-  }, []);
+  }, [t]);
 
   const loadRegistry = useCallback(async () => {
     try {
@@ -95,19 +101,19 @@ export default function ServicesPage() {
       setInstances(v.instances);
       setRegError('');
     } catch (e) {
-      setRegError(e instanceof Error ? e.message : '注册表加载失败');
+      setRegError(e instanceof Error ? e.message : t('services.error.loadRegistry'));
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     load();
     loadRegistry();
     // 注册表与监控同步定时刷新：新增/停用/删除后已打开的页面自动对齐
-    const t = setInterval(() => {
+    const timer = setInterval(() => {
       load();
       loadRegistry();
     }, REFRESH_MS);
-    return () => clearInterval(t);
+    return () => clearInterval(timer);
   }, [load, loadRegistry]);
 
   const resetForm = () => {
@@ -121,7 +127,7 @@ export default function ServicesPage() {
   const doTestForm = async () => {
     const url = formUrl.trim();
     if (!url) {
-      setRegError('请先填写实例地址');
+      setRegError(t('services.error.urlRequiredFirst'));
       return;
     }
     setFormTesting(true);
@@ -129,7 +135,7 @@ export default function ServicesPage() {
     try {
       setFormTest(await testService(url));
     } catch (e) {
-      setRegError(e instanceof Error ? e.message : '测试失败');
+      setRegError(e instanceof Error ? e.message : t('services.error.testFailed'));
     } finally {
       setFormTesting(false);
     }
@@ -139,15 +145,15 @@ export default function ServicesPage() {
     const name = formName.trim();
     const url = formUrl.trim();
     if (!name) {
-      setRegError('请填写服务实例名称（如 meet-service、livekit-sfu-1）');
+      setRegError(t('services.error.nameRequired'));
       return;
     }
     if (!url) {
-      setRegError('请填写实例地址');
+      setRegError(t('services.error.urlRequired'));
       return;
     }
     if (!/^[a-z]+:\/\//.test(url)) {
-      setRegError('地址需带协议前缀，如 http://192.168.1.20:8083 或 redis://127.0.0.1:6379');
+      setRegError(t('services.error.urlScheme'));
       return;
     }
     setBusy(true);
@@ -164,7 +170,7 @@ export default function ServicesPage() {
       setRegError('');
       load(); // 立即刷新监控（新实例纳入采集）
     } catch (e) {
-      setRegError(e instanceof Error ? e.message : '新增失败');
+      setRegError(e instanceof Error ? e.message : t('services.error.addFailed'));
     } finally {
       setBusy(false);
     }
@@ -178,14 +184,15 @@ export default function ServicesPage() {
       setRegError('');
       load();
     } catch (e) {
-      setRegError(e instanceof Error ? e.message : '操作失败');
+      setRegError(e instanceof Error ? e.message : t('services.error.operationFailed'));
     } finally {
       setBusy(false);
     }
   };
 
   const doRemove = async (inst: ServiceInstance) => {
-    if (!window.confirm(`删除实例 ${inst.service} @ ${inst.url}？`)) return;
+    if (!window.confirm(t('services.confirm.deleteInstance', { service: inst.service, url: inst.url })))
+      return;
     setBusy(true);
     try {
       const v = await removeService(inst.service, inst.url);
@@ -193,7 +200,7 @@ export default function ServicesPage() {
       setRegError('');
       load();
     } catch (e) {
-      setRegError(e instanceof Error ? e.message : '删除失败');
+      setRegError(e instanceof Error ? e.message : t('services.error.deleteFailed'));
     } finally {
       setBusy(false);
     }
@@ -208,7 +215,7 @@ export default function ServicesPage() {
     } catch (e) {
       setRowTests((prev) => ({
         ...prev,
-        [key]: { reachable: false, detail: e instanceof Error ? e.message : '测试失败' },
+        [key]: { reachable: false, detail: e instanceof Error ? e.message : t('services.error.testFailed') },
       }));
     }
   };
@@ -240,32 +247,36 @@ export default function ServicesPage() {
 
   const registryColumns: ColumnsType<RegistryRow> = [
     {
-      title: '服务实例',
+      title: t('services.col.instance'),
       width: 180,
       onCell: groupCell,
       render: (_, row) =>
         row.rowType === 'group' ? (
           <span style={{ fontWeight: 600 }}>
-            {KIND_LABEL[row.kind]}（{row.count}）
+            {t('services.groupCount', {
+              kind: t(KIND_LABEL_KEY[row.kind]),
+              count: row.count,
+            })}
           </span>
         ) : (
           <span className="mono">{row.inst.service}</span>
         ),
     },
     {
-      title: '类型',
+      title: t('services.col.kind'),
       width: 150,
       onCell: hideOnGroup,
-      render: (_, row) => (row.rowType === 'instance' ? KIND_LABEL[kindOf(row.inst)] : null),
+      render: (_, row) =>
+        row.rowType === 'instance' ? t(KIND_LABEL_KEY[kindOf(row.inst)]) : null,
     },
     {
-      title: '地址',
+      title: t('services.col.url'),
       onCell: hideOnGroup,
       render: (_, row) =>
         row.rowType === 'instance' ? <span className="mono">{row.inst.url}</span> : null,
     },
     {
-      title: '描述',
+      title: t('services.col.description'),
       onCell: hideOnGroup,
       render: (_, row) => {
         if (row.rowType === 'group') return null;
@@ -284,18 +295,18 @@ export default function ServicesPage() {
       },
     },
     {
-      title: '状态',
+      title: t('services.col.status'),
       width: 80,
       onCell: hideOnGroup,
       render: (_, row) =>
         row.rowType === 'instance' ? (
           <Tag color={row.inst.enabled ? 'green' : 'default'}>
-            {row.inst.enabled ? '启用' : '停用'}
+            {row.inst.enabled ? t('services.status.enabled') : t('services.status.disabled')}
           </Tag>
         ) : null,
     },
     {
-      title: '操作',
+      title: t('services.col.actions'),
       width: 190,
       onCell: hideOnGroup,
       render: (_, row) => {
@@ -309,10 +320,10 @@ export default function ServicesPage() {
               disabled={busy}
               onClick={() => void doRowTest(inst)}
             >
-              测试
+              {t('services.action.test')}
             </Button>
             <Button type="link" size="small" disabled={busy} onClick={() => void doToggle(inst)}>
-              {inst.enabled ? '停用' : '启用'}
+              {inst.enabled ? t('services.status.disabled') : t('services.status.enabled')}
             </Button>
             <Button
               type="link"
@@ -321,7 +332,7 @@ export default function ServicesPage() {
               disabled={busy}
               onClick={() => void doRemove(inst)}
             >
-              删除
+              {t('services.action.delete')}
             </Button>
           </Space>
         );
@@ -333,18 +344,18 @@ export default function ServicesPage() {
     <div>
       <div className="page-head">
         <div>
-          <h2 className="page-title">服务管理</h2>
+          <h2 className="page-title">{t('nav.services')}</h2>
           <p className="page-desc">
-            服务实例注册表（按类型分组，网关动态路由）+ 运行状态，两者同源同步。
-            {data && <>采集于 {fmtTime(data.collected_at)}</>}
+            {t('services.desc.overview')}
+            {data && <>{t('services.collectedAt', { time: fmtTime(data.collected_at) })}</>}
             {stale && (
               <span className="tag tag-warn" style={{ marginLeft: 8 }}>
-                刷新失败，显示最近数据
+                {t('services.staleNotice')}
               </span>
             )}
           </p>
         </div>
-        <Button onClick={() => void load()}>立即刷新</Button>
+        <Button onClick={() => void load()}>{t('services.refreshNow')}</Button>
       </div>
 
       {error && <div className="form-error">{error}</div>}
@@ -355,9 +366,9 @@ export default function ServicesPage() {
           className="card-label"
           style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
         >
-          <span>服务实例（{instances.length}）</span>
+          <span>{t('services.instanceCount', { count: instances.length })}</span>
           <Button size="small" onClick={() => setShowAdd((v) => !v)} disabled={busy}>
-            {showAdd ? '取消' : '新增实例'}
+            {showAdd ? t('services.cancel') : t('services.addInstance')}
           </Button>
         </div>
 
@@ -374,12 +385,12 @@ export default function ServicesPage() {
               <Row gutter={16}>
                 <Col xs={24} md={12}>
                   <Form.Item
-                    label="服务实例名称"
-                    extra="同名 + 同地址视为同一实例（覆盖更新）"
+                    label={t('services.form.name')}
+                    extra={t('services.form.nameExtra')}
                   >
                     <Input
                       className="mono"
-                      placeholder="如 meet-service、livekit-sfu-1"
+                      placeholder={t('services.form.namePlaceholder')}
                       value={formName}
                       onChange={(e) => setFormName(e.target.value)}
                     />
@@ -387,18 +398,21 @@ export default function ServicesPage() {
                 </Col>
                 <Col xs={24} md={12}>
                   <Form.Item
-                    label="服务实例类型"
-                    extra={KIND_OPTIONS.find((k) => k.id === formKind)?.hint}
+                    label={t('services.form.kind')}
+                    extra={(() => {
+                      const hintKey = KIND_OPTIONS.find((k) => k.id === formKind)?.hintKey;
+                      return hintKey ? t(hintKey) : undefined;
+                    })()}
                   >
                     <Select<ServiceKind>
                       value={formKind}
                       onChange={setFormKind}
-                      options={KIND_OPTIONS.map((k) => ({ value: k.id, label: k.label }))}
+                      options={KIND_OPTIONS.map((k) => ({ value: k.id, label: t(k.labelKey) }))}
                     />
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={12}>
-                  <Form.Item label="实例地址">
+                  <Form.Item label={t('services.form.url')}>
                     <Input
                       className="mono"
                       placeholder="http://192.168.1.20:8083 / redis://127.0.0.1:6379"
@@ -411,9 +425,9 @@ export default function ServicesPage() {
                   </Form.Item>
                 </Col>
                 <Col xs={24} md={12}>
-                  <Form.Item label="服务描述">
+                  <Form.Item label={t('services.form.description')}>
                     <Input
-                      placeholder="如：机房B 节点2（用于识别节点位置/用途）"
+                      placeholder={t('services.form.descPlaceholder')}
                       value={formDesc}
                       onChange={(e) => setFormDesc(e.target.value)}
                     />
@@ -422,10 +436,10 @@ export default function ServicesPage() {
               </Row>
               <Space size={10} wrap align="center">
                 <Button onClick={() => void doTestForm()} disabled={formTesting}>
-                  {formTesting ? '测试中…' : '测试连通性'}
+                  {formTesting ? t('services.form.testing') : t('services.form.testConnectivity')}
                 </Button>
                 <Button type="primary" disabled={busy} onClick={() => void doAdd()}>
-                  登记实例
+                  {t('services.form.register')}
                 </Button>
                 {formTest && (
                   <span className={formTest.reachable ? 'tag tag-ok' : 'tag tag-off'}>
@@ -454,18 +468,20 @@ export default function ServicesPage() {
           columns={registryColumns}
           pagination={false}
           size="middle"
-          locale={{ emptyText: '注册表为空（网关将回退静态配置上游）' }}
+          locale={{ emptyText: t('services.registryEmpty') }}
         />
         <p className="page-desc" style={{ marginTop: 8 }}>
-          新增/停用实例后 ≤3 秒网关路由生效（轮询负载均衡）；停用实例不参与路由与探测，
-          但仍保留在下方监控列表（标记“已停用”），保证注册表与监控列表始终一致。
+          {t('services.registryNote')}
         </p>
       </div>
 
       {down.length > 0 && (
         <div className="form-error" style={{ marginBottom: 12 }}>
-          ⚠ 离线服务：{down.map((s) => `${s.name}${s.url ? ` @ ${s.url}` : ''}`).join('、')}
-          ——请在上方注册表中停用或删除离线实例，停止向其路由流量。
+          {t('services.offlineWarning', {
+            services: down
+              .map((s) => `${s.name}${s.url ? ` @ ${s.url}` : ''}`)
+              .join(t('services.listSep')),
+          })}
         </div>
       )}
 
@@ -473,7 +489,10 @@ export default function ServicesPage() {
       {monitorGroups.map(([kind, list]) => (
         <div key={kind} style={{ marginBottom: 8 }}>
           <div className="card-label" style={{ marginTop: 12 }}>
-            {KIND_LABEL[kind]} · 运行状态（{list.length}）
+            {t('services.monitorGroupTitle', {
+              kind: t(KIND_LABEL_KEY[kind]),
+              count: list.length,
+            })}
           </div>
           <div className="node-list">
             {list.map((s) => (
@@ -495,61 +514,67 @@ export default function ServicesPage() {
                   <span
                     className={`tag ${s.enabled === false ? 'tag-off' : s.up ? 'tag-ok' : 'tag-off'}`}
                   >
-                    {s.enabled === false ? '已停用' : s.up ? '在线' : '离线'}
+                    {s.enabled === false
+                      ? t('services.status.disabledLabel')
+                      : s.up
+                        ? t('services.status.online')
+                        : t('services.status.offline')}
                   </span>
                 </div>
 
                 {s.up ? (
                   <div className="node-main">
                     <div className="node-gauges">
-                      <Gauge value={s.host?.cpu_percent ?? 0} label="宿主 CPU" />
-                      <Gauge value={s.host?.mem_percent ?? 0} label="宿主内存" />
-                      <Gauge value={s.cpu_percent ?? 0} label="进程 CPU" />
+                      <Gauge value={s.host?.cpu_percent ?? 0} label={t('services.gauge.hostCpu')} />
+                      <Gauge value={s.host?.mem_percent ?? 0} label={t('services.gauge.hostMem')} />
+                      <Gauge value={s.cpu_percent ?? 0} label={t('services.gauge.procCpu')} />
                       {s.host && s.rss_bytes != null && s.host.mem_total_bytes > 0 && (
                         <Gauge
                           value={(s.rss_bytes / s.host.mem_total_bytes) * 100}
-                          label="进程内存"
+                          label={t('services.gauge.procMem')}
                         />
                       )}
                       {s.host && s.host.disks.length > 0 && (
-                        <Gauge value={s.host.disks[0].used_percent} label="磁盘" />
+                        <Gauge value={s.host.disks[0].used_percent} label={t('services.gauge.disk')} />
                       )}
                     </div>
                     <dl className="kv node-stats">
                       <div>
-                        <dt>进程 CPU</dt>
+                        <dt>{t('services.gauge.procCpu')}</dt>
                         <dd>{s.cpu_percent != null ? `${fmtPct(s.cpu_percent)}%` : '—'}</dd>
                       </div>
                       <div>
-                        <dt>内存 RSS</dt>
+                        <dt>{t('services.metric.memRss')}</dt>
                         <dd>
                           {fmtBytes(s.rss_bytes)}
                           {s.host && s.host.mem_total_bytes > 0 && s.rss_bytes != null && (
                             <span className="cell-sub">
-                              {' '}
-                              （占宿主 {fmtPct((s.rss_bytes / s.host.mem_total_bytes) * 100)}%，
-                              对应"进程内存"表盘）
+                              {t('services.metric.rssHostShare', {
+                                pct: fmtPct((s.rss_bytes / s.host.mem_total_bytes) * 100),
+                              })}
                             </span>
                           )}
                         </dd>
                       </div>
                       <div>
-                        <dt>运行时长</dt>
+                        <dt>{t('services.metric.uptime')}</dt>
                         <dd>{fmtUptime(s.uptime_secs)}</dd>
                       </div>
                       {s.host && s.host.disks.length > 0 && (
                         <div>
-                          <dt>磁盘 {s.host.disks[0].mount}</dt>
+                          <dt>{t('services.metric.diskMount', { mount: s.host.disks[0].mount })}</dt>
                           <dd>
-                            已用 {fmtPct(s.host.disks[0].used_percent)}% · 剩余{' '}
-                            {fmtBytes(s.host.disks[0].free_bytes)}
+                            {t('services.metric.diskUsage', {
+                              used: fmtPct(s.host.disks[0].used_percent),
+                              free: fmtBytes(s.host.disks[0].free_bytes),
+                            })}
                           </dd>
                         </div>
                       )}
                     </dl>
                     {s.details && Object.keys(s.details).length > 0 && (
                       <details className="svc-details" style={{ flexBasis: '100%' }}>
-                        <summary>配置摘要</summary>
+                        <summary>{t('services.detailsSummary')}</summary>
                         <dl className="kv">
                           {Object.entries(s.details).map(([k, v]) => (
                             <div key={k}>
@@ -563,7 +588,7 @@ export default function ServicesPage() {
                   </div>
                 ) : (
                   <div className={s.enabled === false ? 'cell-sub' : 'text-danger'} style={{ marginTop: 8 }}>
-                    {s.error ?? '服务不可达'}
+                    {s.error ?? t('services.unreachable')}
                   </div>
                 )}
               </div>
@@ -574,35 +599,41 @@ export default function ServicesPage() {
 
       {data && (
         <div className="card" style={{ marginTop: 16 }}>
-          <div className="card-label">节点资源（admin-service 所在宿主）</div>
+          <div className="card-label">{t('services.nodeResources')}</div>
           <dl className="kv kv-cols">
             <div>
-              <dt>主机名</dt>
+              <dt>{t('services.host.hostname')}</dt>
               <dd className="mono">{data.host.hostname}</dd>
             </div>
             <div>
-              <dt>内核</dt>
+              <dt>{t('services.host.kernel')}</dt>
               <dd className="mono">{data.host.kernel_version}</dd>
             </div>
             <div>
-              <dt>开机时长</dt>
+              <dt>{t('services.host.uptime')}</dt>
               <dd>{fmtUptime(data.host.host_uptime_secs)}</dd>
             </div>
             <div>
               <dt>CPU</dt>
               <dd>
-                {data.host.cpu_count} 核 · 使用率 {data.host.cpu_percent.toFixed(1)}%
+                {t('services.host.cpuSummary', {
+                  count: data.host.cpu_count,
+                  percent: data.host.cpu_percent.toFixed(1),
+                })}
               </dd>
             </div>
             <div>
-              <dt>内存</dt>
+              <dt>{t('services.host.memory')}</dt>
               <dd>
-                {data.host.mem_percent.toFixed(1)}%（{fmtBytes(data.host.mem_used_bytes)} /{' '}
-                {fmtBytes(data.host.mem_total_bytes)}）
+                {t('services.host.memorySummary', {
+                  percent: data.host.mem_percent.toFixed(1),
+                  used: fmtBytes(data.host.mem_used_bytes),
+                  total: fmtBytes(data.host.mem_total_bytes),
+                })}
               </dd>
             </div>
             <div>
-              <dt>负载</dt>
+              <dt>{t('services.host.load')}</dt>
               <dd>
                 {data.host.load_1.toFixed(2)} / {data.host.load_5.toFixed(2)} /{' '}
                 {data.host.load_15.toFixed(2)}

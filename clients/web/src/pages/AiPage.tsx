@@ -13,6 +13,13 @@ import type { AiCitation, KbDoc } from '../types';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
 import { useAuth } from '../auth/AuthContext';
+import { useI18n } from '../i18n';
+
+const SUGGESTION_KEYS = [
+  'ai.suggestionReimburse',
+  'ai.suggestionLeave',
+  'ai.suggestionConfidential',
+] as const;
 
 interface ChatTurn {
   id: number;
@@ -28,6 +35,7 @@ interface ChatTurn {
 let turnSeq = 1;
 
 export default function AiPage() {
+  const { t, formatNumber } = useI18n();
   const { me } = useAuth();
   // 知识库仅管理员可维护；普通用户只能查询问答
   const isAdmin = (me?.roles ?? []).includes('admin');
@@ -145,7 +153,7 @@ export default function AiPage() {
 
   const doDelete = useCallback(
     async (doc: KbDoc) => {
-      if (!window.confirm(`删除知识库文档「${doc.name}」？已摄取的内容将不可再被检索。`)) return;
+      if (!window.confirm(t('ai.deleteConfirm', { name: doc.name }))) return;
       try {
         await deleteKbDoc(doc.doc_id);
         await refreshDocs();
@@ -153,20 +161,25 @@ export default function AiPage() {
         setDocsError((e as Error).message);
       }
     },
-    [refreshDocs],
+    [refreshDocs, t],
   );
 
   const visLabel = (d: KbDoc): { text: string; cls: string } =>
     d.visibility.mode === 'all'
-      ? { text: '全员可见', cls: 'pill g' }
-      : { text: `限定：${d.visibility.dept_ids.join('、')}`, cls: 'pill y' };
+      ? { text: t('ai.visibleAll'), cls: 'pill g' }
+      : {
+          text: t('ai.visibleLimited', {
+            depts: d.visibility.dept_ids.join(t('ai.deptListSeparator')),
+          }),
+          cls: 'pill y',
+        };
 
   return (
     <div className="ai-panel">
       <PageHeader
         icon="ai"
-        title="AI 助手"
-        subtitle="基于企业知识库 · 回答均附引用来源 · 按部门权限隔离"
+        title={t('nav.ai')}
+        subtitle={t('ai.subtitle')}
       />
       <div className="ai-panel-body">
       {/* ================= 对话区 ================= */}
@@ -175,54 +188,57 @@ export default function AiPage() {
           {turns.length === 0 && (
             <div className="ai-empty">
               <Icon name="ai" size="lg" />
-              <p>向 AI 助手提问企业制度、流程、规范等问题</p>
+              <p>{t('ai.emptyTitle')}</p>
               <p className="ai-empty-sub">
-                回答仅基于你有权访问的知识库文档，均附原文引用与置信度
+                {t('ai.emptySub')}
               </p>
               <div className="ai-sugs">
-                {['报销流程是什么？', '年假如何申请？', '公司的保密制度有哪些？'].map((s) => (
-                  <button key={s} className="ai-sug" onClick={() => setInput(s)} disabled={busy}>
-                    {s}
-                  </button>
-                ))}
+                {SUGGESTION_KEYS.map((key) => {
+                  const s = t(key);
+                  return (
+                    <button key={key} className="ai-sug" onClick={() => setInput(s)} disabled={busy}>
+                      {s}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
 
-          {turns.map((t) =>
-            t.role === 'user' ? (
-              <div className="ai-user-row" key={t.id}>
-                <div className="ai-user-bub">{t.text}</div>
+          {turns.map((turn) =>
+            turn.role === 'user' ? (
+              <div className="ai-user-row" key={turn.id}>
+                <div className="ai-user-bub">{turn.text}</div>
               </div>
             ) : (
-              <div className="ai-msg" key={t.id}>
-                {t.streaming && !t.text && <span className="ai-typing">思考中…</span>}
-                {t.text && <div className="ai-text">{t.text}</div>}
-                {t.streaming && t.text && <span className="ai-caret">▍</span>}
+              <div className="ai-msg" key={turn.id}>
+                {turn.streaming && !turn.text && <span className="ai-typing">{t('ai.thinking')}</span>}
+                {turn.text && <div className="ai-text">{turn.text}</div>}
+                {turn.streaming && turn.text && <span className="ai-caret">▍</span>}
 
-                {!t.streaming && t.mode === 'no_basis' && (
+                {!turn.streaming && turn.mode === 'no_basis' && (
                   <div className="ai-nobasis">
-                    <Icon name="search" size="xs" /> 知识库中未找到相关依据（可能是文档未摄取，或超出了你的部门可见范围）
+                    <Icon name="search" size="xs" /> {t('ai.noBasis')}
                   </div>
                 )}
 
-                {!t.streaming && (t.citations?.length ?? 0) > 0 && (
+                {!turn.streaming && (turn.citations?.length ?? 0) > 0 && (
                   <div className="ai-cites">
                     <div className="ai-cites-head">
-                      <Icon name="clip" size="xs" /> 引用来源
-                      {typeof t.confidence === 'number' && (
-                        <span className={`ai-conf ${t.confidence >= 0.6 ? 'hi' : t.confidence >= 0.3 ? 'mid' : 'lo'}`}>
-                          置信度 {Math.round(t.confidence * 100)}%
+                      <Icon name="clip" size="xs" /> {t('ai.citations')}
+                      {typeof turn.confidence === 'number' && (
+                        <span className={`ai-conf ${turn.confidence >= 0.6 ? 'hi' : turn.confidence >= 0.3 ? 'mid' : 'lo'}`}>
+                          {t('ai.confidence', { confidence: Math.round(turn.confidence * 100) })}
                         </span>
                       )}
                     </div>
-                    {t.citations!.map((c) => (
+                    {turn.citations!.map((c) => (
                       <div className="ai-cite" key={`${c.doc_id}-${c.chunk_idx}`}>
                         <span className="ai-cite-n">[{c.n}]</span>
                         <div className="ai-cite-body">
                           <div className="ai-cite-doc">
-                            <Icon name="file" size="xs" /> {c.doc_name} · 第 {c.chunk_idx + 1} 段
-                            <span className="ai-cite-src">{c.source === 'hybrid' ? '向量+关键词' : c.source === 'vector' ? '向量' : '关键词'}</span>
+                            <Icon name="file" size="xs" /> {c.doc_name} · {t('ai.citationSegment', { index: c.chunk_idx + 1 })}
+                            <span className="ai-cite-src">{c.source === 'hybrid' ? t('ai.sourceHybrid') : c.source === 'vector' ? t('ai.sourceVector') : t('ai.sourceKeyword')}</span>
                           </div>
                           <div className="ai-cite-snip">{c.snippet}</div>
                         </div>
@@ -231,8 +247,8 @@ export default function AiPage() {
                   </div>
                 )}
 
-                {!t.streaming && t.mode === 'extractive' && (t.citations?.length ?? 0) > 0 && (
-                  <div className="ai-mode-hint">摘录式回答（开发模式）· 配置 LLM 后端后切换为生成式</div>
+                {!turn.streaming && turn.mode === 'extractive' && (turn.citations?.length ?? 0) > 0 && (
+                  <div className="ai-mode-hint">{t('ai.extractiveHint')}</div>
                 )}
               </div>
             ),
@@ -250,7 +266,7 @@ export default function AiPage() {
                   send();
                 }
               }}
-              placeholder="向 AI 助手提问…（Enter 发送，Shift+Enter 换行）"
+              placeholder={t('ai.inputPlaceholder')}
               rows={2}
               disabled={busy}
             />
@@ -263,11 +279,11 @@ export default function AiPage() {
                     setBusy(false);
                   }}
                 >
-                  <Icon name="close" size="xs" /> 停止
+                  <Icon name="close" size="xs" /> {t('ai.stop')}
                 </button>
               ) : (
                 <button className="ai-send" onClick={send} disabled={!input.trim()}>
-                  <Icon name="send" size="xs" /> 发送
+                  <Icon name="send" size="xs" /> {t('ai.send')}
                 </button>
               )}
             </div>
@@ -278,14 +294,14 @@ export default function AiPage() {
       {/* ================= 知识库侧栏 ================= */}
       <div className="ai-side">
         <div className="ai-side-title">
-          <Icon name="book" size="sm" /> 知识库
-          <span className="ai-side-count">{docs.length} 篇</span>
+          <Icon name="book" size="sm" /> {t('ai.kbTitle')}
+          <span className="ai-side-count">{t('ai.docCount', { count: formatNumber(docs.length) })}</span>
         </div>
 
         <div className="ai-side-list">
           {docsError && <div className="ai-side-err">{docsError}</div>}
           {!docsError && docs.length === 0 && (
-            <div className="ai-side-empty">暂无文档，上传后即可问答</div>
+            <div className="ai-side-empty">{t('ai.noDocs')}</div>
           )}
           {docs.map((d) => {
             const v = visLabel(d);
@@ -295,13 +311,13 @@ export default function AiPage() {
                 <div className="kbd-doc-main">
                   <div className="kbd-doc-name" title={d.name}>{d.name}</div>
                   <div className="kbd-doc-meta">
-                    {d.chunk_count} 块 · {fmtSize(d.size)} · <span className={v.cls}>{v.text}</span>
+                    {t('ai.chunkCount', { count: formatNumber(d.chunk_count) })} · {fmtSize(d.size)} · <span className={v.cls}>{v.text}</span>
                   </div>
                 </div>
                 {isAdmin && (
                   <button
                     className="kbd-doc-del"
-                    title="删除文档"
+                    title={t('ai.deleteDoc')}
                     onClick={() => void doDelete(d)}
                   >
                     <Icon name="close" size="xs" />
@@ -327,22 +343,25 @@ export default function AiPage() {
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploadPct !== null}
               >
-                <Icon name="plus" size="xs" /> 上传文档
+                <Icon name="plus" size="xs" /> {t('ai.uploadDoc')}
               </button>
               {pickFile && (
                 <div className="ai-upload-pick">
                   <div className="ai-upload-name">
-                    <Icon name="file" size="xs" /> {pickFile.name}（{fmtSize(pickFile.size)}）
+                    <Icon name="file" size="xs" /> {pickFile.name}
+                    {t('ai.fileSizeSuffix', { size: fmtSize(pickFile.size) })}
                   </div>
                   <input
                     className="ai-upload-depts"
-                    placeholder="可见部门，逗号分隔（空 = 全员）"
+                    placeholder={t('ai.deptsPlaceholder')}
                     value={depts}
                     onChange={(e) => setDepts(e.target.value)}
                   />
                   <div className="ai-upload-actions">
                     <button className="btn sm" onClick={doUpload} disabled={uploadPct !== null}>
-                      {uploadPct === null ? '开始摄取' : `摄取中 ${uploadPct}%`}
+                      {uploadPct === null
+                        ? t('ai.startIngest')
+                        : t('ai.ingesting', { pct: uploadPct })}
                     </button>
                     <button
                       className="btn ghost sm"
@@ -352,19 +371,19 @@ export default function AiPage() {
                       }}
                       disabled={uploadPct !== null}
                     >
-                      取消
+                      {t('ai.cancel')}
                     </button>
                   </div>
                 </div>
               )}
               {uploadError && <div className="ai-side-err">{uploadError}</div>}
               <div className="ai-side-note">
-                支持 Markdown / 文本 / PDF / Word / Excel / PPT（docx/xlsx/pptx）；仅管理员可上传维护
+                {t('ai.uploadNote')}
               </div>
             </>
           ) : (
             <div className="ai-side-note">
-              知识库由管理员维护；你可以直接提问，答案仅基于你有权访问的文档
+              {t('ai.kbAdminNote')}
             </div>
           )}
         </div>

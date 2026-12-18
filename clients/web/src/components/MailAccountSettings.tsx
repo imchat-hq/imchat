@@ -5,13 +5,14 @@
  * 仅在用户打开「个人中心 → 邮件」标签时下载。
  */
 import { useEffect, useState, type FormEvent } from 'react';
+import { useI18n, msg as i18nMsg } from '../i18n';
 import {
   deleteMailAccount,
   getMailAccount,
   saveMailAccount,
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
-  MAIL_TEST_KIND_LABEL,
+  MAIL_TEST_KIND_KEYS,
   type MailAccount,
   type MailAccountInput,
 } from '../api/mail';
@@ -62,6 +63,7 @@ function mailPayload(form: MailFormState): MailAccountInput {
 }
 
 export default function MailAccountSettings() {
+  const { t } = useI18n();
   const [account, setAccount] = useState<MailAccount | null>(null);
   const [form, setForm] = useState<MailFormState>(EMPTY_MAIL_FORM);
   const [loaded, setLoaded] = useState(false);
@@ -75,7 +77,7 @@ export default function MailAccountSettings() {
         if (acct.configured) setForm(mailFormOf(acct));
       })
       .catch((err) =>
-        setMsg({ ok: false, text: err instanceof Error ? err.message : '邮箱配置加载失败' }),
+        setMsg({ ok: false, text: err instanceof Error ? err.message : i18nMsg('mail.account.loadFailed') }),
       )
       .finally(() => setLoaded(true));
   }, []);
@@ -96,16 +98,17 @@ export default function MailAccountSettings() {
     try {
       const result = await testMailAccount(mailPayload(form));
       if (result.ok) {
-        setMsg({ ok: true, text: '连接成功：IMAP 登录与 SMTP 连接均正常' });
+        setMsg({ ok: true, text: t('mail.account.testOk') });
       } else {
         const kind = result.kind ?? 'other';
+        const label = t(MAIL_TEST_KIND_KEYS[kind]);
         setMsg({
           ok: false,
-          text: `${MAIL_TEST_KIND_LABEL[kind]}${result.error ? `：${result.error}` : ''}`,
+          text: result.error ? t('mail.testErrorWithDetail', { label, detail: result.error }) : label,
         });
       }
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : '连接测试失败' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : t('mail.account.testFailed') });
     } finally {
       setBusy(null);
     }
@@ -119,9 +122,9 @@ export default function MailAccountSettings() {
     try {
       const saved = await saveMailAccount(mailPayload(form));
       applySaved(saved);
-      setMsg({ ok: true, text: '已保存，邮箱页即可收发真实邮件' });
+      setMsg({ ok: true, text: t('mail.account.saved') });
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : '保存失败' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : t('mail.account.saveFailed') });
     } finally {
       setBusy(null);
     }
@@ -129,7 +132,7 @@ export default function MailAccountSettings() {
 
   const unbind = async () => {
     if (busy || !account?.configured) return;
-    if (!window.confirm(`解绑邮箱 ${account.email}？解绑后邮件页将无法收发，直到重新登录。`)) return;
+    if (!window.confirm(t('mail.account.unbindConfirm', { email: account.email }))) return;
     setBusy('unbind');
     setMsg(null);
     try {
@@ -137,9 +140,9 @@ export default function MailAccountSettings() {
       setAccount(null);
       setForm(EMPTY_MAIL_FORM);
       window.dispatchEvent(new Event(MAIL_ACCOUNT_UPDATED_EVENT));
-      setMsg({ ok: true, text: '已解绑邮箱账号' });
+      setMsg({ ok: true, text: t('mail.account.unbound') });
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : '解绑失败' });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : t('mail.account.unbindFailed') });
     } finally {
       setBusy(null);
     }
@@ -148,8 +151,8 @@ export default function MailAccountSettings() {
   if (!loaded) {
     return (
       <div className="pcard">
-        <div className="h">邮箱绑定</div>
-        <div className="psub">加载中…</div>
+        <div className="h">{t('mail.account.title')}</div>
+        <div className="psub">{t('common.loading')}</div>
       </div>
     );
   }
@@ -158,20 +161,18 @@ export default function MailAccountSettings() {
     <>
     <div className="pcard">
       <div className="h">
-        邮箱绑定
+        {t('mail.account.title')}
         <span className="pf-count" style={{ color: 'var(--muted)', fontWeight: 400 }}>
-          {account?.configured ? account.email : '未绑定'}
+          {account?.configured ? account.email : t('mail.account.unboundStatus')}
         </span>
       </div>
       <p className="psub" style={{ marginBottom: 14 }}>
-        imchat 不部署邮件服务器：填写你自己的邮箱账号与 IMAP/SMTP 地址即可收发。
-        密码/授权码经 AES-256-GCM 加密保存，邮件正文与附件不落库。QQ 邮箱请使用
-        “设置 → 账户”中生成的授权码。
+        {t('mail.account.desc')}
       </p>
       <form className="pf-form" onSubmit={(event) => void save(event)}>
         <div className="pf-grid">
           <div className="pf-field pf-wide">
-            <span className="pf-label">邮箱地址</span>
+            <span className="pf-label">{t('mail.account.email')}</span>
             <input
               type="email"
               value={form.email}
@@ -183,28 +184,28 @@ export default function MailAccountSettings() {
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">密码 / 授权码</span>
+            <span className="pf-label">{t('mail.account.password')}</span>
             <input
               type="password"
               value={form.password}
               onChange={(event) => set('password', event.target.value)}
-              placeholder={account?.password_set ? '留空表示不修改' : '请输入邮箱密码或授权码'}
+              placeholder={account?.password_set ? t('mail.account.passwordKeep') : t('mail.account.passwordPlaceholder')}
               autoComplete="new-password"
               disabled={busy === 'save'}
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">登录账号（选填）</span>
+            <span className="pf-label">{t('mail.account.username')}</span>
             <input
               value={form.username}
               onChange={(event) => set('username', event.target.value)}
-              placeholder="默认与邮箱地址相同"
+              placeholder={t('mail.account.usernamePlaceholder')}
               autoComplete="off"
               disabled={busy === 'save'}
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">IMAP 服务器</span>
+            <span className="pf-label">{t('mail.account.imapHost')}</span>
             <input
               value={form.imap_host}
               onChange={(event) => set('imap_host', event.target.value)}
@@ -214,7 +215,7 @@ export default function MailAccountSettings() {
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">IMAP 端口（993 隐式 TLS）</span>
+            <span className="pf-label">{t('mail.account.imapPort')}</span>
             <input
               type="number"
               min={1}
@@ -225,7 +226,7 @@ export default function MailAccountSettings() {
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">SMTP 服务器</span>
+            <span className="pf-label">{t('mail.account.smtpHost')}</span>
             <input
               value={form.smtp_host}
               onChange={(event) => set('smtp_host', event.target.value)}
@@ -235,7 +236,7 @@ export default function MailAccountSettings() {
             />
           </div>
           <div className="pf-field">
-            <span className="pf-label">SMTP 端口（465 隐式 TLS / 587 STARTTLS）</span>
+            <span className="pf-label">{t('mail.account.smtpPort')}</span>
             <input
               type="number"
               min={1}
@@ -255,7 +256,7 @@ export default function MailAccountSettings() {
 
         <div className="pf-foot">
           <span className="pf-foot-hint">
-            {account?.configured ? `已绑定：${account.email}` : '保存后可在邮箱页收发真实邮件'}
+            {account?.configured ? t('mail.account.boundHint', { email: account.email }) : t('mail.account.saveHint')}
           </span>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
@@ -264,7 +265,7 @@ export default function MailAccountSettings() {
               onClick={() => void test()}
               disabled={!!busy}
             >
-              {busy === 'test' ? '测试中…' : '测试连接'}
+              {busy === 'test' ? t('mail.account.testing') : t('mail.account.test')}
             </button>
             {account?.configured && (
               <button
@@ -273,11 +274,11 @@ export default function MailAccountSettings() {
                 onClick={() => void unbind()}
                 disabled={!!busy}
               >
-                {busy === 'unbind' ? '解绑中…' : '解绑'}
+                {busy === 'unbind' ? t('mail.account.unbinding') : t('mail.account.unbind')}
               </button>
             )}
             <button type="submit" className="btn" disabled={!!busy}>
-              {busy === 'save' ? '保存中…' : '保存'}
+              {busy === 'save' ? t('mail.account.saving') : t('mail.account.save')}
             </button>
           </div>
         </div>

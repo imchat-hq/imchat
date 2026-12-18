@@ -32,6 +32,7 @@ import {
   useTodoPrefs,
 } from '../config/todoPrefs';
 import { getTheme, setTheme, type Theme } from '../theme';
+import { LANGUAGE_PREF_KEY, LOCALES, useI18n, type Locale, type MessageKey } from '../i18n';
 import Icon from './Icons';
 import { Dialog } from '../ui';
 import Avatar from './Avatar';
@@ -53,14 +54,14 @@ export const SettingsOpenContext = createContext<SettingsOpenCtx>({
 });
 export const useOpenSettings = () => useContext(SettingsOpenContext);
 
-const NAV = [
-  { id: 'general', label: '通用', icon: 'gear' },
-  { id: 'chat', label: '聊天', icon: 'msg' },
-  { id: 'todo', label: '待办', icon: 'calendar' },
-  { id: 'mail', label: '邮件', icon: 'mail' },
-  { id: 'profile', label: '个人信息', icon: 'user' },
-  { id: 'security', label: '安全', icon: 'shield' },
-] as const;
+const NAV: ReadonlyArray<{ id: string; labelKey: MessageKey; icon: string }> = [
+  { id: 'general', labelKey: 'settings.nav.general', icon: 'gear' },
+  { id: 'chat', labelKey: 'settings.nav.chat', icon: 'msg' },
+  { id: 'todo', labelKey: 'settings.nav.todo', icon: 'calendar' },
+  { id: 'mail', labelKey: 'settings.nav.mail', icon: 'mail' },
+  { id: 'profile', labelKey: 'settings.nav.profile', icon: 'user' },
+  { id: 'security', labelKey: 'settings.nav.security', icon: 'shield' },
+];
 
 interface Props {
   /** 初始标签（?tab= 深链）；非法值回退 general */
@@ -69,6 +70,7 @@ interface Props {
 }
 
 export default function SettingsModal({ initialTab, onClose }: Props) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<string>(
     NAV.some((n) => n.id === initialTab) ? (initialTab as string) : 'general',
   );
@@ -79,11 +81,11 @@ export default function SettingsModal({ initialTab, onClose }: Props) {
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
-      title="系统设置"
+      title={t('settings.title')}
       className="setm-dialog"
     >
         <div className="setm-body">
-          <nav className="setm-nav" aria-label="设置分类">
+          <nav className="setm-nav" aria-label={t('settings.navAria')}>
             {NAV.map((n) => (
               <button
                 key={n.id}
@@ -91,7 +93,7 @@ export default function SettingsModal({ initialTab, onClose }: Props) {
                 aria-selected={tab === n.id}
                 onClick={() => setTab(n.id)}
               >
-                <Icon name={n.icon} size="sm" /> {n.label}
+                <Icon name={n.icon} size="sm" /> {t(n.labelKey)}
               </button>
             ))}
           </nav>
@@ -120,9 +122,10 @@ const PIN_KEY = 'eim-pinned-chats';
 
 /** 懒加载标签的占位（页面 chunk 下载中） */
 function TabLoading() {
+  const { t } = useI18n();
   return (
     <div className="pcard">
-      <div className="h">加载中…</div>
+      <div className="h">{t('common.loading')}</div>
     </div>
   );
 }
@@ -140,13 +143,25 @@ function loadPinnedIds(): string[] {
 
 function GeneralTab() {
   const { me } = useAuth();
+  const { t, locale, setLocale } = useI18n();
   const [theme, setThemeState] = useState<Theme>(getTheme);
   const [resettingOrder, setResettingOrder] = useState(false);
   const [orderMsg, setOrderMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const pick = (t: Theme) => {
-    setTheme(t);
-    setThemeState(t);
+  const pick = (next: Theme) => {
+    setTheme(next);
+    setThemeState(next);
+  };
+
+  /** 切换语言：本地立即生效；已登录时同步服务端偏好（跨设备） */
+  const pickLanguage = (next: Locale) => {
+    if (next === locale) return;
+    setLocale(next);
+    if (me?.user_id) {
+      void savePreference(LANGUAGE_PREF_KEY, next).catch(() => {
+        /* 服务端保存失败不影响本地语言生效 */
+      });
+    }
   };
 
   /** 恢复通讯录左栏默认顺序：本地即时生效 + 通知通讯录页 + 写入服务端 */
@@ -161,13 +176,13 @@ function GeneralTab() {
     notifyContactsSectionOrder(next);
     try {
       await savePreference(CONTACTS_SECTION_ORDER_KEY, next);
-      setOrderMsg({ ok: true, text: '已恢复默认顺序' });
+      setOrderMsg({ ok: true, text: t('settings.contacts.restored') });
     } catch {
       if (previous) {
         writeLocalContactsSectionOrder(uid, previous);
         notifyContactsSectionOrder(previous);
       }
-      setOrderMsg({ ok: false, text: '恢复默认失败' });
+      setOrderMsg({ ok: false, text: t('settings.contacts.restoreFailed') });
     } finally {
       setResettingOrder(false);
     }
@@ -176,9 +191,28 @@ function GeneralTab() {
   return (
     <>
       <div className="pcard">
-        <div className="h">主题</div>
+        <div className="h">{t('settings.language.title')}</div>
         <p className="psub" style={{ marginBottom: 12 }}>
-          切换界面配色，立即生效并记忆偏好。
+          {t('settings.language.desc')}
+        </p>
+        <div className="theme-opt-row">
+          {LOCALES.map((code) => (
+            <button
+              key={code}
+              type="button"
+              className={`theme-opt${locale === code ? ' on' : ''}`}
+              onClick={() => pickLanguage(code)}
+            >
+              {t(code === 'zh-CN' ? 'settings.language.zh' : 'settings.language.en')}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="pcard" style={{ marginTop: 12 }}>
+        <div className="h">{t('settings.theme.title')}</div>
+        <p className="psub" style={{ marginBottom: 12 }}>
+          {t('settings.theme.desc')}
         </p>
         <div className="theme-opt-row">
           <button
@@ -186,26 +220,26 @@ function GeneralTab() {
             onClick={() => pick('light')}
           >
             <div className="theme-swatch light" />
-            浅色（默认）
+            {t('settings.theme.light')}
           </button>
           <button
             className={`theme-opt${theme === 'dark' ? ' on' : ''}`}
             onClick={() => pick('dark')}
           >
             <div className="theme-swatch dark" />
-            深色
+            {t('settings.theme.dark')}
           </button>
         </div>
       </div>
 
       <div className="pcard" style={{ marginTop: 12 }}>
-        <div className="h">通讯录区块顺序</div>
+        <div className="h">{t('settings.contacts.title')}</div>
         <p className="psub" style={{ marginBottom: 12 }}>
-          在通讯录左栏拖动「组织架构 / 我的分组 / 群聊」的标题即可调整顺序，偏好按账号保存。
+          {t('settings.contacts.desc')}
         </p>
         <div className="pf-foot">
           <span className="pf-foot-hint">
-            默认顺序：组织架构 → 我的分组 → 群聊
+            {t('settings.contacts.defaultOrder')}
           </span>
           <button
             type="button"
@@ -213,7 +247,7 @@ function GeneralTab() {
             onClick={() => void restoreSectionOrder()}
             disabled={resettingOrder || !me?.user_id}
           >
-            {resettingOrder ? '恢复中…' : '恢复默认'}
+            {resettingOrder ? t('settings.contacts.restoring') : t('settings.contacts.restore')}
           </button>
         </div>
         {orderMsg && (
@@ -232,6 +266,7 @@ function GeneralTab() {
 /* ---------- 聊天：置顶管理 ---------- */
 
 function ChatTab() {
+  const { t } = useI18n();
   const { me } = useAuth();
   const [convs, setConvs] = useState<Conversation[] | null>(null);
   const [users, setUsers] = useState<UserSummary[]>([]);
@@ -253,25 +288,24 @@ function ChatTab() {
   };
 
   const convName = (c: Conversation): string => {
-    if (c.kind === 'group') return c.title ?? '群聊';
+    if (c.kind === 'group') return c.title ?? t('settings.chat.group');
     const peerId = c.members.find((m) => m !== me?.user_id) ?? c.members[0];
     const peer = users.find((u) => u.id === peerId);
-    return peer ? peer.display_name || peer.username : '私聊';
+    return peer ? peer.display_name || peer.username : t('settings.chat.direct');
   };
 
   const pinnedConvs = (convs ?? []).filter((c) => pinned.includes(c.id));
 
   return (
     <div className="pcard">
-      <div className="h">聊天置顶</div>
+      <div className="h">{t('settings.chat.pinTitle')}</div>
       <p className="psub" style={{ marginBottom: 12 }}>
-        在消息列表中将会话图钉置顶（悬停会话行显示图钉按钮），置顶会话恒排在列表最前。
-        此处可一键取消置顶。
+        {t('settings.chat.pinDesc')}
       </p>
       {convs === null ? (
-        <div className="psub">加载中…</div>
+        <div className="psub">{t('common.loading')}</div>
       ) : pinnedConvs.length === 0 ? (
-        <div className="psub">暂无置顶会话</div>
+        <div className="psub">{t('settings.chat.emptyPinned')}</div>
       ) : (
         pinnedConvs.map((c) => (
           <div className="pinned-row" key={c.id}>
@@ -279,11 +313,13 @@ function ChatTab() {
             <div className="pinned-main">
               <div className="pinned-name">{convName(c)}</div>
               <div className="pinned-sub">
-                {c.kind === 'group' ? `${c.members.length} 名成员` : '单聊'}
+                {c.kind === 'group'
+                  ? t('settings.chat.memberCount', { count: c.members.length })
+                  : t('settings.chat.privateChat')}
               </div>
             </div>
             <button className="btn ghost sm" onClick={() => unpin(c.id)}>
-              取消置顶
+              {t('settings.chat.unpin')}
             </button>
           </div>
         ))
@@ -295,18 +331,19 @@ function ChatTab() {
 /* ---------- 待办：提醒与便利贴偏好 ---------- */
 
 function TodoTab() {
+  const { t } = useI18n();
   const { me } = useAuth();
   const [prefs, update] = useTodoPrefs(me?.user_id);
 
   return (
     <>
       <div className="pcard">
-        <div className="h">提醒时间</div>
+        <div className="h">{t('settings.todo.remindTitle')}</div>
         <p className="psub" style={{ marginBottom: 12 }}>
-          新建待办时默认使用的「开始前提醒」分钟数；单个待办仍可在详情里单独调整。
+          {t('settings.todo.remindDesc')}
         </p>
         <label className="todo-pref-row">
-          <span className="todo-pref-k">默认提前提醒</span>
+          <span className="todo-pref-k">{t('settings.todo.defaultRemind')}</span>
           <select
             className="todo-pref-select"
             value={prefs.defaultRemindMin}
@@ -314,7 +351,9 @@ function TodoTab() {
           >
             {REMIND_MIN_OPTIONS.map((m) => (
               <option key={m} value={m}>
-                {m === 0 ? '不提醒' : `开始前 ${m} 分钟`}
+                {m === 0
+                  ? t('settings.todo.noRemind')
+                  : t('settings.todo.beforeMinutes', { minutes: m })}
               </option>
             ))}
           </select>
@@ -322,12 +361,12 @@ function TodoTab() {
       </div>
 
       <div className="pcard" style={{ marginTop: 12 }}>
-        <div className="h">便利贴</div>
+        <div className="h">{t('settings.todo.stickyTitle')}</div>
         <p className="psub" style={{ marginBottom: 12 }}>
-          桌面端为屏幕右侧置顶浮窗，浏览器端为页面内便利贴；到期自动关闭。
+          {t('settings.todo.stickyDesc')}
         </p>
         <label className="todo-pref-row">
-          <span className="todo-pref-k">开始提醒停留</span>
+          <span className="todo-pref-k">{t('settings.todo.startSticky')}</span>
           <select
             className="todo-pref-select"
             value={prefs.startStickySeconds}
@@ -335,13 +374,13 @@ function TodoTab() {
           >
             {STICKY_SECONDS_OPTIONS.map((s) => (
               <option key={s} value={s}>
-                {s} 秒
+                {t('settings.todo.seconds', { seconds: s })}
               </option>
             ))}
           </select>
         </label>
         <label className="todo-pref-row">
-          <span className="todo-pref-k">到期提醒停留</span>
+          <span className="todo-pref-k">{t('settings.todo.endSticky')}</span>
           <select
             className="todo-pref-select"
             value={prefs.endStickySeconds}
@@ -349,7 +388,7 @@ function TodoTab() {
           >
             {STICKY_SECONDS_OPTIONS.map((s) => (
               <option key={s} value={s}>
-                {s} 秒
+                {t('settings.todo.seconds', { seconds: s })}
               </option>
             ))}
           </select>
@@ -357,11 +396,11 @@ function TodoTab() {
       </div>
 
       <div className="pcard" style={{ marginTop: 12 }}>
-        <div className="h">提醒开关</div>
+        <div className="h">{t('settings.todo.switchesTitle')}</div>
         <label className="todo-pref-row">
           <span className="todo-pref-k">
-            到期提醒
-            <small className="todo-pref-hint">结束时间到点弹「待办已到期」便利贴</small>
+            {t('settings.todo.endReminder')}
+            <small className="todo-pref-hint">{t('settings.todo.endReminderHint')}</small>
           </span>
           <input
             type="checkbox"
@@ -372,10 +411,8 @@ function TodoTab() {
         </label>
         <label className="todo-pref-row">
           <span className="todo-pref-k">
-            系统通知（浏览器）
-            <small className="todo-pref-hint">
-              标签页在后台时推送系统通知，需浏览器通知授权
-            </small>
+            {t('settings.todo.systemNotify')}
+            <small className="todo-pref-hint">{t('settings.todo.systemNotifyHint')}</small>
           </span>
           <input
             type="checkbox"
@@ -392,6 +429,7 @@ function TodoTab() {
 /* ---------- 个人信息 ---------- */
 
 function ProfileTab() {
+  const { t } = useI18n();
   const { me } = useAuth();
   const cached = useMyProfile();
   const [form, setForm] = useState<ProfileView | null>(null);
@@ -418,7 +456,7 @@ function ProfileTab() {
         setLoaded(true);
       })
       .catch(() => {
-        setMsg({ ok: false, text: '资料加载失败，请刷新重试' });
+        setMsg({ ok: false, text: t('settings.profile.loadFailed') });
         setLoaded(true);
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -445,9 +483,12 @@ function ProfileTab() {
         f ? { ...f, avatar: updated.avatar, avatar_color: updated.avatar_color } : f,
       );
       setMyProfile(updated); // 侧边栏头像 / 用户菜单即时同步
-      setMsg({ ok: true, text: '头像已保存' });
+      setMsg({ ok: true, text: t('settings.profile.avatarSaved') });
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : '头像保存失败' });
+      setMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : t('settings.profile.avatarSaveFailed'),
+      });
     } finally {
       setAvBusy(false);
     }
@@ -474,9 +515,12 @@ function ProfileTab() {
       });
       setForm(updated);
       setMyProfile(updated); // 侧边栏头像/昵称/用户菜单即时同步
-      setMsg({ ok: true, text: '已保存，通讯录与聊天中的资料即时更新' });
+      setMsg({ ok: true, text: t('settings.profile.saved') });
     } catch (err) {
-      setMsg({ ok: false, text: err instanceof Error ? err.message : '保存失败' });
+      setMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : t('settings.profile.saveFailed'),
+      });
     } finally {
       setBusy(false);
     }
@@ -487,14 +531,14 @@ function ProfileTab() {
       <div className="pf-wrap">
         <div className="pf-skeleton" style={{ margin: 0 }} />
         <p className="psub" style={{ margin: '12px 4px 4px' }}>
-          {loaded ? '资料加载失败，请刷新重试' : '加载中…'}
+          {loaded ? t('settings.profile.loadFailed') : t('common.loading')}
         </p>
       </div>
     );
   }
 
   const heroSub =
-    [form.title, form.department].filter(Boolean).join(' · ') || '未设置职务与部门';
+    [form.title, form.department].filter(Boolean).join(' · ') || t('settings.profile.noTitleDept');
 
   return (
     <div className="pf-wrap">
@@ -520,7 +564,7 @@ function ProfileTab() {
           disabled={avBusy}
           onClick={() => setPickerOpen(true)}
         >
-          {avBusy ? '头像保存中…' : '更换头像'}
+          {avBusy ? t('settings.profile.avatarSaving') : t('settings.profile.changeAvatar')}
         </button>
       </div>
 
@@ -529,34 +573,34 @@ function ProfileTab() {
         <div className="pf-section">
           <div className="pf-sec-head">
             <Icon name="user" size="sm" />
-            <span>基本信息</span>
+            <span>{t('settings.profile.basicInfo')}</span>
           </div>
           <div className="pf-grid">
             <div className="pf-field">
-              <span className="pf-label">昵称</span>
+              <span className="pf-label">{t('settings.profile.nickname')}</span>
               <input
                 value={form.display_name}
                 onChange={(e) => set('display_name', e.target.value)}
-                placeholder="1~32 字符"
+                placeholder={t('settings.profile.nicknamePlaceholder')}
                 maxLength={32}
                 disabled={busy}
                 required
               />
             </div>
             <div className="pf-field">
-              <span className="pf-label">性别</span>
+              <span className="pf-label">{t('settings.profile.gender')}</span>
               <select
                 value={form.gender}
                 onChange={(e) => set('gender', e.target.value)}
                 disabled={busy}
               >
-                <option value="">未设置</option>
-                <option value="male">男</option>
-                <option value="female">女</option>
+                <option value="">{t('settings.profile.notSet')}</option>
+                <option value="male">{t('settings.profile.male')}</option>
+                <option value="female">{t('settings.profile.female')}</option>
               </select>
             </div>
             <div className="pf-field">
-              <span className="pf-label">生日</span>
+              <span className="pf-label">{t('settings.profile.birthday')}</span>
               <input
                 type="date"
                 value={form.birthday}
@@ -567,28 +611,32 @@ function ProfileTab() {
               />
             </div>
             <div className="pf-field">
-              <span className="pf-label">部门</span>
+              <span className="pf-label">{t('settings.profile.department')}</span>
               <input
                 value={form.department}
                 onChange={(e) => set('department', e.target.value)}
-                placeholder="如：产品部"
+                placeholder={t('settings.profile.departmentPlaceholder')}
                 maxLength={32}
                 disabled={busy}
               />
             </div>
             <div className="pf-field">
-              <span className="pf-label">职务</span>
+              <span className="pf-label">{t('settings.profile.jobTitle')}</span>
               <input
                 value={form.title}
                 onChange={(e) => set('title', e.target.value)}
-                placeholder="如：产品经理（选填）"
+                placeholder={t('settings.profile.jobTitlePlaceholder')}
                 maxLength={32}
                 disabled={busy}
               />
             </div>
             <div className="pf-field">
-              <span className="pf-label">账号</span>
-              <input value={form.username} disabled title="账号不可修改" />
+              <span className="pf-label">{t('settings.profile.account')}</span>
+              <input
+                value={form.username}
+                disabled
+                title={t('settings.profile.accountReadonly')}
+              />
             </div>
           </div>
         </div>
@@ -597,43 +645,43 @@ function ProfileTab() {
         <div className="pf-section">
           <div className="pf-sec-head">
             <Icon name="phone" size="sm" />
-            <span>联系方式</span>
+            <span>{t('settings.profile.contactInfo')}</span>
           </div>
           <div className="pf-grid">
             <div className="pf-field">
-              <span className="pf-label">手机号</span>
+              <span className="pf-label">{t('settings.profile.phone')}</span>
               <input
                 value={form.phone}
                 onChange={(e) => set('phone', e.target.value)}
-                placeholder="选填"
+                placeholder={t('settings.profile.optional')}
                 maxLength={20}
                 disabled={busy}
               />
             </div>
             <div className="pf-field">
-              <span className="pf-label">座机号</span>
+              <span className="pf-label">{t('settings.profile.landline')}</span>
               <input
                 value={form.landline}
                 onChange={(e) => set('landline', e.target.value)}
-                placeholder="如：010-8888-6666（选填）"
+                placeholder={t('settings.profile.landlinePlaceholder')}
                 maxLength={20}
                 disabled={busy}
               />
             </div>
             <div className="pf-field pf-wide">
-              <span className="pf-label">邮箱</span>
+              <span className="pf-label">{t('settings.profile.email')}</span>
               <input
                 type="email"
                 value={form.email}
                 onChange={(e) => set('email', e.target.value)}
-                placeholder="选填"
+                placeholder={t('settings.profile.optional')}
                 maxLength={64}
                 disabled={busy}
               />
             </div>
           </div>
           <p className="pf-privacy-hint">
-            <Icon name="lock" size="xs" /> 手机号 / 座机 / 邮箱 / 生日 / 签名仅本人与管理员可见
+            <Icon name="lock" size="xs" /> {t('settings.profile.privacyHint')}
           </p>
         </div>
 
@@ -641,17 +689,17 @@ function ProfileTab() {
         <div className="pf-section">
           <div className="pf-sec-head">
             <Icon name="smile" size="sm" />
-            <span>个性签名</span>
+            <span>{t('settings.profile.bioTitle')}</span>
           </div>
           <div className="pf-field">
             <span className="pf-label">
-              一句话介绍自己
+              {t('settings.profile.bioLabel')}
               <span className="pf-count">{form.bio.length}/120</span>
             </span>
             <textarea
               value={form.bio}
               onChange={(e) => set('bio', e.target.value.slice(0, 120))}
-              placeholder="选填"
+              placeholder={t('settings.profile.optional')}
               rows={2}
               maxLength={120}
               disabled={busy}
@@ -665,9 +713,9 @@ function ProfileTab() {
           </div>
         )}
         <div className="pf-foot">
-          <span className="pf-foot-hint">保存后即时同步至通讯录、聊天与侧边栏</span>
+          <span className="pf-foot-hint">{t('settings.profile.footHint')}</span>
           <button type="submit" className="btn" disabled={busy}>
-            {busy ? '保存中…' : '保存修改'}
+            {busy ? t('settings.profile.saving') : t('settings.profile.save')}
           </button>
         </div>
       </form>

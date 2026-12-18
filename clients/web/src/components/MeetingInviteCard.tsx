@@ -5,26 +5,18 @@ import { ApiError } from '../api/client';
 import { getMeeting, rsvpMeeting } from '../api/meetings';
 import { enterMeeting as enterMeetingWindow } from '../api/tauriBridge';
 import type { MeetingInvitePayload } from '../types';
+import { useI18n, type MessageKey } from '../i18n';
 import Icon from './Icons';
 
 type ViewStatus = 'pending' | 'accepted' | 'declined' | 'cancelled' | 'ended' | 'missing';
 
-const timeFmt = new Intl.DateTimeFormat('zh-CN', {
-  month: 'long',
-  day: 'numeric',
-  weekday: 'short',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-
-const statusText: Record<ViewStatus, string> = {
-  pending: '待确认',
-  accepted: '已接受',
-  declined: '已拒绝',
-  cancelled: '会议已取消',
-  ended: '会议已结束',
-  missing: '会议已失效',
+const statusKeys: Record<ViewStatus, MessageKey> = {
+  pending: 'meeting.rsvp.pending',
+  accepted: 'meeting.rsvp.accepted',
+  declined: 'meeting.rsvp.declined',
+  cancelled: 'meeting.status.cancelled',
+  ended: 'meeting.status.ended',
+  missing: 'meeting.status.missing',
 };
 
 export default function MeetingInviteCard({
@@ -36,6 +28,7 @@ export default function MeetingInviteCard({
   isOrganizer: boolean;
 }) {
   const { me } = useAuth();
+  const { t, formatDateTime } = useI18n();
   const meId = me?.user_id ?? '';
   const [status, setStatus] = useState<ViewStatus>('pending');
   const [busy, setBusy] = useState(false);
@@ -44,7 +37,7 @@ export default function MeetingInviteCard({
   useEffect(() => {
     if (!meId) return;
     let active = true;
-    getMeeting(invite.meeting_id, meId, { user_id: meId, name: me?.username ?? '我' })
+    getMeeting(invite.meeting_id, meId, { user_id: meId, name: me?.username ?? t('meeting.me') })
       .then((meeting) => {
         if (!active) return;
         if (meeting.status === 'cancelled') {
@@ -69,7 +62,7 @@ export default function MeetingInviteCard({
     return () => {
       active = false;
     };
-  }, [invite.meeting_id, meId, me?.username]);
+  }, [invite.meeting_id, meId, me?.username, t]);
 
   const respond = async (next: 'accepted' | 'declined') => {
     if (busy) return;
@@ -82,7 +75,7 @@ export default function MeetingInviteCard({
     } catch (e) {
       if (e instanceof ApiError && e.status === 404) {
         setStatus('missing');
-        setError('会议已不存在（可能已取消，或会议服务重启导致数据重置），请联系发起人重新预约');
+        setError(t('meeting.invite.error.notFound'));
       } else {
         setError(e instanceof Error ? e.message : String(e));
       }
@@ -105,30 +98,39 @@ export default function MeetingInviteCard({
       <div className="mi-head">
         <span className="mi-tag">
           <Icon name="video" size="xs" />
-          会议邀请
+          {t('meeting.invite.tag')}
         </span>
         <span className={`mi-state ${status}`}>
-          {isOrganizer ? '已发送' : statusText[status]}
+          {isOrganizer ? t('meeting.invite.sent') : t(statusKeys[status])}
         </span>
       </div>
       <div className="mi-title">{invite.title}</div>
       <div className="mi-row">
         <Icon name="calendar" size="xs" />
-        {timeFmt.format(invite.start_at)}
+        {formatDateTime(invite.start_at, {
+          month: 'long',
+          day: 'numeric',
+          weekday: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        })}
       </div>
       <div className="mi-row">
         <Icon name={online ? 'video' : 'pin'} size="xs" />
-        {online ? `线上会议 · ${invite.location}` : invite.location}
+        {online
+          ? t('meeting.location.onlineWithLocation', { location: invite.location })
+          : invite.location}
       </div>
       <div className="mi-row">
         <Icon name="user" size="xs" />
-        发起人：{invite.organizer_name}
+        {t('meeting.invite.organizer', { name: invite.organizer_name })}
       </div>
 
       {error && <div className="mi-error">{error}</div>}
       {status === 'missing' && !error && (
         <div className="mi-error">
-          会议记录已不存在，无法接受/拒绝；请联系发起人重新预约。
+          {t('meeting.invite.error.missingDetail')}
         </div>
       )}
 
@@ -142,7 +144,7 @@ export default function MeetingInviteCard({
                 disabled={busy}
                 onClick={() => void respond('accepted')}
               >
-                接受
+                {t('meeting.action.accept')}
               </button>
               <button
                 type="button"
@@ -150,7 +152,7 @@ export default function MeetingInviteCard({
                 disabled={busy}
                 onClick={() => void respond('declined')}
               >
-                拒绝
+                {t('meeting.action.decline')}
               </button>
             </>
           )}
@@ -160,7 +162,7 @@ export default function MeetingInviteCard({
               className="mi-btn primary"
               onClick={() => void enterMeeting()}
             >
-              进入会议
+              {t('meeting.action.enterMeeting')}
             </button>
           )}
           {status === 'declined' && (
@@ -170,7 +172,7 @@ export default function MeetingInviteCard({
               disabled={busy}
               onClick={() => void respond('accepted')}
             >
-              重新接受
+              {t('meeting.action.reaccept')}
             </button>
           )}
         </div>

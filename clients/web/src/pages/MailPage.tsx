@@ -20,7 +20,7 @@ import {
   testMailAccount,
   MAIL_ACCOUNT_UPDATED_EVENT,
   MAIL_NEW_EVENT,
-  MAIL_TEST_KIND_LABEL,
+  MAIL_TEST_KIND_KEYS,
   type LabelTone,
   type MailAccount,
   type MailAccountInput,
@@ -45,18 +45,25 @@ import RichTextEditor from '../components/RichTextEditor';
 import { useOpenSettings } from '../components/SettingsModal';
 import { ContextMenu, copyText, useContextMenu } from '../ui';
 import type { ContextMenuItem } from '../ui';
+import { useI18n, msg as i18nMsg, type MessageKey } from '../i18n';
 import MailComposer, { type Draft } from './MailComposer';
 import './maildesk.css';
 
 const tones: [LabelTone, string][] = [['clay', '#6366F1'], ['olive', '#10B981'], ['slate', '#0EA5E9'], ['plum', '#8B5CF6']];
-const folders = [
-  ['inbox', '收件箱', 'inbox'], ['starred', '星标邮件', 'star'], ['sent', '已发送', 'send'],
-  ['drafts', '草稿', 'edit'], ['archive', '归档', 'archive'], ['trash', '回收站', 'trash'],
-] as const;
-const filters = [['all', '全部'], ['unread', '未读'], ['starred', '星标']] as const;
-const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
-const fullDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
-const monthDay = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
+const folders: ReadonlyArray<{ id: string; labelKey: MessageKey; icon: string }> = [
+  { id: 'inbox', labelKey: 'mail.folder.inbox', icon: 'inbox' },
+  { id: 'starred', labelKey: 'mail.folder.starred', icon: 'star' },
+  { id: 'sent', labelKey: 'mail.folder.sent', icon: 'send' },
+  { id: 'drafts', labelKey: 'mail.folder.drafts', icon: 'edit' },
+  { id: 'archive', labelKey: 'mail.folder.archive', icon: 'archive' },
+  { id: 'trash', labelKey: 'mail.folder.trash', icon: 'trash' },
+];
+const filters: ReadonlyArray<{ id: string; labelKey: MessageKey }> = [
+  { id: 'all', labelKey: 'mail.filter.all' },
+  { id: 'unread', labelKey: 'mail.filter.unread' },
+  { id: 'starred', labelKey: 'mail.filter.starred' },
+];
+const dayGroups: MessageKey[] = ['mail.day.today', 'mail.day.yesterday', 'mail.day.earlier'];
 
 function unconfiguredAccount(): MailAccount {
   return {
@@ -111,19 +118,13 @@ async function fetchAllFolders() {
   return [...merged.values()].sort((a, b) => b.ts - a.ts);
 }
 
-function dayLabel(ts: number) {
+function dayLabel(ts: number): MessageKey {
   const today = new Date();
   const date = new Date(ts).toDateString();
-  if (date === today.toDateString()) return '今天';
+  if (date === today.toDateString()) return 'mail.day.today';
   today.setDate(today.getDate() - 1);
-  if (date === today.toDateString()) return '昨天';
-  return '更早';
-}
-
-function fromLabel(mail: MailSummary) {
-  return mail.folder === 'sent'
-    ? `至 ${mail.to.map(person => person.name || person.addr).join('，')}`
-    : mail.from.name || mail.from.addr;
+  if (date === today.toDateString()) return 'mail.day.yesterday';
+  return 'mail.day.earlier';
 }
 
 export default function MailPage() {
@@ -132,8 +133,15 @@ export default function MailPage() {
 }
 
 function MailDesk({ userId, username, displayName }: { userId: string; username: string; displayName: string }) {
+  const { t, formatDateTime } = useI18n();
   const key = `eim.maildesk.${userId}`;
   const { open: openSettings } = useOpenSettings();
+  const clock = (ts: number) => formatDateTime(ts, { hour: '2-digit', minute: '2-digit' });
+  const fullDate = (ts: number) => formatDateTime(ts, { dateStyle: 'medium', timeStyle: 'short' });
+  const monthDay = (ts: number) => formatDateTime(ts, { month: 'numeric', day: 'numeric' });
+  const fromLabel = (mail: MailSummary) => mail.folder === 'sent'
+    ? t('mail.fromTo', { recipients: mail.to.map(person => person.name || person.addr).join(t('mail.addSeparator')) })
+    : mail.from.name || mail.from.addr;
   const [labels, setLabels] = useState<MailLabel[]>([]);
   const [messages, setMessages] = useState<MailSummary[]>([]);
   const [domain, setDomain] = useState('eim.demo');
@@ -185,7 +193,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const term = query.trim().toLowerCase();
   const mailboxReady = mode === 'demo' || !!account?.configured;
   const address = account?.configured ? account.email : `${username}@${domain}`;
-  const headerAddress = mode === 'bridge' && !mailboxReady ? '未绑定邮箱' : address;
+  const headerAddress = mode === 'bridge' && !mailboxReady ? t('mail.unbound') : address;
   const mailDomain = address.includes('@') ? address.split('@')[1] : domain;
 
   // 标签来自服务端（不再写本地存储），换浏览器/换设备同一账号看到的是同一套
@@ -229,9 +237,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           setAccount((current) => current ?? unconfiguredAccount());
           setMessages([]);
         } else if (cache.current) {
-          flash('刷新失败，当前显示的是本机缓存的邮件');
+          flash(t('mail.refreshFailedCache'));
         } else {
-          flash(error instanceof Error ? error.message : '邮件加载失败');
+          flash(error instanceof Error ? error.message : t('mail.loadFailed'));
         }
       } finally {
         if (active) setLoading(false);
@@ -301,7 +309,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       if (!fresh.length) return;
       const ids = new Set(fresh.map(mail => mail.id));
       setMessages(current => [...fresh, ...current.filter(mail => !ids.has(mail.id))]);
-      flash(`收到 ${fresh.length} 封新邮件`);
+      flash(i18nMsg('mail.newMailsReceived', { count: fresh.length }));
     };
     window.addEventListener(MAIL_NEW_EVENT, handler);
     return () => window.removeEventListener(MAIL_NEW_EVENT, handler);
@@ -387,9 +395,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const trashCount = messages.filter(mail => inFolder(mail, 'trash')).length;
   /** 归档可用：服务器有 Archive 就真移动，没有则落服务端数据库（仅本应用可见） */
   const canArchive = mode === 'demo' || caps?.archive === 'server' || caps?.archive === 'database';
-  const archiveLabel = canArchive ? '归档'
-    : '归档（当前邮箱服务器没有归档文件夹）';
-  const title = folders.find(([id]) => id === view)?.[1] ?? view.slice(6);
+  const archiveLabel = canArchive ? t('mail.archive')
+    : t('mail.archiveUnavailableLabel');
+  const title = folders.find(folder => folder.id === view)?.labelKey
+    ? t(folders.find(folder => folder.id === view)!.labelKey)
+    : view.slice(6);
   const selectedIndex = visible.findIndex(mail => mail.id === selected?.id);
   const unreadPercent = inboxMessages.length ? Math.round(unread * 100 / inboxMessages.length) : 0;
   const toneOf = (label: string) => (labels.find(item => item.name === label)?.tone as LabelTone | undefined)
@@ -427,13 +437,13 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     } catch (err) {
       if (request !== readerRequest.current) return;
       if (cached) {
-        flash('刷新失败，当前显示的是本机缓存的邮件');
+        flash(t('mail.refreshFailedCache'));
       } else if (isMailNotConfigured(err)) {
         setMode('bridge');
         setAccount((current) => current ?? unconfiguredAccount());
         setMessages([]);
       } else {
-        flash(err instanceof Error ? err.message : '无法打开邮件');
+        flash(err instanceof Error ? err.message : t('mail.openFailed'));
       }
     } finally {
       if (request === readerRequest.current) setOpening('');
@@ -447,11 +457,11 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: next } : current);
     try {
       await setFlagged(mail.id, next);
-      flash(next ? '已加星标（已同步到邮箱服务器）' : '已取消星标');
+      flash(next ? t('mail.starredSynced') : t('mail.unstarred'));
     } catch (err) {
       setMessages(current => current.map(item => item.id === mail.id ? { ...item, flagged: mail.flagged } : item));
       if (selected?.id === mail.id) setSelected(current => current ? { ...current, flagged: mail.flagged } : current);
-      flash(err instanceof Error ? err.message : '星标失败');
+      flash(err instanceof Error ? err.message : t('mail.starFailed'));
     }
   }
 
@@ -461,7 +471,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const name = labelInput.trim();
     if (!name) return;
     if (labels.some(item => item.name === name)) {
-      flash('同名标签已存在');
+      flash(t('mail.labelExists'));
       return;
     }
     try {
@@ -470,9 +480,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       setLabelInput('');
       setLabelTone('clay');
       setAddingLabel(false);
-      flash(`已创建标签「${name}」`);
+      flash(t('mail.labelCreated', { name }));
     } catch (error) {
-      flash(error instanceof Error ? error.message : '创建标签失败');
+      flash(error instanceof Error ? error.message : t('mail.labelCreateFailed'));
     }
   }
 
@@ -493,17 +503,17 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         ? { ...item, count: Math.max(0, item.count + (on ? 1 : -1)) } : item));
     } catch (error) {
       apply(before);
-      flash(error instanceof Error ? error.message : '标签操作失败');
+      flash(error instanceof Error ? error.message : t('mail.labelOpFailed'));
     }
   }
 
   /** 删除标签：只删标签与关联，邮件本身不受影响 */
   function askRemoveLabel(name: string) {
     setConfirmAsk({
-      title: '删除标签',
-      message: `「${name}」删除后，带有该标签的邮件本身不受影响，只是不再显示这个标签。`,
-      confirmText: '删除标签',
-      confirmLabel: `确认删除标签 ${name}`,
+      title: t('mail.deleteLabel'),
+      message: t('mail.deleteLabelMessage', { name }),
+      confirmText: t('mail.deleteLabel'),
+      confirmLabel: t('mail.confirmDeleteLabel', { name }),
       action: () => void doRemoveLabel(name),
     });
   }
@@ -517,9 +527,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         ...item, labels: (item.labels ?? []).filter(label => label !== name),
       })));
       if (view === `label:${name}`) changeView('inbox');
-      flash(`已删除标签「${name}」`);
+      flash(t('mail.labelDeleted', { name }));
     } catch (error) {
-      flash(error instanceof Error ? error.message : '删除标签失败');
+      flash(error instanceof Error ? error.message : t('mail.labelDeleteFailed'));
     }
   }
 
@@ -533,7 +543,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     if (busy || !ids.length) return;
     const target: MailFolder = next ?? 'inbox';
     if (target === 'archive' && !canArchive) {
-      flash('当前邮箱服务器没有归档文件夹，归档功能暂不可用');
+      flash(t('mail.archiveUnavailable'));
       return;
     }
     setBusy(true);
@@ -547,10 +557,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     setChecked([]);
     if (done.includes(selected?.id ?? '') || done.includes(opening)) closeReader();
     if (done.length) {
-      const base = target === 'trash' ? `已移入回收站 ${done.length} 封`
-        : target === 'archive' ? `已归档 ${done.length} 封`
-        : `已还原 ${done.length} 封`;
-      flash(archivedInDb && target === 'archive' ? `${base}（仅在星辰IM 内可见）` : base);
+      const base = target === 'trash' ? t('mail.movedToTrash', { count: done.length })
+        : target === 'archive' ? t('mail.archivedCount', { count: done.length })
+        : t('mail.restoredCount', { count: done.length });
+      flash(archivedInDb && target === 'archive' ? t('mail.archivedDbSuffix', { base }) : base);
       refresh(value => value + 1);
     }
     const error = failed.find(item => item instanceof Error) as Error | undefined;
@@ -561,10 +571,10 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   async function permanentlyDelete(ids: string[]) {
     if (busy || !ids.length) return;
     setConfirmAsk({
-      title: '删除邮件',
-      message: `将删除 ${ids.length} 封邮件。支持定向清理的服务器会立即永久删除，其他服务器会先标记删除。此操作可能无法撤销。`,
-      confirmText: '删除',
-      confirmLabel: '确认删除',
+      title: t('mail.deleteMail'),
+      message: t('mail.deleteMailsMessage', { count: ids.length }),
+      confirmText: t('mail.delete'),
+      confirmLabel: t('mail.confirmDelete'),
       action: () => void doPermanentlyDelete(ids),
     });
   }
@@ -577,7 +587,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     setMessages(current => current.filter(mail => !removed.includes(mail.id)));
     if (removed.includes(selected?.id ?? '') || removed.includes(opening)) closeReader();
     setChecked(current => current.filter(id => !removed.includes(id)));
-    flash(`已提交删除 ${removed.length} / ${ids.length} 封`);
+    flash(t('mail.deleteSubmitted', { removed: removed.length, total: ids.length }));
     setBusy(false);
   }
 
@@ -585,8 +595,13 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     const subject = message.subject.replace(/^(回复|转发|re|fwd?)[:：]\s*/i, '');
     newMail({
       to: reply ? [message.from] : [],
-      subject: `${reply ? '回复' : '转发'}：${subject}`,
-      body: `\n\n------------------ 原始邮件 ------------------\n发件人：${message.from.name} <${message.from.addr}>\n发送时间：${fullDate.format(message.ts)}\n主题：${message.subject}\n\n${message.body}`,
+      subject: reply ? t('mail.replySubject', { subject }) : t('mail.forwardSubject', { subject }),
+      body: t('mail.quotedBody', {
+        from: `${message.from.name} <${message.from.addr}>`,
+        time: fullDate(message.ts),
+        subject: message.subject,
+        body: message.body,
+      }),
     });
   }
 
@@ -601,7 +616,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       const message = await getMessage(id);
       setCompose({ id: message.id, to: message.to, subject: message.subject, body: message.body, updated: message.ts });
     } catch (err) {
-      flash(err instanceof Error ? err.message : '无法打开草稿');
+      flash(err instanceof Error ? err.message : t('mail.openDraftFailed'));
     } finally {
       setOpening('');
     }
@@ -614,16 +629,17 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       await deleteMessage(id);
       await reloadDrafts();
     } catch (err) {
-      flash(err instanceof Error ? err.message : '草稿清理失败');
+      flash(err instanceof Error ? err.message : t('mail.draftCleanupFailed'));
     }
   }
 
   function removeDraft(draft: MailSummary) {
+    const subject = draft.subject || t('mail.noSubject');
     setConfirmAsk({
-      title: '删除草稿',
-      message: `「${draft.subject || '（无主题）'}」删除后无法恢复。`,
-      confirmText: '删除草稿',
-      confirmLabel: `确认删除草稿 ${draft.subject || '（无主题）'}`,
+      title: t('mail.deleteDraft'),
+      message: t('mail.deleteDraftMessage', { subject }),
+      confirmText: t('mail.deleteDraft'),
+      confirmLabel: t('mail.confirmDeleteDraft', { subject }),
       action: () => void doRemoveDraft(draft),
     });
   }
@@ -634,9 +650,9 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
       await deleteMessage(draft.id);
       setMessages(current => current.filter(mail => mail.id !== draft.id));
       if (compose?.id === draft.id) setCompose(undefined);
-      flash('草稿已删除');
+      flash(t('mail.draftDeleted'));
     } catch (err) {
-      flash(err instanceof Error ? err.message : '删除草稿失败');
+      flash(err instanceof Error ? err.message : t('mail.deleteDraftFailed'));
     }
   }
 
@@ -644,15 +660,15 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
     .map(label => <span className={`maildesk-tag ${toneOf(label)}`} key={label}>{label}</span>);
 
   const actionButtons = (ids: string[]) => view === 'trash' ? <>
-    <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
-    <MailAction icon="trash" label="删除邮件" disabled={busy} onClick={() => void permanentlyDelete(ids)} />
+    <MailAction icon="restore" label={t('mail.restoreToInbox')} disabled={busy} onClick={() => void move(ids)} />
+    <MailAction icon="trash" label={t('mail.deleteMail')} disabled={busy} onClick={() => void permanentlyDelete(ids)} />
   </> : view === 'archive' ? <>
-    <MailAction icon="restore" label="还原到收件箱" disabled={busy} onClick={() => void move(ids)} />
-    <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
+    <MailAction icon="restore" label={t('mail.restoreToInbox')} disabled={busy} onClick={() => void move(ids)} />
+    <MailAction icon="trash" label={t('mail.moveToTrash')} disabled={busy} onClick={() => void move(ids, 'trash')} />
   </> : <>
     <MailAction icon="archive" label={archiveLabel}
       disabled={busy || !canArchive} onClick={() => void move(ids, 'archive')} />
-    <MailAction icon="trash" label="移入回收站" disabled={busy} onClick={() => void move(ids, 'trash')} />
+    <MailAction icon="trash" label={t('mail.moveToTrash')} disabled={busy} onClick={() => void move(ids, 'trash')} />
   </>;
 
   /**
@@ -662,54 +678,54 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
   const openMailMenu = (event: ReactMouseEvent, mail: MailSummary) => {
     const items: ContextMenuItem[] = [];
     if (view === 'trash') {
-      items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
-      items.push({ id: 'purge', label: '删除邮件', danger: true, disabled: busy, onSelect: () => void permanentlyDelete([mail.id]) });
+      items.push({ id: 'restore', label: t('mail.restoreToInbox'), disabled: busy, onSelect: () => void move([mail.id]) });
+      items.push({ id: 'purge', label: t('mail.deleteMail'), danger: true, disabled: busy, onSelect: () => void permanentlyDelete([mail.id]) });
     } else if (view === 'archive') {
-      items.push({ id: 'restore', label: '还原到收件箱', disabled: busy, onSelect: () => void move([mail.id]) });
-      items.push({ id: 'trash', label: '移入回收站', danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
+      items.push({ id: 'restore', label: t('mail.restoreToInbox'), disabled: busy, onSelect: () => void move([mail.id]) });
+      items.push({ id: 'trash', label: t('mail.moveToTrash'), danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
     } else {
       items.push({ id: 'archive', label: archiveLabel, disabled: busy || !canArchive, onSelect: () => void move([mail.id], 'archive') });
-      items.push({ id: 'trash', label: '移入回收站', danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
+      items.push({ id: 'trash', label: t('mail.moveToTrash'), danger: true, disabled: busy, onSelect: () => void move([mail.id], 'trash') });
     }
     // 复制的对象：收到的邮件复制发件人，已发送的邮件复制收件人
     const outgoing = mail.folder === 'sent';
-    const person = outgoing ? mail.to.map(item => item.addr).join('，') : mail.from.addr;
+    const person = outgoing ? mail.to.map(item => item.addr).join(t('mail.addSeparator')) : mail.from.addr;
     items.push({
       id: 'copy-subject',
-      label: '复制主题',
+      label: t('mail.copySubject'),
       disabled: !mail.subject,
-      onSelect: () => void copyText(mail.subject).then(ok => flash(ok ? '已复制主题' : '复制失败')),
+      onSelect: () => void copyText(mail.subject).then(ok => flash(ok ? t('mail.subjectCopied') : t('mail.copyFailed'))),
     });
     items.push({
       id: 'copy-person',
-      label: outgoing ? '复制收件人' : '复制发件人',
+      label: outgoing ? t('mail.copyRecipients') : t('mail.copySender'),
       disabled: !person,
-      onSelect: () => void copyText(person).then(ok => flash(ok ? '已复制' : '复制失败')),
+      onSelect: () => void copyText(person).then(ok => flash(ok ? t('mail.copied') : t('mail.copyFailed'))),
     });
     openMenu(event, items);
   };
 
   const labelForm = <form className="maildesk-label-form" onSubmit={addLabel}>
-    <input autoFocus aria-label="标签名称" placeholder="新标签名称" maxLength={10}
+    <input autoFocus aria-label={t('mail.labelName')} placeholder={t('mail.newLabelName')} maxLength={10}
       value={labelInput} onChange={event => setLabelInput(event.target.value)} />
-    <div className="maildesk-swatches" aria-label="标签颜色">
+    <div className="maildesk-swatches" aria-label={t('mail.labelColor')}>
       {tones.map(([tone, color]) => <button key={tone} type="button" className="maildesk-swatch" title={tone}
-        aria-label={`标签颜色 ${tone}`} aria-pressed={labelTone === tone} style={{ ['--sw' as string]: color }}
+        aria-label={t('mail.labelColorTone', { tone })} aria-pressed={labelTone === tone} style={{ ['--sw' as string]: color }}
         onClick={() => setLabelTone(tone)} />)}
     </div>
-    <button className="maildesk-secondary" disabled={!labelInput.trim()}>创建</button>
-    <button className="maildesk-secondary" type="button" onClick={() => { setAddingLabel(false); setLabelInput(''); }}>取消</button>
+    <button className="maildesk-secondary" disabled={!labelInput.trim()}>{t('mail.create')}</button>
+    <button className="maildesk-secondary" type="button" onClick={() => { setAddingLabel(false); setLabelInput(''); }}>{t('mail.cancel')}</button>
   </form>;
 
   return <div ref={root} className={`maildesk${selected || opening ? ' maildesk-reading' : ''}`}>
     <PageHeader
       icon="mail"
-      title="邮箱工作台"
+      title={t('mail.title')}
       subtitle={
         <>
           <span className="maildesk-address" title={headerAddress}>{headerAddress}</span>
           <span className="maildesk-environment">
-            {mode === 'demo' ? '演示邮箱' : mailboxReady ? '已绑定邮箱' : '请登录'}
+            {mode === 'demo' ? t('mail.demoMailbox') : mailboxReady ? t('mail.boundMailbox') : t('mail.pleaseLogin')}
           </span>
         </>
       }
@@ -717,27 +733,28 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         <>
           <label className="maildesk-search">
             <Icon name="search" />
-            <input ref={searchRef} aria-label="搜索邮件" placeholder="搜索发件人、主题或正文" value={query}
+            <input ref={searchRef} aria-label={t('mail.searchAria')} placeholder={t('mail.searchPlaceholder')} value={query}
               disabled={!mailboxReady}
               onChange={event => { setQuery(event.target.value); setChecked([]); }}
               onKeyDown={event => { if (event.key === 'Escape') setQuery(''); }} />
-            {query ? <MailAction icon="close" label="清除搜索" onClick={() => setQuery('')} /> : <kbd>/</kbd>}
+            {query ? <MailAction icon="close" label={t('mail.clearSearch')} onClick={() => setQuery('')} /> : <kbd>/</kbd>}
           </label>
-          <button className="maildesk-primary maildesk-write" disabled={!mailboxReady} onClick={() => newMail()}><Icon name="edit" size="sm" /> 写邮件 <kbd>C</kbd></button>
+          <button className="maildesk-primary maildesk-write" disabled={!mailboxReady} onClick={() => newMail()}><Icon name="edit" size="sm" /> {t('mail.compose')} <kbd>C</kbd></button>
         </>
       }
     />
 
     {mode === 'bridge' && !mailboxReady ? (
       account === null
-        ? <p className="maildesk-empty" role="status">正在加载邮箱…</p>
+        ? <p className="maildesk-empty" role="status">{t('mail.loadingMailbox')}</p>
         : <MailLoginCard onBound={() => refresh(value => value + 1)} onOpenSettings={() => openSettings('mail')} />
     ) : (
     <div className="maildesk-workspace">
       <aside className="maildesk-rail">
-        <div className="maildesk-nav-label">邮箱</div>
-        <nav className="maildesk-folders" aria-label="邮件文件夹">
-          {folders.map(([id, name, icon]) => {
+        <div className="maildesk-nav-label">{t('mail.navMailbox')}</div>
+        <nav className="maildesk-folders" aria-label={t('mail.foldersAria')}>
+          {folders.map(({ id, labelKey, icon }) => {
+            const name = t(labelKey);
             const count = id === 'inbox' ? unread : id === 'drafts' ? draftCount
               : id === 'starred' ? starredCount : id === 'trash' ? trashCount : 0;
             return <button key={id} title={name} aria-label={name} aria-current={view === id ? 'page' : undefined} onClick={() => changeView(id)}>
@@ -747,152 +764,152 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           })}
         </nav>
         <div className="maildesk-label-head">
-          <div className="maildesk-nav-label" style={{ paddingBottom: 4 }}>标签</div>
-          <MailAction icon="plus" label="新建标签" onClick={() => setAddingLabel(value => !value)} />
+          <div className="maildesk-nav-label" style={{ paddingBottom: 4 }}>{t('mail.labelsNav')}</div>
+          <MailAction icon="plus" label={t('mail.newLabel')} onClick={() => setAddingLabel(value => !value)} />
         </div>
-        <nav className="maildesk-folders" aria-label="邮件标签">
-          {labels.length === 0 && !addingLabel && <button disabled><span>暂无标签</span></button>}
-          {labels.map(item => <button key={item.name} title={`${item.name}（${item.count} 封）`} aria-label={item.name} aria-current={view === `label:${item.name}` ? 'page' : undefined}
+        <nav className="maildesk-folders" aria-label={t('mail.labelsAria')}>
+          {labels.length === 0 && !addingLabel && <button disabled><span>{t('mail.noLabels')}</span></button>}
+          {labels.map(item => <button key={item.name} title={t('mail.labelTitle', { name: item.name, count: item.count })} aria-label={item.name} aria-current={view === `label:${item.name}` ? 'page' : undefined}
             onClick={() => changeView(`label:${item.name}`)}>
             <span className="maildesk-swatch" style={{ ['--sw' as string]: tones.find(([tone]) => tone === toneOf(item.name))?.[1] ?? '#B4683F' }} />
             <span>{item.name}</span>
           </button>)}
         </nav>
         <div className="maildesk-overview">
-          <div className="maildesk-overview-ring" title={`收件箱未读 ${unread} / ${inboxMessages.length}`} style={{ ['--p' as string]: unreadPercent }}>
+          <div className="maildesk-overview-ring" title={t('mail.inboxUnreadTitle', { unread, total: inboxMessages.length })} style={{ ['--p' as string]: unreadPercent }}>
             <span>{unread}</span>
           </div>
           <div className="maildesk-overview-body">
             <div className="maildesk-overview-top">
-              <span className="maildesk-overview-title">收件箱未读</span>
+              <span className="maildesk-overview-title">{t('mail.inboxUnread')}</span>
               <span className="maildesk-overview-num">{unread} / {inboxMessages.length}</span>
             </div>
             <div className="maildesk-bar"><div className="maildesk-bar-fill" style={{ width: `${unreadPercent}%` }} /></div>
-            <div className="maildesk-overview-note">已发送 {sentCount} 封 · 草稿 {draftCount} 封 · 标签 {labels.length} 个</div>
+            <div className="maildesk-overview-note">{t('mail.overviewNote', { sent: sentCount, drafts: draftCount, labels: labels.length })}</div>
           </div>
         </div>
       </aside>
 
-      <section className="maildesk-list" aria-label="邮件列表">
+      <section className="maildesk-list" aria-label={t('mail.listAria')}>
         <header className="maildesk-list-head">
           <div className="maildesk-list-main">
             <div className="maildesk-folder-title">
               <h2>{title}</h2>
               <label className="maildesk-folder-switch">
-                <select aria-label="选择文件夹" value={view} onChange={event => changeView(event.target.value)}>
-                  {folders.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                <select aria-label={t('mail.selectFolder')} value={view} onChange={event => changeView(event.target.value)}>
+                  {folders.map(({ id, labelKey }) => <option key={id} value={id}>{t(labelKey)}</option>)}
                   {labels.map(item => <option key={item.name} value={`label:${item.name}`}>{item.name}</option>)}
                 </select>
                 <Icon name="chevron-down" size="xs" />
               </label>
             </div>
             <span className="maildesk-count">
-              {view === 'drafts' ? `${drafts.length} 封` :
-                view === 'inbox' ? `${unread} 封未读 · 共 ${inboxMessages.length} 封` :
-                `${visible.length} 封`}
+              {view === 'drafts' ? t('mail.mailCount', { count: drafts.length }) :
+                view === 'inbox' ? t('mail.inboxCounts', { unread, total: inboxMessages.length }) :
+                t('mail.mailCount', { count: visible.length })}
             </span>
-            <MailAction icon="tag" label="新建标签" onClick={() => setAddingLabel(value => !value)} />
-            {view.startsWith('label:') && <MailAction icon="trash" label="删除标签"
+            <MailAction icon="tag" label={t('mail.newLabel')} onClick={() => setAddingLabel(value => !value)} />
+            {view.startsWith('label:') && <MailAction icon="trash" label={t('mail.deleteLabel')}
               onClick={() => askRemoveLabel(view.slice(6))} />}
-            <MailAction icon="refresh" label="刷新邮件" disabled={loading} onClick={() => refresh(value => value + 1)} />
+            <MailAction icon="refresh" label={t('mail.refreshMail')} disabled={loading} onClick={() => refresh(value => value + 1)} />
           </div>
           {addingLabel && <div className="maildesk-list-label-form">{labelForm}</div>}
           {view !== 'drafts' && <div className="maildesk-list-controls">
-            <label className="maildesk-select-all" title="全选">
-              <input type="checkbox" aria-label="全选" disabled={!visible.length} checked={!!visible.length && selectedIds.length === visible.length}
+            <label className="maildesk-select-all" title={t('mail.selectAll')}>
+              <input type="checkbox" aria-label={t('mail.selectAll')} disabled={!visible.length} checked={!!visible.length && selectedIds.length === visible.length}
                 onChange={event => setChecked(event.target.checked ? visible.map(mail => mail.id) : [])} />
             </label>
-            <div className="maildesk-filters" aria-label="邮件筛选">
-              {filters.map(([id, name]) => <button key={id} className="maildesk-chip" aria-pressed={filter === id}
-                onClick={() => { setFilter(id); setChecked([]); }}>{name}
+            <div className="maildesk-filters" aria-label={t('mail.filterAria')}>
+              {filters.map(({ id, labelKey }) => <button key={id} className="maildesk-chip" aria-pressed={filter === id}
+                onClick={() => { setFilter(id); setChecked([]); }}>{t(labelKey)}
                 {id === 'unread' && matches.some(mail => !mail.read) && <small>{matches.filter(mail => !mail.read).length}</small>}
               </button>)}
             </div>
           </div>}
         </header>
         <div className="maildesk-list-body">
-          {loading && !messages.length ? <p className="maildesk-empty" role="status">正在加载邮件…</p> :
+          {loading && !messages.length ? <p className="maildesk-empty" role="status">{t('mail.loadingMessages')}</p> :
             view === 'drafts' ? drafts.length ? drafts.map(draft => <div className="maildesk-draft-item" key={draft.id}>
               <button className="maildesk-draft" onClick={() => void editDraft(draft.id)}>
-                <Icon name="edit" /><span><strong>{draft.subject || '（无主题）'}</strong><small>{draft.preview || draft.to.map(person => person.addr).join('，')}</small></span>
-                <time>{monthDay.format(draft.ts)}</time>
+                <Icon name="edit" /><span><strong>{draft.subject || t('mail.noSubject')}</strong><small>{draft.preview || draft.to.map(person => person.addr).join(t('mail.addSeparator'))}</small></span>
+                <time>{monthDay(draft.ts)}</time>
               </button>
-              <button className="maildesk-draft-delete" title="删除草稿" aria-label={`删除草稿 ${draft.subject || '（无主题）'}`}
+              <button className="maildesk-draft-delete" title={t('mail.deleteDraft')} aria-label={t('mail.deleteDraftAria', { subject: draft.subject || t('mail.noSubject') })}
                 onClick={() => removeDraft(draft)}><Icon name="trash" size="sm" /></button>
-            </div>) : <div className="maildesk-empty"><b>暂无草稿</b><span>写邮件时可保存草稿，草稿会同步到邮箱服务器。</span></div> :
-            visible.length === 0 ? <div className="maildesk-empty"><b>{query ? '没有匹配的邮件' : '这里暂时没有邮件'}</b><span>{query ? '换个关键词再试试。' : '切换左侧文件夹，或按 C 写一封新邮件。'}</span></div> :
-            ['今天', '昨天', '更早'].map(group => {
+            </div>) : <div className="maildesk-empty"><b>{t('mail.noDrafts')}</b><span>{t('mail.noDraftsHint')}</span></div> :
+            visible.length === 0 ? <div className="maildesk-empty"><b>{query ? t('mail.noMatch') : t('mail.emptyMailbox')}</b><span>{query ? t('mail.noMatchHint') : t('mail.emptyMailboxHint')}</span></div> :
+            dayGroups.map(group => {
               const rows = visible.filter(mail => dayLabel(mail.ts) === group);
               if (!rows.length) return null;
               return <section key={group}>
-                <div className="maildesk-group-label"><span>{group}</span><small>{rows.length}</small></div>
+                <div className="maildesk-group-label"><span>{t(group)}</span><small>{rows.length}</small></div>
                 {rows.map(mail => <div className="maildesk-row" key={mail.id}
                   data-selected={selected?.id === mail.id || opening === mail.id} data-unread={!mail.read} data-starred={mail.flagged}
                   onContextMenu={event => openMailMenu(event, mail)}>
-                  <input type="checkbox" aria-label={`选择 ${mail.subject}`} checked={checked.includes(mail.id)}
+                  <input type="checkbox" aria-label={t('mail.selectMail', { subject: mail.subject })} checked={checked.includes(mail.id)}
                     onChange={event => setChecked(current => event.target.checked ? [...current, mail.id] : current.filter(id => id !== mail.id))} />
                   <button className="maildesk-row-content" onClick={() => void open(mail)}>
                     <span className="maildesk-avatar" aria-hidden="true"><Avatar
-                      name={mail.folder === 'sent' ? mail.to[0]?.name || mail.to[0]?.addr || '至' : fromLabel(mail)}
+                      name={mail.folder === 'sent' ? mail.to[0]?.name || mail.to[0]?.addr || t('mail.toFallback') : fromLabel(mail)}
                       size={34} /></span>
                     <span className="maildesk-row-text">
                       <span className="maildesk-row-head">
                         <strong>{fromLabel(mail)}</strong>{renderLabels(mail).slice(0, 1)}
-                        <time>{group === '今天' ? clock.format(mail.ts) : monthDay.format(mail.ts)}</time>
+                        <time>{group === 'mail.day.today' ? clock(mail.ts) : monthDay(mail.ts)}</time>
                       </span>
-                      <span className="maildesk-subject">{!mail.read && <i aria-hidden="true" />}{mail.subject || '（无主题）'}</span>
+                      <span className="maildesk-subject">{!mail.read && <i aria-hidden="true" />}{mail.subject || t('mail.noSubject')}</span>
                       <small className="maildesk-snippet">{mail.preview}</small>
                     </span>
                   </button>
-                  <button className="maildesk-star" aria-pressed={mail.flagged} aria-label={`星标 ${mail.subject}`}
+                  <button className="maildesk-star" aria-pressed={mail.flagged} aria-label={t('mail.starMail', { subject: mail.subject })}
                     onClick={() => void toggleStar(mail)}><Icon name="star" size="sm" /></button>
                 </div>)}
               </section>;
             })}
         </div>
         {selectedIds.length > 0 && <div className="maildesk-bulk">
-          <strong>已选 <b>{selectedIds.length}</b> 封</strong>
+          <strong>{t('mail.selectedCount', { count: selectedIds.length })}</strong>
           {actionButtons(selectedIds)}
-          <MailAction icon="close" label="取消选择" onClick={() => setChecked([])} />
+          <MailAction icon="close" label={t('mail.clearSelection')} onClick={() => setChecked([])} />
         </div>}
       </section>
 
-      <section className="maildesk-reader" aria-label="邮件阅读区">
+      <section className="maildesk-reader" aria-label={t('mail.readerAria')}>
         {(selected || opening) && <header className="maildesk-reader-tools">
-          <span className="maildesk-back"><MailAction icon="arrow-left" label="返回邮件列表" onClick={closeReader} /></span>
+          <span className="maildesk-back"><MailAction icon="arrow-left" label={t('mail.backToList')} onClick={closeReader} /></span>
           <div className="maildesk-crumb">
             <b>{title}</b>
-            <span>{selectedIndex >= 0 ? `第 ${selectedIndex + 1} / ${visible.length} 封` : '阅读'}</span>
+            <span>{selectedIndex >= 0 ? t('mail.positionOf', { index: selectedIndex + 1, total: visible.length }) : t('mail.readingLabel')}</span>
           </div>
           <div className="maildesk-message-position">
-            <MailAction icon="chevron-left" label="上一封" disabled={!!opening || selectedIndex < 1}
+            <MailAction icon="chevron-left" label={t('mail.prevMail')} disabled={!!opening || selectedIndex < 1}
               onClick={() => void open(visible[selectedIndex - 1])} />
-            <span>{selectedIndex >= 0 ? `${selectedIndex + 1} / ${visible.length}` : '邮件'}</span>
-            <MailAction icon="chevron-right" label="下一封" disabled={!!opening || selectedIndex < 0 || selectedIndex >= visible.length - 1}
+            <span>{selectedIndex >= 0 ? `${selectedIndex + 1} / ${visible.length}` : t('mail.mailLabel')}</span>
+            <MailAction icon="chevron-right" label={t('mail.nextMail')} disabled={!!opening || selectedIndex < 0 || selectedIndex >= visible.length - 1}
               onClick={() => void open(visible[selectedIndex + 1])} />
           </div>
           {selected && !opening && <div className="maildesk-message-actions">
-            {selected.folder === 'inbox' && <MailAction icon="reply" label="回复" onClick={() => respond(selected, true)} />}
-            <MailAction icon="forward" label="转发" onClick={() => respond(selected, false)} />
-            {!!labels.length && <MailAction icon="tag" label="管理标签" pressed={addingTag}
+            {selected.folder === 'inbox' && <MailAction icon="reply" label={t('mail.reply')} onClick={() => respond(selected, true)} />}
+            <MailAction icon="forward" label={t('mail.forward')} onClick={() => respond(selected, false)} />
+            {!!labels.length && <MailAction icon="tag" label={t('mail.manageLabels')} pressed={addingTag}
               onClick={() => setAddingTag(value => !value)} />}
             <span className="maildesk-tool-divider" />
             {actionButtons([selected.id])}
           </div>}
         </header>}
-        {opening ? <p className="maildesk-empty" role="status">正在打开邮件…</p> : selected ? <div className="maildesk-reader-scroll">
+        {opening ? <p className="maildesk-empty" role="status">{t('mail.openingMail')}</p> : selected ? <div className="maildesk-reader-scroll">
           <div className="maildesk-letter-flow">
             <article className="maildesk-letter">
               {(!!selected.labels?.length || !selected.read) && <div className="maildesk-letter-labels">
-                {renderLabels(selected)}{!selected.read && <span className="maildesk-tag clay">未读</span>}
+                {renderLabels(selected)}{!selected.read && <span className="maildesk-tag clay">{t('mail.filter.unread')}</span>}
               </div>}
               {addingTag && <div className="maildesk-tag-chooser">
                 {labels.map(item => <label key={item.name}><input type="checkbox"
                   checked={selected.labels?.includes(item.name) ?? false} onChange={() => void toggleLabel(selected.id, item.name)} />{item.name}</label>)}
               </div>}
               <div className="maildesk-subject-line">
-                <h1 className="maildesk-reader-subject">{selected.subject || '（无主题）'}</h1>
-                <button className="maildesk-action maildesk-subject-star" aria-label="星标当前邮件" aria-pressed={selected.flagged}
+                <h1 className="maildesk-reader-subject">{selected.subject || t('mail.noSubject')}</h1>
+                <button className="maildesk-action maildesk-subject-star" aria-label={t('mail.starCurrent')} aria-pressed={selected.flagged}
                   onClick={() => void toggleStar(selected)}><Icon name="star" /></button>
               </div>
               <div className="maildesk-sender">
@@ -900,21 +917,21 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
                 <div className="maildesk-sender-details">
                   <strong>{selected.from.name || selected.from.addr}</strong>
                   {selected.from.name && <span>{selected.from.addr}</span>}
-                  <div className="maildesk-recipient-line">收件人 <span>{selected.to.map(person => person.addr).join('，')}</span></div>
+                  <div className="maildesk-recipient-line">{t('mail.recipientsLabel')} <span>{selected.to.map(person => person.addr).join(t('mail.addSeparator'))}</span></div>
                 </div>
-                <time dateTime={new Date(selected.ts).toISOString()}>{fullDate.format(selected.ts)}</time>
+                <time dateTime={new Date(selected.ts).toISOString()}>{fullDate(selected.ts)}</time>
               </div>
               {selected.body_html
                 ? <div className="maildesk-body maildesk-html"
                     // 内容已在服务端做白名单消毒（去脚本/内联事件）
                     dangerouslySetInnerHTML={{ __html: selected.body_html }} />
-                : <div className="maildesk-body">{selected.body || '（无正文）'}</div>}
+                : <div className="maildesk-body">{selected.body || t('mail.noBody')}</div>}
               {!!selected.attachments?.length && <div className="maildesk-letter-attachments">
-                <b>附件 {selected.attachments.length} 个</b>
+                <b>{t('mail.attachmentsCount', { count: selected.attachments.length })}</b>
                 <div className="maildesk-attachment-list">
                   {selected.attachments.map(item => (
                     <button key={item.index} type="button" className="maildesk-attachment"
-                      title={`下载 ${item.name}`}
+                      title={t('mail.downloadAttachment', { name: item.name })}
                       onClick={() => void downloadAttachment(selected.id, item.index, item.name)}>
                       <Icon name="clip" size="sm" />
                       <span>{item.name}</span>
@@ -928,29 +945,29 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
           {selected.folder === 'inbox' && <QuickReply key={selected.id} message={selected}
             onSent={message => {
               setMessages(current => [message, ...current.filter(mail => mail.id !== message.id)]);
-              flash(mode === 'demo' ? '回复已写入演示邮箱的已发送文件夹' : '回复已发送');
+              flash(mode === 'demo' ? t('mail.replySavedDemo') : t('mail.replySent'));
             }} />}
         </div> : <div className="maildesk-reader-empty">
           <div className="maildesk-empty-art" aria-hidden="true">
             <i /><i /><i />
             <span className="maildesk-empty-glyph"><Icon name="mail" size="lg" /></span>
           </div>
-          <b>选择一封邮件开始阅读</b>
-          <p>在左侧列表中点选邮件，或按 <kbd>C</kbd> 写一封新邮件。</p>
+          <b>{t('mail.emptyReaderTitle')}</b>
+          <p>{t('mail.emptyReaderHintBefore')} <kbd>C</kbd> {t('mail.emptyReaderHintAfter')}</p>
           <div className="maildesk-empty-stats">
-            <div><strong>{inboxMessages.length}</strong><span>收件箱</span></div>
-            <div><strong>{unread}</strong><span>未读</span></div>
-            <div><strong>{starredCount}</strong><span>星标</span></div>
+            <div><strong>{inboxMessages.length}</strong><span>{t('mail.folder.inbox')}</span></div>
+            <div><strong>{unread}</strong><span>{t('mail.filter.unread')}</span></div>
+            <div><strong>{starredCount}</strong><span>{t('mail.filter.starred')}</span></div>
           </div>
           {visible.length > 0 && <button className="maildesk-empty-cta" onClick={() => void open(visible[0])}>
-            阅读最新邮件 <Icon name="chevron-right" size="sm" />
+            {t('mail.readLatest')} <Icon name="chevron-right" size="sm" />
           </button>}
         </div>}
       </section>
     </div>
     )}
 
-    {notice && <div className="maildesk-notice" role="status">{notice}<button className="maildesk-action" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size="sm" /></button></div>}
+    {notice && <div className="maildesk-notice" role="status">{notice}<button className="maildesk-action" aria-label={t('mail.closeNotice')} onClick={() => setNotice('')}><Icon name="close" size="sm" /></button></div>}
     {confirmAsk && <div className="maildesk-confirm-mask" onClick={() => setConfirmAsk(null)}>
       <div className="maildesk-confirm" role="alertdialog" aria-modal="true" aria-label={confirmAsk.title}
         onClick={event => event.stopPropagation()}
@@ -959,7 +976,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         <h2 className="maildesk-confirm-title">{confirmAsk.title}</h2>
         <p className="maildesk-confirm-text">{confirmAsk.message}</p>
         <div className="maildesk-confirm-actions">
-          <button type="button" className="maildesk-confirm-btn" onClick={() => setConfirmAsk(null)}>取消</button>
+          <button type="button" className="maildesk-confirm-btn" onClick={() => setConfirmAsk(null)}>{t('mail.cancel')}</button>
           <button type="button" className="maildesk-confirm-btn danger" aria-label={confirmAsk.confirmLabel}
             autoFocus onClick={() => confirmAsk.action()}>{confirmAsk.confirmText}</button>
         </div>
@@ -992,12 +1009,12 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
             // 草稿箱按 RFC 存正文与收件人；附件要第二批才落草稿，这里如实告知
             flash(
               draft.attachments?.length
-                ? '草稿已保存，附件暂不随草稿保留，正式发送时仍会带上'
-                : '草稿已保存到邮箱服务器，可在任意设备继续编辑',
+                ? t('mail.draftSavedWithAttachmentsHint')
+                : t('mail.draftSavedHint'),
             );
           } catch (err) {
             setCompose(draft);
-            flash(err instanceof Error ? err.message : '草稿保存失败，请重试');
+            flash(err instanceof Error ? err.message : t('mail.draftSaveFailed'));
           } finally {
             savingDraft.current = false;
           }
@@ -1021,7 +1038,7 @@ function MailDesk({ userId, username, displayName }: { userId: string; username:
         });
         setMessages(current => [sent, ...current.filter(mail => mail.id !== sent.id)]);
         await discardDraft(draft.id);
-        flash(mode === 'demo' ? '已写入演示邮箱的已发送文件夹' : '邮件已发送');
+        flash(mode === 'demo' ? t('mail.sentDemo') : t('mail.sent'));
       }} />}
   </div>;
 }
@@ -1066,6 +1083,7 @@ const EMPTY_LOGIN_FORM: LoginFormState = {
 
 /** 未绑定邮箱时的居中登录卡片：邮箱 + 密码/授权码 + 可展开的服务器设置 */
 function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpenSettings: () => void }) {
+  const { t } = useI18n();
   const [form, setForm] = useState<LoginFormState>(EMPTY_LOGIN_FORM);
   const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1100,12 +1118,12 @@ function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpe
       smtp_port: Number(form.smtp_port) || 465,
     };
     if (!payload.email || !payload.password) {
-      setError('请填写邮箱地址与密码/授权码');
+      setError(t('mail.login.errorMissing'));
       return;
     }
     if (!payload.imap_host || !payload.smtp_host) {
       setAdvanced(true);
-      setError('请展开“服务器设置”，填写 IMAP / SMTP 服务器地址');
+      setError(t('mail.login.errorServers'));
       return;
     }
     setBusy(true);
@@ -1114,13 +1132,14 @@ function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpe
       const result = await testMailAccount(payload);
       if (!result.ok) {
         const kind = result.kind ?? 'other';
-        setError(`${MAIL_TEST_KIND_LABEL[kind]}${result.error ? `：${result.error}` : ''}`);
+        const label = t(MAIL_TEST_KIND_KEYS[kind]);
+        setError(result.error ? t('mail.testErrorWithDetail', { label, detail: result.error }) : label);
         return;
       }
       await saveMailAccount(payload);
       onBound();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '邮箱登录失败');
+      setError(err instanceof Error ? err.message : t('mail.login.failed'));
     } finally {
       setBusy(false);
     }
@@ -1129,51 +1148,51 @@ function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpe
   return <div className="maildesk-login-wrap">
     <form className="maildesk-login-card" onSubmit={(event) => void submit(event)}>
       <div className="maildesk-login-icon"><Icon name="mail" size="lg" /></div>
-      <h2>登录你的邮箱</h2>
-      <p>imchat 仅代理 IMAP/SMTP，不部署邮件服务器。账号凭据加密保存，邮件正文与附件不落库。</p>
+      <h2>{t('mail.login.title')}</h2>
+      <p>{t('mail.login.desc')}</p>
 
       <label className="maildesk-login-field">
-        <span>邮箱地址</span>
+        <span>{t('mail.login.email')}</span>
         <input type="email" autoFocus autoComplete="off" value={form.email}
           placeholder="you@example.com" disabled={busy}
           onChange={(event) => changeEmail(event.target.value)} required />
       </label>
       <label className="maildesk-login-field">
-        <span>密码 / 授权码</span>
+        <span>{t('mail.login.password')}</span>
         <input type="password" autoComplete="current-password" value={form.password}
-          placeholder="QQ 邮箱请填写授权码" disabled={busy}
+          placeholder={t('mail.login.passwordPlaceholder')} disabled={busy}
           onChange={(event) => set('password', event.target.value)} required />
       </label>
 
       <button type="button" className="maildesk-login-advanced"
         onClick={() => setAdvanced((value) => !value)}>
-        {advanced ? '收起服务器设置' : '服务器设置（IMAP / SMTP）'}
+        {advanced ? t('mail.login.hideServer') : t('mail.login.showServer')}
         <Icon name="chevron-down" size="xs" />
       </button>
 
       {advanced && <div className="maildesk-login-grid">
         <label className="maildesk-login-field">
-          <span>登录账号（选填）</span>
-          <input value={form.username} autoComplete="off" placeholder="默认同邮箱地址" disabled={busy}
+          <span>{t('mail.login.username')}</span>
+          <input value={form.username} autoComplete="off" placeholder={t('mail.login.usernamePlaceholder')} disabled={busy}
             onChange={(event) => set('username', event.target.value)} />
         </label>
         <label className="maildesk-login-field">
-          <span>IMAP 端口</span>
+          <span>{t('mail.login.imapPort')}</span>
           <input type="number" min={1} max={65535} value={form.imap_port} disabled={busy}
             onChange={(event) => set('imap_port', event.target.value)} />
         </label>
         <label className="maildesk-login-field">
-          <span>IMAP 服务器</span>
+          <span>{t('mail.login.imapHost')}</span>
           <input value={form.imap_host} autoComplete="off" placeholder="imap.qq.com" disabled={busy}
             onChange={(event) => set('imap_host', event.target.value)} />
         </label>
         <label className="maildesk-login-field">
-          <span>SMTP 端口（465 / 587）</span>
+          <span>{t('mail.login.smtpPort')}</span>
           <input type="number" min={1} max={65535} value={form.smtp_port} disabled={busy}
             onChange={(event) => set('smtp_port', event.target.value)} />
         </label>
         <label className="maildesk-login-field">
-          <span>SMTP 服务器</span>
+          <span>{t('mail.login.smtpHost')}</span>
           <input value={form.smtp_host} autoComplete="off" placeholder="smtp.qq.com" disabled={busy}
             onChange={(event) => set('smtp_host', event.target.value)} />
         </label>
@@ -1182,16 +1201,17 @@ function MailLoginCard({ onBound, onOpenSettings }: { onBound: () => void; onOpe
       {error && <p className="maildesk-login-error" role="alert">{error}</p>}
 
       <button className="maildesk-primary maildesk-login-submit" disabled={busy}>
-        <Icon name="mail" size="sm" />{busy ? '正在连接…' : '登录邮箱'}
+        <Icon name="mail" size="sm" />{busy ? t('mail.login.connecting') : t('mail.login.submit')}
       </button>
       <button type="button" className="maildesk-login-link" onClick={onOpenSettings}>
-        去绑定（在系统设置中配置）
+        {t('mail.login.goBind')}
       </button>
     </form>
   </div>;
 }
 
 function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: MailMessage) => void }) {
+  const { t } = useI18n();
   const [rich, setRich] = useState({ text: '', html: '' });
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
@@ -1216,13 +1236,13 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
       const subject = message.subject.replace(/^(回复|re)[:：]\s*/i, '');
       onSent(await sendMessage({
         to: [message.from],
-        subject: `回复：${subject}`,
+        subject: t('mail.replySubject', { subject }),
         body: rich.text.trim(),
         body_html: rich.html,
       }));
       setOpen(false);
     } catch (error) {
-      setError(error instanceof Error ? error.message : '回复发送失败');
+      setError(error instanceof Error ? error.message : t('mail.replyFailed'));
     } finally {
       setSending(false);
     }
@@ -1230,19 +1250,19 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
 
   // key 绑邮件 id：切换到另一封时编辑器重建，不会把上一封的草稿内容带过来
   return <>
-    {!open && <button type="button" className="maildesk-reply-fab" aria-label="回复这封邮件"
-      title={hasDraft ? '继续写回复（有未发送的草稿）' : '回复'}
+    {!open && <button type="button" className="maildesk-reply-fab" aria-label={t('mail.replyThisMail')}
+      title={hasDraft ? t('mail.continueReply') : t('mail.reply')}
       onClick={() => setOpen(true)}>
       <Icon name="reply" />
       {hasDraft && <i className="maildesk-reply-fab-dot" aria-hidden="true" />}
     </button>}
     <div ref={panel} className="maildesk-reply-dock" hidden={!open}>
       <form className="maildesk-quick-reply" onSubmit={event => void send(event)}>
-        <label htmlFor="maildesk-quick-body">回复 <strong>{message.from.name || message.from.addr}</strong><kbd style={{ float: 'right' }}>⌘ + ↵</kbd></label>
+        <label htmlFor="maildesk-quick-body">{t('mail.replyToPrefix')} <strong>{message.from.name || message.from.addr}</strong><kbd style={{ float: 'right' }}>⌘ + ↵</kbd></label>
         <RichTextEditor
           compact
-          ariaLabel="回复正文"
-          placeholder="写下回复…"
+          ariaLabel={t('mail.replyBodyAria')}
+          placeholder={t('mail.replyPlaceholder')}
           disabled={sending}
           onChange={setRich}
           onSubmit={() => void send()}
@@ -1251,8 +1271,8 @@ function QuickReply({ message, onSent }: { message: MailMessage; onSent: (mail: 
         <div className="maildesk-reply-actions">
           <span>⌘ / Ctrl + Enter</span>
           <div className="maildesk-reply-actions-end">
-            <button type="button" className="maildesk-reply-collapse" onClick={() => setOpen(false)} disabled={sending}>收起</button>
-            <button className="maildesk-primary" disabled={sending || !ready}><Icon name="send" size="sm" />{sending ? '发送中…' : '发送'}</button>
+            <button type="button" className="maildesk-reply-collapse" onClick={() => setOpen(false)} disabled={sending}>{t('mail.collapse')}</button>
+            <button className="maildesk-primary" disabled={sending || !ready}><Icon name="send" size="sm" />{sending ? t('mail.sending') : t('mail.send')}</button>
           </div>
         </div>
       </form>

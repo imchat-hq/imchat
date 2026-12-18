@@ -13,6 +13,7 @@ import {
 } from '../api';
 import Modal from '../components/Modal';
 import Icon, { MENU_ICON_NAMES } from '../components/Icons';
+import { useI18n } from '../i18n';
 
 type ModalState = { kind: 'create' } | { kind: 'edit'; m: ModuleView } | null;
 
@@ -44,6 +45,7 @@ const EMPTY: Draft = {
  * 可见范围由 RBAC 角色库决定（到「角色管理」调整）；此处只读展示授权角色。
  */
 export default function ModulesPage() {
+  const { t, locale } = useI18n();
   const [modules, setModules] = useState<ModuleView[] | null>(null);
   const [roles, setRoles] = useState<Role[]>([]);
   const [error, setError] = useState('');
@@ -64,7 +66,7 @@ export default function ModulesPage() {
         setModules(m.modules);
         setRoles(r.roles);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
+      .catch((e) => setError(e instanceof Error ? e.message : t('modules.error.loadFailed')));
   }
   useEffect(reload, []);
 
@@ -76,12 +78,17 @@ export default function ModulesPage() {
       setModules(v.modules);
       setNotice(msg);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
+      setError(e instanceof Error ? e.message : t('modules.error.saveFailed'));
     }
   }
 
   function toggleEnabled(m: ModuleView) {
-    apply(updateModule(m.id, { enabled: !m.enabled }), m.enabled ? `已停用「${m.label}」` : `已启用「${m.label}」`);
+    apply(
+      updateModule(m.id, { enabled: !m.enabled }),
+      m.enabled
+        ? t('modules.notice.disabled', { label: m.label })
+        : t('modules.notice.enabled', { label: m.label }),
+    );
   }
 
   /** 拖拽排序：把 srcId 移动到 targetId 的位置（立即持久化） */
@@ -92,7 +99,7 @@ export default function ModulesPage() {
     const to = ids.indexOf(targetId);
     if (from < 0 || to < 0) return;
     ids.splice(to, 0, ...ids.splice(from, 1));
-    apply(reorderModules(ids), '导航顺序已更新');
+    apply(reorderModules(ids), t('modules.notice.reordered'));
   }
 
   function onDragStart(e: React.DragEvent, id: string) {
@@ -155,17 +162,17 @@ export default function ModulesPage() {
   function submit() {
     const id = draft.id.trim();
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) {
-      setError('菜单 ID 需 1~32 字符，仅限字母、数字、_ -');
+      setError(t('modules.error.invalidId'));
       return;
     }
     const label = draft.label.trim();
     if (!label || [...label].length > 16) {
-      setError('名称不能为空且不超过 16 字');
+      setError(t('modules.error.invalidLabel'));
       return;
     }
     const route = draft.route.trim();
     if (!route.startsWith('/') || route === '/' || !/^\/[A-Za-z0-9_-]*$/.test(route)) {
-      setError('路由需以 / 开头，仅限字母、数字、_ -');
+      setError(t('modules.error.invalidRoute'));
       return;
     }
     if (modal?.kind === 'create') {
@@ -179,7 +186,7 @@ export default function ModulesPage() {
           enabled: draft.enabled,
           roles: draft.roles,
         }),
-        `已创建菜单「${label}」`,
+        t('modules.notice.created', { label }),
       ).then(() => setModal(null));
     } else if (modal?.kind === 'edit') {
       apply(
@@ -192,16 +199,16 @@ export default function ModulesPage() {
           ready: draft.ready,
           roles: draft.roles,
         }),
-        `菜单「${label}」已更新`,
+        t('modules.notice.updated', { label }),
       ).then(() => setModal(null));
     }
   }
 
   function remove(m: ModuleView) {
-    if (!window.confirm(`确定删除菜单「${m.label}」？角色中对该菜单的引用将一并清理。`)) {
+    if (!window.confirm(t('modules.confirm.delete', { label: m.label }))) {
       return;
     }
-    apply(deleteModule(m.id), `已删除菜单「${m.label}」`);
+    apply(deleteModule(m.id), t('modules.notice.deleted', { label: m.label }));
   }
 
   /** 授予该模块可见性的角色（all_menus 或 menu_ids 含该模块） */
@@ -210,25 +217,23 @@ export default function ModulesPage() {
   }
 
   if (error && !modules) return <div className="page-error">{error}</div>;
-  if (!modules) return <div className="page-center">加载中…</div>;
+  if (!modules) return <div className="page-center">{t('modules.loading')}</div>;
 
   return (
     <div className="page-fill">
-      <h2 className="page-title">菜单管理</h2>
+      <h2 className="page-title">{t('nav.modules')}</h2>
       <p className="page-desc">
-        员工端导航完全数据驱动：可新增/编辑/删除菜单、调整顺序、选择图标，保存后员工端
-        刷新即生效（无需重启服务）。「可见范围」由
-        <Link to="/roles"> 角色管理</Link>
-        中的菜单权限决定（RBAC）；拥有「全部菜单」权限的角色（如系统管理员）自动可见所有启用模块。
-        新菜单默认「开发中」，员工端显示占位页；前端实现对应路由后可在编辑中勾选「已实现」。
+        {t('modules.desc.lead')}
+        <Link to="/roles">{t('modules.desc.link')}</Link>
+        {t('modules.desc.tail')}
       </p>
       {notice && <div className="form-notice">{notice}</div>}
       {error && !modal && <div className="form-error">{error}</div>}
 
       <div className="page-toolbar">
-        <div className="cell-sub">共 {modules.length} 个菜单，顺序即员工端导航顺序（按住行拖拽可调整）</div>
+        <div className="cell-sub">{t('modules.count', { count: modules.length })}</div>
         <Button type="primary" onClick={openCreate}>
-          ＋ 新增菜单
+          {t('modules.add')}
         </Button>
       </div>
 
@@ -240,69 +245,71 @@ export default function ModulesPage() {
           size="middle"
           columns={[
             {
-              title: '排序',
+              title: t('modules.col.order'),
               width: 72,
               render: (_, __, idx) => (
-                <div className="drag-handle" title="按住拖动排序">
+                <div className="drag-handle" title={t('modules.col.dragTitle')}>
                   <span className="drag-grip">⠿</span>
                   <span className="cell-sub">{idx + 1}</span>
                 </div>
               ),
             },
             {
-              title: '菜单',
+              title: t('modules.col.menu'),
               width: 250,
               render: (_, m) => (
                 <>
                   <div className="cell-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                     <Icon name={m.icon} />
                     {m.label}
-                    {!m.ready && <Tag color="orange">开发中</Tag>}
+                    {!m.ready && <Tag color="orange">{t('modules.tag.inDevelopment')}</Tag>}
                   </div>
                   {m.description && <div className="cell-sub">{m.description}</div>}
                 </>
               ),
             },
             { title: 'ID', width: 110, dataIndex: 'id', render: (v: string) => <span className="mono cell-sub">{v}</span> },
-            { title: '路由', width: 130, dataIndex: 'route', render: (v: string) => <span className="mono cell-sub">{v}</span> },
+            { title: t('modules.col.route'), width: 130, dataIndex: 'route', render: (v: string) => <span className="mono cell-sub">{v}</span> },
             {
-              title: '状态',
+              title: t('modules.col.status'),
               width: 100,
               render: (_, m) => (
                 <>
                   <Switch size="small" checked={m.enabled} onChange={() => toggleEnabled(m)} />
                   <div className="cell-sub" style={{ marginTop: 6 }}>
-                    {m.enabled ? '已启用' : '已停用'}
+                    {m.enabled ? t('modules.status.enabled') : t('modules.status.disabled')}
                   </div>
                 </>
               ),
             },
             {
-              title: '可见范围（授权角色）',
+              title: t('modules.col.visibility'),
               render: (_, m) => {
                 const grants = grantingRoles(m);
                 return (
                   <>
                     <Space size={2} wrap>
-                      {grants.length === 0 && <span className="cell-sub">未授权任何角色</span>}
+                      {grants.length === 0 && <span className="cell-sub">{t('modules.visibility.none')}</span>}
                       {grants.map((r) => (
                         <Tag
                           key={r.id}
                           color={r.all_menus ? 'green' : undefined}
                           title={
                             r.all_menus
-                              ? `${r.name}：全部菜单权限`
-                              : `${r.name}（${r.id}）：菜单权限含此模块`
+                              ? t('modules.visibility.roleAllTitle', { name: r.name })
+                              : t('modules.visibility.roleMenuTitle', { name: r.name, id: r.id })
                           }
                         >
                           {r.name}
-                          {r.all_menus && ' · 全部'}
+                          {r.all_menus && t('modules.visibility.roleAllBadge')}
                         </Tag>
                       ))}
                     </Space>
                     {m.roles.length > 0 && (
                       <div className="cell-sub" style={{ marginTop: 6 }}>
-                        配置级角色限制：{m.roles.join('、')}
+                        {t('modules.visibility.configRestriction', {
+                          roles: m.roles.join(locale === 'zh-CN' ? '、' : ', '),
+                        })}
                       </div>
                     )}
                   </>
@@ -310,15 +317,15 @@ export default function ModulesPage() {
               },
             },
             {
-              title: '操作',
+              title: t('modules.col.actions'),
               width: 120,
               render: (_, m) => (
                 <Space size={0}>
                   <Button type="link" size="small" onClick={() => openEdit(m)}>
-                    编辑
+                    {t('modules.action.edit')}
                   </Button>
                   <Button type="link" size="small" danger onClick={() => remove(m)}>
-                    删除
+                    {t('modules.action.delete')}
                   </Button>
                 </Space>
               ),
@@ -341,14 +348,18 @@ export default function ModulesPage() {
       {/* ==================== 新增/编辑菜单 ==================== */}
       {modal && draft && (
         <Modal
-          title={modal.kind === 'create' ? '新增菜单' : `编辑菜单 · ${modal.m.id}`}
+          title={
+            modal.kind === 'create'
+              ? t('modules.modal.createTitle')
+              : t('modules.modal.editTitle', { id: modal.m.id })
+          }
           onClose={() => setModal(null)}
           width={560}
           footer={
             <Space>
-              <Button onClick={() => setModal(null)}>取消</Button>
+              <Button onClick={() => setModal(null)}>{t('modules.action.cancel')}</Button>
               <Button type="primary" onClick={submit}>
-                {modal.kind === 'create' ? '创建' : '保存'}
+                {modal.kind === 'create' ? t('modules.action.create') : t('modules.action.save')}
               </Button>
             </Space>
           }
@@ -357,9 +368,13 @@ export default function ModulesPage() {
           <Form layout="vertical">
             <Row gutter={16}>
               <Col span={12}>
-                <Form.Item label="菜单 ID" required extra={modal.kind === 'edit' ? '创建后不可修改' : undefined}>
+                <Form.Item
+                  label={t('modules.field.idLabel')}
+                  required
+                  extra={modal.kind === 'edit' ? t('modules.field.idExtra') : undefined}
+                >
                   <Input
-                    placeholder="如 crm（创建后不可改）"
+                    placeholder={t('modules.field.idPlaceholder')}
                     value={draft.id}
                     disabled={modal.kind === 'edit'}
                     onChange={(e) => setDraft({ ...draft, id: e.target.value })}
@@ -367,9 +382,9 @@ export default function ModulesPage() {
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item label="名称（≤16 字）" required>
+                <Form.Item label={t('modules.field.nameLabel')} required>
                   <Input
-                    placeholder="如 客户管理"
+                    placeholder={t('modules.field.namePlaceholder')}
                     value={draft.label}
                     maxLength={16}
                     onChange={(e) => setDraft({ ...draft, label: e.target.value })}
@@ -377,19 +392,19 @@ export default function ModulesPage() {
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item label="前端路由" required>
+                <Form.Item label={t('modules.field.routeLabel')} required>
                   <Input
                     className="mono"
-                    placeholder="如 /crm"
+                    placeholder={t('modules.field.routePlaceholder')}
                     value={draft.route}
                     onChange={(e) => setDraft({ ...draft, route: e.target.value })}
                   />
                 </Form.Item>
               </Col>
               <Col span={12}>
-                <Form.Item label="描述">
+                <Form.Item label={t('modules.field.descriptionLabel')}>
                   <Input
-                    placeholder="菜单用途说明（可选）"
+                    placeholder={t('modules.field.descriptionPlaceholder')}
                     value={draft.description}
                     onChange={(e) => setDraft({ ...draft, description: e.target.value })}
                   />
@@ -398,9 +413,9 @@ export default function ModulesPage() {
             </Row>
 
           <div className="form-field">
-            <span className="form-label">图标（点选内置图标，或输入 emoji）</span>
+            <span className="form-label">{t('modules.field.iconLabel')}</span>
             <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-              <span className="icon-preview" title="当前图标">
+              <span className="icon-preview" title={t('modules.field.iconPreviewTitle')}>
                 <Icon name={draft.icon} size="lg" />
               </span>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -420,7 +435,7 @@ export default function ModulesPage() {
                 <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                   <Input
                     size="small"
-                    placeholder="或输入 emoji，如 📊 🗓️ 🔧"
+                    placeholder={t('modules.field.emojiPlaceholder')}
                     value={emojiInput}
                     onChange={(e) => setEmojiInput(e.target.value)}
                     onKeyDown={(e) => {
@@ -431,7 +446,7 @@ export default function ModulesPage() {
                     }}
                   />
                   <Button size="small" onClick={useEmoji}>
-                    使用
+                    {t('modules.action.use')}
                   </Button>
                 </div>
               </div>
@@ -439,7 +454,7 @@ export default function ModulesPage() {
           </div>
 
           <div className="form-field">
-            <span className="form-label">配置级角色限制（可选；留空 = 不受限，实际可见性由角色库菜单权限决定）</span>
+            <span className="form-label">{t('modules.field.roleRestrictionLabel')}</span>
             <div className="role-pick">
               {roles.map((r) => (
                 <label key={r.id} className={`chip-pick${draft.roles.includes(r.id) ? ' on' : ''}`}>
@@ -459,7 +474,7 @@ export default function ModulesPage() {
                   <span className="chip-id mono">{r.id}</span>
                 </label>
               ))}
-              {roles.length === 0 && <span className="cell-sub">角色库为空</span>}
+              {roles.length === 0 && <span className="cell-sub">{t('modules.roles.empty')}</span>}
             </div>
           </div>
 
@@ -468,14 +483,14 @@ export default function ModulesPage() {
               checked={draft.enabled}
               onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
             >
-              启用（在员工端导航显示）
+              {t('modules.field.enabledCheckbox')}
             </Checkbox>
             {modal.kind === 'edit' && (
               <Checkbox
                 checked={draft.ready}
                 onChange={(e) => setDraft({ ...draft, ready: e.target.checked })}
               >
-                已实现（去掉「开发中」标记）
+                {t('modules.field.readyCheckbox')}
               </Checkbox>
             )}
           </Space>

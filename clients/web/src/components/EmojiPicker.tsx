@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Popover } from '@base-ui/react/popover';
 import Icon from './Icons';
+import { useI18n } from '../i18n';
 import {
   ANIMATED_EMOJIS,
   STATIC_EMOJI_GROUPS,
@@ -16,6 +17,7 @@ interface Props {
 }
 
 export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
+  const { t } = useI18n();
   const [tab, setTab] = useState<'static' | 'anim'>('static');
   const [recent, setRecent] = useState<string[]>(loadRecentEmojis);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -63,8 +65,8 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
       <Popover.Trigger
         type="button"
         className={`tbtn${open ? ' on' : ''}`}
-        title="表情（静态 / 动态）"
-        aria-label="表情（静态 / 动态）"
+        title={t('chat.emoji.trigger')}
+        aria-label={t('chat.emoji.trigger')}
       >
         <Icon name="smile" size="sm" />
       </Popover.Trigger>
@@ -86,16 +88,16 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                 className={`emoji-tab${tab === 'static' ? ' on' : ''}`}
                 onClick={() => setTab('static')}
               >
-                静态表情
+                {t('chat.emoji.staticTab')}
               </button>
               <button
                 type="button"
                 className={`emoji-tab${tab === 'anim' ? ' on' : ''}`}
                 onClick={() => setTab('anim')}
               >
-                动态表情 <span className="emoji-live-dot" />
+                {t('chat.emoji.animatedTab')} <span className="emoji-live-dot" />
               </button>
-              <Popover.Close type="button" className="emoji-close" aria-label="关闭表情面板" title="关闭">
+              <Popover.Close type="button" className="emoji-close" aria-label={t('chat.emoji.closePanel')} title={t('chat.action.close')}>
                 ×
               </Popover.Close>
             </div>
@@ -108,17 +110,17 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                     className="emoji-cat"
                     onClick={() => bodyRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
                   >
-                    最近
+                    {t('chat.emoji.recent')}
                   </button>
                 )}
                 {STATIC_EMOJI_GROUPS.map((group) => (
                   <button
-                    key={`cat-${group.title}`}
+                    key={`cat-${group.titleKey}`}
                     type="button"
                     className="emoji-cat"
-                    onClick={() => jumpTo(group.title)}
+                    onClick={() => jumpTo(group.titleKey)}
                   >
-                    {group.title}
+                    {t(group.titleKey)}
                   </button>
                 ))}
               </div>
@@ -129,7 +131,7 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                 <>
                   {recent.length > 0 && (
                     <div className="emoji-group">
-                      <div className="emoji-group-title">最近使用</div>
+                      <div className="emoji-group-title">{t('chat.emoji.recentUsed')}</div>
                       <div className="emoji-grid">
                         {recent.map((char) => (
                           <button
@@ -137,7 +139,7 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                             type="button"
                             className="emoji-btn"
                             onClick={() => pick(char)}
-                            aria-label={`插入表情 ${char}`}
+                            aria-label={t('chat.emoji.insert', { char })}
                           >
                             {char}
                           </button>
@@ -146,16 +148,16 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                     </div>
                   )}
                   {STATIC_EMOJI_GROUPS.slice(0, groupCount).map((group) => (
-                    <div className="emoji-group" key={group.title} data-emoji-group={group.title}>
-                      <div className="emoji-group-title">{group.title}</div>
+                    <div className="emoji-group" key={group.titleKey} data-emoji-group={group.titleKey}>
+                      <div className="emoji-group-title">{t(group.titleKey)}</div>
                       <div className="emoji-grid">
                         {group.items.map((char) => (
                           <button
-                            key={`${group.title}-${char}`}
+                            key={`${group.titleKey}-${char}`}
                             type="button"
                             className="emoji-btn"
                             onClick={() => pick(char)}
-                            aria-label={`插入表情 ${char}`}
+                            aria-label={t('chat.emoji.insert', { char })}
                           >
                             {char}
                           </button>
@@ -166,7 +168,7 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                 </>
               ) : (
                 <div className="emoji-anim-wrap">
-                  <div className="emoji-anim-hint">发送后聊天区会播放一次大特效，悬停可见动画效果</div>
+                  <div className="emoji-anim-hint">{t('chat.emoji.animHint')}</div>
                   <div className="emoji-anim-grid">
                     {ANIMATED_EMOJIS.map((item) => (
                       <button
@@ -174,10 +176,10 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
                         type="button"
                         className="emoji-anim-btn"
                         onClick={() => pick(item.char)}
-                        title={`${item.name}（动态）`}
+                        title={t('chat.emoji.animTitle', { name: t(item.nameKey) })}
                       >
                         <span className={`emoji-anim anim-${item.anim}`}>{item.char}</span>
-                        <span className="emoji-anim-name">{item.name}</span>
+                        <span className="emoji-anim-name">{t(item.nameKey)}</span>
                       </button>
                     ))}
                   </div>
@@ -185,7 +187,7 @@ export default function EmojiPicker({ open, onOpenChange, onPick }: Props) {
               )}
             </div>
 
-            <div className="emoji-foot">点击插入输入框 · Esc 关闭</div>
+            <div className="emoji-foot">{t('chat.emoji.footer')}</div>
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

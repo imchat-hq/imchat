@@ -6,6 +6,7 @@
  * 函数签名保持异步 + 可读错误，页面无需感知数据来源。
  */
 import type { UserSummary } from '../types';
+import { msg } from '../i18n/core';
 import { ApiError, api } from './client';
 
 export type MeetingLocationType = 'online' | 'offline';
@@ -109,7 +110,12 @@ export function meetingPhase(meeting: Meeting, now = Date.now()): MeetingPhase {
 }
 
 export function phaseLabel(phase: MeetingPhase): string {
-  return { upcoming: '即将开始', ongoing: '进行中', ended: '已结束', cancelled: '已取消' }[phase];
+  return {
+    upcoming: msg('meeting.phase.upcoming'),
+    ongoing: msg('meeting.phase.ongoing'),
+    ended: msg('meeting.phase.ended'),
+    cancelled: msg('meeting.phase.cancelled'),
+  }[phase];
 }
 
 /** 用户列表 → 会议参会人快照 */
@@ -134,10 +140,10 @@ function atTime(base: number, dayOffset: number, hour: number, minute = 0): numb
 }
 
 function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
-  const lin: MeetingPerson = { user_id: 'demo-lin', name: '林晓', color: '#4f8cff' };
-  const chen: MeetingPerson = { user_id: 'demo-chen', name: '陈默', color: '#38d39f' };
-  const zhao: MeetingPerson = { user_id: 'demo-zhao', name: '赵敏', color: '#f5a623' };
-  const wang: MeetingPerson = { user_id: 'demo-wang', name: '王磊', color: '#a78bfa' };
+  const lin: MeetingPerson = { user_id: 'demo-lin', name: msg('meeting.demo.lin'), color: '#4f8cff' };
+  const chen: MeetingPerson = { user_id: 'demo-chen', name: msg('meeting.demo.chen'), color: '#38d39f' };
+  const zhao: MeetingPerson = { user_id: 'demo-zhao', name: msg('meeting.demo.zhao'), color: '#f5a623' };
+  const wang: MeetingPerson = { user_id: 'demo-wang', name: msg('meeting.demo.wang'), color: '#a78bfa' };
   const base = now - (now % DAY);
   const techStart = Math.ceil((now + 2 * 60 * MINUTE) / (15 * MINUTE)) * 15 * MINUTE;
 
@@ -145,8 +151,8 @@ function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
     {
       id: 'seed-ongoing',
       meeting_no: '812 345 670',
-      title: '产品需求评审',
-      agenda: '确认 V2.3 需求范围、验收标准与上线时间。',
+      title: msg('meeting.seed.productReview.title'),
+      agenda: msg('meeting.seed.productReview.agenda'),
       start_at: now - 10 * MINUTE,
       end_at: now + 20 * MINUTE,
       location_type: 'online',
@@ -159,12 +165,12 @@ function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
     {
       id: 'seed-today',
       meeting_no: '823 456 789',
-      title: '技术架构同步',
-      agenda: '多节点消息广播方案评审，确认 Redis 配置与灰度计划。',
+      title: msg('meeting.seed.techSync.title'),
+      agenda: msg('meeting.seed.techSync.agenda'),
       start_at: techStart,
       end_at: techStart + 60 * MINUTE,
       location_type: 'offline',
-      location: '3F 会议室 A',
+      location: msg('meeting.seed.room3fA'),
       organizer: chen,
       participants: [chen, self, wang],
       status: 'scheduled',
@@ -173,8 +179,8 @@ function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
     {
       id: 'seed-tomorrow',
       meeting_no: '834 567 890',
-      title: '客户项目周会',
-      agenda: '同步本周交付进度、风险与下周计划。',
+      title: msg('meeting.seed.customerWeekly.title'),
+      agenda: msg('meeting.seed.customerWeekly.agenda'),
       start_at: atTime(base, 1, 10, 0),
       end_at: atTime(base, 1, 11, 0),
       location_type: 'online',
@@ -187,12 +193,12 @@ function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
     {
       id: 'seed-ended',
       meeting_no: '845 678 901',
-      title: '部门季度复盘',
-      agenda: '回顾季度目标完成情况，提炼改进项。',
+      title: msg('meeting.seed.quarterlyReview.title'),
+      agenda: msg('meeting.seed.quarterlyReview.agenda'),
       start_at: atTime(base, -7, 14, 0),
       end_at: atTime(base, -7, 15, 30),
       location_type: 'offline',
-      location: '5F 大会议室',
+      location: msg('meeting.seed.room5fLarge'),
       organizer: lin,
       participants: [lin, self, chen, zhao],
       status: 'scheduled',
@@ -201,8 +207,8 @@ function seedMeetings(self: MeetingPerson, now: number): Meeting[] {
     {
       id: 'seed-cancelled',
       meeting_no: '856 789 012',
-      title: '招聘面试沟通',
-      agenda: '候选人二面安排调整。',
+      title: msg('meeting.seed.interview.title'),
+      agenda: msg('meeting.seed.interview.agenda'),
       start_at: atTime(base, 1, 15, 0),
       end_at: atTime(base, 1, 15, 45),
       location_type: 'online',
@@ -278,7 +284,7 @@ function createLocalMeeting(input: CreateMeetingInput): Meeting {
   if (!input.skip_conflict) {
     const conflict = findConflict(meetings, userId, input.start_at, input.end_at);
     if (conflict) {
-      throw new Error(`该时间段与「${conflict.title}」冲突，请调整时间`);
+      throw new Error(msg('meeting.error.conflict', { title: conflict.title }));
     }
   }
 
@@ -336,18 +342,18 @@ export async function getMeeting(meetingId: string, userId: string, self: Meetin
   }
   await delay(80);
   const found = read(userId, self).find((m) => m.id === meetingId);
-  if (!found) throw new Error('会议不存在或已被删除');
+  if (!found) throw new Error(msg('meeting.error.notFound'));
   return found;
 }
 
 /** 预约会议：后端校验失败直接透出错误；网络不可用时落本地 */
 export async function createMeeting(input: CreateMeetingInput): Promise<Meeting> {
   const title = input.title.trim();
-  if (!title) throw new Error('请填写会议主题');
-  if (input.end_at <= input.start_at) throw new Error('结束时间必须晚于开始时间');
-  if (input.start_at < Date.now() - MINUTE) throw new Error('开始时间不能早于当前时间');
+  if (!title) throw new Error(msg('meeting.error.titleRequired'));
+  if (input.end_at <= input.start_at) throw new Error(msg('meeting.error.endAfterStart'));
+  if (input.start_at < Date.now() - MINUTE) throw new Error(msg('meeting.error.startNotPast'));
   if (input.location_type === 'offline' && !input.location.trim()) {
-    throw new Error('请填写会议室');
+    throw new Error(msg('meeting.error.roomRequired'));
   }
 
   try {
@@ -386,11 +392,11 @@ export async function cancelMeeting(userId: string, meetingId: string): Promise<
   }
 
   await delay();
-  const meetings = read(userId, { user_id: userId, name: '我' });
+  const meetings = read(userId, { user_id: userId, name: msg('meeting.me') });
   const target = meetings.find((m) => m.id === meetingId);
-  if (!target) throw new Error('会议不存在或已被删除');
-  if (target.organizer.user_id !== userId) throw new Error('只有组织者可以取消会议');
-  if (meetingPhase(target) === 'ended') throw new Error('会议已结束，无法取消');
+  if (!target) throw new Error(msg('meeting.error.notFound'));
+  if (target.organizer.user_id !== userId) throw new Error(msg('meeting.error.onlyOrganizerCancel'));
+  if (meetingPhase(target) === 'ended') throw new Error(msg('meeting.error.endedCannotCancel'));
   write(
     userId,
     meetings.map((m) => (m.id === meetingId ? { ...m, status: 'cancelled' as const } : m)),

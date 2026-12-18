@@ -6,9 +6,18 @@
  * 传 size 时内联固定宽高（列表/消息等固定尺寸场景）。
  */
 import type { MouseEvent } from 'react';
-import { presenceLabel, type PresenceStatus } from '../api/presence';
+import type { PresenceStatus } from '../api/presence';
+import { useI18n, type MessageKey } from '../i18n';
 import { avColor } from './avatarColor';
 import Icon from './Icons';
+
+const PRESENCE_LABEL_KEYS: Record<PresenceStatus | 'offline', MessageKey> = {
+  online: 'presence.online',
+  busy: 'presence.busy',
+  away: 'presence.away',
+  meeting: 'presence.meeting',
+  offline: 'presence.offline',
+};
 
 interface Props {
   /** 字母头像种子 / 替代文本（通常传显示名或用户名） */
@@ -38,6 +47,7 @@ export default function Avatar({
   online,
   onClick,
 }: Props) {
+  const { t } = useI18n();
   const cls = `av${className ? ` ${className}` : ''}`;
   const clickStyle = onClick ? { cursor: 'pointer' as const } : undefined;
   // 兼容 online 布尔：true → online，false → offline；未传时看 status
@@ -76,7 +86,7 @@ export default function Avatar({
     <span
       className={`av-slot${offline ? ' offline' : ' online'}`}
       style={size ? { width: size, height: size } : undefined}
-      title={resolved === 'offline' ? '离线' : presenceLabel(resolved)}
+      title={t(PRESENCE_LABEL_KEYS[resolved])}
       onClick={onClick}
     >
       {inner}

@@ -28,6 +28,8 @@ import {
   windowToggleMaximize,
 } from '../api/tauriBridge';
 import { useBrand } from '../config/brand';
+import { savePreference } from '../api/preferences';
+import { LANGUAGE_PREF_KEY, useI18n } from '../i18n';
 import { ErrCode } from '../types';
 
 type Mode = 'password' | 'verify' | 'register' | 'bootstrap';
@@ -38,6 +40,7 @@ function OtpBoxes({ value, onChange, autoFocus }: {
   onChange: (e: ChangeEvent<HTMLInputElement>) => void;
   autoFocus?: boolean;
 }) {
+  const { t } = useI18n();
   const cells = Array.from({ length: 6 }, (_, i) => value[i] ?? '');
   const activeIdx = Math.min(value.length, 5);
   return (
@@ -57,7 +60,7 @@ function OtpBoxes({ value, onChange, autoFocus }: {
         maxLength={6}
         autoFocus={autoFocus}
         required
-        aria-label="6 位动态口令"
+        aria-label={t('login.totpAria')}
       />
     </div>
   );
@@ -66,6 +69,7 @@ function OtpBoxes({ value, onChange, autoFocus }: {
 export default function LoginPage() {
   const brand = useBrand();
   const { me, login } = useAuth();
+  const { t, locale, toggleLocale } = useI18n();
   const navigate = useNavigate();
   const desktop = isDesktopShell();
   const macShell = isMacDesktopShell();
@@ -87,6 +91,8 @@ export default function LoginPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 本次登录页是否手动切换过语言：是则在登录后写入服务端个人偏好
+  const [pickedLanguage, setPickedLanguage] = useState(false);
   // 注册表单
   const [regName, setRegName] = useState('');
   const [regDept, setRegDept] = useState('');
@@ -189,19 +195,19 @@ export default function LoginPage() {
     if (serverBusy) return;
     const url = serverUrl.trim().replace(/\/+$/, '');
     if (!/^https?:\/\//i.test(url)) {
-      setServerError('网关地址需以 http:// 或 https:// 开头');
+      setServerError(t('login.server.invalidUrl'));
       return;
     }
     setServerError(null);
     setServerBusy(true);
     try {
       if (!(await probeServer(url))) {
-        setServerError(`无法连接服务器：${url}`);
+        setServerError(t('login.server.unreachable', { url }));
         return;
       }
       await setServerUrls(url, wsUrl.trim());
     } catch (err) {
-      setServerError(err instanceof Error ? err.message : '保存失败');
+      setServerError(err instanceof Error ? err.message : t('login.server.saveFailed'));
     } finally {
       setServerBusy(false);
     }
@@ -216,23 +222,30 @@ export default function LoginPage() {
     setBusy(true);
     try {
       await login(username.trim(), password, code);
+      if (pickedLanguage) {
+        try {
+          await savePreference(LANGUAGE_PREF_KEY, locale);
+        } catch {
+          /* 服务端保存失败不影响登录 */
+        }
+      }
       navigate('/chat', { replace: true });
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.code === ErrCode.MfaRequired) {
           // 管理员已要求动码令且绑定提醒次数用尽：需管理员下发绑定信息后才能登录
-          setError('动码令绑定提醒次数已用完，请联系管理员下发绑定信息后再登录');
+          setError(t('login.error.mfaExhausted'));
           setMode('password');
         } else if (err.code === ErrCode.InvalidMfaCode) {
           // 首次密码登录未携带口令时，1004 仅表示需要二次验证。
           setTotpCode('');
-          if (code) setError('动态口令无效或已过期，请重新输入');
+          if (code) setError(t('login.error.invalidMfa'));
           setMode('verify');
         } else {
           setError(err.message);
         }
       } else {
-        setError(err instanceof Error ? err.message : '登录失败');
+        setError(err instanceof Error ? err.message : t('login.error.loginFailed'));
       }
     } finally {
       setBusy(false);
@@ -258,7 +271,7 @@ export default function LoginPage() {
     if (busy) return;
     setError(null);
     if (bootPassword !== bootConfirm) {
-      setError('两次输入的密码不一致');
+      setError(t('login.error.passwordMismatch'));
       return;
     }
     setBusy(true);
@@ -274,14 +287,14 @@ export default function LoginPage() {
       setBootConfirm('');
     } catch (err) {
       if (err instanceof ApiError && err.code === ErrCode.UsernameTaken) {
-        setError('该用户名已被占用，请换一个');
+        setError(t('login.error.usernameTaken'));
       } else if (err instanceof ApiError && err.code === ErrCode.Conflict) {
         setNeedsAdmin(false);
         setBootDone(false);
         setMode('password');
         setError(err.message);
       } else {
-        setError(err instanceof Error ? err.message : '初始化失败');
+        setError(err instanceof Error ? err.message : t('login.error.bootstrapFailed'));
       }
     } finally {
       setBusy(false);
@@ -292,12 +305,12 @@ export default function LoginPage() {
   const doRegister = async () => {
     if (!registrationEnabled) {
       setMode('password');
-      setError('自助注册功能未开启');
+      setError(t('login.error.registerDisabled'));
       return;
     }
     setError(null);
     if (regPassword !== regConfirm) {
-      setError('两次输入的密码不一致');
+      setError(t('login.error.passwordMismatch'));
       return;
     }
     setBusy(true);
@@ -311,13 +324,13 @@ export default function LoginPage() {
       setRegDone(resp.message);
     } catch (err) {
       if (err instanceof ApiError && err.code === ErrCode.UsernameTaken) {
-        setError('该用户名已被占用，请换一个');
+        setError(t('login.error.usernameTaken'));
       } else if (err instanceof ApiError && err.code === ErrCode.Forbidden) {
         setRegistrationEnabled(false);
         setMode('password');
-        setError('自助注册功能未开启，请联系企业管理员');
+        setError(t('login.error.registerDisabledAdmin'));
       } else {
-        setError(err instanceof Error ? err.message : '注册失败');
+        setError(err instanceof Error ? err.message : t('login.error.registerFailed'));
       }
     } finally {
       setBusy(false);
@@ -367,8 +380,8 @@ export default function LoginPage() {
             <button
               type="button"
               className="titlebar-win-btn"
-              title="最小化"
-              aria-label="最小化"
+              title={t('login.window.minimize')}
+              aria-label={t('login.window.minimize')}
               onClick={windowMinimize}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10" /></svg>
@@ -376,8 +389,8 @@ export default function LoginPage() {
             <button
               type="button"
               className="titlebar-win-btn"
-              title="最大化"
-              aria-label="最大化"
+              title={t('login.window.maximize')}
+              aria-label={t('login.window.maximize')}
               onClick={windowToggleMaximize}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1" /></svg>
@@ -385,8 +398,8 @@ export default function LoginPage() {
             <button
               type="button"
               className="titlebar-win-btn close"
-              title="关闭"
-              aria-label="关闭"
+              title={t('login.window.close')}
+              aria-label={t('login.window.close')}
               onClick={windowClose}
             >
               <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10" /></svg>
@@ -404,24 +417,26 @@ export default function LoginPage() {
                 <Icon name="msg" size="lg" />
               )}
             </div>
-            <h2>{brand.app_name || '企业通讯助手'}</h2>
+            <h2>{brand.app_name || t('shell.appName')}</h2>
             <div className="lb-slogan">
-              {brand.company_name ? `${brand.company_name} · 统一身份认证` : '统一身份认证'}
+              {brand.company_name
+                ? t('login.sloganWithCompany', { company: brand.company_name })
+                : t('login.slogan')}
             </div>
             <ul className="lb-points">
-              <li>企业内部即时沟通，消息实时送达</li>
-              <li>文件、待办、邮件、会议一站协同</li>
-              <li>动码令双因素认证，登录全程留痕</li>
+              <li>{t('login.point1')}</li>
+              <li>{t('login.point2')}</li>
+              <li>{t('login.point3')}</li>
             </ul>
-            <div className="lb-foot">安全 · 稳定 · 自主可控</div>
+            <div className="lb-foot">{t('login.brandFoot')}</div>
           </aside>
 
           <section className={`login-pane${registrationEnabled || needsAdmin ? '' : ' login-pane-solo'}`}>
             {pane === 'server' ? (
               <>
                 <div className="login-form">
-                  <h3>服务器设置</h3>
-                  <div className="d">填写企业网关地址，保存前会自动测试连通性</div>
+                  <h3>{t('login.server.title')}</h3>
+                  <div className="d">{t('login.server.desc')}</div>
                   {serverError && <div className="login-error">{serverError}</div>}
                   <form onSubmit={saveServer}>
                     <label className="field">
@@ -432,7 +447,7 @@ export default function LoginPage() {
                           setServerUrl(e.target.value);
                           setWsUrl('');
                         }}
-                        placeholder="网关地址，如 http://192.168.1.10:8180"
+                        placeholder={t('login.server.urlPlaceholder')}
                         autoComplete="off"
                         autoFocus
                         required
@@ -443,12 +458,12 @@ export default function LoginPage() {
                       <input
                         value={wsUrl}
                         onChange={(e) => setWsUrl(e.target.value)}
-                        placeholder="WebSocket 地址（留空自动推导）"
+                        placeholder={t('login.server.wsPlaceholder')}
                         autoComplete="off"
                       />
                     </label>
                     <button type="submit" className="bigbtn" disabled={serverBusy}>
-                      {serverBusy ? '正在连接…' : '测试连接并保存'}
+                      {serverBusy ? t('login.server.connecting') : t('login.server.save')}
                     </button>
                     <div className="bind-back">
                       <button
@@ -458,21 +473,30 @@ export default function LoginPage() {
                           setServerError(null);
                         }}
                       >
-                        ← 返回登录
+                        {t('common.backToLogin')}
                       </button>
                     </div>
                   </form>
                 </div>
                 <div className="lp-foot">
-                  <span>修改后客户端会重新连接该服务器</span>
-                  <span />
+                  <span>{t('login.server.footer')}</span>
+                  <button
+                    type="button"
+                    className="linkbtn"
+                    onClick={() => {
+                      toggleLocale();
+                      setPickedLanguage(true);
+                    }}
+                  >
+                    {t('login.switchLanguage')}
+                  </button>
                 </div>
               </>
             ) : (
               <>
             {(registrationEnabled || needsAdmin) && (
               <div className="login-pane-head">
-                <div className="lp-tabs" role="tablist" aria-label="登录、注册或初始化管理员">
+                <div className="lp-tabs" role="tablist" aria-label={t('login.tabsAria')}>
                   <button
                     type="button"
                     role="tab"
@@ -483,7 +507,7 @@ export default function LoginPage() {
                       setError(null);
                     }}
                   >
-                    登录
+                    {t('login.tabLogin')}
                   </button>
                   {registrationEnabled && (
                     <button
@@ -496,7 +520,7 @@ export default function LoginPage() {
                         setError(null);
                       }}
                     >
-                      注册
+                      {t('login.tabRegister')}
                     </button>
                   )}
                   {needsAdmin && (
@@ -511,7 +535,7 @@ export default function LoginPage() {
                         setBootDone(false);
                       }}
                     >
-                      初始化管理员
+                      {t('login.tabBootstrap')}
                     </button>
                   )}
                 </div>
@@ -519,21 +543,21 @@ export default function LoginPage() {
             )}
             <h3>
               {mode === 'register'
-                ? '注册新账号'
+                ? t('login.titleRegister')
                 : mode === 'verify'
-                  ? '两步验证'
+                  ? t('login.titleVerify')
                   : mode === 'bootstrap'
-                    ? '初始化管理员'
-                    : '欢迎回来'}
+                    ? t('login.titleBootstrap')
+                    : t('login.titleLogin')}
             </h3>
             <div className="d">
               {mode === 'register'
-                ? '提交申请后由管理员审核开通'
+                ? t('login.subtitleRegister')
                 : mode === 'verify'
-                  ? '请输入验证器 App 中的 6 位动态码'
+                  ? t('login.subtitleVerify')
                   : mode === 'bootstrap'
-                    ? '系统尚未创建管理员，请先创建首个管理员账号'
-                    : '使用企业账号登录'}
+                    ? t('login.subtitleBootstrap')
+                    : t('login.subtitleLogin')}
             </div>
 
             {notice && <div className="form-notice">{notice}</div>}
@@ -546,7 +570,7 @@ export default function LoginPage() {
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="用户名"
+                placeholder={t('login.username')}
                 autoComplete="username"
                 autoFocus
                 required
@@ -558,28 +582,26 @@ export default function LoginPage() {
                 type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="密码"
+                placeholder={t('login.password')}
                 autoComplete="current-password"
                 required
               />
               <button
                 type="button"
                 className="field-eye"
-                aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                aria-label={showPassword ? t('login.hidePassword') : t('login.showPassword')}
                 aria-pressed={showPassword}
-                title={showPassword ? '隐藏密码' : '显示密码'}
+                title={showPassword ? t('login.hidePassword') : t('login.showPassword')}
                 onClick={() => setShowPassword((v) => !v)}
               >
-                {showPassword ? '隐藏' : '显示'}
+                {showPassword ? t('common.hide') : t('common.show')}
               </button>
             </label>
             <button type="submit" className="bigbtn" disabled={busy}>
-              {busy ? '登录中…' : '登 录'}
+              {busy ? t('login.loggingIn') : t('login.login')}
             </button>
             <div className="switchline">
-              {registrationEnabled
-                ? '企业内网安全接入 · 支持动码令双因素认证'
-                : '企业内网安全接入 · 账号由管理员统一分配'}
+              {registrationEnabled ? t('login.switchMfa') : t('login.switchAdmin')}
             </div>
           </form>
         )}
@@ -588,11 +610,11 @@ export default function LoginPage() {
           regDone ? (
             <form onSubmit={(e) => e.preventDefault()}>
               <div className="bind-steps" style={{ borderColor: 'rgba(56, 211, 159, 0.4)' }}>
-                ✅ 注册申请已提交
+                {t('login.registerDoneTitle')}
               </div>
               <div className="login-hint" style={{ marginBottom: 12 }}>{regDone}</div>
               <div className="login-hint" style={{ marginBottom: 12 }}>
-                管理员审核通过后，即可使用注册的账号和密码登录。
+                {t('login.registerDoneHint')}
               </div>
               <button
                 type="button"
@@ -603,7 +625,7 @@ export default function LoginPage() {
                   setUsername(regName.trim());
                 }}
               >
-                返回登录
+                {t('common.backToLoginPlain')}
               </button>
             </form>
           ) : (
@@ -613,7 +635,7 @@ export default function LoginPage() {
                 <input
                   value={regName}
                   onChange={(e) => setRegName(e.target.value)}
-                  placeholder="用户名（3-32 位字母/数字/_.-）"
+                  placeholder={t('login.registerNamePlaceholder')}
                   autoComplete="username"
                   autoFocus
                   required
@@ -627,7 +649,7 @@ export default function LoginPage() {
                   type="password"
                   value={regPassword}
                   onChange={(e) => setRegPassword(e.target.value)}
-                  placeholder="密码（至少 8 位）"
+                  placeholder={t('login.passwordPlaceholder')}
                   autoComplete="new-password"
                   required
                   minLength={8}
@@ -639,7 +661,7 @@ export default function LoginPage() {
                   type="password"
                   value={regConfirm}
                   onChange={(e) => setRegConfirm(e.target.value)}
-                  placeholder="确认密码"
+                  placeholder={t('login.confirmPassword')}
                   autoComplete="new-password"
                   required
                   minLength={8}
@@ -650,15 +672,15 @@ export default function LoginPage() {
                 <input
                   value={regDept}
                   onChange={(e) => setRegDept(e.target.value)}
-                  placeholder="部门（选填）"
+                  placeholder={t('login.departmentOptional')}
                   autoComplete="organization"
                 />
               </label>
               <button type="submit" className="bigbtn" disabled={busy}>
-                {busy ? '提交中…' : '提交注册申请'}
+                {busy ? t('login.submitting') : t('login.submitRegister')}
               </button>
               <div className="switchline">
-                注册后需管理员审核；企业目录（LDAP）账号请直接登录
+                {t('login.registerHint')}
               </div>
               <div className="bind-back">
                 <button
@@ -668,7 +690,7 @@ export default function LoginPage() {
                     setError(null);
                   }}
                 >
-                  ← 返回登录
+                  {t('common.backToLogin')}
                 </button>
               </div>
             </form>
@@ -679,10 +701,10 @@ export default function LoginPage() {
           bootDone ? (
             <form onSubmit={(e) => e.preventDefault()}>
               <div className="bind-steps" style={{ borderColor: 'rgba(56, 211, 159, 0.4)' }}>
-                ✅ 管理员账号已创建
+                {t('login.bootstrapDoneTitle')}
               </div>
               <div className="login-hint" style={{ marginBottom: 12 }}>
-                请使用刚创建的管理员账号登录，并尽快在安全设置中修改密码或绑定动码令。
+                {t('login.bootstrapDoneHint')}
               </div>
               <button
                 type="button"
@@ -696,7 +718,7 @@ export default function LoginPage() {
                   setBootDisplay('');
                 }}
               >
-                去登录
+                {t('login.goLogin')}
               </button>
             </form>
           ) : (
@@ -706,7 +728,7 @@ export default function LoginPage() {
                 <input
                   value={bootName}
                   onChange={(e) => setBootName(e.target.value)}
-                  placeholder="管理员用户名（3-32 位字母/数字/_.-）"
+                  placeholder={t('login.registerNamePlaceholder')}
                   autoComplete="username"
                   autoFocus
                   required
@@ -719,7 +741,7 @@ export default function LoginPage() {
                 <input
                   value={bootDisplay}
                   onChange={(e) => setBootDisplay(e.target.value)}
-                  placeholder="显示昵称（选填，默认同用户名）"
+                  placeholder={t('login.bootstrapDisplayPlaceholder')}
                   autoComplete="nickname"
                   maxLength={32}
                 />
@@ -730,7 +752,7 @@ export default function LoginPage() {
                   type="password"
                   value={bootPassword}
                   onChange={(e) => setBootPassword(e.target.value)}
-                  placeholder="密码（8-64 位）"
+                  placeholder={t('login.bootstrapPasswordPlaceholder')}
                   autoComplete="new-password"
                   required
                   minLength={8}
@@ -743,7 +765,7 @@ export default function LoginPage() {
                   type="password"
                   value={bootConfirm}
                   onChange={(e) => setBootConfirm(e.target.value)}
-                  placeholder="确认密码"
+                  placeholder={t('login.confirmPassword')}
                   autoComplete="new-password"
                   required
                   minLength={8}
@@ -751,10 +773,10 @@ export default function LoginPage() {
                 />
               </label>
               <button type="submit" className="bigbtn" disabled={busy}>
-                {busy ? '创建中…' : '创建管理员账号'}
+                {busy ? t('login.creating') : t('login.createAdmin')}
               </button>
               <div className="switchline">
-                仅在系统尚无启用中管理员时可用，创建后该入口自动关闭
+                {t('login.bootstrapHint')}
               </div>
               <div className="bind-back">
                 <button
@@ -764,7 +786,7 @@ export default function LoginPage() {
                     setError(null);
                   }}
                 >
-                  ← 返回登录
+                  {t('common.backToLogin')}
                 </button>
               </div>
             </form>
@@ -774,11 +796,11 @@ export default function LoginPage() {
         {mode === 'verify' && (
           <form onSubmit={submit}>
             <div className="totp-field">
-              <span className="totp-field-label">输入验证器 App 的 6 位动态码</span>
+              <span className="totp-field-label">{t('login.totpLabel')}</span>
               <OtpBoxes value={totpCode} onChange={onCodeChange} autoFocus />
             </div>
             <button type="submit" className="bigbtn" disabled={busy || totpCode.length !== 6}>
-              {busy ? '登录中…' : '登 录'}
+              {busy ? t('login.loggingIn') : t('login.login')}
             </button>
             <div className="bind-back">
               <button
@@ -788,27 +810,37 @@ export default function LoginPage() {
                   setTotpCode('');
                 }}
               >
-                ← 返回账号密码登录
+                {t('login.backToPassword')}
               </button>
             </div>
           </form>
         )}
                 <div className="lp-foot">
-                  <span>遇到问题？请联系企业管理员</span>
-                  {desktop ? (
+                  <span>{t('login.help')}</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 12 }}>
+                    {desktop && (
+                      <button
+                        type="button"
+                        className="linkbtn"
+                        onClick={() => {
+                          setPane('server');
+                          setServerError(null);
+                        }}
+                      >
+                        {t('login.serverSettings')}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="linkbtn"
                       onClick={() => {
-                        setPane('server');
-                        setServerError(null);
+                        toggleLocale();
+                        setPickedLanguage(true);
                       }}
                     >
-                      服务器设置
+                      {t('login.switchLanguage')}
                     </button>
-                  ) : (
-                    <span />
-                  )}
+                  </span>
                 </div>
               </>
             )}

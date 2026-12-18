@@ -8,6 +8,7 @@ import {
   type MeetConfigView,
   type MeetTestResult,
 } from '../api';
+import { useI18n } from '../i18n';
 
 /**
  * 会议服务配置（LiveKit 接入）
@@ -16,6 +17,7 @@ import {
  * 下一次签发入会令牌即使用新配置（无需重启会议服务）。
  */
 export default function MeetPage() {
+  const { t } = useI18n();
   const [cfg, setCfg] = useState<MeetConfigView | null>(null);
   const [secret, setSecret] = useState('');
   const [error, setError] = useState('');
@@ -27,8 +29,8 @@ export default function MeetPage() {
   useEffect(() => {
     getMeet()
       .then(setCfg)
-      .catch((e) => setError(e instanceof Error ? e.message : '加载失败'));
-  }, []);
+      .catch((e) => setError(e instanceof Error ? e.message : t('meet.error.loadFailed')));
+  }, [t]);
 
   function patch(p: MeetConfigPatch) {
     if (!cfg) return;
@@ -52,9 +54,9 @@ export default function MeetPage() {
       setCfg(next);
       setSecret('');
       setTestResult(null);
-      setNotice('配置已保存，meet-service 将在下一次入会时生效（热加载）');
+      setNotice(t('meet.notice.saved'));
     } catch (e) {
-      setError(e instanceof Error ? e.message : '保存失败');
+      setError(e instanceof Error ? e.message : t('meet.error.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -67,22 +69,19 @@ export default function MeetPage() {
     try {
       setTestResult(await testMeet());
     } catch (e) {
-      setError(e instanceof Error ? e.message : '测试失败');
+      setError(e instanceof Error ? e.message : t('meet.error.testFailed'));
     } finally {
       setTesting(false);
     }
   }
 
   if (error && !cfg) return <div className="page-error">{error}</div>;
-  if (!cfg) return <div className="page-center">加载中…</div>;
+  if (!cfg) return <div className="page-center">{t('meet.loading')}</div>;
 
   return (
     <div>
-      <h2 className="page-title">会议服务配置</h2>
-      <p className="page-desc">
-        音视频会议基于 LiveKit SFU：会议服务（meet-service）负责会议数据与短期入会令牌，
-        客户端拿到令牌后直连 LiveKit 传输音视频。这里配置的是 LiveKit 的连接参数。
-      </p>
+      <h2 className="page-title">{t('meet.title')}</h2>
+      <p className="page-desc">{t('meet.desc.lead')}</p>
 
       {notice && (
         <Alert type="success" showIcon title={notice} style={{ marginBottom: 12 }} />
@@ -94,28 +93,26 @@ export default function MeetPage() {
       <Card
         title={
           <Space size={8}>
-            <span>LiveKit 接入</span>
+            <span>{t('meet.livekit.title')}</span>
             <Tag color={cfg.configured ? 'green' : 'default'}>
-              {cfg.configured ? '已配置' : '未配置'}
+              {cfg.configured ? t('meet.configured') : t('meet.notConfigured')}
             </Tag>
           </Space>
         }
         style={{ marginBottom: 16 }}
       >
         <div className="section-desc">
-          地址为客户端连接的信令地址（ws:// 或 wss://）；API Key / Secret 必须与
-          LiveKit 服务端 <span className="mono">keys</span> 配置一致。
+          {t('meet.desc.signalLead')}
+          <span className="mono">keys</span>
+          {t('meet.desc.signalTail')}
         </div>
 
         <Form layout="vertical">
-          <Form.Item
-            label="LiveKit 信令地址"
-            extra="开发环境由 scripts/dev-livekit.sh 启动（7880 信令 / 7881 TCP / 7882 UDP）"
-          >
+          <Form.Item label={t('meet.url.label')} extra={t('meet.url.extra')}>
             <Input
               className="mono"
               value={cfg.url}
-              placeholder="ws://127.0.0.1:7880 或 wss://livekit.example.com"
+              placeholder={t('meet.url.placeholder')}
               onChange={(e) => patch({ url: e.target.value })}
             />
           </Form.Item>
@@ -136,14 +133,18 @@ export default function MeetPage() {
                 label={
                   <Space size={6}>
                     <span>API Secret</span>
-                    {cfg.api_secret_set && <Tag color="green">已设置</Tag>}
+                    {cfg.api_secret_set && <Tag color="green">{t('meet.secretSet')}</Tag>}
                   </Space>
                 }
-                extra="密钥仅存于服务器本地，界面永不回显"
+                extra={t('meet.secret.extra')}
               >
                 <Input.Password
                   value={secret}
-                  placeholder={cfg.api_secret_set ? '留空则保持不变' : '请输入 API Secret'}
+                  placeholder={
+                    cfg.api_secret_set
+                      ? t('meet.secret.placeholderSet')
+                      : t('meet.secret.placeholderEmpty')
+                  }
                   autoComplete="new-password"
                   onChange={(e) => setSecret(e.target.value)}
                 />
@@ -153,7 +154,7 @@ export default function MeetPage() {
 
           <Row gutter={16}>
             <Col xs={24} md={12}>
-              <Form.Item label="入会令牌有效期（秒）" extra="范围 60 ~ 86400 秒（默认 3600）">
+              <Form.Item label={t('meet.tokenTtl.label')} extra={t('meet.tokenTtl.extra')}>
                 <InputNumber
                   min={60}
                   max={86400}
@@ -164,13 +165,13 @@ export default function MeetPage() {
               </Form.Item>
             </Col>
             <Col xs={24} md={12}>
-              <Form.Item label="屏幕共享" extra="关闭后新签发的入会令牌不含屏幕共享权限">
+              <Form.Item label={t('meet.screenShare.label')} extra={t('meet.screenShare.extra')}>
                 <Space size={8}>
                   <Switch
                     checked={cfg.allow_screen_share}
                     onChange={(checked) => patch({ allow_screen_share: checked })}
                   />
-                  <span>允许参会人发布屏幕共享</span>
+                  <span>{t('meet.screenShare.toggle')}</span>
                 </Space>
               </Form.Item>
             </Col>
@@ -178,10 +179,10 @@ export default function MeetPage() {
 
           <Space size={10}>
             <Button type="primary" loading={busy} onClick={() => void save()}>
-              {busy ? '保存中…' : '保存配置'}
+              {busy ? t('meet.saving') : t('meet.save')}
             </Button>
             <Button loading={testing} onClick={() => void runTest()}>
-              {testing ? '测试中…' : '测试连通性'}
+              {testing ? t('meet.testing') : t('meet.testConnectivity')}
             </Button>
           </Space>
 
@@ -196,13 +197,21 @@ export default function MeetPage() {
         </Form>
       </Card>
 
-      <Card title="说明">
+      <Card title={t('meet.notes.title')}>
         <div className="section-desc">
           <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.9 }}>
-            <li>配置写入 <span className="mono">data/meet-config.json</span>，meet-service 热加载，无需重启。</li>
-            <li>离线部署请确保客户端可直连 LiveKit 的 7880（信令）、7881（TCP 兜底）、7882（UDP 媒体）。</li>
-            <li>生产环境建议使用 <span className="mono">wss://</span> 并更换为 32 位以上随机密钥。</li>
-            <li>「测试连通性」仅校验网络可达性，不校验 Key/Secret 是否与 LiveKit 一致。</li>
+            <li>
+              {t('meet.notes.item1Lead')}
+              <span className="mono">data/meet-config.json</span>
+              {t('meet.notes.item1Tail')}
+            </li>
+            <li>{t('meet.notes.item2')}</li>
+            <li>
+              {t('meet.notes.item3Lead')}
+              <span className="mono">wss://</span>
+              {t('meet.notes.item3Tail')}
+            </li>
+            <li>{t('meet.notes.item4')}</li>
           </ul>
         </div>
       </Card>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   addTaskComment, createTask, deleteTask, listTasks, patchTask,
   type PatchTaskInput, type Task,
@@ -6,6 +6,7 @@ import {
 import { listUsers } from '../api/users';
 import { useAuth } from '../auth/AuthContext';
 import { useTodoPrefs } from '../config/todoPrefs';
+import { useI18n, type MessageKey } from '../i18n';
 import Avatar from '../components/Avatar';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
@@ -13,14 +14,14 @@ import type { UserSummary } from '../types';
 import TaskDetail from './TaskDetail';
 import './todo.css';
 
-const views = [
-  ['today', '今天', 'sun'], ['week', '本周', 'calendar'],
-  ['all', '全部待办', 'layers'], ['done', '已完成', 'check-circle'],
-] as const;
-const filters = [['all', '全部'], ['late', '逾期'], ['high', '高优先级'], ['sub', '子任务']] as const;
+const views: ReadonlyArray<readonly [string, MessageKey, string]> = [
+  ['today', 'todo.nav.today', 'sun'], ['week', 'todo.nav.week', 'calendar'],
+  ['all', 'todo.nav.all', 'layers'], ['done', 'todo.status.done', 'check-circle'],
+];
+const filters: ReadonlyArray<readonly [string, MessageKey]> = [
+  ['all', 'todo.filter.all'], ['late', 'todo.filter.late'], ['high', 'todo.filter.high'], ['sub', 'todo.filter.sub'],
+];
 const PROJECT_COLORS = ['#f97316', '#10b981', '#0ea5e9', '#a855f7', '#e11d48', '#6366f1'];
-const dateLabel = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' });
-const weekLabel = new Intl.DateTimeFormat('zh-CN', { weekday: 'short' });
 
 const DAY = 86_400_000;
 function startOfDay(ts: number) {
@@ -49,6 +50,9 @@ const priorityWeight: Record<string, number> = { high: 0, normal: 1, low: 2 };
 
 export default function TodoPage() {
   const { me } = useAuth();
+  const { t, locale } = useI18n();
+  const dateLabel = useMemo(() => new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric' }), [locale]);
+  const weekLabel = useMemo(() => new Intl.DateTimeFormat(locale, { weekday: 'short' }), [locale]);
   const [prefs] = useTodoPrefs(me?.user_id);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [users, setUsers] = useState<UserSummary[]>([]);
@@ -165,27 +169,27 @@ export default function TodoPage() {
     if (key === 'week') return ['late', 'today', 'week', 'done'];
     return ['late', 'today', 'week', 'later', 'done'];
   };
-  const groupLabel = (key: string) => key === 'late' ? '已逾期'
-    : key === 'today' ? '今天'
-    : key === 'week' ? '本周'
-    : key === 'later' ? '以后'
-    : view === 'today' ? '今日已完成' : '已完成';
+  const groupLabel = (key: string) => key === 'late' ? t('todo.group.late')
+    : key === 'today' ? t('todo.nav.today')
+    : key === 'week' ? t('todo.nav.week')
+    : key === 'later' ? t('todo.group.later')
+    : view === 'today' ? t('todo.group.doneToday') : t('todo.status.done');
 
   const dueTone = (task: Task) => task.status === 'done' ? 'done' : isLate(task) ? 'late' : dueToday(task) ? 'today' : '';
   function dueText(task: Task) {
-    if (task.status === 'done') return task.done_at ? `${dateLabel.format(task.done_at)} 完成` : '已完成';
-    if (task.due_at === null) return '无截止日期';
-    if (task.due_at < today) return `逾期 ${Math.round((today - task.due_at) / DAY)} 天`;
-    if (task.due_at < tomorrow) return hasClock(task.due_at) ? `今天 ${clockLabel(task.due_at)}` : '今天';
-    if (task.due_at < dayOffset(today, 2)) return hasClock(task.due_at) ? `明天 ${clockLabel(task.due_at)}` : '明天';
+    if (task.status === 'done') return task.done_at ? t('todo.due.completedOn', { date: dateLabel.format(task.done_at) }) : t('todo.status.done');
+    if (task.due_at === null) return t('todo.due.noDue');
+    if (task.due_at < today) return t('todo.due.overdue', { days: Math.round((today - task.due_at) / DAY) });
+    if (task.due_at < tomorrow) return hasClock(task.due_at) ? t('todo.due.todayClock', { time: clockLabel(task.due_at) }) : t('todo.due.today');
+    if (task.due_at < dayOffset(today, 2)) return hasClock(task.due_at) ? t('todo.due.tomorrowClock', { time: clockLabel(task.due_at) }) : t('todo.due.tomorrow');
     if (task.due_at < weekEnd) return weekLabel.format(task.due_at);
     return dateLabel.format(task.due_at);
   }
 
   const projects = [...new Set(tasks.flatMap(task => task.project ? [task.project] : []))].sort();
-  const navigation = [...views.map(([key, label, icon]) => [key, label, icon, ''] as const),
+  const navigation = [...views.map(([key, labelKey, icon]) => [key, t(labelKey), icon, ''] as const),
     ...projects.map(project => [`project:${project}`, project, 'dot', project] as const)];
-  const viewTitle = navigation.find(([key]) => key === view)?.[1] ?? '全部待办';
+  const viewTitle = navigation.find(([key]) => key === view)?.[1] ?? t('todo.nav.all');
   const term = query.trim().toLocaleLowerCase();
   const matching = tasks.filter(task => inView(task, view) &&
     [task.title, task.description, task.project ?? '', ...task.tags].some(value => value.toLocaleLowerCase().includes(term)));
@@ -210,7 +214,7 @@ export default function TodoPage() {
   const userMap = new Map(users.map(user => [user.id, user]));
 
   function canLeaveDetail() {
-    return !dirty || window.confirm('放弃尚未保存的修改？');
+    return !dirty || window.confirm(t('todo.confirm.discard'));
   }
 
   function selectTask(id: string, open: boolean) {
@@ -234,7 +238,7 @@ export default function TodoPage() {
       await work();
       return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : '操作失败，请重试');
+      setError(err instanceof Error ? err.message : t('todo.error.actionFailed'));
       return false;
     } finally {
       setBusy(false);
@@ -278,7 +282,7 @@ export default function TodoPage() {
   }
 
   function remove(task: Task) {
-    if (!window.confirm(`删除「${task.title}」？`)) return;
+    if (!window.confirm(t('todo.confirm.delete', { title: task.title }))) return;
     void mutate(async () => {
       await deleteTask(task.id);
       setTasks(current => current.filter(item => item.id !== task.id));
@@ -288,32 +292,32 @@ export default function TodoPage() {
   }
 
   const listMeta = view === 'today'
-    ? `${weekLabel.format(today)} · ${matching.filter(task => task.status !== 'done').length} 项待办`
+    ? t('todo.meta.today', { weekday: weekLabel.format(today), count: matching.filter(task => task.status !== 'done').length })
     : view === 'week'
       ? `${dateLabel.format(weekStart)} – ${dateLabel.format(dayOffset(weekStart, 6))}`
       : view === 'done'
-        ? `${matching.length} 项完成记录`
-        : `${matching.filter(task => task.status !== 'done').length} 项待推进 · 共 ${tasks.length} 项`;
+        ? t('todo.meta.done', { count: matching.length })
+        : t('todo.meta.all', { count: matching.filter(task => task.status !== 'done').length, total: tasks.length });
 
   return (
     <div ref={root} className={`todo-desk${detailOpen && selected ? ' taskdesk-detail-open' : ''}`}>
       <PageHeader
         icon="check"
-        title="待办事项"
-        subtitle={`TASK DESK · ${new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' }).format(Date.now())}`}
+        title={t('todo.title')}
+        subtitle={`TASK DESK · ${new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric', weekday: 'short' }).format(Date.now())}`}
         actions={
-          <div className="taskdesk-topbar-stats" aria-label="待办统计">
-            <span><b>{tasks.filter(task => task.status !== 'done').length}</b> 待完成</span>
-            <span><b>{todayPool.filter(task => task.status !== 'done').length}</b> 今日待办</span>
-            <span><b>{weekDone}</b> 本周完成</span>
+          <div className="taskdesk-topbar-stats" aria-label={t('todo.stats.aria')}>
+            <span><b>{tasks.filter(task => task.status !== 'done').length}</b> {t('todo.stats.pending')}</span>
+            <span><b>{todayPool.filter(task => task.status !== 'done').length}</b> {t('todo.stats.today')}</span>
+            <span><b>{weekDone}</b> {t('todo.stats.weekDone')}</span>
           </div>
         }
       />
-      <aside className="taskdesk-rail taskdesk-panel" aria-label="待办导航">
-        <button className="taskdesk-primary" title="新建待办" aria-label="新建待办" disabled={loading || !!loadError || busy} onClick={() => quick.current?.focus()}>
-          <Icon name="plus" /><span>新建待办</span><kbd>N</kbd>
+      <aside className="taskdesk-rail taskdesk-panel" aria-label={t('todo.nav.aria')}>
+        <button className="taskdesk-primary" title={t('todo.new')} aria-label={t('todo.new')} disabled={loading || !!loadError || busy} onClick={() => quick.current?.focus()}>
+          <Icon name="plus" /><span>{t('todo.new')}</span><kbd>N</kbd>
         </button>
-        <div className="taskdesk-nav-label" style={{ paddingTop: 22 }}>视图</div>
+        <div className="taskdesk-nav-label" style={{ paddingTop: 22 }}>{t('todo.sidebar.views')}</div>
         <nav className="taskdesk-nav">
           {navigation.filter(([key]) => !key.startsWith('project:')).map(([key, label, icon]) => (
             <button key={key} title={label} aria-label={label} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
@@ -322,9 +326,9 @@ export default function TodoPage() {
             </button>
           ))}
         </nav>
-        <div className="taskdesk-nav-label">清单</div>
+        <div className="taskdesk-nav-label">{t('todo.sidebar.lists')}</div>
         <nav className="taskdesk-nav" style={{ flex: 1, overflow: 'auto', minHeight: 0 }}>
-          {projects.length === 0 && <button disabled><span>暂无清单</span></button>}
+          {projects.length === 0 && <button disabled><span>{t('todo.sidebar.noLists')}</span></button>}
           {navigation.filter(([key]) => key.startsWith('project:')).map(([key, label, , project]) => (
             <button key={key} title={label} aria-label={label} aria-current={key === view ? 'page' : undefined} onClick={() => changeView(key)}>
               <span className="taskdesk-dot" style={{ background: projectColor(project) }} />
@@ -333,28 +337,28 @@ export default function TodoPage() {
             </button>
           ))}
         </nav>
-        <div className="taskdesk-week" title={`本周完成 ${weekDone} / ${weekPool.length}`}>
+        <div className="taskdesk-week" title={t('todo.weekCard.title', { done: weekDone, total: weekPool.length })}>
           <div className="taskdesk-week-ring" style={{ ['--p' as string]: weekPercent }} aria-hidden="true">
             <span>{weekPercent}%</span>
           </div>
           <div className="taskdesk-week-body">
             <div className="taskdesk-week-top">
-              <span className="taskdesk-week-title">本周完成</span>
+              <span className="taskdesk-week-title">{t('todo.weekCard.label')}</span>
               <span className="taskdesk-week-num">{weekDone} / {weekPool.length}</span>
             </div>
             <div className="taskdesk-bar"><div className="taskdesk-bar-fill" style={{ width: `${weekPercent}%` }} /></div>
             <div className="taskdesk-week-note">
-              {weekPool.length - weekDone > 0 ? `还有 ${weekPool.length - weekDone} 项待推进，保持节奏。` : '本周事项全部完成，收工。'}
+              {weekPool.length - weekDone > 0 ? t('todo.weekCard.remaining', { count: weekPool.length - weekDone }) : t('todo.weekCard.allDone')}
             </div>
           </div>
         </div>
       </aside>
 
-      <section className="taskdesk-list taskdesk-panel" aria-label="任务列表">
+      <section className="taskdesk-list taskdesk-panel" aria-label={t('todo.list.aria')}>
         <header className="taskdesk-list-head">
           <div className="taskdesk-title-row">
             <h2 className="taskdesk-col-title">{viewTitle}</h2>
-            <select className="taskdesk-mobile-view" aria-label="切换视图" value={view} onChange={event => changeView(event.target.value)}>
+            <select className="taskdesk-mobile-view" aria-label={t('todo.view.switch')} value={view} onChange={event => changeView(event.target.value)}>
               {navigation.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
             </select>
             <span className="taskdesk-list-meta">{listMeta}</span>
@@ -365,7 +369,7 @@ export default function TodoPage() {
             </div>
             <div className="taskdesk-progress-main">
               <div className="taskdesk-progress-head">
-                <span className="taskdesk-progress-title">今日进度</span>
+                <span className="taskdesk-progress-title">{t('todo.progress.today')}</span>
                 <span className="taskdesk-progress-val">{todayDone} / {todayPool.length}</span>
               </div>
               <div className="taskdesk-bar"><div className="taskdesk-bar-fill" style={{ width: `${todayPercent}%` }} /></div>
@@ -373,25 +377,25 @@ export default function TodoPage() {
           </div>
           <label className="taskdesk-search">
             <Icon name="search" />
-            <input ref={search} aria-label="搜索待办" value={query} placeholder="搜索待办、备注或清单…" onChange={event => setQuery(event.target.value)}
+            <input ref={search} aria-label={t('todo.search.aria')} value={query} placeholder={t('todo.search.placeholder')} onChange={event => setQuery(event.target.value)}
               onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setQuery(''); } }} />
-            {query ? <button type="button" aria-label="清除搜索" onClick={() => setQuery('')}><Icon name="close" size="sm" /></button> : <kbd>/</kbd>}
+            {query ? <button type="button" aria-label={t('todo.search.clear')} onClick={() => setQuery('')}><Icon name="close" size="sm" /></button> : <kbd>/</kbd>}
           </label>
-          <div className="taskdesk-chips" aria-label="任务筛选">
-            {filters.map(([key, label]) => (
+          <div className="taskdesk-chips" aria-label={t('todo.filter.aria')}>
+            {filters.map(([key, labelKey]) => (
               <button key={key} className="taskdesk-chip" aria-pressed={filter === key} onClick={() => setFilter(key)}>
-                {label}<small>{matching.filter(task => inFilter(task, key)).length}</small>
+                {t(labelKey)}<small>{matching.filter(task => inFilter(task, key)).length}</small>
               </button>
             ))}
           </div>
         </header>
         <div className="taskdesk-list-body">
-          {loading && <p className="taskdesk-empty" role="status">正在加载待办…</p>}
-          {loadError && <div className="taskdesk-empty" role="alert">{loadError} <button onClick={() => { setLoadError(''); setReload(value => value + 1); }}>重试</button></div>}
+          {loading && <p className="taskdesk-empty" role="status">{t('todo.loading')}</p>}
+          {loadError && <div className="taskdesk-empty" role="alert">{loadError} <button onClick={() => { setLoadError(''); setReload(value => value + 1); }}>{t('todo.retry')}</button></div>}
           {!loading && !loadError && !visible.length && <div className="taskdesk-empty">
             <Icon name="check-circle" />
-            <b>{query ? '没有匹配的待办' : '这里暂时没有待办'}</b>
-            <span>{query ? '换个关键词，或切换左侧视图试试。' : view === 'done' ? '完成一项待办后，它会出现在这里。' : '按 N 快速添加一条待办。'}</span>
+            <b>{query ? t('todo.empty.noMatchTitle') : t('todo.empty.noTasksTitle')}</b>
+            <span>{query ? t('todo.empty.noMatchDesc') : view === 'done' ? t('todo.empty.doneDesc') : t('todo.empty.emptyDesc')}</span>
           </div>}
           {!loading && !loadError && groupOrder(view).map(group => {
             const items = visible.filter(task => groupFor(task) === group);
@@ -405,7 +409,7 @@ export default function TodoPage() {
                 const doneCount = task.subtasks.filter(sub => sub.done).length;
                 return <div key={task.id} className="taskdesk-task"
                   data-selected={selectedId === task.id} data-done={task.status === 'done'} data-starred={task.starred}>
-                  <button className="taskdesk-check" aria-label={task.status === 'done' ? `重开 ${task.title}` : `完成 ${task.title}`}
+                  <button className="taskdesk-check" aria-label={task.status === 'done' ? t('todo.task.reopen', { title: task.title }) : t('todo.task.complete', { title: task.title })}
                     aria-pressed={task.status === 'done'} disabled={busy} onClick={() => void toggleDone(task)}>
                     {task.status === 'done' && <Icon name="check" />}
                   </button>
@@ -414,12 +418,12 @@ export default function TodoPage() {
                     <span className="taskdesk-task-meta">
                       {task.project && <span className="taskdesk-meta-list"><span className="taskdesk-dot" style={{ background: projectColor(task.project) }} />{task.project}</span>}
                       <span className="taskdesk-due" data-tone={dueTone(task)}><Icon name="clock" />{dueText(task)}</span>
-                      {task.priority === 'high' && task.status !== 'done' && <span className="taskdesk-prio">高</span>}
+                      {task.priority === 'high' && task.status !== 'done' && <span className="taskdesk-prio">{t('todo.priority.high')}</span>}
                       {!!task.subtasks.length && <span className="taskdesk-sub"><Icon name="check-circle" />{doneCount}/{task.subtasks.length}</span>}
                       {owner && <span className="taskdesk-owner"><Avatar name={owner.display_name || owner.username} avatar={owner.avatar} color={owner.avatar_color || undefined} size={20} /></span>}
                     </span>
                   </button>
-                  <button className="taskdesk-star" aria-label={task.starred ? `取消星标 ${task.title}` : `星标 ${task.title}`}
+                  <button className="taskdesk-star" aria-label={task.starred ? t('todo.task.unstar', { title: task.title }) : t('todo.task.star', { title: task.title })}
                     aria-pressed={task.starred} disabled={busy} onClick={() => void update(task, { starred: !task.starred })}><Icon name="star" /></button>
                 </div>;
               })}
@@ -428,24 +432,24 @@ export default function TodoPage() {
         </div>
         <form className="taskdesk-quick" onSubmit={event => { event.preventDefault(); void submitQuick(); }}>
           <Icon name="plus" />
-          <input ref={quick} aria-label="新待办标题" value={title} maxLength={200} placeholder="添加待办，回车创建…"
+          <input ref={quick} aria-label={t('todo.quick.ariaTitle')} value={title} maxLength={200} placeholder={t('todo.quick.placeholder')}
             disabled={loading || !!loadError} onChange={event => setTitle(event.target.value)} />
           <kbd>N</kbd>
-          <button type="button" className="taskdesk-icon" aria-label="设置开始/结束时间" title="设置开始/结束时间"
+          <button type="button" className="taskdesk-icon" aria-label={t('todo.quick.timeToggle')} title={t('todo.quick.timeToggle')}
             aria-expanded={timeOpen} onClick={() => setTimeOpen(v => !v)}><Icon name="clock" /></button>
-          <button aria-label="创建待办" disabled={loading || !!loadError || busy || !title.trim()}><Icon name="send" /></button>
+          <button aria-label={t('todo.quick.create')} disabled={loading || !!loadError || busy || !title.trim()}><Icon name="send" /></button>
           {timeOpen && (
             <div className="taskdesk-quick-time">
-              <label>开始<input type="datetime-local" value={startAt} onChange={event => setStartAt(event.target.value)} /></label>
-              <label>结束<input type="datetime-local" value={endAt} onChange={event => setEndAt(event.target.value)} /></label>
-              <label>提醒
+              <label>{t('todo.quick.start')}<input type="datetime-local" value={startAt} onChange={event => setStartAt(event.target.value)} /></label>
+              <label>{t('todo.quick.end')}<input type="datetime-local" value={endAt} onChange={event => setEndAt(event.target.value)} /></label>
+              <label>{t('todo.quick.remind')}
                 <select value={remindMin} disabled={!startAt} onChange={event => setRemindMin(event.target.value)}>
-                  <option value="0">不提醒</option>
-                  <option value="5">提前 5 分钟</option>
-                  <option value="10">提前 10 分钟</option>
-                  <option value="15">提前 15 分钟</option>
-                  <option value="30">提前 30 分钟</option>
-                  <option value="60">提前 1 小时</option>
+                  <option value="0">{t('todo.remind.none')}</option>
+                  <option value="5">{t('todo.remind.beforeMinutes', { minutes: 5 })}</option>
+                  <option value="10">{t('todo.remind.beforeMinutes', { minutes: 10 })}</option>
+                  <option value="15">{t('todo.remind.beforeMinutes', { minutes: 15 })}</option>
+                  <option value="30">{t('todo.remind.beforeMinutes', { minutes: 30 })}</option>
+                  <option value="60">{t('todo.remind.beforeHour')}</option>
                 </select>
               </label>
             </div>
@@ -453,7 +457,7 @@ export default function TodoPage() {
         </form>
       </section>
 
-      <section className="taskdesk-detail taskdesk-panel" aria-label="待办详情">
+      <section className="taskdesk-detail taskdesk-panel" aria-label={t('todo.detail.aria')}>
         {selected ? <TaskDetail key={selected.id} task={selected} users={users} projects={projects} busy={busy}
           onDirtyChange={setDirty} onBack={() => setDetailOpen(false)} onToggle={() => void toggleDone(selected)}
           onDelete={() => remove(selected)}
@@ -461,11 +465,11 @@ export default function TodoPage() {
           onComment={value => mutate(async () => replace(await addTaskComment(selected.id, value)))} />
           : <div className="taskdesk-placeholder">
             <span className="taskdesk-brand-mark"><Icon name="todo" /></span>
-            <b>选择一项待办</b>
-            <span>从左侧列表中选择，查看备注、子任务与动态。</span>
+            <b>{t('todo.detail.placeholderTitle')}</b>
+            <span>{t('todo.detail.placeholderDesc')}</span>
           </div>}
       </section>
-      {error && <div className="taskdesk-error" role="alert">{error}<button className="taskdesk-icon" aria-label="关闭提示" onClick={() => setError('')}><Icon name="close" /></button></div>}
+      {error && <div className="taskdesk-error" role="alert">{error}<button className="taskdesk-icon" aria-label={t('todo.error.close')} onClick={() => setError('')}><Icon name="close" /></button></div>}
     </div>
   );
 }

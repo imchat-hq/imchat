@@ -28,6 +28,8 @@ import { listUsers } from '../api/users';
 import type { UserSummary } from '../types';
 import { useMeetingRecording } from '../meeting/useMeetingRecording';
 import { useMeetingRoom } from '../meeting/useMeetingRoom';
+import { useI18n } from '../i18n';
+import { msg } from '../i18n/core';
 import './meetingRoom.css';
 
 interface RoomMessage {
@@ -88,8 +90,6 @@ const clock = (sec: number) => {
   const s = sec % 60;
   return [h, m, s].map((n) => String(n).padStart(2, '0')).join(':');
 };
-const msgTime = (ts: number) =>
-  new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
 const offsetText = (sec: number) =>
   `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
@@ -97,8 +97,9 @@ export default function MeetingRoomPage() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const { me } = useAuth();
+  const { t, formatDateTime } = useI18n();
   const meId = me?.user_id ?? '';
-  const meName = me?.username ?? '我';
+  const meName = me?.username ?? t('meeting.me');
   /** 会中把在线状态标为“会议中”，离开后恢复手动状态（避免被误认为掉线） */
   const { setMeetingMode, manualStatus } = usePresence();
 
@@ -158,7 +159,7 @@ export default function MeetingRoomPage() {
         if (!active) return;
         const found = list.find((m) => m.id === id);
         if (!found) {
-          setError('会议不存在或已结束');
+          setError(msg('meeting.room.notFoundOrEnded'));
         } else {
           setMeeting(found);
           const now = Date.now();
@@ -166,14 +167,14 @@ export default function MeetingRoomPage() {
           setMessages([
             {
               id: 1,
-              name: '系统',
-              text: '会议已开始 · 当前为本地演示模式',
+              name: msg('meeting.room.system'),
+              text: msg('meeting.room.demoStarted'),
               at: now - 5 * 60_000,
               system: true,
             },
-            { id: 2, name: found.organizer.name, text: '大家能看到画面吗？', at: now - 3 * 60_000 },
+            { id: 2, name: found.organizer.name, text: msg('meeting.room.demoQuestion'), at: now - 3 * 60_000 },
             ...(peer
-              ? [{ id: 3, name: peer.name, text: '可以，声音和画面都正常。', at: now - 2 * 60_000 }]
+              ? [{ id: 3, name: peer.name, text: msg('meeting.room.demoAnswer'), at: now - 2 * 60_000 }]
               : []),
           ]);
         }
@@ -228,7 +229,7 @@ export default function MeetingRoomPage() {
   };
 
   const recording = useMeetingRecording({
-    title: meeting?.title ?? '会议录制',
+    title: meeting?.title ?? t('meeting.recording.defaultTitle'),
     onNotice: flash,
     onError: flash,
   });
@@ -343,7 +344,7 @@ export default function MeetingRoomPage() {
   const openInvite = () => {
     if (!meeting) return;
     if (!isRemoteMeeting(meeting.id)) {
-      flash('当前为本地演示会议，暂不支持邀请；请先预约真实会议');
+      flash(t('meeting.room.demoInviteUnsupported'));
       return;
     }
     setSelectedIds([]);
@@ -360,7 +361,7 @@ export default function MeetingRoomPage() {
     if (!meeting || inviting) return;
     const people = inviteCandidates.filter((u) => selectedIds.includes(u.id)).map(toPerson);
     if (!people.length) {
-      flash('请选择要邀请的成员');
+      flash(t('meeting.room.selectInviteMembers'));
       return;
     }
     setInviting(true);
@@ -369,7 +370,7 @@ export default function MeetingRoomPage() {
       setMeeting(updated);
       setInviteOpen(false);
       setSelectedIds([]);
-      flash(`已邀请 ${people.length} 人加入会议`);
+      flash(t('meeting.room.invitedCount', { count: people.length }));
       // 同步发送 IM 邀请卡片（失败不影响邀请结果）
       void sendMeetingInvites(updated, people);
     } catch (e) {
@@ -382,25 +383,27 @@ export default function MeetingRoomPage() {
   /** 复制会议信息，便于通过 IM/邮件发送 */
   const copyInvite = async () => {
     if (!meeting) return;
-    const time = new Intl.DateTimeFormat('zh-CN', {
+    const time = formatDateTime(meeting.start_at, {
       month: 'long',
       day: 'numeric',
       weekday: 'short',
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
-    }).format(meeting.start_at);
+    });
     const text = [
-      `邀请你参加「${meeting.title}」`,
-      `时间：${time}`,
-      `会议号：${meeting.meeting_no}`,
-      `入会链接：${window.location.origin}/meetings/room/${meeting.id}`,
+      t('meeting.invite.message', { title: meeting.title }),
+      t('meeting.copy.time', { time }),
+      t('meeting.copy.meetingNo', { value: meeting.meeting_no }),
+      t('meeting.copy.joinLink', {
+        url: `${window.location.origin}/meetings/room/${meeting.id}`,
+      }),
     ].join('\n');
     try {
       await navigator.clipboard.writeText(text);
-      flash('邀请信息已复制，发送给同事即可');
+      flash(t('meeting.notice.inviteCopiedShare'));
     } catch {
-      flash('复制失败，请手动复制会议号或链接');
+      flash(t('meeting.notice.copyFailedManual'));
     }
   };
 
@@ -443,21 +446,21 @@ export default function MeetingRoomPage() {
   if (loading) {
     return (
       <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
-        <TitleBar title="会议" />
+        <TitleBar title={t('meeting.page.title')} />
         {macShell && <MacTrafficLights />}
-        <p>正在进入会议…</p>
+        <p>{t('meeting.room.enter')}</p>
       </div>
     );
   }
   if (error || !meeting) {
     return (
       <div className={`room room-center${desktopClass}`} onMouseDown={onRoomMouseDown}>
-        <TitleBar title="会议" />
+        <TitleBar title={t('meeting.page.title')} />
         {macShell && <MacTrafficLights />}
         <Icon name="video" size="lg" />
-        <p>{error || '会议不存在'}</p>
+        <p>{error || t('meeting.room.notFound')}</p>
         <button type="button" className="room-back" onClick={() => navigate('/meetings')}>
-          返回会议列表
+          {t('meeting.room.backToList')}
         </button>
       </div>
     );
@@ -467,39 +470,41 @@ export default function MeetingRoomPage() {
 
   return (
     <div className={`room${desktopClass}`} onMouseDown={onRoomMouseDown}>
-      <TitleBar title={meeting.title || '会议'} />
+      <TitleBar title={meeting.title || t('meeting.page.title')} />
       {macShell && <MacTrafficLights />}
       <header className="room-head">
         <div className="room-head-main">
           <h1>{meeting.title}</h1>
           <div className="room-head-sub">
-            <span>会议号 {meeting.meeting_no}</span>
+            <span>{t('meeting.room.meetingNo', { no: meeting.meeting_no })}</span>
             <span className="room-dot" />
             <span>{clock(elapsed)}</span>
             <span className="room-dot" />
-            <span>{tiles.length} 人</span>
-            {phase === 'ongoing' && <span className="room-live">进行中</span>}
+            <span>{t('meeting.participantsCount', { count: tiles.length })}</span>
+            {phase === 'ongoing' && <span className="room-live">{t('meeting.phase.ongoing')}</span>}
             {recording.status === 'recording' && (
               <span className="room-rec">
                 <i />
-                录制中 {clock(recording.elapsed)}
+                {t('meeting.room.recordingElapsed', { time: clock(recording.elapsed) })}
               </span>
             )}
             {isLive ? (
               <span className="room-demo live">
-                {live.phase === 'reconnecting' ? '重连中…' : '实时通话'}
+                {live.phase === 'reconnecting'
+                  ? t('meeting.room.reconnecting')
+                  : t('meeting.room.live')}
               </span>
             ) : live.mode === 'connecting' ? (
-              <span className="room-demo">连接中…</span>
+              <span className="room-demo">{t('meeting.room.connecting')}</span>
             ) : (
-              <span className="room-demo">本地演示</span>
+              <span className="room-demo">{t('meeting.room.localDemo')}</span>
             )}
           </div>
         </div>
         <div className="room-head-actions">
           <button type="button" className="room-head-btn" onClick={openInvite}>
             <Icon name="plus" size="sm" />
-            邀请
+            {t('meeting.action.invite')}
           </button>
           <button
             type="button"
@@ -507,7 +512,7 @@ export default function MeetingRoomPage() {
             onClick={() => setPanel(panel === 'chat' ? 'none' : 'chat')}
           >
             <Icon name="msg" size="sm" />
-            聊天
+            {t('meeting.room.chat')}
           </button>
           <button
             type="button"
@@ -515,7 +520,7 @@ export default function MeetingRoomPage() {
             onClick={() => setPanel(panel === 'members' ? 'none' : 'members')}
           >
             <Icon name="users" size="sm" />
-            成员
+            {t('meeting.room.members')}
           </button>
           <button
             type="button"
@@ -523,7 +528,7 @@ export default function MeetingRoomPage() {
             onClick={() => setPanel(panel === 'minutes' ? 'none' : 'minutes')}
           >
             <Icon name="file" size="sm" />
-            会议记录
+            {t('meeting.tab.records')}
           </button>
         </div>
       </header>
@@ -531,7 +536,9 @@ export default function MeetingRoomPage() {
       {/* 未接入实时音视频时常驻提示：避免只显示自己却不知道原因 */}
       {!isLive && live.mode === 'fallback' && (
         <div className="room-offline" role="status">
-          实时会议未连接：{live.error || '未知原因'}（当前仅显示自己，其他人看不到你）
+          {t('meeting.room.notConnected', {
+            reason: live.error || t('meeting.room.unknownReason'),
+          })}
         </div>
       )}
 
@@ -544,7 +551,7 @@ export default function MeetingRoomPage() {
       {isLive && live.audioBlocked && (
         <button type="button" className="room-audio-unlock" onClick={() => void live.enableAudio()}>
           <Icon name="mic" size="sm" />
-          点击开启声音
+          {t('meeting.room.enableAudio')}
         </button>
       )}
 
@@ -560,14 +567,16 @@ export default function MeetingRoomPage() {
                 <VideoTile track={screenView.screenTrack} muted={screenView.isLocal} />
                 <div className="room-share-bar">
                   <span>
-                    {screenView.isLocal ? '你正在共享屏幕' : `${screenView.name} 正在共享屏幕`}
+                    {screenView.isLocal
+                      ? t('meeting.room.sharingSelf')
+                      : t('meeting.room.sharingOther', { name: screenView.name })}
                   </span>
                   {!screenView.isLocal && meeting.organizer.user_id === meId && (
                     <button
                       type="button"
                       onClick={() => void live.requestStopShare(screenView.identity)}
                     >
-                      请求停止
+                      {t('meeting.room.requestStop')}
                     </button>
                   )}
                 </div>
@@ -584,7 +593,9 @@ export default function MeetingRoomPage() {
                       <Avatar name={tile.name} avatar={tile.avatar} color={tile.color} size={40} />
                     )}
                     <span className="room-share-name">
-                      {tile.isSelf ? `${meName}（我）` : tile.name}
+                      {tile.isSelf
+                        ? t('meeting.nameWithMe', { name: meName })
+                        : tile.name}
                     </span>
                   </div>
                 ))}
@@ -607,15 +618,19 @@ export default function MeetingRoomPage() {
                   )}
                   <div className="room-tile-foot">
                     <span className="room-tile-name">
-                      {tile.isSelf ? `${meName}（我）` : tile.name}
+                      {tile.isSelf
+                        ? t('meeting.nameWithMe', { name: meName })
+                        : tile.name}
                     </span>
                     {!tile.micOn && (
-                      <span className="room-tile-muted" title="麦克风已关闭">
+                      <span className="room-tile-muted" title={t('meeting.room.micOff')}>
                         <Icon name="mic" size="xs" />
                       </span>
                     )}
-                    {!tile.camOn && <span className="room-tile-cam">摄像头关闭</span>}
-                    {tile.speaking && <span className="room-tile-speaking">正在说话</span>}
+                    {!tile.camOn && <span className="room-tile-cam">{t('meeting.room.camOff')}</span>}
+                    {tile.speaking && (
+                      <span className="room-tile-speaking">{t('meeting.room.speaking')}</span>
+                    )}
                   </div>
                 </div>
               ))}
@@ -628,12 +643,12 @@ export default function MeetingRoomPage() {
             <div className="room-panel-head">
               <span>
                 {panel === 'members'
-                  ? `参会成员（${tiles.length}）`
+                  ? t('meeting.room.panelMembers', { count: tiles.length })
                   : panel === 'chat'
-                    ? '会中聊天'
-                    : '会议记录'}
+                    ? t('meeting.room.panelChat')
+                    : t('meeting.tab.records')}
               </span>
-              <button type="button" onClick={() => setPanel('none')} aria-label="关闭面板">
+              <button type="button" onClick={() => setPanel('none')} aria-label={t('meeting.aria.closePanel')}>
                 <Icon name="close" size="sm" />
               </button>
             </div>
@@ -642,33 +657,33 @@ export default function MeetingRoomPage() {
                 {isLive && (
                   <div className="room-devices">
                     <label>
-                      麦克风
+                      {t('meeting.room.deviceMic')}
                       <select
                         defaultValue=""
                         onChange={(e) => {
                           if (e.target.value) void live.switchDevice('audioinput', e.target.value);
                         }}
                       >
-                        <option value="">系统默认</option>
+                        <option value="">{t('meeting.room.deviceDefault')}</option>
                         {live.devices.microphones.map((device, index) => (
                           <option key={device.deviceId || index} value={device.deviceId}>
-                            {device.label || `麦克风 ${index + 1}`}
+                            {device.label || t('meeting.room.micIndexed', { index: index + 1 })}
                           </option>
                         ))}
                       </select>
                     </label>
                     <label>
-                      摄像头
+                      {t('meeting.room.deviceCam')}
                       <select
                         defaultValue=""
                         onChange={(e) => {
                           if (e.target.value) void live.switchDevice('videoinput', e.target.value);
                         }}
                       >
-                        <option value="">系统默认</option>
+                        <option value="">{t('meeting.room.deviceDefault')}</option>
                         {live.devices.cameras.map((device, index) => (
                           <option key={device.deviceId || index} value={device.deviceId}>
-                            {device.label || `摄像头 ${index + 1}`}
+                            {device.label || t('meeting.room.camIndexed', { index: index + 1 })}
                           </option>
                         ))}
                       </select>
@@ -681,10 +696,14 @@ export default function MeetingRoomPage() {
                     <div className="room-member" key={tile.key}>
                       <Avatar name={tile.name} avatar={tile.avatar} color={tile.color} size={30} />
                       <div className="room-member-main">
-                        <span>{tile.isSelf ? `${meName}（我）` : tile.name}</span>
+                        <span>
+                          {tile.isSelf
+                            ? t('meeting.nameWithMe', { name: meName })
+                            : tile.name}
+                        </span>
                         <small>
-                          {organizer ? '主持人' : '参会人'}
-                          {tile.weak ? ' · 网络较差' : ''}
+                          {organizer ? t('meeting.room.host') : t('meeting.room.participant')}
+                          {tile.weak ? t('meeting.room.weakNetwork') : ''}
                         </small>
                       </div>
                       <Icon name="mic" size="sm" className={tile.micOn ? '' : 'muted'} />
@@ -695,18 +714,24 @@ export default function MeetingRoomPage() {
             ) : panel === 'minutes' ? (
               <div className="room-minutes">
                 <div className="room-minutes-status">
-                  <span className="room-minutes-badge">AI 纪要</span>
-                  <span>{record ? '已生成' : '生成中'}</span>
+                  <span className="room-minutes-badge">{t('meeting.tag.aiMinutes')}</span>
+                  <span>
+                    {record ? t('meeting.room.minutesReady') : t('meeting.room.minutesGenerating')}
+                  </span>
                 </div>
 
-                <h4>会议摘要</h4>
+                <h4>{t('meeting.records.summary')}</h4>
                 <p className="room-minutes-summary">
-                  {record
-                    ? record.summary
-                    : '会议正在进行，AI 正在整理讨论要点；完整摘要将在会议结束后生成。'}
+                  {record ? record.summary : t('meeting.room.minutesSummaryPending')}
                 </p>
 
-                <h4>行动项{record ? `（${record.action_items.length}）` : ''}</h4>
+                <h4>
+                  {record
+                    ? t('meeting.records.actionItemsTitleCount', {
+                        count: record.action_items.length,
+                      })
+                    : t('meeting.records.actionItems')}
+                </h4>
                 {record && record.action_items.length > 0 ? (
                   <div className="room-minutes-actions">
                     {record.action_items.map((item) => (
@@ -715,17 +740,17 @@ export default function MeetingRoomPage() {
                         <div>
                           <span>{item.text}</span>
                           <small>
-                            {item.owner} · 截止 {item.due}
+                            {t('meeting.records.due', { owner: item.owner, due: item.due })}
                           </small>
                         </div>
                       </div>
                     ))}
                   </div>
                 ) : (
-                  <p className="room-minutes-empty">会议结束后自动提取行动项</p>
+                  <p className="room-minutes-empty">{t('meeting.room.minutesActionsPending')}</p>
                 )}
 
-                <h4>转写片段</h4>
+                <h4>{t('meeting.records.transcript')}</h4>
                 {record && record.transcript.length > 0 ? (
                   <div className="room-minutes-transcript">
                     {record.transcript.map((line, index) => (
@@ -739,14 +764,14 @@ export default function MeetingRoomPage() {
                     ))}
                   </div>
                 ) : (
-                  <p className="room-minutes-empty">接入录制与转写后显示实时片段</p>
+                  <p className="room-minutes-empty">{t('meeting.room.minutesTranscriptPending')}</p>
                 )}
               </div>
             ) : (
               <>
                 <div className="room-chat-list">
                   {messages.length === 0 && (
-                    <div className="room-chat-empty">还没有消息，和参会人说点什么吧</div>
+                    <div className="room-chat-empty">{t('meeting.room.chatEmpty')}</div>
                   )}
                   {messages.map((msg, index) => {
                     if (msg.system) {
@@ -769,8 +794,14 @@ export default function MeetingRoomPage() {
                         <div className="room-msg-body">
                           {!grouped && (
                             <div className="room-msg-meta">
-                              <span>{msg.self ? `${msg.name}（我）` : msg.name}</span>
-                              <time>{msgTime(msg.at)}</time>
+                              <span>
+                                {msg.self
+                                  ? t('meeting.nameWithMe', { name: msg.name })
+                                  : msg.name}
+                              </span>
+                              <time>
+                                {formatDateTime(msg.at, { hour: '2-digit', minute: '2-digit' })}
+                              </time>
                             </div>
                           )}
                           <p>{msg.text}</p>
@@ -789,13 +820,13 @@ export default function MeetingRoomPage() {
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' && !e.nativeEvent.isComposing) send();
                     }}
-                    placeholder="发送消息…"
+                    placeholder={t('meeting.room.chatPlaceholder')}
                   />
                   <button
                     type="button"
                     onClick={send}
                     disabled={!input.trim()}
-                    aria-label="发送"
+                    aria-label={t('meeting.action.send')}
                   >
                     <Icon name="send" size="sm" />
                   </button>
@@ -812,24 +843,32 @@ export default function MeetingRoomPage() {
           className={`room-ctl${micActive ? '' : ' off'}`}
           onClick={toggleMic}
           disabled={micUnavailable}
-          title={micUnavailable ? '未检测到麦克风设备' : '麦克风'}
+          title={
+            micUnavailable
+              ? t('meeting.room.micNotDetected')
+              : t('meeting.room.deviceMic')
+          }
         >
           <span className="room-ctl-icon">
             <Icon name="mic" size="sm" />
           </span>
-          {micUnavailable ? '无麦克风' : '麦克风'}
+          {micUnavailable ? t('meeting.room.micUnavailable') : t('meeting.room.deviceMic')}
         </button>
         <button
           type="button"
           className={`room-ctl${camActive ? '' : ' off'}`}
           onClick={toggleCam}
           disabled={camUnavailable}
-          title={camUnavailable ? '未检测到摄像头设备' : '摄像头'}
+          title={
+            camUnavailable
+              ? t('meeting.room.camNotDetected')
+              : t('meeting.room.deviceCam')
+          }
         >
           <span className="room-ctl-icon">
             <Icon name="video" size="sm" />
           </span>
-          {camUnavailable ? '无摄像头' : '摄像头'}
+          {camUnavailable ? t('meeting.room.camUnavailable') : t('meeting.room.deviceCam')}
         </button>
         <button
           type="button"
@@ -838,12 +877,12 @@ export default function MeetingRoomPage() {
             if (isLive) {
               void live.toggleScreenShare();
             } else if (live.mode === 'connecting') {
-              flash('正在连接实时会议，请稍候…');
+              flash(t('meeting.room.connectingLive'));
             } else {
               flash(
                 live.error
-                  ? `实时会议未连接：${live.error}`
-                  : '当前为本地演示模式，进入实时会议后才能共享屏幕',
+                  ? t('meeting.room.liveNotConnected', { reason: live.error })
+                  : t('meeting.room.demoShareHint'),
               );
             }
           }}
@@ -851,17 +890,17 @@ export default function MeetingRoomPage() {
           title={
             !isLive
               ? live.mode === 'connecting'
-                ? '正在连接实时会议…'
-                : '实时会议未连接（当前为本地演示）'
+                ? t('meeting.room.connectingShort')
+                : t('meeting.room.notConnectedDemo')
               : live.screenShareSupported
-                ? '共享整个屏幕或单个窗口'
-                : '当前客户端不支持屏幕共享，请使用 Chrome/Edge'
+                ? t('meeting.room.shareHint')
+                : t('meeting.room.shareUnsupported')
           }
         >
           <span className="room-ctl-icon">
             <Icon name="image" size="sm" />
           </span>
-          {live.screenSharing ? '停止共享' : '共享屏幕'}
+          {live.screenSharing ? t('meeting.room.stopShare') : t('meeting.room.shareScreen')}
         </button>
         <button
           type="button"
@@ -872,16 +911,16 @@ export default function MeetingRoomPage() {
             recording.status === 'starting' ||
             recording.status === 'saving'
           }
-          title={recording.supported ? '录制当前屏幕与麦克风' : recording.unsupportedReason}
+          title={recording.supported ? t('meeting.room.recordHint') : recording.unsupportedReason}
         >
           <span className="room-ctl-icon">
             <Icon name="record" size="sm" />
           </span>
           {recording.status === 'recording'
-            ? `停止录制 ${clock(recording.elapsed)}`
+            ? t('meeting.room.stopRecording', { time: clock(recording.elapsed) })
             : recording.status === 'saving'
-              ? `保存中 ${recording.progress}%`
-              : '录制'}
+              ? t('meeting.room.savingProgress', { progress: recording.progress })
+              : t('meeting.room.record')}
         </button>
         <button
           type="button"
@@ -891,7 +930,7 @@ export default function MeetingRoomPage() {
           <span className="room-ctl-icon">
             <Icon name="users" size="sm" />
           </span>
-          成员
+          {t('meeting.room.members')}
         </button>
         <button
           type="button"
@@ -901,7 +940,7 @@ export default function MeetingRoomPage() {
           <span className="room-ctl-icon">
             <Icon name="msg" size="sm" />
           </span>
-          聊天
+          {t('meeting.room.chat')}
         </button>
         <button
           type="button"
@@ -911,7 +950,7 @@ export default function MeetingRoomPage() {
           <span className="room-ctl-icon">
             <Icon name="file" size="sm" />
           </span>
-          会议记录
+          {t('meeting.tab.records')}
         </button>
         <button
           type="button"
@@ -922,18 +961,23 @@ export default function MeetingRoomPage() {
           <span className="room-ctl-icon">
             <Icon name="phone" size="sm" />
           </span>
-          {leaving ? '离开中…' : '离开会议'}
+          {leaving ? t('meeting.action.leaving') : t('meeting.action.leave')}
         </button>
       </footer>
 
       {inviteOpen && (
-        <div className="room-dialog-mask" role="dialog" aria-modal="true" aria-label="邀请参会人">
+        <div
+          className="room-dialog-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('meeting.room.inviteDialogTitle')}
+        >
           <div className="room-dialog room-invite">
-            <h3>邀请参会人</h3>
-            <p>选择同事加入会议；被邀请人刷新会议列表后即可入会。</p>
+            <h3>{t('meeting.room.inviteDialogTitle')}</h3>
+            <p>{t('meeting.room.inviteDialogDesc')}</p>
             <div className="room-invite-list">
               {inviteCandidates.length === 0 ? (
-                <div className="room-invite-empty">没有可邀请的同事</div>
+                <div className="room-invite-empty">{t('meeting.room.noInviteCandidates')}</div>
               ) : (
                 inviteCandidates.map((user) => (
                   <label className="room-invite-item" key={user.id}>
@@ -949,7 +993,7 @@ export default function MeetingRoomPage() {
               )}
             </div>
             <button type="button" className="room-invite-copy" onClick={() => void copyInvite()}>
-              复制邀请信息
+              {t('meeting.room.copyInviteInfo')}
             </button>
             <div className="room-dialog-actions">
               <button
@@ -957,7 +1001,7 @@ export default function MeetingRoomPage() {
                 className="room-dialog-cancel"
                 onClick={() => setInviteOpen(false)}
               >
-                取消
+                {t('meeting.action.cancel')}
               </button>
               <button
                 type="button"
@@ -965,7 +1009,11 @@ export default function MeetingRoomPage() {
                 disabled={inviting}
                 onClick={() => void submitInvite()}
               >
-                {inviting ? '邀请中…' : `邀请${selectedIds.length ? `（${selectedIds.length}）` : ''}`}
+                {inviting
+                  ? t('meeting.room.inviting')
+                  : selectedIds.length
+                    ? t('meeting.room.inviteWithCount', { count: selectedIds.length })
+                    : t('meeting.action.invite')}
               </button>
             </div>
           </div>
@@ -973,27 +1021,32 @@ export default function MeetingRoomPage() {
       )}
 
       {leaveOpen && (
-        <div className="room-dialog-mask" role="dialog" aria-modal="true" aria-label="离开会议">
+        <div
+          className="room-dialog-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t('meeting.action.leave')}
+        >
           <div className="room-dialog">
             <div className="room-dialog-icon">
               <Icon name="video" size="lg" />
             </div>
-            <h3>离开会议？</h3>
-            <p>离开后可随时从会议列表重新进入。</p>
+            <h3>{t('meeting.room.leaveConfirmTitle')}</h3>
+            <p>{t('meeting.room.leaveConfirmDesc')}</p>
             <div className="room-dialog-actions">
               <button
                 type="button"
                 className="room-dialog-cancel"
                 onClick={() => setLeaveOpen(false)}
               >
-                取消
+                {t('meeting.action.cancel')}
               </button>
               <button
                 type="button"
                 className="room-dialog-confirm"
                 onClick={() => void confirmLeave()}
               >
-                离开会议
+                {t('meeting.action.leave')}
               </button>
             </div>
           </div>

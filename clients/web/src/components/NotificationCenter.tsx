@@ -7,8 +7,10 @@
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Icon from './Icons';
+import { useI18n, type MessageKey } from '../i18n';
 import {
-  CATEGORY_LABELS,
+  CATEGORY_LABEL_KEYS,
+  categoryLabel,
   deleteNotificationById,
   getAnnouncement,
   getNotificationCenterState,
@@ -28,19 +30,21 @@ import type { NotificationItem, NotifyPrefs, UserAnnouncementItem } from '../typ
 
 type Tab = 'notifications' | 'announcements' | 'prefs';
 
-function fmtTime(ms: number): string {
+function fmtTime(
+  ms: number,
+  formatDateTime: (value: number, options?: Intl.DateTimeFormatOptions) => string,
+): string {
   if (!ms) return '';
   const d = new Date(ms);
   const now = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
   if (d.toDateString() === now.toDateString()) {
-    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+    return formatDateTime(ms, { hour: '2-digit', minute: '2-digit' });
   }
-  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return formatDateTime(ms, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
-function notificationTitle(item: NotificationItem): string {
-  return item.title?.trim() || item.title_key || CATEGORY_LABELS[item.category] || '通知';
+function notificationTitle(item: NotificationItem, fallback: string): string {
+  return item.title?.trim() || item.title_key || categoryLabel(item.category) || fallback;
 }
 
 function notificationBody(item: NotificationItem): string {
@@ -48,6 +52,7 @@ function notificationBody(item: NotificationItem): string {
 }
 
 export default function NotificationCenter({ onClose }: { onClose: () => void }) {
+  const { t, formatDateTime } = useI18n();
   const [tab, setTab] = useState<Tab>('notifications');
   const [center, setCenter] = useState<NotificationCenterState>(getNotificationCenterState());
   const [onlyUnread, setOnlyUnread] = useState(false);
@@ -61,7 +66,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
   const [prefs, setPrefs] = useState<NotifyPrefs>(() => normalizeNotifyPrefs({}));
   const [prefsLoading, setPrefsLoading] = useState(false);
   const [prefsSaving, setPrefsSaving] = useState(false);
-  const [prefsMsg, setPrefsMsg] = useState<string | null>(null);
+  const [prefsMsg, setPrefsMsg] = useState<{ key?: MessageKey; text?: string } | null>(null);
 
   useEffect(() => subscribeNotificationCenter(() => setCenter(getNotificationCenterState())), []);
 
@@ -130,16 +135,16 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
     setPrefsMsg(null);
     try {
       await saveNotifyPrefs(prefs);
-      setPrefsMsg('已保存');
+      setPrefsMsg({ key: 'notify.prefsSaved' });
     } catch (err) {
-      setPrefsMsg(err instanceof Error ? err.message : '保存失败');
+      setPrefsMsg({ key: 'notify.saveFailed', text: err instanceof Error ? err.message : undefined });
     } finally {
       setPrefsSaving(false);
     }
   };
 
   const categories = useMemo(() => {
-    const keys = Object.keys(CATEGORY_LABELS);
+    const keys = Object.keys(CATEGORY_LABEL_KEYS);
     for (const k of Object.keys(prefs.categories)) if (!keys.includes(k)) keys.push(k);
     return keys;
   }, [prefs.categories]);
@@ -147,7 +152,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
   return (
     <div
       role="dialog"
-      aria-label="通知中心"
+      aria-label={t('shell.notificationCenter')}
       style={{
         position: 'fixed',
         inset: 0,
@@ -185,18 +190,18 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
           }}
         >
           <Icon name="bell" size="sm" />
-          <div style={{ fontWeight: 600, flex: 1 }}>通知中心</div>
-          {(['notifications', 'announcements', 'prefs'] as Tab[]).map((t) => (
+          <div style={{ fontWeight: 600, flex: 1 }}>{t('shell.notificationCenter')}</div>
+          {(['notifications', 'announcements', 'prefs'] as Tab[]).map((tabId) => (
             <button
-              key={t}
+              key={tabId}
               type="button"
-              className={`btn sm ${tab === t ? '' : 'ghost'}`}
-              onClick={() => setTab(t)}
+              className={`btn sm ${tab === tabId ? '' : 'ghost'}`}
+              onClick={() => setTab(tabId)}
             >
-              {t === 'notifications' ? '通知' : t === 'announcements' ? '公告' : '偏好'}
+              {tabId === 'notifications' ? t('notify.tab.notifications') : tabId === 'announcements' ? t('notify.tab.announcements') : t('notify.tab.prefs')}
             </button>
           ))}
-          <button type="button" className="btn ghost sm" onClick={onClose} title="关闭">
+          <button type="button" className="btn ghost sm" onClick={onClose} title={t('shell.close')}>
             <Icon name="close" size="sm" />
           </button>
         </div>
@@ -212,14 +217,14 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                 borderBottom: '1px solid var(--line, #eee)',
               }}
             >
-              <span style={{ fontSize: 12, opacity: 0.7 }}>未读 {center.unread}</span>
+              <span style={{ fontSize: 12, opacity: 0.7 }}>{t('notify.unreadCount', { count: center.unread })}</span>
               <label style={{ fontSize: 12, display: 'flex', gap: 4, alignItems: 'center' }}>
                 <input
                   type="checkbox"
                   checked={onlyUnread}
                   onChange={(e) => setOnlyUnread(e.target.checked)}
                 />
-                只看未读
+                {t('notify.onlyUnread')}
               </label>
               <div style={{ flex: 1 }} />
               <button
@@ -228,7 +233,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                 onClick={() => void pullNow()}
                 disabled={center.loading}
               >
-                {center.loading ? '同步中…' : '刷新'}
+                {center.loading ? t('notify.syncing') : t('notify.refresh')}
               </button>
               <button
                 type="button"
@@ -236,7 +241,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                 onClick={() => void markAllReadNow()}
                 disabled={center.unread === 0}
               >
-                全部已读
+                {t('notify.markAllRead')}
               </button>
             </div>
             {center.error && (
@@ -247,7 +252,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
             <div style={{ flex: 1, overflow: 'auto', padding: 8 }}>
               {visible.length === 0 && (
                 <div style={{ padding: 32, textAlign: 'center', opacity: 0.55 }}>
-                  {center.loading ? '加载中…' : '暂无通知'}
+                  {center.loading ? t('common.loading') : t('notify.emptyNotifications')}
                 </div>
               )}
               {visible.map((item) => (
@@ -276,14 +281,14 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                       <span style={{ fontWeight: item.read_at ? 400 : 600 }}>
-                        {notificationTitle(item)}
+                        {notificationTitle(item, t('notify.fallbackTitle'))}
                       </span>
                       <span style={{ fontSize: 11, opacity: 0.55 }}>
-                        {CATEGORY_LABELS[item.category] ?? item.category}
+                        {categoryLabel(item.category)}
                       </span>
                       <span style={{ flex: 1 }} />
                       <span style={{ fontSize: 11, opacity: 0.55 }}>
-                        {fmtTime(item.created_at)}
+                        {fmtTime(item.created_at, formatDateTime)}
                       </span>
                     </div>
                     {notificationBody(item) && (
@@ -304,7 +309,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                   <button
                     type="button"
                     className="btn ghost sm"
-                    title="删除"
+                    title={t('notify.delete')}
                     onClick={(e) => {
                       e.stopPropagation();
                       void deleteNotificationById(item.notification_id);
@@ -329,7 +334,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                       }
                     }}
                   >
-                    {loadingOlder ? '加载中…' : '加载更早'}
+                    {loadingOlder ? t('common.loading') : t('notify.loadOlder')}
                   </button>
                 </div>
               )}
@@ -339,9 +344,9 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
 
         {tab === 'announcements' && (
           <div style={{ flex: 1, overflow: 'auto', padding: 8 }}>
-            {annLoading && <div style={{ padding: 24, textAlign: 'center' }}>加载中…</div>}
+            {annLoading && <div style={{ padding: 24, textAlign: 'center' }}>{t('common.loading')}</div>}
             {!annLoading && anns.length === 0 && (
-              <div style={{ padding: 32, textAlign: 'center', opacity: 0.55 }}>暂无公告</div>
+              <div style={{ padding: 32, textAlign: 'center', opacity: 0.55 }}>{t('notify.emptyAnnouncements')}</div>
             )}
             {anns.map((ann) => (
               <div
@@ -360,11 +365,11 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                   <Icon name="bell" size="xs" />
                   <span style={{ fontWeight: 600 }}>{ann.title}</span>
                   {ann.priority >= 2 && (
-                    <span style={{ fontSize: 11, color: '#ff4d4f' }}>紧急</span>
+                    <span style={{ fontSize: 11, color: '#ff4d4f' }}>{t('notify.urgent')}</span>
                   )}
                   <span style={{ flex: 1 }} />
                   <span style={{ fontSize: 11, opacity: 0.55 }}>
-                    {fmtTime(ann.created_at)}
+                    {fmtTime(ann.created_at, formatDateTime)}
                   </span>
                 </div>
                 <div style={{ fontSize: 13, opacity: 0.75, marginTop: 4 }}>{ann.body}</div>
@@ -376,10 +381,10 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
         {tab === 'prefs' && (
           <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
             {prefsLoading ? (
-              <div>加载偏好…</div>
+              <div>{t('notify.loadingPrefs')}</div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontWeight: 600 }}>通知类别</div>
+                <div style={{ fontWeight: 600 }}>{t('notify.categories')}</div>
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                   {categories.map((key) => (
                     <label key={key} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -393,11 +398,11 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                           })
                         }
                       />
-                      {CATEGORY_LABELS[key] ?? key}
+                      {categoryLabel(key)}
                     </label>
                   ))}
                 </div>
-                <div style={{ fontWeight: 600, marginTop: 6 }}>免打扰时段</div>
+                <div style={{ fontWeight: 600, marginTop: 6 }}>{t('notify.quietHours')}</div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <input
                     type="checkbox"
@@ -409,7 +414,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                       })
                     }
                   />
-                  开启免打扰（紧急公告仍可穿透）
+                  {t('notify.quietHoursEnable')}
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <input
@@ -422,7 +427,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                       })
                     }
                   />
-                  <span>至</span>
+                  <span>{t('notify.quietHoursTo')}</span>
                   <input
                     type="time"
                     value={prefs.quiet_hours.end}
@@ -440,7 +445,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                     checked={prefs.desktop}
                     onChange={(e) => setPrefs({ ...prefs, desktop: e.target.checked })}
                   />
-                  桌面通知（Web / Tauri 原生通知）
+                  {t('notify.desktop')}
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <input
@@ -448,7 +453,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                     checked={prefs.sound}
                     onChange={(e) => setPrefs({ ...prefs, sound: e.target.checked })}
                   />
-                  提示音
+                  {t('notify.sound')}
                 </label>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 4 }}>
                   <button
@@ -457,7 +462,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                     disabled={prefsSaving}
                     onClick={() => void savePrefs()}
                   >
-                    {prefsSaving ? '保存中…' : '保存偏好'}
+                    {prefsSaving ? t('notify.saving') : t('notify.savePrefs')}
                   </button>
                   <button
                     type="button"
@@ -465,15 +470,19 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
                     onClick={async () => {
                       try {
                         await registerCurrentDevice();
-                        setPrefsMsg('当前设备已登记');
+                        setPrefsMsg({ key: 'notify.deviceRegistered' });
                       } catch (err) {
-                        setPrefsMsg(err instanceof Error ? err.message : '设备登记失败');
+                        setPrefsMsg({ key: 'notify.deviceRegisterFailed', text: err instanceof Error ? err.message : undefined });
                       }
                     }}
                   >
-                    登记当前设备
+                    {t('notify.registerDevice')}
                   </button>
-                  {prefsMsg && <span style={{ fontSize: 12, opacity: 0.75 }}>{prefsMsg}</span>}
+                  {prefsMsg && (
+                    <span style={{ fontSize: 12, opacity: 0.75 }}>
+                      {prefsMsg.text ?? (prefsMsg.key ? t(prefsMsg.key) : '')}
+                    </span>
+                  )}
                 </div>
               </div>
             )}
@@ -502,13 +511,13 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
               }}
               onClick={(e) => e.stopPropagation()}
             >
-              <div style={{ fontWeight: 600, fontSize: 16 }}>{notificationTitle(detail)}</div>
+              <div style={{ fontWeight: 600, fontSize: 16 }}>{notificationTitle(detail, t('notify.fallbackTitle'))}</div>
               <div style={{ fontSize: 12, opacity: 0.6, margin: '6px 0 12px' }}>
-                {CATEGORY_LABELS[detail.category] ?? detail.category} ·{' '}
-                {fmtTime(detail.created_at)}
+                {categoryLabel(detail.category)} ·{' '}
+                {fmtTime(detail.created_at, formatDateTime)}
               </div>
               <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
-                {notificationBody(detail) || '（无正文）'}
+                {notificationBody(detail) || t('mail.noBody')}
               </div>
               {Object.keys(detail.payload ?? {}).length > 0 && (
                 <pre
@@ -527,7 +536,7 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
               )}
               <div style={{ textAlign: 'right', marginTop: 12 }}>
                 <button type="button" className="btn sm" onClick={() => setDetail(null)}>
-                  关闭
+                  {t('shell.close')}
                 </button>
               </div>
             </div>
@@ -558,17 +567,17 @@ export default function NotificationCenter({ onClose }: { onClose: () => void })
             >
               <div style={{ fontWeight: 600, fontSize: 16 }}>{annDetail.title}</div>
               <div style={{ fontSize: 12, opacity: 0.6, margin: '6px 0 12px' }}>
-                系统公告 · {fmtTime(annDetail.created_at)}
+                {t('notify.systemAnnouncementTime', { time: fmtTime(annDetail.created_at, formatDateTime) })}
               </div>
               <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{annDetail.body}</div>
               {typeof annDetail.payload?.deep_link === 'string' && (
                 <div style={{ marginTop: 10, fontSize: 12, opacity: 0.75 }}>
-                  相关链接：{annDetail.payload.deep_link}
+                  {t('notify.relatedLink', { link: annDetail.payload.deep_link })}
                 </div>
               )}
               <div style={{ textAlign: 'right', marginTop: 12 }}>
                 <button type="button" className="btn sm" onClick={() => setAnnDetail(null)}>
-                  关闭
+                  {t('shell.close')}
                 </button>
               </div>
             </div>

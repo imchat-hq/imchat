@@ -8,12 +8,14 @@ import {
   type SystemOverview,
 } from '../api';
 import { fmtBytes, fmtTime, fmtUptime, Meter, Sparkline } from '../components/monitor';
+import { useI18n } from '../i18n';
 
 const HISTORY_LEN = 40;
 const REFRESH_MS = 5000;
 
 /** 监控面板（首页）：本节点资源 + 各服务运行状态，5s 自动刷新 */
 export default function DashboardPage() {
+  const { t, locale } = useI18n();
   const [data, setData] = useState<SystemOverview | null>(null);
   const [error, setError] = useState('');
   const [stale, setStale] = useState(false);
@@ -33,15 +35,15 @@ export default function DashboardPage() {
         setStale(false);
       } catch (e) {
         if (cancelled) return;
-        setError(e instanceof Error ? e.message : '采集失败');
+        setError(e instanceof Error ? e.message : t('dashboard.collectFailed'));
         setStale(true);
       }
     }
     tick();
-    const t = setInterval(tick, REFRESH_MS);
+    const timer = setInterval(tick, REFRESH_MS);
     return () => {
       cancelled = true;
-      clearInterval(t);
+      clearInterval(timer);
     };
   }, []);
 
@@ -49,7 +51,7 @@ export default function DashboardPage() {
     return error ? (
       <div className="page-error">{error}</div>
     ) : (
-      <div className="page-center">正在采集节点指标…</div>
+      <div className="page-center">{t('dashboard.collecting')}</div>
     );
   }
 
@@ -60,20 +62,24 @@ export default function DashboardPage() {
     <div>
       <Row justify="space-between" align="top" gutter={[12, 8]}>
         <Col flex="auto">
-          <h2 className="page-title">监控面板</h2>
+          <h2 className="page-title">{t('nav.dashboard')}</h2>
           <p className="page-desc">
-            节点 {h.hostname} · {h.kernel_version} · 开机 {fmtUptime(h.host_uptime_secs)} ·
-            采集于 {fmtTime(data.collected_at)}
+            {t('dashboard.metaSummary', {
+              hostname: h.hostname,
+              kernel: h.kernel_version,
+              uptime: fmtUptime(h.host_uptime_secs),
+              time: fmtTime(data.collected_at, locale),
+            })}
             {stale && (
               <Tag color="warning" style={{ marginLeft: 8 }}>
-                刷新失败，显示最近数据
+                {t('dashboard.staleTag')}
               </Tag>
             )}
           </p>
         </Col>
         <Col flex="none">
           <Tag color={upCount === data.services.length ? 'success' : 'warning'}>
-            服务 {upCount}/{data.services.length} 在线
+            {t('dashboard.servicesOnline', { up: upCount, total: data.services.length })}
           </Tag>
         </Col>
       </Row>
@@ -83,20 +89,24 @@ export default function DashboardPage() {
         <Col xs={24} md={12} xl={6}>
           <Card style={{ height: '100%' }}>
             <Statistic
-              title={`CPU（${h.cpu_count} 核）`}
+              title={t('dashboard.cpuTitle', { count: h.cpu_count })}
               value={h.cpu_percent}
               precision={1}
               suffix="%"
             />
             <Sparkline data={cpuHist.current} />
             <div className="card-foot">
-              负载 {h.load_1.toFixed(2)} / {h.load_5.toFixed(2)} / {h.load_15.toFixed(2)}
+              {t('dashboard.loadAvg', {
+                l1: h.load_1.toFixed(2),
+                l5: h.load_5.toFixed(2),
+                l15: h.load_15.toFixed(2),
+              })}
             </div>
           </Card>
         </Col>
         <Col xs={24} md={12} xl={6}>
           <Card style={{ height: '100%' }}>
-            <Statistic title="内存" value={h.mem_percent} precision={1} suffix="%" />
+            <Statistic title={t('dashboard.memory')} value={h.mem_percent} precision={1} suffix="%" />
             <Sparkline data={memHist.current} color="#38bdf8" />
             <div className="card-foot">
               {fmtBytes(h.mem_used_bytes)} / {fmtBytes(h.mem_total_bytes)}
@@ -106,7 +116,7 @@ export default function DashboardPage() {
         <Col xs={24} md={12} xl={6}>
           <Card style={{ height: '100%' }}>
             <Statistic
-              title="交换分区"
+              title={t('dashboard.swap')}
               value={h.swap_total_bytes > 0 ? (h.swap_used_bytes / h.swap_total_bytes) * 100 : '—'}
               precision={h.swap_total_bytes > 0 ? 1 : undefined}
               suffix={h.swap_total_bytes > 0 ? '%' : undefined}
@@ -114,14 +124,14 @@ export default function DashboardPage() {
             <div className="card-foot">
               {h.swap_total_bytes > 0
                 ? `${fmtBytes(h.swap_used_bytes)} / ${fmtBytes(h.swap_total_bytes)}`
-                : '未配置 swap'}
+                : t('dashboard.swapUnconfigured')}
             </div>
           </Card>
         </Col>
         <Col xs={24} md={12} xl={6}>
           <Card style={{ height: '100%' }}>
             <Statistic
-              title={`磁盘（${h.disks.length} 个挂载点）`}
+              title={t('dashboard.diskTitle', { count: h.disks.length })}
               value={h.disks.length > 0 ? h.disks[0].used_percent : '—'}
               precision={h.disks.length > 0 ? 0 : undefined}
               suffix={h.disks.length > 0 ? '%' : undefined}
@@ -129,8 +139,12 @@ export default function DashboardPage() {
             {h.disks.length > 0 && <Meter pct={h.disks[0].used_percent} />}
             <div className="card-foot">
               {h.disks.length > 0
-                ? `${h.disks[0].mount} 已用 ${h.disks[0].used_percent.toFixed(0)}%（余 ${fmtBytes(h.disks[0].free_bytes)}）`
-                : '无数据'}
+                ? t('dashboard.diskFoot', {
+                    mount: h.disks[0].mount,
+                    used: h.disks[0].used_percent.toFixed(0),
+                    free: fmtBytes(h.disks[0].free_bytes),
+                  })
+                : t('dashboard.noData')}
             </div>
           </Card>
         </Col>
@@ -138,7 +152,7 @@ export default function DashboardPage() {
 
       {/* 磁盘明细 */}
       {h.disks.length > 0 && (
-        <Card title="磁盘明细" style={{ marginTop: 16 }}>
+        <Card title={t('dashboard.diskDetail')} style={{ marginTop: 16 }}>
           <Table<DiskInfo>
             rowKey="mount"
             dataSource={h.disks}
@@ -146,13 +160,13 @@ export default function DashboardPage() {
             size="middle"
             columns={[
               {
-                title: '挂载点',
+                title: t('dashboard.colMount'),
                 dataIndex: 'mount',
                 render: (v: string) => <span className="mono">{v}</span>,
               },
-              { title: '文件系统', dataIndex: 'fs' },
+              { title: t('dashboard.colFilesystem'), dataIndex: 'fs' },
               {
-                title: '使用率',
+                title: t('dashboard.colUsage'),
                 width: 220,
                 render: (_, d) => (
                   <div className="meter-cell">
@@ -162,12 +176,12 @@ export default function DashboardPage() {
                 ),
               },
               {
-                title: '总量',
+                title: t('dashboard.colTotal'),
                 dataIndex: 'total_bytes',
                 render: (v: number) => fmtBytes(v),
               },
               {
-                title: '可用',
+                title: t('dashboard.colFree'),
                 dataIndex: 'free_bytes',
                 render: (v: number) => fmtBytes(v),
               },
@@ -178,8 +192,8 @@ export default function DashboardPage() {
 
       {/* 服务状态 */}
       <Card
-        title="服务运行状态"
-        extra={<Link to="/services">服务管理 →</Link>}
+        title={t('dashboard.servicesStatus')}
+        extra={<Link to="/services">{t('dashboard.servicesLink')}</Link>}
         style={{ marginTop: 16 }}
       >
         <Table<ServiceStatusView>
@@ -189,7 +203,7 @@ export default function DashboardPage() {
           size="middle"
           columns={[
             {
-              title: '服务',
+              title: t('dashboard.colService'),
               width: 150,
               render: (_, s) => (
                 <div>
@@ -199,31 +213,37 @@ export default function DashboardPage() {
               ),
             },
             {
-              title: '状态',
+              title: t('dashboard.colStatus'),
               width: 80,
               render: (_, s) => (
-                <Tag color={s.up ? 'success' : 'error'}>{s.up ? '在线' : '离线'}</Tag>
+                <Tag color={s.up ? 'success' : 'error'}>
+                  {s.up ? t('dashboard.online') : t('dashboard.offline')}
+                </Tag>
               ),
             },
             {
-              title: '版本',
+              title: t('dashboard.colVersion'),
               render: (_, s) => <span className="mono">{s.version ?? '—'}</span>,
             },
             {
-              title: '节点',
+              title: t('dashboard.colNode'),
               render: (_, s) => <span className="mono">{s.node ?? '—'}</span>,
             },
             {
-              title: '监听',
+              title: t('dashboard.colListen'),
               render: (_, s) => <span className="mono">{s.listen ?? '—'}</span>,
             },
             {
-              title: '运行时长',
+              title: t('dashboard.colUptime'),
               render: (_, s) =>
-                s.up ? fmtUptime(s.uptime_secs) : <span className="text-danger">{s.error ?? '不可达'}</span>,
+                s.up ? (
+                  fmtUptime(s.uptime_secs)
+                ) : (
+                  <span className="text-danger">{s.error ?? t('dashboard.unreachable')}</span>
+                ),
             },
             {
-              title: '内存',
+              title: t('dashboard.colMemory'),
               render: (_, s) => (s.up ? fmtBytes(s.rss_bytes) : '—'),
             },
             {

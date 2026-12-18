@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { searchMessages } from '../api/im';
 import type { ChatMessage, UserSummary } from '../types';
+import { useI18n, msg } from '../i18n';
 import Avatar from './Avatar';
 import Icon from './Icons';
 
@@ -29,11 +30,13 @@ interface Filters {
 const PAGE_SIZE = 50;
 
 function historyText(m: ChatMessage): string {
-  if (m.payload.recall) return '撤回了一条消息';
-  if (m.payload.meeting_invite) return `[会议邀请] ${m.payload.meeting_invite.title}`;
+  if (m.payload.recall) return msg('chat.msg.recalled');
+  if (m.payload.meeting_invite) {
+    return msg('chat.msg.meetingInvite', { title: m.payload.meeting_invite.title });
+  }
   if (m.payload.text) return m.payload.text;
-  if (m.payload.file) return `[文件] ${m.payload.file.name}`;
-  return '[消息]';
+  if (m.payload.file) return msg('chat.msg.file', { name: m.payload.file.name });
+  return msg('chat.msg.generic');
 }
 
 function fmtTime(ts: number): string {
@@ -56,6 +59,7 @@ export default function ChatHistoryModal({
   onClose,
   onJump,
 }: Props) {
+  const { t } = useI18n();
   const [keyword, setKeyword] = useState('');
   const [senderId, setSenderId] = useState('');
   const [fromDate, setFromDate] = useState('');
@@ -98,7 +102,7 @@ export default function ChatHistoryModal({
         setHasMore(msgs.length === PAGE_SIZE);
       } catch (e) {
         if (id !== reqIdRef.current) return;
-        setError(e instanceof Error ? e.message : '查询失败');
+        setError(e instanceof Error ? e.message : msg('chat.history.errorQuery'));
       } finally {
         if (id === reqIdRef.current) {
           setLoading(false);
@@ -126,7 +130,7 @@ export default function ChatHistoryModal({
   const applyFilters = (e: FormEvent) => {
     e.preventDefault();
     if (fromDate && toDate && fromDate > toDate) {
-      setError('开始日期不能晚于结束日期');
+      setError(msg('chat.history.errorDateRange'));
       return;
     }
     const fromTs = fromDate ? new Date(`${fromDate}T00:00:00`).getTime() : undefined;
@@ -159,12 +163,12 @@ export default function ChatHistoryModal({
       <div
         className="modal history-modal"
         role="dialog"
-        aria-label="历史消息"
+        aria-label={t('chat.history.title')}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <span>历史消息 · {title}</span>
-          <button type="button" onClick={onClose} title="关闭">
+          <span>{t('chat.history.heading', { title })}</span>
+          <button type="button" onClick={onClose} title={t('chat.action.close')}>
             <Icon name="close" size="sm" />
           </button>
         </div>
@@ -175,17 +179,17 @@ export default function ChatHistoryModal({
             <input
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
-              placeholder="按内容搜索"
+              placeholder={t('chat.history.searchPlaceholder')}
             />
           </label>
           <label className="hist-field">
             <Icon name="user" size="xs" />
             <select value={senderId} onChange={(e) => setSenderId(e.target.value)}>
-              <option value="">全部成员</option>
+              <option value="">{t('chat.history.allMembers')}</option>
               {members.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.display_name}
-                  {m.id === meId ? '（我）' : ''}
+                  {m.id === meId ? t('chat.history.meSuffix') : ''}
                 </option>
               ))}
             </select>
@@ -197,24 +201,24 @@ export default function ChatHistoryModal({
               value={fromDate}
               max={toDate || undefined}
               onChange={(e) => setFromDate(e.target.value)}
-              aria-label="开始日期"
+              aria-label={t('chat.history.startDate')}
             />
           </label>
-          <span className="hist-sep">至</span>
+          <span className="hist-sep">{t('chat.history.to')}</span>
           <label className="hist-field">
             <input
               type="date"
               value={toDate}
               min={fromDate || undefined}
               onChange={(e) => setToDate(e.target.value)}
-              aria-label="结束日期"
+              aria-label={t('chat.history.endDate')}
             />
           </label>
           <button type="submit" className="hist-btn primary">
-            查询
+            {t('chat.history.query')}
           </button>
           <button type="button" className="hist-btn" onClick={resetFilters}>
-            重置
+            {t('chat.history.reset')}
           </button>
         </form>
 
@@ -222,9 +226,9 @@ export default function ChatHistoryModal({
 
         <div className="hist-list">
           {loading ? (
-            <div className="modal-empty">查询中…</div>
+            <div className="modal-empty">{t('chat.history.querying')}</div>
           ) : items.length === 0 ? (
-            <div className="modal-empty">没有匹配的历史消息</div>
+            <div className="modal-empty">{t('chat.history.empty')}</div>
           ) : (
             items.map((m) => {
               const mine = m.sender_id === meId;
@@ -232,14 +236,14 @@ export default function ChatHistoryModal({
               const self = mine ? memberMap.get(meId) : undefined;
               // 自己发送的消息同样展示通讯录/个人资料中的原始昵称（不显示为“我”）
               const name = mine
-                ? meName || self?.display_name || '我'
-                : sender?.display_name || '未知用户';
+                ? meName || self?.display_name || t('chat.info.me')
+                : sender?.display_name || t('chat.sender.unknownUser');
               return (
                 <button
                   type="button"
                   className="hist-item"
                   key={m.msg_id}
-                  title="点击跳转到该消息"
+                  title={t('chat.history.jumpTitle')}
                   onClick={() => onJump(m)}
                 >
                   <Avatar
@@ -267,13 +271,13 @@ export default function ChatHistoryModal({
           {items.length > 0 && hasMore && (
             <div className="hist-more">
               <button type="button" className="hist-btn" onClick={loadMore} disabled={loadingMore}>
-                {loadingMore ? '加载中…' : '加载更多匹配结果'}
+                {loadingMore ? t('common.loading') : t('chat.history.loadMore')}
               </button>
             </div>
           )}
         </div>
 
-        <div className="hist-foot">按时间倒序展示匹配结果，每页最多 50 条；点击结果可跳转到对应消息</div>
+        <div className="hist-foot">{t('chat.history.footer')}</div>
       </div>
     </div>
   );

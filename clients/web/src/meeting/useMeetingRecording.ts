@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { uploadFile } from '../api/files';
 import { isDesktopShell } from '../api/tauriBridge';
+import { msg } from '../i18n/core';
 
 export type RecordingStatus = 'idle' | 'starting' | 'recording' | 'saving';
 
@@ -29,18 +30,18 @@ function pickMimeType(): string {
 }
 
 function supportError(): string {
-  if (typeof navigator === 'undefined') return '当前环境不支持录制';
+  if (typeof navigator === 'undefined') return msg('meeting.recording.unsupportedEnv');
   if (!navigator.mediaDevices?.getDisplayMedia) {
-    return '当前客户端不支持屏幕录制，请使用 Chrome/Edge 打开会议';
+    return msg('meeting.recording.unsupportedScreen');
   }
-  if (typeof MediaRecorder === 'undefined') return '当前客户端不支持 MediaRecorder';
-  if (!pickMimeType()) return '当前客户端不支持视频录制格式';
+  if (typeof MediaRecorder === 'undefined') return msg('meeting.recording.unsupportedRecorder');
+  if (!pickMimeType()) return msg('meeting.recording.unsupportedFormat');
   return '';
 }
 
 function safeTitle(raw: string): string {
   const name = raw.replace(/[\\/:*?"<>|\n\r\t]/g, '_').trim().slice(0, 60);
-  return name || '会议录制';
+  return name || msg('meeting.recording.defaultTitle');
 }
 
 function timestamp(date = new Date()): string {
@@ -182,14 +183,14 @@ export function useMeetingRecording({ title, onNotice, onError }: Options) {
             new File([blob], filename, { type: blob.type }),
             (pct) => setProgress(pct),
           );
-          noticeRef.current(`录制已保存到「我的文件」：${filename}`);
+          noticeRef.current(msg('meeting.recording.savedToFiles', { filename }));
         } else {
           downloadBlob(blob, filename);
-          noticeRef.current(`录制已保存：${filename}`);
+          noticeRef.current(msg('meeting.recording.saved', { filename }));
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        errorRef.current(`保存录制失败：${message}`);
+        errorRef.current(msg('meeting.recording.saveFailed', { message }));
       } finally {
         updateStatus('idle');
         setElapsed(0);
@@ -269,14 +270,14 @@ export function useMeetingRecording({ title, onNotice, onError }: Options) {
       timerRef.current = window.setInterval(() => {
         setElapsed(Math.floor((Date.now() - startedAtRef.current) / 1000));
       }, 500);
-      noticeRef.current('录制已开始，再次点击「录制」即可停止并保存');
+      noticeRef.current(msg('meeting.recording.started'));
     } catch (error) {
       updateStatus('idle');
       cleanupRef.current();
       cleanupRef.current = () => {};
       if (isUserCancel(error)) return;
       const message = error instanceof Error ? error.message : String(error);
-      errorRef.current(`无法开始录制：${message}`);
+      errorRef.current(msg('meeting.recording.startFailed', { message }));
     }
   }, [clearTimer, finalize, stop, unsupported, updateStatus]);
 

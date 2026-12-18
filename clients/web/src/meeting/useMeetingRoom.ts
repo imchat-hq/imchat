@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Room, RoomEvent, Track } from 'livekit-client';
 import { joinMeeting } from '../api/meetings';
+import { msg } from '../i18n/core';
 import {
   bindRoomEvents,
   createMeetingRoom,
@@ -120,7 +121,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
           setPhase('disconnected');
           setMode('fallback');
           setParticipants([]);
-          noticeRef.current?.('已断开与会议服务的连接');
+          noticeRef.current?.(msg('meeting.room.disconnected'));
         });
         // 主持人请求停止共享（Data Packet 仅接受主持人身份）
         room.on(RoomEvent.DataReceived, (payload, participant) => {
@@ -131,7 +132,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
             if (!room.localParticipant.isScreenShareEnabled) return;
             void room.localParticipant.setScreenShareEnabled(false).then(() => {
               syncView();
-              noticeRef.current?.('主持人已停止你的屏幕共享');
+              noticeRef.current?.(msg('meeting.room.hostStoppedShare'));
             });
           } catch {
             /* 非本协议数据包，忽略 */
@@ -152,9 +153,9 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
         } catch (e) {
           if (isDeviceMissing(e)) {
             setMicAvailable(false);
-            noticeRef.current?.('未检测到麦克风设备，当前以静音状态入会');
+            noticeRef.current?.(msg('meeting.room.micMissingJoin'));
           } else {
-            noticeRef.current?.('未获得麦克风权限，当前以静音状态入会');
+            noticeRef.current?.(msg('meeting.room.micDeniedJoin'));
           }
         }
         syncView();
@@ -164,7 +165,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
         setMode('fallback');
         setPhase('idle');
         setError(errorText(e));
-        noticeRef.current?.('实时音视频未连接，当前为本地演示模式');
+        noticeRef.current?.(msg('meeting.room.liveFailedDemo'));
       }
     })();
 
@@ -193,7 +194,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
       await room.startAudio();
       setAudioBlocked(!room.canPlaybackAudio);
     } catch {
-      noticeRef.current?.('无法开启声音，请检查系统音量或浏览器权限');
+      noticeRef.current?.(msg('meeting.room.audioUnlockFailed'));
     }
   }, []);
 
@@ -201,7 +202,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
     const room = roomRef.current;
     if (!room) return;
     if (micAvailable === false) {
-      noticeRef.current?.('未检测到麦克风设备');
+      noticeRef.current?.(msg('meeting.room.micNotDetected'));
       return;
     }
     try {
@@ -213,9 +214,9 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
       if (isDeviceMissing(e)) {
         setMicAvailable(false);
         syncView();
-        noticeRef.current?.('未检测到麦克风设备');
+        noticeRef.current?.(msg('meeting.room.micNotDetected'));
       } else {
-        noticeRef.current?.(`麦克风操作失败：${errorText(e)}`);
+        noticeRef.current?.(msg('meeting.room.micToggleFailed', { reason: errorText(e) }));
       }
     }
   }, [micAvailable, refreshDevices, syncView]);
@@ -224,7 +225,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
     const room = roomRef.current;
     if (!room) return;
     if (camAvailable === false) {
-      noticeRef.current?.('未检测到摄像头设备');
+      noticeRef.current?.(msg('meeting.room.camNotDetected'));
       return;
     }
     try {
@@ -236,9 +237,9 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
       if (isDeviceMissing(e)) {
         setCamAvailable(false);
         syncView();
-        noticeRef.current?.('未检测到摄像头设备');
+        noticeRef.current?.(msg('meeting.room.camNotDetected'));
       } else {
-        noticeRef.current?.(`摄像头操作失败：${errorText(e)}`);
+        noticeRef.current?.(msg('meeting.room.camToggleFailed', { reason: errorText(e) }));
       }
     }
   }, [camAvailable, refreshDevices, syncView]);
@@ -248,7 +249,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
     const room = roomRef.current;
     if (!room) return;
     if (!supportsScreenShare()) {
-      noticeRef.current?.('当前客户端不支持屏幕共享，请使用 Chrome/Edge 打开会议');
+      noticeRef.current?.(msg('meeting.room.shareUnsupportedOpen'));
       return;
     }
     const enabled = room.localParticipant.isScreenShareEnabled;
@@ -258,7 +259,7 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
         return !!publication && !publication.isMuted;
       });
       if (occupied) {
-        noticeRef.current?.('已有成员正在共享屏幕，请等待其结束');
+        noticeRef.current?.(msg('meeting.room.shareOccupied'));
         return;
       }
     }
@@ -266,19 +267,19 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
       await room.localParticipant.setScreenShareEnabled(!enabled, { audio: true });
       syncView();
       if (enabled) {
-        noticeRef.current?.('屏幕共享已停止');
+        noticeRef.current?.(msg('meeting.room.shareStopped'));
       } else {
         const sharedAudio = room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
         noticeRef.current?.(
           sharedAudio
-            ? '屏幕共享已开始'
-            : '屏幕共享已开始（当前环境不支持系统音频，仅共享画面）',
+            ? msg('meeting.room.shareStarted')
+            : msg('meeting.room.shareStartedNoAudio'),
         );
       }
     } catch (e) {
       // 用户在系统共享栏取消：不提示错误
       if (e instanceof DOMException && e.name === 'NotAllowedError') return;
-      noticeRef.current?.(`屏幕共享失败：${errorText(e)}`);
+      noticeRef.current?.(msg('meeting.room.shareFailed', { reason: errorText(e) }));
     }
   }, [syncView]);
 
@@ -292,9 +293,9 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
         reliable: true,
         destinationIdentities: [identity],
       });
-      noticeRef.current?.('已请求对方停止共享');
+      noticeRef.current?.(msg('meeting.room.stopShareRequested'));
     } catch (e) {
-      noticeRef.current?.(`请求失败：${errorText(e)}`);
+      noticeRef.current?.(msg('meeting.room.requestFailed', { reason: errorText(e) }));
     }
   }, []);
 
@@ -303,9 +304,13 @@ export function useMeetingRoom({ meetingId, enabled, hostId, onNotice }: Options
     if (!room) return;
     try {
       await room.switchActiveDevice(kind, deviceId);
-      noticeRef.current?.(kind === 'audioinput' ? '已切换麦克风' : '已切换摄像头');
+      noticeRef.current?.(
+        kind === 'audioinput'
+          ? msg('meeting.room.switchedMic')
+          : msg('meeting.room.switchedCam'),
+      );
     } catch (e) {
-      noticeRef.current?.(`设备切换失败：${errorText(e)}`);
+      noticeRef.current?.(msg('meeting.room.deviceSwitchFailed', { reason: errorText(e) }));
     }
   }, []);
 

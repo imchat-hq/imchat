@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
+import { useI18n } from '../i18n';
 import './dialog.css';
 
 export interface DialogProps {
@@ -25,12 +26,13 @@ export function Dialog({
   footer,
   className = '',
 }: DialogProps) {
+  const { t } = useI18n();
   return (
     <BaseDialog.Root open={open} onOpenChange={onOpenChange}>
       <BaseDialog.Portal>
         <BaseDialog.Backdrop className="ui-dialog__backdrop" />
         <BaseDialog.Popup className={`ui-dialog__popup ${className}`.trim()}>
-          <BaseDialog.Close className="ui-dialog__close" aria-label="关闭">
+          <BaseDialog.Close className="ui-dialog__close" aria-label={t('ui.close')}>
             ×
           </BaseDialog.Close>
           {title && <BaseDialog.Title className="ui-dialog__title">{title}</BaseDialog.Title>}

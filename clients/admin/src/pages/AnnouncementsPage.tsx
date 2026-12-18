@@ -15,27 +15,35 @@ import {
   type AnnouncementStats,
   type AnnouncementStatus,
 } from '../api';
+import { useI18n, type Locale, type MessageKey, type TranslateParams } from '../i18n';
 
-const STATUS_META: Record<AnnouncementStatus, { text: string; color: string }> = {
-  draft: { text: '草稿', color: 'default' },
-  scheduled: { text: '定时待发', color: 'blue' },
-  publishing: { text: '投放中', color: 'processing' },
-  published: { text: '已发布', color: 'success' },
-  withdrawn: { text: '已撤回', color: 'default' },
+type TranslateFn = (key: MessageKey, params?: TranslateParams) => string;
+
+const STATUS_META: Record<AnnouncementStatus, { labelKey: MessageKey; color: string }> = {
+  draft: { labelKey: 'announcements.status.draft', color: 'default' },
+  scheduled: { labelKey: 'announcements.status.scheduled', color: 'blue' },
+  publishing: { labelKey: 'announcements.status.publishing', color: 'processing' },
+  published: { labelKey: 'announcements.status.published', color: 'success' },
+  withdrawn: { labelKey: 'announcements.status.withdrawn', color: 'default' },
 };
 
-const PRIORITY_OPTIONS = [
-  { value: 0, label: '普通 (0)' },
-  { value: 1, label: '重要 (1)' },
-  { value: 2, label: '紧急（穿透免打扰）(2)' },
-  { value: 3, label: '最高 (3)' },
+const PRIORITY_OPTIONS: { value: number; labelKey: MessageKey }[] = [
+  { value: 0, labelKey: 'announcements.priority.normal' },
+  { value: 1, labelKey: 'announcements.priority.important' },
+  { value: 2, labelKey: 'announcements.priority.urgent' },
+  { value: 3, labelKey: 'announcements.priority.highest' },
 ];
 
-function fmtTime(ms?: number | null): string {
+function fmtTime(ms: number | null | undefined, locale: Locale): string {
   if (!ms) return '—';
-  const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  return new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
 }
 
 function toMs(localDateTime: string): number | undefined {
@@ -95,7 +103,7 @@ function buildAudience(e: EditorState): AnnouncementAudience {
   return aud;
 }
 
-function buildInput(e: EditorState): AnnouncementInput {
+function buildInput(e: EditorState, t: TranslateFn): AnnouncementInput {
   let payload: Record<string, unknown> = {};
   const raw = e.payloadText.trim();
   if (raw) {
@@ -104,10 +112,14 @@ function buildInput(e: EditorState): AnnouncementInput {
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         payload = parsed as Record<string, unknown>;
       } else {
-        throw new Error('payload 必须为 JSON 对象');
+        throw new Error(t('announcements.error.payloadNotObject'));
       }
     } catch (err) {
-      throw new Error(`payload JSON 非法：${err instanceof Error ? err.message : String(err)}`);
+      throw new Error(
+        t('announcements.error.payloadInvalid', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
     }
   }
   const input: AnnouncementInput = {
@@ -123,6 +135,7 @@ function buildInput(e: EditorState): AnnouncementInput {
 }
 
 export default function AnnouncementsPage() {
+  const { t, locale } = useI18n();
   const [rows, setRows] = useState<Announcement[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>('');
@@ -145,11 +158,11 @@ export default function AnnouncementsPage() {
       });
       setRows(res.announcements ?? []);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '加载公告失败');
+      message.error(err instanceof Error ? err.message : t('announcements.error.loadFailed'));
     } finally {
       setLoading(false);
     }
-  }, [statusFilter]);
+  }, [statusFilter, t]);
 
   useEffect(() => {
     void refresh();
@@ -188,7 +201,7 @@ export default function AnnouncementsPage() {
       const res = await previewAnnouncementAudience(editorAudience);
       setPreviewTotal(res.total);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '受众预估失败');
+      message.error(err instanceof Error ? err.message : t('announcements.error.previewFailed'));
     } finally {
       setPreviewing(false);
     }
@@ -198,7 +211,7 @@ export default function AnnouncementsPage() {
     if (!editor) return;
     setSaving(true);
     try {
-      const input = buildInput(editor);
+      const input = buildInput(editor, t);
       if (editor.id) {
         const patch: Partial<AnnouncementInput> = {
           title: input.title,
@@ -209,15 +222,15 @@ export default function AnnouncementsPage() {
         };
         if (input.expire_at) patch.expire_at = input.expire_at;
         await updateAnnouncement(editor.id, patch);
-        message.success('公告已更新');
+        message.success(t('announcements.success.updated'));
       } else {
         await createAnnouncement(input);
-        message.success('公告草稿已创建');
+        message.success(t('announcements.success.draftCreated'));
       }
       setEditor(null);
       await refresh();
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '保存失败');
+      message.error(err instanceof Error ? err.message : t('announcements.error.saveFailed'));
     } finally {
       setSaving(false);
     }
@@ -242,15 +255,15 @@ export default function AnnouncementsPage() {
       const at = toMs(publishAt);
       if (at && at > Date.now()) {
         await publishAnnouncement(publishTarget.id, { confirm: false, publish_at: at });
-        message.success('已设置定时发布');
+        message.success(t('announcements.success.scheduled'));
       } else {
         await publishAnnouncement(publishTarget.id, { confirm: true });
-        message.success('公告已发布并下发投放');
+        message.success(t('announcements.success.published'));
       }
       setPublishTarget(null);
       await refresh();
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '发布失败');
+      message.error(err instanceof Error ? err.message : t('announcements.error.publishFailed'));
     } finally {
       setPublishing(false);
     }
@@ -258,18 +271,18 @@ export default function AnnouncementsPage() {
 
   const doWithdraw = (a: Announcement) => {
     Modal.confirm({
-      title: '确认撤回公告？',
-      content: `撤回「${a.title}」后，已生成的用户通知将被删除，未开始的投放任务将取消。`,
-      okText: '确认撤回',
+      title: t('announcements.withdraw.title'),
+      content: t('announcements.withdraw.content', { title: a.title }),
+      okText: t('announcements.withdraw.ok'),
       okButtonProps: { danger: true },
-      cancelText: '取消',
+      cancelText: t('announcements.action.cancel'),
       onOk: async () => {
         try {
           await withdrawAnnouncement(a.id);
-          message.success('公告已撤回');
+          message.success(t('announcements.success.withdrawn'));
           await refresh();
         } catch (err) {
-          message.error(err instanceof Error ? err.message : '撤回失败');
+          message.error(err instanceof Error ? err.message : t('announcements.error.withdrawFailed'));
         }
       },
     });
@@ -280,45 +293,50 @@ export default function AnnouncementsPage() {
       const res = await getAnnouncementStats(a.id);
       setStats(res);
     } catch (err) {
-      message.error(err instanceof Error ? err.message : '加载统计失败');
+      message.error(err instanceof Error ? err.message : t('announcements.error.statsFailed'));
     }
   };
 
   const columns: ColumnsType<Announcement> = [
     {
-      title: '标题',
+      title: t('announcements.col.title'),
       dataIndex: 'title',
       ellipsis: true,
       render: (title: string, row) => (
         <div>
           <div style={{ fontWeight: 600 }}>{title}</div>
           <div style={{ fontSize: 12, color: '#888' }}>
-            优先级 {row.priority} · 受众目标 {row.total_targets || '—'}
+            {t('announcements.col.meta', {
+              priority: row.priority,
+              targets: row.total_targets || '—',
+            })}
           </div>
         </div>
       ),
     },
     {
-      title: '状态',
+      title: t('announcements.col.status'),
       dataIndex: 'status',
       width: 110,
       render: (s: AnnouncementStatus) => (
-        <Tag color={STATUS_META[s]?.color ?? 'default'}>{STATUS_META[s]?.text ?? s}</Tag>
+        <Tag color={STATUS_META[s]?.color ?? 'default'}>
+          {STATUS_META[s] ? t(STATUS_META[s].labelKey) : s}
+        </Tag>
       ),
     },
     {
-      title: '创建时间',
+      title: t('announcements.col.createdAt'),
       dataIndex: 'created_at',
       width: 150,
-      render: (v: number) => fmtTime(v),
+      render: (v: number) => fmtTime(v, locale),
     },
     {
-      title: '发布时间',
+      title: t('announcements.col.publishedAt'),
       width: 150,
-      render: (_, row) => fmtTime(row.dispatched_at ?? row.publish_at),
+      render: (_, row) => fmtTime(row.dispatched_at ?? row.publish_at, locale),
     },
     {
-      title: '操作',
+      title: t('announcements.col.actions'),
       width: 300,
       render: (_, row) => {
         const editable = row.status === 'draft' || row.status === 'scheduled';
@@ -328,21 +346,23 @@ export default function AnnouncementsPage() {
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
             {editable && (
               <Button size="small" onClick={() => openEdit(row)}>
-                编辑
+                {t('announcements.action.edit')}
               </Button>
             )}
             {publishable && (
               <Button size="small" type="primary" onClick={() => void openPublish(row)}>
-                {row.status === 'scheduled' ? '定时/发布' : '发布'}
+                {row.status === 'scheduled'
+                  ? t('announcements.action.scheduleOrPublish')
+                  : t('announcements.action.publish')}
               </Button>
             )}
             {withdrawable && row.status !== 'draft' && (
               <Button size="small" danger onClick={() => doWithdraw(row)}>
-                撤回
+                {t('announcements.action.withdraw')}
               </Button>
             )}
             <Button size="small" onClick={() => void openStats(row)}>
-              统计
+              {t('announcements.action.stats')}
             </Button>
           </div>
         );
@@ -353,23 +373,23 @@ export default function AnnouncementsPage() {
   return (
     <div style={{ padding: 24 }}>
       <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16, gap: 12 }}>
-        <h2 style={{ margin: 0, flex: 1 }}>系统公告</h2>
+        <h2 style={{ margin: 0, flex: 1 }}>{t('nav.announcements')}</h2>
         <Select
           value={statusFilter}
           style={{ width: 150 }}
           onChange={(v) => setStatusFilter(v)}
           options={[
-            { value: '', label: '全部状态' },
-            { value: 'draft', label: '草稿' },
-            { value: 'scheduled', label: '定时待发' },
-            { value: 'publishing', label: '投放中' },
-            { value: 'published', label: '已发布' },
-            { value: 'withdrawn', label: '已撤回' },
+            { value: '', label: t('announcements.filter.all') },
+            { value: 'draft', label: t(STATUS_META.draft.labelKey) },
+            { value: 'scheduled', label: t(STATUS_META.scheduled.labelKey) },
+            { value: 'publishing', label: t(STATUS_META.publishing.labelKey) },
+            { value: 'published', label: t(STATUS_META.published.labelKey) },
+            { value: 'withdrawn', label: t(STATUS_META.withdrawn.labelKey) },
           ]}
         />
-        <Button onClick={() => void refresh()}>刷新</Button>
+        <Button onClick={() => void refresh()}>{t('announcements.action.refresh')}</Button>
         <Button type="primary" onClick={openCreate}>
-          新建公告
+          {t('announcements.action.create')}
         </Button>
       </div>
 
@@ -379,72 +399,75 @@ export default function AnnouncementsPage() {
         columns={columns}
         dataSource={rows}
         pagination={false}
-        locale={{ emptyText: '暂无公告' }}
+        locale={{ emptyText: t('announcements.empty') }}
       />
 
       <Modal
         open={editor !== null}
-        title={editor?.id ? '编辑公告' : '新建公告'}
+        title={editor?.id ? t('announcements.modal.editTitle') : t('announcements.modal.createTitle')}
         width={640}
         confirmLoading={saving}
         onCancel={() => setEditor(null)}
         onOk={() => void doSave()}
-        okText="保存草稿"
-        cancelText="取消"
+        okText={t('announcements.action.saveDraft')}
+        cancelText={t('announcements.action.cancel')}
       >
         {editor && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <label>
-              标题
+              {t('announcements.field.title')}
               <Input
                 value={editor.title}
                 maxLength={200}
                 onChange={(e) => setEditor({ ...editor, title: e.target.value })}
-                placeholder="公告标题（≤200 字）"
+                placeholder={t('announcements.field.titlePlaceholder')}
               />
             </label>
             <label>
-              正文
+              {t('announcements.field.body')}
               <Input.TextArea
                 rows={4}
                 value={editor.body}
                 maxLength={4000}
                 onChange={(e) => setEditor({ ...editor, body: e.target.value })}
-                placeholder="公告正文（≤4000 字）"
+                placeholder={t('announcements.field.bodyPlaceholder')}
               />
             </label>
             <label>
-              优先级
+              {t('announcements.field.priority')}
               <Select
                 style={{ width: '100%' }}
                 value={editor.priority}
-                options={PRIORITY_OPTIONS}
+                options={PRIORITY_OPTIONS.map((o) => ({
+                  value: o.value,
+                  label: t(o.labelKey),
+                }))}
                 onChange={(v) => setEditor({ ...editor, priority: v })}
               />
             </label>
             <div style={{ border: '1px solid #eee', borderRadius: 6, padding: 10 }}>
-              <div style={{ fontWeight: 600, marginBottom: 8 }}>受众</div>
+              <div style={{ fontWeight: 600, marginBottom: 8 }}>{t('announcements.field.audience')}</div>
               <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <input
                   type="checkbox"
                   checked={editor.all}
                   onChange={(e) => setEditor({ ...editor, all: e.target.checked })}
                 />
-                全员（all）
+                {t('announcements.field.allAudience')}
               </label>
-              <div style={{ marginTop: 8 }}>角色 ID（逗号分隔）</div>
+              <div style={{ marginTop: 8 }}>{t('announcements.field.roleIds')}</div>
               <Input
                 value={editor.rolesText}
                 onChange={(e) => setEditor({ ...editor, rolesText: e.target.value })}
                 placeholder="admin, user"
               />
-              <div style={{ marginTop: 8 }}>组织/部门 ID（逗号分隔）</div>
+              <div style={{ marginTop: 8 }}>{t('announcements.field.orgIds')}</div>
               <Input
                 value={editor.orgIdsText}
                 onChange={(e) => setEditor({ ...editor, orgIdsText: e.target.value })}
                 placeholder="UUID, UUID"
               />
-              <div style={{ marginTop: 8 }}>用户 ID（逗号分隔）</div>
+              <div style={{ marginTop: 8 }}>{t('announcements.field.userIds')}</div>
               <Input
                 value={editor.userIdsText}
                 onChange={(e) => setEditor({ ...editor, userIdsText: e.target.value })}
@@ -452,15 +475,17 @@ export default function AnnouncementsPage() {
               />
               <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10 }}>
                 <Button size="small" loading={previewing} onClick={() => void doPreviewEditor()}>
-                  预估覆盖人数
+                  {t('announcements.action.previewAudience')}
                 </Button>
                 {previewTotal !== null && (
-                  <span style={{ color: '#1677ff' }}>预计覆盖 {previewTotal} 人</span>
+                  <span style={{ color: '#1677ff' }}>
+                    {t('announcements.preview.estimate', { count: previewTotal })}
+                  </span>
                 )}
               </div>
             </div>
             <label>
-              payload（JSON 对象，可选）
+              {t('announcements.field.payload')}
               <Input.TextArea
                 rows={3}
                 value={editor.payloadText}
@@ -469,7 +494,7 @@ export default function AnnouncementsPage() {
               />
             </label>
             <label>
-              过期时间（可选）
+              {t('announcements.field.expireAt')}
               <Input
                 type="datetime-local"
                 value={editor.expireAt}
@@ -482,27 +507,34 @@ export default function AnnouncementsPage() {
 
       <Modal
         open={publishTarget !== null}
-        title="确认发布公告"
+        title={t('announcements.publish.title')}
         onCancel={() => setPublishTarget(null)}
         onOk={() => void doPublish()}
         confirmLoading={publishing}
-        okText={publishAt ? '设置定时发布' : '确认立即发布'}
-        cancelText="取消"
+        okText={
+          publishAt
+            ? t('announcements.publish.okSchedule')
+            : t('announcements.publish.okNow')
+        }
+        cancelText={t('announcements.action.cancel')}
       >
         {publishTarget && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div>
-              公告：<b>{publishTarget.title}</b>
+              {t('announcements.publish.announcement')}
+              <b>{publishTarget.title}</b>
             </div>
             <div>
-              预计覆盖人数：
-              {publishPreview === null ? '计算中/不可用' : `${publishPreview} 人`}
+              {t('announcements.publish.audienceEstimate')}
+              {publishPreview === null
+                ? t('announcements.publish.calculating')
+                : t('announcements.publish.people', { count: publishPreview })}
             </div>
             <div style={{ color: '#fa8c16' }}>
-              请确认受众范围无误；发布后将冻结受众快照并开始异步投放。
+              {t('announcements.publish.warning')}
             </div>
             <label>
-              定时发布时间（留空 = 立即发布）
+              {t('announcements.publish.scheduleLabel')}
               <Input
                 type="datetime-local"
                 value={publishAt}
@@ -515,23 +547,31 @@ export default function AnnouncementsPage() {
 
       <Modal
         open={stats !== null}
-        title="公告阅读统计"
+        title={t('announcements.stats.title')}
         footer={null}
         onCancel={() => setStats(null)}
       >
         {stats && (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div>状态：{STATUS_META[stats.status]?.text ?? stats.status}</div>
-            <div>快照版本：{stats.snapshot_version ?? '—'}</div>
-            <div>目标人数：{stats.total_targets}</div>
-            <div>生成通知：{stats.total}</div>
-            <div>已读：{stats.read}</div>
-            <div>未读：{stats.unread}</div>
-            <div>已删除：{stats.deleted}</div>
-            <div>投放状态：{stats.dispatch?.status ?? '—'}</div>
+            <div>
+              {t('announcements.stats.status', {
+                status: STATUS_META[stats.status] ? t(STATUS_META[stats.status].labelKey) : stats.status,
+              })}
+            </div>
+            <div>{t('announcements.stats.snapshot', { version: stats.snapshot_version ?? '—' })}</div>
+            <div>{t('announcements.stats.totalTargets', { count: stats.total_targets })}</div>
+            <div>{t('announcements.stats.total', { count: stats.total })}</div>
+            <div>{t('announcements.stats.read', { count: stats.read })}</div>
+            <div>{t('announcements.stats.unread', { count: stats.unread })}</div>
+            <div>{t('announcements.stats.deleted', { count: stats.deleted })}</div>
+            <div>
+              {t('announcements.stats.dispatchStatus', {
+                status: stats.dispatch?.status ?? '—',
+              })}
+            </div>
             {stats.dispatch?.last_error && (
               <div style={{ gridColumn: '1 / -1', color: '#ff4d4f' }}>
-                最近错误：{stats.dispatch.last_error}
+                {t('announcements.stats.lastError', { error: stats.dispatch.last_error })}
               </div>
             )}
           </div>

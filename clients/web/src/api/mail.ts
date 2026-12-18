@@ -4,6 +4,8 @@
  * 未配置数据库时后端为演示邮箱（mode = "demo"）。
  */
 import { api, ApiError, getToken } from './client';
+import { msg } from '../i18n/core';
+import type { MessageKey } from '../i18n/messages';
 
 export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash';
 
@@ -144,7 +146,7 @@ export async function downloadAttachment(
   const resp = await fetch(`/api/v1/mail/messages/${messageId}/attachments/${index}`, {
     headers: token ? { authorization: `Bearer ${token}` } : undefined,
   });
-  if (!resp.ok) throw new ApiError('附件下载失败', resp.status, resp.status);
+  if (!resp.ok) throw new ApiError(msg('mail.attachmentDownloadFailed'), resp.status, resp.status);
   const blob = await resp.blob();
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -338,7 +340,7 @@ export function isMailNotConfigured(error: unknown): boolean {
   );
 }
 
-/** 连接测试错误类型 → 中文提示 */
+/** 连接测试错误类型 → 中文提示（静态兜底，界面展示请使用 mailTestKindLabel 或 MAIL_TEST_KIND_KEYS） */
 export const MAIL_TEST_KIND_LABEL: Record<MailTestErrorKind, string> = {
   auth: '账号或密码/授权码错误',
   dns: '服务器地址无法解析',
@@ -347,6 +349,21 @@ export const MAIL_TEST_KIND_LABEL: Record<MailTestErrorKind, string> = {
   timeout: '连接超时',
   other: '连接失败',
 };
+
+/** 连接测试错误类型 → 文案 key */
+export const MAIL_TEST_KIND_KEYS: Record<MailTestErrorKind, MessageKey> = {
+  auth: 'mail.testKind.auth',
+  dns: 'mail.testKind.dns',
+  port: 'mail.testKind.port',
+  tls: 'mail.testKind.tls',
+  timeout: 'mail.testKind.timeout',
+  other: 'mail.testKind.other',
+};
+
+/** 连接测试错误类型的当前语言文案 */
+export function mailTestKindLabel(kind: MailTestErrorKind): string {
+  return msg(MAIL_TEST_KIND_KEYS[kind]);
+}
 
 // ==================== 新邮件检测（客户端轮询）====================
 

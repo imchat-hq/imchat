@@ -2,6 +2,7 @@
 import type { RefObject } from 'react';
 import { Popover } from '@base-ui/react/popover';
 import Avatar from './Avatar';
+import { useI18n } from '../i18n';
 import type { UserSummary } from '../types';
 
 interface Props {
@@ -21,6 +22,7 @@ export default function MentionPicker({
   onHover,
   onClose,
 }: Props) {
+  const { t } = useI18n();
   if (items.length === 0) return null;
   return (
     <Popover.Root
@@ -44,8 +46,8 @@ export default function MentionPicker({
             finalFocus={false}
           >
             <div className="mention-hint">
-              <span>选择要提及的成员</span>
-              <span className="mention-keys">↑↓ 选择 · Enter 确认 · Esc 取消</span>
+              <span>{t('chat.mention.pickTitle')}</span>
+              <span className="mention-keys">{t('chat.mention.keys')}</span>
             </div>
             {items.map((user, index) => (
               <button

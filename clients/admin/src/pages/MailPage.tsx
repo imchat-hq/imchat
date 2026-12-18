@@ -17,18 +17,19 @@ import {
 } from '../api';
 import Modal from '../components/Modal';
 import { fmtTime } from '../components/monitor';
+import { useI18n, type MessageKey } from '../i18n';
 
-const ROLE_LABEL: Record<string, string> = {
-  sent: '已发送',
-  drafts: '草稿',
-  trash: '回收站',
-  archive: '归档',
+const ROLE_LABEL_KEY: Record<string, MessageKey> = {
+  sent: 'adminMail.role.sent',
+  drafts: 'adminMail.role.drafts',
+  trash: 'adminMail.role.trash',
+  archive: 'adminMail.role.archive',
 };
 
-const SOURCE_TAG: Record<string, { color: string; text: string }> = {
-  auto: { color: 'default', text: '自动' },
-  manual: { color: 'blue', text: '手动' },
-  none: { color: 'red', text: '缺失' },
+const SOURCE_TAG: Record<string, { color: string; textKey?: MessageKey }> = {
+  auto: { color: 'default', textKey: 'adminMail.source.auto' },
+  manual: { color: 'blue', textKey: 'adminMail.source.manual' },
+  none: { color: 'red', textKey: 'adminMail.source.none' },
 };
 
 /**
@@ -38,6 +39,7 @@ const SOURCE_TAG: Record<string, { color: string; text: string }> = {
  * 这里的改动对员工端即刻生效。
  */
 export default function MailPage() {
+  const { t } = useI18n();
   // ---------- 用户邮箱绑定 ----------
   const [accounts, setAccounts] = useState<AdminMailAccount[] | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -55,7 +57,7 @@ export default function MailPage() {
     listMailAccounts()
       .then(setAccounts)
       .catch((e) => {
-        setAccountsError(e instanceof Error ? e.message : '加载邮件账号失败');
+        setAccountsError(e instanceof Error ? e.message : t('adminMail.error.loadAccounts'));
         setAccounts([]);
       });
     // 用户主数据在 auth-service：拿不到就只显示 user_id 短码，不影响映射操作
@@ -80,6 +82,16 @@ export default function MailPage() {
     return u.display_name || u.username;
   }
 
+  function roleLabel(role: string) {
+    const key = ROLE_LABEL_KEY[role];
+    return key ? t(key) : role;
+  }
+
+  function sourceText(source: string) {
+    const key = SOURCE_TAG[source]?.textKey;
+    return key ? t(key) : source;
+  }
+
   // ==================== 文件夹映射弹窗 ====================
 
   async function openConfig(account: AdminMailAccount) {
@@ -97,7 +109,7 @@ export default function MailPage() {
       setView(v);
       setAudit(a);
     } catch (e) {
-      setDrawerError(e instanceof Error ? e.message : '加载文件夹映射失败');
+      setDrawerError(e instanceof Error ? e.message : t('adminMail.error.loadFolders'));
     }
   }
 
@@ -128,10 +140,10 @@ export default function MailPage() {
       const v = await putMailFolders(editing.user_id, Object.fromEntries(changed));
       setView(v);
       setDraft({});
-      setDrawerNotice(`已更新 ${changed.length} 个角色映射，员工端立即生效`);
+      setDrawerNotice(t('adminMail.notice.updated', { count: changed.length }));
       refreshAudit(editing.user_id);
     } catch (e) {
-      setDrawerError(e instanceof Error ? e.message : '保存失败');
+      setDrawerError(e instanceof Error ? e.message : t('adminMail.error.saveFailed'));
     } finally {
       setDrawerBusy(false);
     }
@@ -143,7 +155,7 @@ export default function MailPage() {
     setDrawerError('');
     // 恢复自动会连服务器重新解析一次文件夹，通常要几秒（QQ 约 10s），
     // 先给出进度提示，否则用户会以为按钮没反应
-    setDrawerNotice(`正在重新探测服务器文件夹…`);
+    setDrawerNotice(t('adminMail.notice.reprobing'));
     try {
       const v = await clearMailFolder(editing.user_id, role);
       setView(v);
@@ -152,10 +164,10 @@ export default function MailPage() {
         delete next[role as MailRole];
         return next;
       });
-      setDrawerNotice(`「${ROLE_LABEL[role] ?? role}」已恢复自动探测结果`);
+      setDrawerNotice(t('adminMail.notice.resetAuto', { role: roleLabel(role) }));
       refreshAudit(editing.user_id);
     } catch (e) {
-      setDrawerError(e instanceof Error ? e.message : '恢复自动失败');
+      setDrawerError(e instanceof Error ? e.message : t('adminMail.error.resetFailed'));
     } finally {
       setDrawerBusy(false);
     }
@@ -169,9 +181,9 @@ export default function MailPage() {
     try {
       const v = await probeMailFolders(editing.user_id);
       setView(v);
-      setDrawerNotice('已重新探测服务器文件夹');
+      setDrawerNotice(t('adminMail.notice.reprobed'));
     } catch (e) {
-      setDrawerError(e instanceof Error ? e.message : '探测失败');
+      setDrawerError(e instanceof Error ? e.message : t('adminMail.error.probeFailed'));
     } finally {
       setDrawerBusy(false);
     }
@@ -187,7 +199,7 @@ export default function MailPage() {
 
   const columns: ColumnsType<AdminMailAccount> = [
     {
-      title: '用户',
+      title: t('adminMail.col.user'),
       width: 180,
       render: (_, a) => (
         <>
@@ -197,16 +209,16 @@ export default function MailPage() {
       ),
     },
     {
-      title: '邮箱',
+      title: t('adminMail.col.email'),
       width: 220,
       render: (_, a) => <span className="mono">{a.email}</span>,
     },
     {
-      title: '文件夹映射',
+      title: t('adminMail.col.folderMap'),
       render: (_, a) => (
         <Space size={[6, 6]} wrap>
           {a.roles.map((r) => {
-            const tag = SOURCE_TAG[r.source] ?? { color: 'default', text: r.source };
+            const tag = SOURCE_TAG[r.source] ?? { color: 'default' };
             const missing = !r.mailbox;
             return (
               <Tag
@@ -214,13 +226,19 @@ export default function MailPage() {
                 color={r.stale ? 'orange' : missing ? 'red' : tag.color}
                 title={
                   r.stale
-                    ? '手动指定的文件夹在服务器上已失效，等重新探测'
+                    ? t('adminMail.tip.stale')
                     : missing
-                      ? '服务器上没有该文件夹，相关功能会降级'
-                      : `${tag.text}：${r.mailbox}`
+                      ? t('adminMail.tip.missing')
+                      : t('adminMail.tip.sourceMailbox', {
+                          source: sourceText(r.source),
+                          mailbox: r.mailbox ?? '',
+                        })
                 }
               >
-                {ROLE_LABEL[r.role] ?? r.role}：{missing ? '无' : r.mailbox}
+                {t('adminMail.roleMailbox', {
+                  role: roleLabel(r.role),
+                  mailbox: missing ? t('adminMail.none') : (r.mailbox ?? ''),
+                })}
               </Tag>
             );
           })}
@@ -228,21 +246,26 @@ export default function MailPage() {
       ),
     },
     {
-      title: '绑定时间',
+      title: t('adminMail.col.boundAt'),
       width: 140,
       render: (_, a) => fmtTime(a.bound_at),
     },
     {
-      title: '最近探测',
+      title: t('adminMail.col.lastProbe'),
       width: 140,
-      render: (_, a) => (a.probed_at ? fmtTime(a.probed_at) : <span className="muted">未探测</span>),
+      render: (_, a) =>
+        a.probed_at ? (
+          fmtTime(a.probed_at)
+        ) : (
+          <span className="muted">{t('adminMail.notProbed')}</span>
+        ),
     },
     {
-      title: '操作',
+      title: t('adminMail.col.actions'),
       width: 110,
       render: (_, a) => (
         <Button type="link" size="small" onClick={() => openConfig(a)}>
-          配置映射
+          {t('adminMail.configure')}
         </Button>
       ),
     },
@@ -256,19 +279,16 @@ export default function MailPage() {
 
   return (
     <div className="page-fill">
-      <h2 className="page-title">邮箱服务</h2>
-      <p className="page-desc">
-        员工端使用各自绑定的邮箱，邮件状态（星标、回收站、归档、标签）由服务端统一管理。
-        下方「用户邮箱」列出已绑定账号与各角色的文件夹归属，可直接覆盖；改动立即生效，无需重启。
-      </p>
+      <h2 className="page-title">{t('adminMail.title')}</h2>
+      <p className="page-desc">{t('adminMail.desc.lead')}</p>
 
       {/* ==================== 用户邮箱 ==================== */}
       <Card
-        title="用户邮箱"
+        title={t('adminMail.userMailboxes')}
         className="page-fill-card"
         extra={
           <Button size="small" onClick={loadAccounts}>
-            刷新
+            {t('adminMail.refresh')}
           </Button>
         }
       >
@@ -276,9 +296,7 @@ export default function MailPage() {
           <Alert type="error" showIcon title={accountsError} style={{ marginBottom: 12 }} />
         )}
         <div className="section-desc" style={{ marginBottom: 12 }}>
-          员工在客户端「设置 → 邮箱」里绑定自己的邮箱；管理端只做审核与文件夹映射，
-          不保存邮箱密码明文。回收站、归档在没有对应文件夹时会自动降级（归档落本系统数据库，
-          仅本应用内可见）。
+          {t('adminMail.desc.accounts')}
         </div>
         <Table<AdminMailAccount>
           rowKey="user_id"
@@ -288,21 +306,21 @@ export default function MailPage() {
           size="middle"
           loading={accounts === null}
           scroll={{ x: 980 }}
-          locale={{ emptyText: '还没有员工绑定邮箱' }}
+          locale={{ emptyText: t('adminMail.empty.accounts') }}
         />
       </Card>
 
       {/* ==================== 文件夹映射弹窗 ==================== */}
       {editing && (
         <Modal
-          title={`文件夹映射 · ${editing.email}`}
+          title={t('adminMail.modal.title', { email: editing.email })}
           width={720}
           onClose={closeConfig}
           footer={
             <Space>
-              <Button onClick={closeConfig}>关闭</Button>
+              <Button onClick={closeConfig}>{t('adminMail.close')}</Button>
               <Button disabled={!changed.length || drawerBusy} onClick={() => setDraft({})}>
-                撤销修改
+                {t('adminMail.discard')}
               </Button>
               <Button
                 type="primary"
@@ -310,7 +328,9 @@ export default function MailPage() {
                 disabled={!changed.length}
                 onClick={saveFolders}
               >
-                保存{changed.length ? `（${changed.length}）` : ''}
+                {changed.length
+                  ? t('adminMail.saveWithCount', { count: changed.length })
+                  : t('adminMail.save')}
               </Button>
             </Space>
           }
@@ -319,22 +339,25 @@ export default function MailPage() {
           {drawerNotice && <div className="form-notice">{drawerNotice}</div>}
 
           <div className="section-desc" style={{ marginBottom: 12 }}>
-            默认使用服务器自动探测到的文件夹（QQ、163 等各家命名不同）。只有当员工端把归档/删除
-            放错位置时才需要手动指定；保存后员工端下一次操作即生效。
+            {t('adminMail.desc.mapping')}
           </div>
 
           {!view ? (
-            <div className="page-center">读取映射…</div>
+            <div className="page-center">{t('adminMail.loadingMapping')}</div>
           ) : (
             <>
               <Space style={{ marginBottom: 12 }}>
                 <Button size="small" loading={drawerBusy} onClick={reprobe}>
-                  重新探测服务器文件夹
+                  {t('adminMail.reprobe')}
                 </Button>
                 <span className="muted">
-                  能力：移动 {view.can_move ? '支持' : '不支持'} · UIDPLUS{' '}
-                  {view.can_uidplus ? '支持' : '不支持'}
-                  {view.probed_at ? ` · 上次探测 ${fmtTime(view.probed_at)}` : ' · 尚未探测'}
+                  {t('adminMail.cap.line', {
+                    move: view.can_move ? t('adminMail.yes') : t('adminMail.no'),
+                    uidplus: view.can_uidplus ? t('adminMail.yes') : t('adminMail.no'),
+                  })}
+                  {view.probed_at
+                    ? t('adminMail.cap.lastProbe', { time: fmtTime(view.probed_at) })
+                    : t('adminMail.cap.notProbed')}
                 </span>
               </Space>
 
@@ -345,18 +368,18 @@ export default function MailPage() {
                 dataSource={view.roles}
                 columns={[
                   {
-                    title: '角色',
+                    title: t('adminMail.col.role'),
                     width: 100,
-                    render: (_, r) => ROLE_LABEL[r.role] ?? r.role,
+                    render: (_, r) => roleLabel(r.role),
                   },
                   {
-                    title: '文件夹',
+                    title: t('adminMail.col.folder'),
                     render: (_, r) => (
                       // 用 AutoComplete 而不是 Select：有的服务商（如 QQ）`LIST` 返回空，
                       // 探测不到的自定义文件夹必须能手工输入，否则手动覆盖形同虚设
                       <AutoComplete
                         style={{ width: '100%' }}
-                        placeholder="服务器上没有该文件夹，可直接输入名称"
+                        placeholder={t('adminMail.folderPlaceholder')}
                         allowClear
                         value={draft[r.role as MailRole] ?? r.mailbox ?? ''}
                         options={roleOptions.map((m) => ({ value: m }))}
@@ -367,19 +390,19 @@ export default function MailPage() {
                     ),
                   },
                   {
-                    title: '来源',
+                    title: t('adminMail.col.source'),
                     width: 90,
                     render: (_, r) => {
-                      const tag = SOURCE_TAG[r.source] ?? { color: 'default', text: r.source };
+                      const tag = SOURCE_TAG[r.source] ?? { color: 'default' };
                       return (
                         <Tag color={r.stale ? 'orange' : tag.color}>
-                          {r.stale ? '待重探' : tag.text}
+                          {r.stale ? t('adminMail.source.stale') : sourceText(r.source)}
                         </Tag>
                       );
                     },
                   },
                   {
-                    title: '操作',
+                    title: t('adminMail.col.actions'),
                     width: 100,
                     render: (_, r) => (
                       <Button
@@ -388,7 +411,7 @@ export default function MailPage() {
                         disabled={r.source !== 'manual' || drawerBusy}
                         onClick={() => resetRole(r.role)}
                       >
-                        恢复自动
+                        {t('adminMail.restoreAuto')}
                       </Button>
                     ),
                   },
@@ -396,26 +419,33 @@ export default function MailPage() {
               />
 
               <div className="section-desc" style={{ marginTop: 16 }}>
-                最近变更
+                {t('adminMail.recentChanges')}
               </div>
               <Table
                 rowKey={(e) => `${e.role}-${e.at}`}
                 pagination={false}
                 size="small"
                 dataSource={audit}
-                locale={{ emptyText: '暂无变更记录' }}
+                locale={{ emptyText: t('adminMail.empty.audit') }}
                 columns={[
-                  { title: '时间', width: 140, render: (_, e) => fmtTime(e.at) },
-                  { title: '角色', width: 90, render: (_, e) => ROLE_LABEL[e.role] ?? e.role },
+                  { title: t('adminMail.col.time'), width: 140, render: (_, e) => fmtTime(e.at) },
                   {
-                    title: '变更',
-                    render: (_, e) =>
-                      `${e.old_value ?? '（空）'} → ${e.new_value ?? '恢复自动'}`,
+                    title: t('adminMail.col.role'),
+                    width: 90,
+                    render: (_, e) => roleLabel(e.role),
                   },
                   {
-                    title: '操作人',
+                    title: t('adminMail.col.change'),
+                    render: (_, e) =>
+                      t('adminMail.changeValue', {
+                        old: e.old_value ?? t('adminMail.emptyValue'),
+                        new: e.new_value ?? t('adminMail.restoreAuto'),
+                      }),
+                  },
+                  {
+                    title: t('adminMail.col.actor'),
                     width: 130,
-                    render: (_, e) => (e.actor ? userLabel(e.actor) : '系统'),
+                    render: (_, e) => (e.actor ? userLabel(e.actor) : t('adminMail.system')),
                   },
                 ]}
               />

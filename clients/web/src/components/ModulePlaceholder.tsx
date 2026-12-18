@@ -1,5 +1,6 @@
 /** 未上线模块的统一占位页（视觉同原型 .ph/.psub/.pcard/.note 词汇） */
 import Icon from './Icons';
+import { useI18n } from '../i18n';
 
 interface Props {
   title: string;
@@ -10,6 +11,7 @@ interface Props {
 }
 
 export default function ModulePlaceholder({ title, iconName, desc, features }: Props) {
+  const { t } = useI18n();
   return (
     <div className="page-main">
       <div className="ph">
@@ -19,8 +21,8 @@ export default function ModulePlaceholder({ title, iconName, desc, features }: P
 
       <div className="pcard placeholder-card">
         <div className="h">
-          <span>功能规划</span>
-          <span className="pill y">开发中</span>
+          <span>{t('ui.featurePlan')}</span>
+          <span className="pill y">{t('ui.wip')}</span>
         </div>
         <ul className="placeholder-features">
           {features.map((f) => (
@@ -32,9 +34,7 @@ export default function ModulePlaceholder({ title, iconName, desc, features }: P
         </ul>
       </div>
 
-      <div className="note">
-        <b>{title}</b> 模块正在后续里程碑开发中，当前版本仅展示入口与规划。
-      </div>
+      <div className="note">{t('ui.moduleNote', { title })}</div>
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, type ReactNode } from 'react';
 import { Navigate, Route, Routes } from 'react-router-dom';
 import { useAuth } from './auth/AuthContext';
+import { useI18n } from './i18n';
 import { useBrand } from './config/brand';
 import { applyTheme, getTheme } from './theme';
 import Shell from './components/Shell';
@@ -25,12 +26,13 @@ const MeetingRoomPage = lazy(() => import('./pages/MeetingRoomPage'));
 
 /** 页面 chunk 加载中的占位（与登录恢复态一致，避免白屏） */
 function PageFallback() {
+  const { t } = useI18n();
   return (
     <div className="splash">
       <div className="splash-logo">
         <Icon name="msg" />
       </div>
-      <p>页面加载中…</p>
+      <p>{t('app.pageLoading')}</p>
     </div>
   );
 }
@@ -38,13 +40,14 @@ function PageFallback() {
 /** 路由守卫：未登录 → 登录页；恢复会话中 → 加载中 */
 function RequireAuth({ children }: { children: ReactNode }) {
   const { me, loading } = useAuth();
+  const { t } = useI18n();
   if (loading) {
     return (
       <div className="splash">
         <div className="splash-logo">
           <Icon name="msg" />
         </div>
-        <p>正在恢复会话…</p>
+        <p>{t('app.restoringSession')}</p>
       </div>
     );
   }
@@ -54,6 +57,7 @@ function RequireAuth({ children }: { children: ReactNode }) {
 
 export default function App() {
   const brand = useBrand();
+  const { t } = useI18n();
   // 挂载后再读一次主题：WebView 场景下 localStorage 可能晚于模块脚本就绪
   useEffect(() => {
     applyTheme(getTheme());
@@ -110,13 +114,13 @@ export default function App() {
               path="/toolbox"
               element={
                 <ModulePlaceholder
-                  title="工具箱"
+                  title={t('app.toolbox.title')}
                   iconName="toolbox"
-                  desc="企业常用小工具集合：审批、报销、IT 自助，SSO 一键直达。"
+                  desc={t('app.toolbox.desc')}
                   features={[
-                    '审批 / 报销入口 SSO（M3）',
-                    'IT 自助服务（M3）',
-                    '本地文件搜索工具（M3）',
+                    t('app.toolbox.feature1'),
+                    t('app.toolbox.feature2'),
+                    t('app.toolbox.feature3'),
                   ]}
                 />
               }

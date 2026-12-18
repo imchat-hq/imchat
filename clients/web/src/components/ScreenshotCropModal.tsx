@@ -3,6 +3,7 @@
  */
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import Icon from './Icons';
+import { useI18n } from '../i18n';
 
 interface Props {
   src: string;
@@ -14,6 +15,7 @@ interface Props {
 interface Rect { x: number; y: number; w: number; h: number }
 
 export default function ScreenshotCropModal({ src, name, onCancel, onConfirm }: Props) {
+  const { t } = useI18n();
   const imgRef = useRef<HTMLImageElement | null>(null);
   const areaRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ x: number; y: number } | null>(null);
@@ -146,9 +148,9 @@ export default function ScreenshotCropModal({ src, name, onCancel, onConfirm }: 
       <div className="crop-panel" onClick={(e) => e.stopPropagation()}>
         <header className="crop-head">
           <Icon name="scissors" size="sm" />
-          <span className="crop-title">选择截图区域</span>
-          <small>拖拽鼠标框选，双击或 Enter 进入标注，Esc 取消</small>
-          <button type="button" className="crop-close" onClick={onCancel} aria-label="取消截图">
+          <span className="crop-title">{t('chat.screenshot.cropTitle')}</span>
+          <small>{t('chat.screenshot.cropHint')}</small>
+          <button type="button" className="crop-close" onClick={onCancel} aria-label={t('chat.screenshot.cancel')}>
             <Icon name="close" size="sm" />
           </button>
         </header>
@@ -186,10 +188,10 @@ export default function ScreenshotCropModal({ src, name, onCancel, onConfirm }: 
         <footer className="crop-foot">
           <span className="crop-name" title={name}>{name}</span>
           <div className="crop-actions">
-            <button type="button" onClick={onCancel}>取消</button>
-            <button type="button" onClick={() => confirm(true)}>全屏</button>
+            <button type="button" onClick={onCancel}>{t('chat.action.cancel')}</button>
+            <button type="button" onClick={() => confirm(true)}>{t('chat.screenshot.fullscreen')}</button>
             <button type="button" className="primary" disabled={!valid} onClick={() => confirm(false)}>
-              确定
+              {t('chat.action.ok')}
             </button>
           </div>
         </footer>

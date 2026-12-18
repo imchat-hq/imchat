@@ -7,6 +7,7 @@
  */
 
 import { scopedKey, sessionScope } from './sessionScope';
+import { msg } from '../i18n/core';
 
 type TauriCore = {
   invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -135,9 +136,7 @@ const SESSION_CONFIRM_KEY = 'eim_tauri_session_confirmed';
 /** 后台登录态属于高权限能力：首次使用需用户确认一次（审计 S-04），之后记住选择 */
 function confirmSessionOnce(): boolean {
   if (localStorage.getItem(scopedKey(SESSION_CONFIRM_KEY)) === '1') return true;
-  const ok = window.confirm(
-    '允许桌面客户端在后台保持登录并接收系统通知吗？\n（可随时在设置中退出登录）',
-  );
+  const ok = window.confirm(msg('chat.desktop.confirmSession'));
   if (ok) localStorage.setItem(scopedKey(SESSION_CONFIRM_KEY), '1');
   return ok;
 }

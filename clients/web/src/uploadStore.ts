@@ -13,6 +13,7 @@ import { sessionGeneration } from './api/client';
 import { locateLocalFile } from './api/tauriBridge';
 import { rememberSentPath } from './sentFilesStore';
 import type { MsgPayload } from './types';
+import { msg } from './i18n/core';
 
 export interface UploadTask {
   id: string;
@@ -72,7 +73,7 @@ async function run(task: UploadTask) {
       msg_id: 'tmp-' + task.id, client_msg_id: task.id, sender_id: task.userId,
       conv_id: task.convId, ts: Date.now(), payload, pending: true, seq: 0,
     });
-    if (!saved) throw new Error('文件已上传，消息保存失败，请重试');
+    if (!saved) throw new Error(msg('files.uploadedSaveFailed'));
     remove(task.id);
     void locateLocalFile(meta.name, meta.size).then((path) => {
       if (path && task.owner === sessionGeneration()) rememberSentPath(meta.file_id, path);
@@ -82,7 +83,7 @@ async function run(task: UploadTask) {
       remove(task.id);
       return;
     }
-    const message = e instanceof Error ? e.message : '上传失败';
+    const message = e instanceof Error ? e.message : msg('files.uploadFailed');
     patch(task.id, { error: message, stage: task.meta ? 'send' : 'upload' });
   }
 }

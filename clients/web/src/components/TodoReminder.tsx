@@ -7,13 +7,14 @@
  * - 同一任务同一时间点只提醒一次（localStorage 去重，重启不重复）
  * - 桌面端为屏幕右侧系统级置顶浮窗，浏览器端为页面内便利贴
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthContext';
 import { listTasks, type Task } from '../api/tasks';
 import { isDesktopShell, showTodoSticky } from '../api/tauriBridge';
 import { flashTitle, playAlert, showDesktopNotification } from '../alerts/notify';
 import { useTodoPrefs } from '../config/todoPrefs';
+import { useI18n } from '../i18n';
 import Icon from './Icons';
 
 interface Sticky {
@@ -25,8 +26,6 @@ interface Sticky {
   expiresAt: number;
 }
 
-const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' });
-
 function firedKey(task: Task, kind: 'start' | 'end', at: number) {
   return `eim-todo-remind:${task.id}:${kind}:${at}`;
 }
@@ -34,6 +33,8 @@ function firedKey(task: Task, kind: 'start' | 'end', at: number) {
 export default function TodoReminder() {
   const navigate = useNavigate();
   const { me } = useAuth();
+  const { t, locale } = useI18n();
+  const clock = useMemo(() => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }), [locale]);
   const [prefs] = useTodoPrefs(me?.user_id);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [stickies, setStickies] = useState<Sticky[]>([]);
@@ -77,7 +78,7 @@ export default function TodoReminder() {
               taskId: task.id,
               kind: 'start',
               title: task.title,
-              time: `开始于 ${clock.format(start)}`,
+              time: t('todo.reminder.startedAt', { time: clock.format(start) }),
               expiresAt: now + startSeconds * 1000,
             });
           }
@@ -95,7 +96,7 @@ export default function TodoReminder() {
               taskId: task.id,
               kind: 'end',
               title: task.title,
-              time: `结束于 ${clock.format(end)}`,
+              time: t('todo.reminder.endedAt', { time: clock.format(end) }),
               expiresAt: now + endSeconds * 1000,
             });
           }
@@ -131,13 +132,13 @@ export default function TodoReminder() {
           if (document.hidden && prefs.systemNotify) {
             batch.forEach((s) => {
               showDesktopNotification(
-                s.kind === 'start' ? '待办即将开始' : '待办已到期',
+                s.kind === 'start' ? t('todo.reminder.starting') : t('todo.reminder.ended'),
                 `${s.title} · ${s.time}`,
                 s.key,
                 () => navigate('/todos'),
               );
             });
-            flashTitle('待办提醒');
+            flashTitle(t('todo.reminder.title'));
           }
           playAlert('msg');
           setStickies((prev) => [...prev, ...batch].slice(-3));
@@ -147,7 +148,7 @@ export default function TodoReminder() {
     check();
     const timer = window.setInterval(check, 10_000);
     return () => window.clearInterval(timer);
-  }, [tasks, navigate, prefs]);
+  }, [tasks, navigate, prefs, t, clock]);
 
   // 到时间自动关闭便利贴
   useEffect(() => {
@@ -185,15 +186,18 @@ export default function TodoReminder() {
             <Icon name={s.kind === 'start' ? 'clock' : 'bell'} size="sm" />
           </span>
           <span className="todo-sticky-main">
-            <b>{s.kind === 'start' ? '待办即将开始' : '待办已到期'}</b>
+            <b>{s.kind === 'start' ? t('todo.reminder.starting') : t('todo.reminder.ended')}</b>
             <span className="todo-sticky-title">{s.title}</span>
             <small>
-              {s.time} · {Math.max(0, Math.ceil((s.expiresAt - Date.now()) / 1000))}s 后自动关闭
+              {t('todo.reminder.autoClose', {
+                time: s.time,
+                seconds: Math.max(0, Math.ceil((s.expiresAt - Date.now()) / 1000)),
+              })}
             </small>
           </span>
           <button
             type="button"
-            aria-label="关闭提醒"
+            aria-label={t('todo.reminder.close')}
             onClick={(event) => {
               event.stopPropagation();
               setStickies((prev) => prev.filter((item) => item.key !== s.key));

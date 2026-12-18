@@ -30,22 +30,23 @@ import {
   type CcItemMeta,
   type CcRelease,
 } from '../api';
+import { useI18n, type Locale, type MessageKey } from '../i18n';
 
-const ENVS = [
-  { value: 'dev', label: '开发（dev）' },
-  { value: 'uat', label: '预发（uat）' },
-  { value: 'prod', label: '生产（prod）' },
+const ENVS: { value: string; labelKey: MessageKey }[] = [
+  { value: 'dev', labelKey: 'configCenter.envDev' },
+  { value: 'uat', labelKey: 'configCenter.envUat' },
+  { value: 'prod', labelKey: 'configCenter.envProd' },
 ];
 
-const RELOAD_LABEL: Record<string, { text: string; color: string }> = {
-  hot: { text: '热更 ≤5s', color: 'green' },
-  restart: { text: '重启生效', color: 'orange' },
-  snapshot: { text: '新会话生效', color: 'blue' },
+const RELOAD_LABEL: Record<string, { textKey: MessageKey; color: string }> = {
+  hot: { textKey: 'configCenter.reloadHot', color: 'green' },
+  restart: { textKey: 'configCenter.reloadRestart', color: 'orange' },
+  snapshot: { textKey: 'configCenter.reloadSnapshot', color: 'blue' },
 };
 
-function fmtTs(secs: number): string {
+function fmtTs(secs: number, locale: Locale): string {
   if (!secs) return '—';
-  return new Date(secs * 1000).toLocaleString('zh-CN', { hour12: false });
+  return new Date(secs * 1000).toLocaleString(locale, { hour12: false });
 }
 
 function showValue(v: unknown, secret: boolean): string {
@@ -77,6 +78,7 @@ interface EditState {
 
 /** 统一配置中心：schema 驱动编辑 / 保存即发布 / 版本回滚 / 审计 / 实例状态 */
 export default function ConfigCenterPage() {
+  const { t, locale } = useI18n();
   const [apps, setApps] = useState<CcApp[]>([]);
   const [app, setApp] = useState('auth');
   const [env, setEnv] = useState('dev');
@@ -101,7 +103,7 @@ export default function ConfigCenterPage() {
         setApps(v);
         if (v.length && !v.some((a) => a.app_id === 'auth')) setApp(v[0].app_id);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : '加载应用清单失败'));
+      .catch((e) => setError(e instanceof Error ? e.message : t('configCenter.loadAppsFailed')));
   }, []);
 
   const reload = useCallback(async () => {
@@ -127,7 +129,7 @@ export default function ConfigCenterPage() {
     } catch (e) {
       if (request !== sample.current) return;
       setStale(true);
-      setError(e instanceof Error ? e.message : '加载失败');
+      setError(e instanceof Error ? e.message : t('configCenter.loadFailed'));
     }
   }, [app, env]);
 
@@ -193,7 +195,7 @@ export default function ConfigCenterPage() {
       out.push({
         key: e.key,
         title: e.key,
-        domain: e.group || '其他',
+        domain: e.group || t('configCenter.otherDomain'),
         type: 'json',
         reload: e.reload,
         sensitivity: e.sensitivity,
@@ -232,15 +234,17 @@ export default function ConfigCenterPage() {
         base_revision: activeRev,
         confirm_env: env === 'prod' ? 'prod' : undefined,
       });
-      setNotice(`已保存并发布 r${resp.release.revision}（${row.key}）`);
+      setNotice(
+        t('configCenter.savedNotice', { revision: resp.release.revision, key: row.key }),
+      );
       setEdit(null);
       await reload();
     } catch (e) {
       const err = e as Error & { code?: number };
       setError(
         err.code === 5004
-          ? '配置已被其他人修改，已为你刷新最新版本，请重试'
-          : err.message || '保存失败',
+          ? t('configCenter.conflictRetry')
+          : err.message || t('configCenter.saveFailed'),
       );
       if (err.code === 5004) await reload();
     } finally {
@@ -256,21 +260,21 @@ export default function ConfigCenterPage() {
       try {
         value = JSON.parse(edit.jsonText);
       } catch {
-        setError('JSON 格式不合法');
+        setError(t('configCenter.invalidJson'));
         return;
       }
     }
     if (row.sensitivity === 'secret' && (value === '' || value === '******')) {
-      setError('secret 项必须填写新的真实值（当前值已掩码，不可直接保存）');
+      setError(t('configCenter.secretRequired'));
       return;
     }
     if (env === 'prod') {
       Modal.confirm({
-        title: '生产环境确认',
-        content: `即将修改生产环境配置 ${row.key} 并立即发布，确认继续？`,
-        okText: '确认发布',
+        title: t('configCenter.prodConfirmTitle'),
+        content: t('configCenter.prodConfirmContent', { key: row.key }),
+        okText: t('configCenter.confirmPublish'),
         okButtonProps: { danger: true },
-        cancelText: '取消',
+        cancelText: t('configCenter.cancel'),
         onOk: () => doSave(row, value),
       });
     } else {
@@ -280,19 +284,24 @@ export default function ConfigCenterPage() {
 
   function removeEntry(row: Row) {
     Modal.confirm({
-      title: '删除配置项',
-      content: `删除 ${row.key} 将立即发布新版本（服务回落到本地基线值），确认？`,
-      okText: '删除并发布',
+      title: t('configCenter.deleteTitle'),
+      content: t('configCenter.deleteConfirm', { key: row.key }),
+      okText: t('configCenter.deleteAndPublish'),
       okButtonProps: { danger: true },
-      cancelText: '取消',
+      cancelText: t('configCenter.cancel'),
       onOk: async () => {
         setBusy(true);
         try {
           const resp = await ccDeleteEntry(app, env, row.key, activeRev);
-          setNotice(`已删除 ${row.key} 并发布 r${resp.release.revision}`);
+          setNotice(
+            t('configCenter.deletedNotice', {
+              key: row.key,
+              revision: resp.release.revision,
+            }),
+          );
           await reload();
         } catch (e) {
-          setError(e instanceof Error ? e.message : '删除失败');
+          setError(e instanceof Error ? e.message : t('configCenter.deleteFailed'));
         } finally {
           setBusy(false);
         }
@@ -302,14 +311,14 @@ export default function ConfigCenterPage() {
 
   function rollback(rel: CcRelease) {
     Modal.confirm({
-      title: `回滚到 r${rel.revision}`,
+      title: t('configCenter.rollbackTitle', { revision: rel.revision }),
       content:
         env === 'prod'
-          ? `生产环境回滚：将 r${rel.revision} 快照重新发布为新版本（历史保留），确认？`
-          : `将 r${rel.revision} 快照重新发布为新版本（历史保留），确认？`,
-      okText: '确认回滚',
+          ? t('configCenter.rollbackProdConfirm', { revision: rel.revision })
+          : t('configCenter.rollbackConfirm', { revision: rel.revision }),
+      okText: t('configCenter.confirmRollback'),
       okButtonProps: { danger: env === 'prod' },
-      cancelText: '取消',
+      cancelText: t('configCenter.cancel'),
       onOk: async () => {
         setBusy(true);
         try {
@@ -320,10 +329,15 @@ export default function ConfigCenterPage() {
             base_revision: activeRev,
             confirm_env: env === 'prod' ? 'prod' : undefined,
           });
-          setNotice(`已回滚到 r${rel.revision}，新版本 r${resp.revision}`);
+          setNotice(
+            t('configCenter.rolledBackNotice', {
+              revision: rel.revision,
+              newRevision: resp.revision,
+            }),
+          );
           await reload();
         } catch (e) {
-          setError(e instanceof Error ? e.message : '回滚失败');
+          setError(e instanceof Error ? e.message : t('configCenter.rollbackFailed'));
         } finally {
           setBusy(false);
         }
@@ -333,7 +347,7 @@ export default function ConfigCenterPage() {
 
   const configColumns = [
     {
-      title: '配置项',
+      title: t('configCenter.colItem'),
       dataIndex: 'title',
       render: (_: unknown, r: Row) => (
         <div>
@@ -342,9 +356,9 @@ export default function ConfigCenterPage() {
         </div>
       ),
     },
-    { title: '域', dataIndex: 'domain', width: 80 },
+    { title: t('configCenter.colDomain'), dataIndex: 'domain', width: 80 },
     {
-      title: '当前值',
+      title: t('configCenter.colCurrentValue'),
       render: (_: unknown, r: Row) => (
         <Tooltip title={showValue(r.value, false)}>
           <code>{showValue(r.value, r.sensitivity === 'secret')}</code>
@@ -352,16 +366,16 @@ export default function ConfigCenterPage() {
       ),
     },
     {
-      title: '生效',
+      title: t('configCenter.colReload'),
       dataIndex: 'reload',
       width: 110,
       render: (v: string) => {
-        const m = RELOAD_LABEL[v] ?? { text: v, color: 'default' };
-        return <Tag color={m.color}>{m.text}</Tag>;
+        const m = RELOAD_LABEL[v];
+        return <Tag color={m?.color ?? 'default'}>{m ? t(m.textKey) : v}</Tag>;
       },
     },
     {
-      title: '级别',
+      title: t('configCenter.colSensitivity'),
       dataIndex: 'sensitivity',
       width: 90,
       render: (v: string) =>
@@ -374,29 +388,29 @@ export default function ConfigCenterPage() {
         ),
     },
     {
-      title: '最近修改',
+      title: t('configCenter.colLastModified'),
       width: 170,
       render: (_: unknown, r: Row) =>
         r.hasEntry ? (
           <div style={{ fontSize: 12 }}>
             <div>{r.updatedBy}</div>
-            <div style={{ opacity: 0.55 }}>{fmtTs(r.updatedAt)}</div>
+            <div style={{ opacity: 0.55 }}>{fmtTs(r.updatedAt, locale)}</div>
           </div>
         ) : (
-          <span style={{ opacity: 0.45 }}>默认值</span>
+          <span style={{ opacity: 0.45 }}>{t('configCenter.defaultValue')}</span>
         ),
     },
     {
-      title: '操作',
+      title: t('configCenter.colActions'),
       width: 140,
       render: (_: unknown, r: Row) => (
         <>
           <Button size="small" type="link" onClick={() => openEdit(r)}>
-            编辑
+            {t('configCenter.edit')}
           </Button>
           {r.hasEntry && (
             <Button size="small" type="link" danger onClick={() => removeEntry(r)}>
-              删除
+              {t('configCenter.delete')}
             </Button>
           )}
         </>
@@ -406,7 +420,7 @@ export default function ConfigCenterPage() {
 
   const releaseColumns = [
     {
-      title: '版本',
+      title: t('configCenter.colVersion'),
       dataIndex: 'revision',
       width: 90,
       render: (v: number, r: CcRelease) => (
@@ -416,105 +430,109 @@ export default function ConfigCenterPage() {
       ),
     },
     {
-      title: '发布时在线实例确认', width: 172,
+      title: t('configCenter.colReleaseAck'), width: 172,
       render: (_: unknown, row: CcRelease) => {
-        if (!row.targets) return '无历史记录';
+        if (!row.targets) return t('configCenter.noHistory');
         const entries = Object.entries(row.targets);
-        if (!entries.length) return '发布时无心跳';
+        if (!entries.length) return t('configCenter.noHeartbeatAtRelease');
         const missing = entries.filter(([, at]) => at == null);
         const count = entries.length - missing.length;
-        return <Tooltip title={missing.length ? '未确认 ' + missing.map(([id]) => id).join(', ') : '全部目标均已确认过此版本'}>
+        return <Tooltip title={missing.length ? t('configCenter.unconfirmed', { ids: missing.map(([id]) => id).join(', ') }) : t('configCenter.allTargetsConfirmed')}>
           <Tag color={missing.length ? 'orange' : 'green'}>{count}/{entries.length} · {Math.floor(100 * count / entries.length)}%</Tag>
         </Tooltip>;
       },
     },
-    { title: '来源', dataIndex: 'source', width: 90 },
-    { title: '说明', dataIndex: 'note', ellipsis: true },
-    { title: '操作人', dataIndex: 'created_by', width: 110 },
+    { title: t('configCenter.colSource'), dataIndex: 'source', width: 90 },
+    { title: t('configCenter.colNote'), dataIndex: 'note', ellipsis: true },
+    { title: t('configCenter.colActor'), dataIndex: 'created_by', width: 110 },
     {
-      title: '时间',
+      title: t('configCenter.colTime'),
       dataIndex: 'created_at',
       width: 170,
-      render: (v: number) => fmtTs(v),
+      render: (v: number) => fmtTs(v, locale),
     },
     {
-      title: '操作',
+      title: t('configCenter.colActions'),
       width: 100,
       render: (_: unknown, r: CcRelease) =>
         !r.active && (
           <Button size="small" type="link" onClick={() => rollback(r)}>
-            回滚到此
+            {t('configCenter.rollbackHere')}
           </Button>
         ),
     },
   ];
 
   const auditColumns = [
-    { title: '时间', dataIndex: 'at', width: 170, render: (v: number) => fmtTs(v) },
-    { title: '动作', dataIndex: 'action', width: 90 },
+    { title: t('configCenter.colTime'), dataIndex: 'at', width: 170, render: (v: number) => fmtTs(v, locale) },
+    { title: t('configCenter.colAction'), dataIndex: 'action', width: 90 },
     { title: 'key', dataIndex: 'key', ellipsis: true },
     {
-      title: '变更前',
+      title: t('configCenter.colBefore'),
       dataIndex: 'before',
       ellipsis: true,
       render: (v: unknown) => <code>{showValue(v, false)}</code>,
     },
     {
-      title: '变更后',
+      title: t('configCenter.colAfter'),
       dataIndex: 'after',
       ellipsis: true,
       render: (v: unknown) => <code>{showValue(v, false)}</code>,
     },
-    { title: '操作人', dataIndex: 'actor', width: 110 },
-    { title: '来源', dataIndex: 'source', width: 80 },
+    { title: t('configCenter.colActor'), dataIndex: 'actor', width: 110 },
+    { title: t('configCenter.colSource'), dataIndex: 'source', width: 80 },
   ];
 
   const instanceColumns = [
-    { title: '实例', dataIndex: 'instance_id' },
-    { title: '环境', dataIndex: 'env', width: 80 },
-    { title: '接收版本', render: (_: unknown, r: CcInstance) => r.delivery?.received ?? '—', width: 100 },
-    { title: '热更版本', dataIndex: 'revision', width: 100 },
+    { title: t('configCenter.colInstance'), dataIndex: 'instance_id' },
+    { title: t('configCenter.colEnv'), dataIndex: 'env', width: 80 },
+    { title: t('configCenter.colReceivedRevision'), render: (_: unknown, r: CcInstance) => r.delivery?.received ?? '—', width: 100 },
+    { title: t('configCenter.colHotRevision'), dataIndex: 'revision', width: 100 },
     {
-      title: '冷备版本', width: 120,
+      title: t('configCenter.colBackupRevision'), width: 120,
       render: (_: unknown, r: CcInstance) => {
         const runtime = r.delivery?.runtime;
         if (!runtime) return '—';
-        return <>{runtime.backup_revision || '—'} {runtime.backup_failed && <Tag color="red">备份失败</Tag>}</>;
+        return <>{runtime.backup_revision || '—'} {runtime.backup_failed && <Tag color="red">{t('configCenter.backupFailed')}</Tag>}</>;
       },
     },
     {
-      title: '状态',
+      title: t('configCenter.colStatus'),
       dataIndex: 'applied_ok',
       width: 130,
       render: (ok: boolean, r: CcInstance) => {
-        if (Date.now() / 1000 - r.heartbeat_at > 60) return <Tag>心跳过期</Tag>;
-        if (!r.delivery) return <Tag>旧版未确认</Tag>;
-        if (r.last_error) return <Tooltip title={r.last_error}><Tag color="red">应用失败</Tag></Tooltip>;
+        if (Date.now() / 1000 - r.heartbeat_at > 60) return <Tag>{t('configCenter.heartbeatExpired')}</Tag>;
+        if (!r.delivery) return <Tag>{t('configCenter.legacyUnconfirmed')}</Tag>;
+        if (r.last_error) return <Tooltip title={r.last_error}><Tag color="red">{t('configCenter.applyFailed')}</Tag></Tooltip>;
         if (r.delivery.pending_restart?.length) {
-          return <Tooltip title={r.delivery.pending_restart.join(', ')}><Tag color="orange">待重启</Tag></Tooltip>;
+          return <Tooltip title={r.delivery.pending_restart.join(', ')}><Tag color="orange">{t('configCenter.pendingRestart')}</Tag></Tooltip>;
         }
-        if (r.delivery.runtime?.apply_failed) return <Tag color="red">应用失败</Tag>;
-        if (r.revision === '0') return <Tag>本地基线</Tag>;
-        if (stale) return <Tag>待重新采集</Tag>;
-        if (target != null && r.revision !== String(target)) return <Tag color="orange">版本不一致</Tag>;
-        if (ok && applied(r)) return <Tag color="green">已生效</Tag>;
-        return <Tag>待确认</Tag>;
+        if (r.delivery.runtime?.apply_failed) return <Tag color="red">{t('configCenter.applyFailed')}</Tag>;
+        if (r.revision === '0') return <Tag>{t('configCenter.localBaseline')}</Tag>;
+        if (stale) return <Tag>{t('configCenter.awaitingRecollect')}</Tag>;
+        if (target != null && r.revision !== String(target)) return <Tag color="orange">{t('configCenter.versionMismatch')}</Tag>;
+        if (ok && applied(r)) return <Tag color="green">{t('configCenter.applied')}</Tag>;
+        return <Tag>{t('configCenter.pendingConfirm')}</Tag>;
       },
     },
     {
-      title: '心跳',
+      title: t('configCenter.colHeartbeat'),
       dataIndex: 'heartbeat_at',
       width: 170,
-      render: (v: number) => fmtTs(v),
+      render: (v: number) => fmtTs(v, locale),
     },
   ];
 
   return (
     <div>
-      <h2 className="page-title">统一配置中心</h2>
+      <h2 className="page-title">{t('configCenter.title')}</h2>
       <p className="page-desc">
-        保存即发布新版本。运行时断开连接会保留内存配置，重启时才尝试恢复备份。
-        {activeRev != null && <Tag style={{ marginLeft: 8 }}>编辑基线 r{activeRev}</Tag>}
+        {t('configCenter.pageDesc')}
+        {activeRev != null && (
+          <Tag style={{ marginLeft: 8 }}>
+            {t('configCenter.editBaseline', { revision: activeRev })}
+          </Tag>
+        )}
       </p>
       <ConfigRuntime />
       {notice && <div className="form-notice">{notice}</div>}
@@ -522,20 +540,25 @@ export default function ConfigCenterPage() {
 
       <Card style={{ marginBottom: 16 }}>
         <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span>应用</span>
+          <span>{t('configCenter.appLabel')}</span>
           <Select
             value={app}
             onChange={setApp}
             style={{ width: 200 }}
             options={apps.map((a) => ({
               value: a.app_id,
-              label: `${a.name}（${a.app_id}）`,
+              label: t('configCenter.appOption', { name: a.name, id: a.app_id }),
             }))}
           />
-          <span>环境</span>
-          <Select value={env} onChange={setEnv} style={{ width: 160 }} options={ENVS} />
-          <Button onClick={reload}>刷新</Button>
-          {env === 'prod' && <Tag color="red">生产环境：写入需二次确认</Tag>}
+          <span>{t('configCenter.envLabel')}</span>
+          <Select
+            value={env}
+            onChange={setEnv}
+            style={{ width: 160 }}
+            options={ENVS.map((e) => ({ value: e.value, label: t(e.labelKey) }))}
+          />
+          <Button onClick={reload}>{t('configCenter.refresh')}</Button>
+          {env === 'prod' && <Tag color="red">{t('configCenter.prodTag')}</Tag>}
         </div>
       </Card>
 
@@ -543,7 +566,7 @@ export default function ConfigCenterPage() {
         items={[
           {
             key: 'items',
-            label: `配置项（${rows.length}）`,
+            label: t('configCenter.tabItems', { count: rows.length }),
             children: (
               <Table
                 rowKey="key"
@@ -556,7 +579,7 @@ export default function ConfigCenterPage() {
           },
           {
             key: 'releases',
-            label: `发布历史（${releases.length}）`,
+            label: t('configCenter.tabReleases', { count: releases.length }),
             children: (
               <Table
                 rowKey="id"
@@ -576,7 +599,7 @@ export default function ConfigCenterPage() {
           },
           {
             key: 'audit',
-            label: '审计',
+            label: t('configCenter.tabAudit'),
             children: (
               <Table
                 rowKey="id"
@@ -589,16 +612,21 @@ export default function ConfigCenterPage() {
           },
           {
             key: 'instances',
-            label: `实例状态（${instances.length}）`,
+            label: t('configCenter.tabInstances', { count: instances.length }),
             children: (
               <>
               <p>
-                {stale ? <Tag color="red">采集未完成或已中断，无法确认进度</Tag> :
-                  target == null ? '尚未发布' : !instances.length ? '暂无实例上报' :
+                {stale ? <Tag color="red">{t('configCenter.staleTag')}</Tag> :
+                  target == null ? t('configCenter.notReleased') : !instances.length ? t('configCenter.noInstances') :
                   <Tag color={complete === instances.length ? 'green' : 'orange'}>
-                    目标 r{target} · 已生效 {complete}/{instances.length}（{Math.floor(100 * complete / instances.length)}%）
+                    {t('configCenter.targetProgress', {
+                      target,
+                      complete,
+                      total: instances.length,
+                      percent: Math.floor(100 * complete / instances.length),
+                    })}
                   </Tag>}
-                仅统计已上报实例，心跳超过 60 秒或待重启的实例不计入已生效。
+                {t('configCenter.instancesNote')}
               </p>
               <Table
                 rowKey="instance_id"
@@ -614,12 +642,16 @@ export default function ConfigCenterPage() {
       />
 
       <Modal
-        title={edit ? `编辑 ${edit.row.title}（${edit.row.key}）` : ''}
+        title={edit ? t('configCenter.editTitle', { title: edit.row.title, key: edit.row.key }) : ''}
         open={!!edit}
         onOk={saveEdit}
         onCancel={() => setEdit(null)}
-        okText={env === 'prod' ? '保存并发布（生产）' : '保存并发布'}
-        cancelText="取消"
+        okText={
+          env === 'prod'
+            ? t('configCenter.saveAndPublishProd')
+            : t('configCenter.saveAndPublish')
+        }
+        cancelText={t('configCenter.cancel')}
         confirmLoading={busy}
         destroyOnClose
       >
@@ -627,13 +659,12 @@ export default function ConfigCenterPage() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ opacity: 0.65, fontSize: 12 }}>
               {edit.row.meta?.description || edit.row.key}
-              {edit.row.sensitivity === 'secret' &&
-                '　·　secret 项加密存储，当前值已掩码，需填写新值'}
+              {edit.row.sensitivity === 'secret' && t('configCenter.secretEditHint')}
             </div>
             {edit.row.sensitivity === 'secret' ? (
               <Input.Password
                 value={String(edit.value ?? '')}
-                placeholder="填写新的真实值"
+                placeholder={t('configCenter.secretPlaceholder')}
                 onChange={(e) => setEdit({ ...edit, value: e.target.value })}
               />
             ) : edit.row.type === 'bool' ? (

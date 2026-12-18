@@ -1,15 +1,19 @@
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Alert, Button, Form, Input } from 'antd';
-import { login } from '../api';
+import { login, savePreference } from '../api';
 import Icon from '../components/Icons';
+import { LANGUAGE_PREF_KEY, useI18n } from '../i18n';
 
 export default function LoginPage() {
+  const { t, locale, toggleLocale } = useI18n();
   const nav = useNavigate();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [verify, setVerify] = useState(false);
+  // 本次登录页是否手动切换过语言：是则在登录后写入服务端个人偏好
+  const [pickedLanguage, setPickedLanguage] = useState(false);
   const codeInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const canSubmit = !busy && !!username.trim() && !!password &&
@@ -32,18 +36,25 @@ export default function LoginPage() {
         // 登录成功但非管理员：立即登出，避免残留 token
         localStorage.removeItem('eim_admin_token');
         back();
-        setError('该账号没有管理权限（需要 admin 角色）');
+        setError(t('login.error.notAdmin'));
         return;
+      }
+      if (pickedLanguage) {
+        try {
+          await savePreference(LANGUAGE_PREF_KEY, locale);
+        } catch {
+          /* 服务端保存失败不影响登录 */
+        }
       }
       nav('/', { replace: true });
     } catch (err) {
       if (err instanceof Error && 'code' in err && err.code === 1004) {
         setVerify(true);
-        setError(totpCode ? '动态口令无效或已过期，请输入最新口令' : '');
+        setError(totpCode ? t('login.error.invalidOtp') : '');
         codeInput.current?.focus();
       } else {
         setVerify(false);
-        setError(err instanceof Error ? err.message : '登录失败');
+        setError(err instanceof Error ? err.message : t('login.error.failed'));
       }
       setTotpCode('');
     } finally {
@@ -55,6 +66,17 @@ export default function LoginPage() {
     <div className="admin-login">
       <span className="admin-login-orb orb-a" aria-hidden="true" />
       <span className="admin-login-orb orb-b" aria-hidden="true" />
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm"
+        style={{ position: 'absolute', top: 18, right: 20, zIndex: 1 }}
+        onClick={() => {
+          toggleLocale();
+          setPickedLanguage(true);
+        }}
+      >
+        {t('admin.switchLanguage')}
+      </button>
 
       <Form className="login-card" layout="vertical" requiredMark={false} onFinish={submit}>
         <div className="login-head">
@@ -68,13 +90,13 @@ export default function LoginPage() {
               <circle cx="548" cy="548" r="18" fill="#4f8cff" />
             </svg>
           </div>
-          <h1>管理后台</h1>
-          <p className="login-sub">企业通讯助手 · 仅限管理员</p>
+          <h1>{t('admin.title')}</h1>
+          <p className="login-sub">{t('login.sub')}</p>
         </div>
 
         {verify ? (
           <div className="login-otp">
-            <span>输入验证器 App 中的动态口令</span>
+            <span>{t('login.otpLabel')}</span>
             <div className="login-otp-boxes">
               {Array.from({ length: totpCode.length > 6 ? 8 : 6 }, (_, i) => (
                 <span key={i} aria-hidden="true" className={i === totpCode.length ? 'active' : ''}>
@@ -83,7 +105,7 @@ export default function LoginPage() {
               ))}
               <input
                 ref={codeInput}
-                aria-label="动态口令"
+                aria-label={t('login.otpAria')}
                 autoFocus
                 autoComplete="one-time-code"
                 inputMode="numeric"
@@ -102,7 +124,7 @@ export default function LoginPage() {
               <Input
                 readOnly={busy}
                 size="large"
-                placeholder="用户名"
+                placeholder={t('login.username')}
                 prefix={<Icon name="user" size="sm" />}
                 value={username}
                 onChange={(e) => {
@@ -117,7 +139,7 @@ export default function LoginPage() {
               <Input.Password
                 readOnly={busy}
                 size="large"
-                placeholder="密码"
+                placeholder={t('login.password')}
                 prefix={<Icon name="lock" size="sm" />}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -134,15 +156,15 @@ export default function LoginPage() {
           loading={busy}
           disabled={!canSubmit}
         >
-          {busy ? '登录中…' : '登 录'}
+          {busy ? t('login.submitting') : t('login.submit')}
         </Button>
         {verify && (
-          <Button type="link" block disabled={busy} onClick={back}>← 返回账号密码登录</Button>
+          <Button type="link" block disabled={busy} onClick={back}>{t('login.back')}</Button>
         )}
-        <p className="login-hint">员工请使用员工端登录；本系统仅管理员可进入</p>
+        <p className="login-hint">{t('login.hint')}</p>
       </Form>
 
-      <div className="admin-login-foot">安全 · 稳定 · 自主可控</div>
+      <div className="admin-login-foot">{t('login.foot')}</div>
     </div>
   );
 }

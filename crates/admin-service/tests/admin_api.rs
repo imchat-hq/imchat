@@ -177,6 +177,32 @@ async fn spawn_mock_auth() -> String {
     let router = axum::Router::new().fallback(|req: axum::extract::Request| async move {
         let path = req.uri().path().to_string();
         let method = req.method().clone();
+        if path == "/api/v1/me/preferences" {
+            if req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .is_none()
+            {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({"code": 1001, "message": "unauthorized"})),
+                )
+                    .into_response();
+            }
+            return match method {
+                axum::http::Method::GET => axum::Json(serde_json::json!({
+                    "values": {"ui.language": "en-US"}
+                }))
+                .into_response(),
+                axum::http::Method::PUT => axum::http::StatusCode::NO_CONTENT.into_response(),
+                _ => (
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    axum::Json(serde_json::json!({"code": 1008, "message": "method not allowed"})),
+                )
+                    .into_response(),
+            };
+        }
         if path == "/api/v1/auth/login" && method == axum::http::Method::POST {
             let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
                 .await
@@ -1878,6 +1904,48 @@ async fn capability_config_internal_and_admin_flow() {
     )
     .await;
     assert_eq!(status, 404);
+}
+
+/// 管理后台个人偏好（语言等）：需登录，登录后透传 auth-service
+#[tokio::test]
+async fn preferences_proxy_to_auth() {
+    let mock = spawn_mock_auth().await;
+    let app = build(test_state(&mock));
+    let admin = token_for("admin", &["admin"]);
+
+    // 未登录：401，不转发上游
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences?keys=ui.language",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // 登录后读取：透传 mock auth-service 返回
+    let (status, v) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/me/preferences?keys=ui.language",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(v["values"]["ui.language"], "en-US");
+
+    // 登录后写入：透传 PUT → 204
+    let (status, _) = api_req(
+        &app,
+        axum::http::Method::PUT,
+        "/api/v1/me/preferences",
+        Some(&admin),
+        Some(serde_json::json!({"key": "ui.language", "value": "zh-CN"})),
+    )
+    .await;
+    assert_eq!(status, 204);
 }
 
 #[tokio::test]

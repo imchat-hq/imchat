@@ -1,4 +1,5 @@
 // 监控面板共享组件：格式化 + 迷你趋势图（内联 SVG，无第三方依赖）
+import { getActiveLocale, msg, type Locale } from '../i18n/core';
 
 /** 字节 → 人类可读（GiB/MiB） */
 export function fmtBytes(n: number | null | undefined): string {
@@ -15,16 +16,21 @@ export function fmtUptime(secs: number | null | undefined): string {
   const d = Math.floor(secs / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  if (d > 0) return `${d} 天 ${h} 小时`;
-  if (h > 0) return `${h} 小时 ${m} 分`;
-  return `${m} 分`;
+  if (d > 0) return msg('monitor.uptimeDays', { days: d, hours: h });
+  if (h > 0) return msg('monitor.uptimeHours', { hours: h, minutes: m });
+  return msg('monitor.uptimeMinutes', { minutes: m });
 }
 
 /** unix 毫秒 → 本地日期时间串 */
-export function fmtTime(ms: number): string {
-  const dt = new Date(ms);
-  const p = (x: number) => String(x).padStart(2, '0');
-  return `${p(dt.getMonth() + 1)}-${p(dt.getDate())} ${p(dt.getHours())}:${p(dt.getMinutes())}:${p(dt.getSeconds())}`;
+export function fmtTime(ms: number, locale: Locale = getActiveLocale()): string {
+  return new Intl.DateTimeFormat(locale, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
 }
 
 /** 使用率着色（<70 正常 / <90 偏高 / 其余告警） */
