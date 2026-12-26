@@ -156,7 +156,7 @@
 | --- | --- | --- |
 | `GET /healthz` | 公开 | 存活探针，`{"status":"ok"}` |
 | `GET /metrics` | 公开 | Prometheus 指标 |
-| `GET /api/v1/system/stats` | 公开（只读指标） | 版本/监听地址/运行时长/进程与主机资源，admin-service 监控采集用 |
+| `GET /api/v1/system/stats` | `x-internal-token` | 版本/监听地址/运行时长/进程与主机资源，admin-service 监控采集用 |
 | `POST /internal/v1/*` | `x-internal-token` | 内部端点（配置快照、实例上报等），未配置 `EIM_INTERNAL_TOKEN` 时拒绝 |
 | 响应头 | — | `x-request-id` 全链路透传 |
 
@@ -556,6 +556,15 @@ openssl rand -base64 32
 
 ## API 概览
 
+完整接口文档（OpenAPI 3.1 / Swagger UI）：
+
+- [离线 Swagger UI](docs/api/index.html)（下载仓库后用浏览器打开，可搜索、展开字段、Try it out）
+- [OpenAPI 3.1 YAML](docs/api/openapi.yaml) / [JSON](docs/api/openapi.json)
+- [WebSocket 协议完整说明](docs/api/websocket.md)
+- [API 文档说明与错误码表](docs/api/README.md)
+
+覆盖全部 **202 个 REST 操作、161 条路径、266 个数据模型**，以及 WebSocket 帧协议；所有路径参数、查询参数、请求头、请求体字段、响应字段与错误码均有完整说明。
+
 ### 网关路径前缀
 
 | 前缀 | 上游 |
@@ -575,7 +584,7 @@ openssl rand -base64 32
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/healthz` | 健康检查 |
-| GET | `/ws?token=<jwt>` | WebSocket 通道 |
+| GET | `/ws?ticket=<ticket>` | WebSocket 通道（先 `POST /api/v1/ws-ticket` 换一次性票据） |
 | POST | `/api/v1/conversations/dm` | 创建/复用单聊 `{"peer_id"}` |
 | GET | `/api/v1/conversations` | 会话列表 |
 | GET | `/api/v1/conversations/{id}/messages?before_seq=&limit=` | 历史（seq 升序） |
