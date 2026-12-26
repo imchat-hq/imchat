@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>企业通讯助手</title>
+<style>
+  :root {
+    --brand-1: #2a2a5e;
+    --brand-2: #1a1a3f;
+    --brand-3: #241f4d;
+    --accent-1: #5b8cff;
+    --accent-2: #6d5df6;
+    --text: #141b2c;
+    --muted: #6b7280;
+    --line: #e5e9f2;
+    --field: #f1f4fa;
+    --red: #e5484d;
+    --red-bg: rgba(255, 107, 107, .12);
+    --red-line: rgba(255, 107, 107, .4);
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: transparent; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    color: var(--text);
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 桌面壳窗口透明无边框：由本容器画底色并裁圆角（与登录页一致） */
+  .frame {
+    position: relative;
+    display: flex;
+    height: 100%;
+    overflow: hidden;
+    background: #fff;
+    border-radius: 12px;
+  }
+
+  /* macOS 红绿灯：内嵌在左侧品牌区左上角 */
+  .lights {
+    position: absolute; top: 10px; left: 10px; z-index: 5;
+    display: flex; align-items: center; gap: 8px;
+    height: 20px;
+  }
+  .lights button {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 0; padding: 0; display: grid; place-items: center;
+    cursor: pointer;
+  }
+  .lights button span { font-size: 9px; line-height: 1; opacity: 0; color: rgba(0, 0, 0, .62); }
+  .lights:hover button span { opacity: 1; }
+  .lights .close { background: #ff5f57; }
+  .lights .min { background: #febc2e; }
+  .lights .max { background: #28c840; }
+
+  /* Windows 窗口按钮：与登录页 .login-wincontrols 完全一致（46x36 热区，关闭变红） */
+  .wincontrols {
+    position: absolute; top: 0; right: 0; z-index: 6;
+    display: none; align-items: center;
+  }
+  .wincontrols button {
+    width: 46px; height: 36px; display: grid; place-items: center;
+    border: 0; padding: 0; background: transparent; color: #8b93a7; cursor: pointer;
+  }
+  .wincontrols button svg { fill: none; stroke: currentColor; stroke-width: 1.2; }
+  .wincontrols button:hover { background: #eef1f7; color: #1a2233; }
+  .wincontrols button.close:hover { background: #e81123; color: #fff; }
+
+  /* 左侧品牌区：与登录页 .login-brand 保持一致 */
+  .brand {
+    position: relative;
+    flex: 0 0 384px;
+    padding: 46px 34px 28px;
+    display: flex;
+    flex-direction: column;
+    color: #fff;
+    background: linear-gradient(165deg, #1e2a63 0%, #1a1f4a 55%, #141631 100%);
+    overflow: hidden;
+    /* 拖动区禁止选中文字：否则按在文字上会变成拖选文字，窗口拖不动 */
+    user-select: none; -webkit-user-select: none;
+  }
+  .orb { position: absolute; border-radius: 50%; pointer-events: none; }
+  .orb-a {
+    width: 300px; height: 300px; left: -90px; top: -100px;
+    background: radial-gradient(circle, rgba(79, 140, 255, .45), transparent 65%);
+    animation: orb-float 20s ease-in-out infinite;
+  }
+  .orb-b {
+    width: 320px; height: 320px; right: -110px; bottom: -140px;
+    background: radial-gradient(circle, rgba(124, 58, 237, .45), transparent 66%);
+    animation: orb-float 26s ease-in-out infinite reverse;
+  }
+  @keyframes orb-float {
+    0%, 100% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(16px, -18px, 0); }
+  }
+  .mark {
+    position: relative; z-index: 1;
+    width: 52px; height: 52px; border-radius: 14px; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff;
+    background: linear-gradient(150deg, #6f8bff 0%, #4f46e5 55%, #7c3aed 100%);
+    box-shadow: 0 14px 30px -14px rgba(79, 70, 229, .9);
+  }
+  .brand h2 {
+    position: relative; z-index: 1;
+    font-size: 21px; font-weight: 600; letter-spacing: .02em;
+    color: #fff; margin: 18px 0 7px;
+  }
+  .slogan {
+    position: relative; z-index: 1;
+    font-size: 12px; letter-spacing: .02em; line-height: 1.7;
+    color: rgba(226, 233, 255, .68); margin-bottom: 26px;
+  }
+  .points {
+    list-style: none; position: relative; z-index: 1;
+    display: flex; flex-direction: column; gap: 12px;
+    font-size: 12.5px; line-height: 1.6; color: rgba(233, 238, 255, .84);
+  }
+  .points li { display: flex; gap: 10px; align-items: flex-start; }
+  .points li::before {
+    content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%;
+    margin-top: 6px;
+    background: linear-gradient(135deg, #7aa2ff, #a78bfa);
+  }
+  .brand-foot {
+    margin-top: auto; padding-top: 20px; position: relative; z-index: 1;
+    font-size: 11px; letter-spacing: .16em; color: rgba(255, 255, 255, .38);
+  }
+
+  /* 右侧面板：与登录页「服务器设置」同款 */
+  .pane {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    /* 与登录页 .login-pane 同一底色，切页时无色差 */
+    background: linear-gradient(180deg, #ffffff 0%, #f7f9fd 100%);
+  }
+  /* 顶部留白：与登录页 padding-top 46px 对齐（10 + 36） */
+  .pane-drag { height: 10px; flex: none; user-select: none; -webkit-user-select: none; }
+  .pane-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 36px 48px 22px;
+  }
+  .inner { width: 100%; max-width: 400px; margin: 0 auto; }
+
+  h3 { font-size: 24px; font-weight: 600; letter-spacing: .01em; color: var(--text); text-align: center; }
+  .d { margin: 6px 0 22px; font-size: 12.5px; color: var(--muted); text-align: center; }
+
+  .err {
+    display: none;
+    margin-bottom: 12px; padding: 7px 11px;
+    font-size: 12px; line-height: 1.7; white-space: pre-line; text-align: left;
+    color: var(--red);
+    background: var(--red-bg);
+    border: 1px solid var(--red-line);
+    border-radius: 8px;
+  }
+
+  form { display: flex; flex-direction: column; }
+  .field {
+    display: flex; align-items: center; gap: 10px;
+    height: 46px; padding: 0 14px; margin-bottom: 12px;
+    color: #98a2b6;
+    background: var(--field);
+    border: 1px solid transparent; border-radius: 11px;
+    transition: border-color .18s ease, background .18s ease, box-shadow .18s ease;
+  }
+  .field:focus-within {
+    background: #fff;
+    border-color: var(--accent-1);
+    box-shadow: 0 0 0 3px rgba(91, 140, 255, .15);
+  }
+  .field svg { flex: none; }
+  .field input {
+    flex: 1; min-width: 0;
+    border: none; outline: none; background: none;
+    font-size: 13px; color: var(--text);
+  }
+  .field input::placeholder { color: #9aa4b8; }
+
+  .bigbtn {
+    height: 46px; margin-top: 6px;
+    border: none; border-radius: 12px; cursor: pointer;
+    font-size: 14.5px; font-weight: 600; color: #fff;
+    background: linear-gradient(135deg, var(--accent-1), var(--accent-2));
+    box-shadow: 0 10px 22px -10px rgba(109, 93, 246, .85);
+    transition: filter .16s ease, transform .12s ease, opacity .16s ease;
+  }
+  .bigbtn:hover:not(:disabled) { filter: brightness(1.06); }
+  .bigbtn:active:not(:disabled) { transform: translateY(1px); }
+  .bigbtn:disabled { opacity: .55; cursor: wait; }
+
+  .tip { margin-top: 12px; font-size: 11.5px; color: #98a1b3; text-align: center; line-height: 1.6; }
+  .spin { font-size: 13px; color: var(--muted); text-align: center; padding: 10px 0; }
+
+  .pane-foot {
+    flex: none;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px;
+    font-size: 11.5px; color: #98a1b3;
+    border-top: 1px solid var(--line);
+  }
+  #setup { display: none; }
+</style>
+</head>
+<body>
+  <div class="frame">
+  <div class="lights" id="lights" style="display:none">
+    <button class="close" title="关闭" aria-label="关闭" data-act="window_close"><span>×</span></button>
+    <button class="min" title="最小化" aria-label="最小化" data-act="window_minimize"><span>−</span></button>
+    <button class="max" title="最大化" aria-label="最大化" data-act="window_toggle_maximize"><span>＋</span></button>
+  </div>
+  <!-- Windows/Linux：窗口按钮内嵌面板右上角，与登录页一致（不占顶部标题栏） -->
+  <div class="wincontrols" id="wincontrols">
+    <button type="button" title="最小化" aria-label="最小化" data-act="window_minimize">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5h10"/></svg>
+    </button>
+    <button type="button" title="最大化" aria-label="最大化" data-act="window_toggle_maximize">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="0.5" y="0.5" width="9" height="9" rx="1"/></svg>
+    </button>
+    <button type="button" class="close" title="关闭" aria-label="关闭" data-act="window_close">
+      <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M0 0l10 10M10 0L0 10"/></svg>
+    </button>
+  </div>
+  <aside class="brand">
+    <span class="orb orb-a" aria-hidden="true"></span>
+    <span class="orb orb-b" aria-hidden="true"></span>
+    <div class="mark">
+      <svg width="34" height="34" viewBox="0 0 1024 1024" aria-hidden="true">
+        <path d="M 316 628 L 316 772 Q 316 802 342 785 L 452 628 Z" fill="#fff"/>
+        <rect x="196" y="246" width="632" height="404" rx="152" fill="#fff"/>
+        <rect x="318" y="366" width="322" height="36" rx="18" fill="#4f46e5"/>
+        <rect x="318" y="448" width="250" height="36" rx="18" fill="#4f46e5"/>
+        <rect x="318" y="530" width="178" height="36" rx="18" fill="#4f46e5"/>
+        <circle cx="548" cy="548" r="18" fill="#4f46e5"/>
+      </svg>
+    </div>
+    <h2>企业通讯助手</h2>
+    <div class="slogan">统一身份认证</div>
+    <ul class="points">
+      <li>企业内部即时沟通，消息实时送达</li>
+      <li>文件、待办、邮件、会议一站协同</li>
+      <li>动码令双因素认证，登录全程留痕</li>
+    </ul>
+    <div class="brand-foot">安全 · 稳定 · 自主可控</div>
+  </aside>
+
+  <main class="pane">
+    <div class="pane-drag"></div>
+    <div class="pane-body">
+      <div class="inner">
+        <h3>服务器设置</h3>
+        <div class="d">填写企业网关地址，保存前会自动测试连通性</div>
+        <div id="loading" class="spin">正在连接服务器…</div>
+        <div id="setup">
+          <div class="err" id="err"></div>
+          <form id="f">
+            <label class="field">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 21h18"/><path d="M5 21V8l7-4 7 4v13"/><path d="M9 21v-5h6v5"/>
+              </svg>
+              <input id="server" placeholder="网关地址，如 http://192.168.1.10:8180" autocomplete="off" spellcheck="false" autofocus required />
+            </label>
+            <label class="field">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.9 8.9 0 0 1-4-.9L3 21l1.9-4.9a8.4 8.4 0 0 1-1-4A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z"/>
+              </svg>
+              <input id="wsserver" placeholder="WebSocket 地址（留空自动推导）" autocomplete="off" spellcheck="false" />
+            </label>
+            <button class="bigbtn" id="save" type="submit">测试连接并保存</button>
+          </form>
+          <div class="tip">保存成功后自动进入登录页；之后也可通过托盘图标 →「服务器设置…」修改</div>
+        </div>
+      </div>
+    </div>
+    <div class="pane-foot">
+      <span>遇到问题？请联系企业管理员</span>
+      <span></span>
+    </div>
+  </main>
+  </div>
+
+<script>
+(function () {
+  var tauri = window.__TAURI__;
+  function invoke(cmd, args) { return tauri.core.invoke(cmd, args || {}); }
+  var err = document.getElementById('err');
+  var btn = document.getElementById('save');
+  var form = document.getElementById('f');
+
+  // macOS 桌面壳：显示红绿灯
+  var isMacShell = !!tauri && /Macintosh|Mac OS X/.test(navigator.userAgent);
+  var lights = document.getElementById('lights');
+  var wincontrols = document.getElementById('wincontrols');
+  if (isMacShell) {
+    lights.style.display = 'flex';
+    lights.addEventListener('click', function (ev) {
+      var b = ev.target.closest('button');
+      if (b) invoke(b.getAttribute('data-act'));
+    });
+    lights.addEventListener('dblclick', function (ev) {
+      if (!ev.target.closest('button')) invoke('window_toggle_maximize');
+    });
+  } else if (tauri && tauri.core) {
+    // Windows/Linux：三按钮内嵌面板右上角（与登录页同一套位置与样式）
+    wincontrols.style.display = 'flex';
+    wincontrols.addEventListener('click', function (ev) {
+      var b = ev.target.closest('button');
+      if (b) invoke(b.getAttribute('data-act'));
+    });
+  }
+
+  // 拖动：按下区域与主页面一致（窗口顶部 60px 与左侧品牌区，不含交互控件）。
+  // 不用原生 window_start_drag：macOS 下它首次拖动后内部状态失效，后续调用返回成功
+  // 却不再移动窗口。改为跟踪鼠标位移（screenX/Y 为屏幕绝对坐标）后移动窗口。
+  if (tauri && tauri.core) {
+    var dragLast = null;
+    function onDragMove(ev) {
+      // 左键已松开（mouseup 丢失，例如在窗口外抬起）→ 立即结束，避免窗口粘在鼠标上
+      if ((ev.buttons & 1) === 0) { onDragEnd(); return; }
+      if (!dragLast) { dragLast = { x: ev.screenX, y: ev.screenY }; return; }
+      var dx = ev.screenX - dragLast.x;
+      var dy = ev.screenY - dragLast.y;
+      if (!dx && !dy) return;
+      dragLast = { x: ev.screenX, y: ev.screenY };
+      invoke('window_move_by', { dx: dx, dy: dy }).catch(function () {});
+    }
+    function onDragEnd() {
+      dragLast = null;
+      document.removeEventListener('mousemove', onDragMove, true);
+      document.removeEventListener('mouseup', onDragEnd, true);
+      window.removeEventListener('blur', onDragEnd, true);
+    }
+    document.querySelector('.frame').addEventListener('mousedown', function (ev) {
+      if (ev.button !== 0) return;
+      if (ev.target.closest('a, button, input, select, textarea, label, [role="button"]')) return;
+      var rect = ev.currentTarget.getBoundingClientRect();
+      var inTopStrip = ev.clientY - rect.top <= 60;
+      if (!inTopStrip && !ev.target.closest('.brand')) return;
+      // 上一次拖动可能残留监听器，先清掉再开新会话
+      document.removeEventListener('mousemove', onDragMove, true);
+      document.removeEventListener('mouseup', onDragEnd, true);
+      dragLast = { x: ev.screenX, y: ev.screenY };
+      document.addEventListener('mousemove', onDragMove, true);
+      document.addEventListener('mouseup', onDragEnd, true);
+      window.addEventListener('blur', onDragEnd, true);
+      ev.preventDefault();
+    });
+  }
+
+  function showError(msg) {
+    err.textContent = msg;
+    err.style.display = 'block';
+  }
+
+  function showSetup(server, message, resize) {
+    // 与登录页一致：兜底页按登录窗尺寸展示（托盘打开的设置页保持当前尺寸）
+    if (resize && tauri && tauri.core) {
+      invoke('window_set_auth_mode', { login: true }).catch(function () {});
+    }
+    document.getElementById('loading').style.display = 'none';
+    document.getElementById('setup').style.display = 'block';
+    if (server) document.getElementById('server').value = server;
+    if (message) showError(message);
+  }
+
+  // 连通性由 Rust 侧探测，避免 WKWebView 跨协议请求受 ATS/CORS 限制
+  // 返回 null 表示可达，否则返回失败原因（用于提示排障）
+  function probe(server) {
+    return invoke('probe_server', { url: server }).then(
+      function (ok) { return ok ? null : '服务器无响应（/healthz 未返回 2xx）'; },
+      function (e) { return String(e).replace(/^Error:\s*/, ''); }
+    );
+  }
+
+  function enter(server) {
+    document.getElementById('loading').textContent = '正在连接 ' + server + ' …';
+    probe(server).then(function (failure) {
+      if (!failure) {
+        location.replace(server.replace(/\/+$/, '') + '/chat');
+        return;
+      }
+      showSetup(server, '无法连接服务器：' + server + '\n' + failure, true);
+    });
+  }
+
+  function boot() {
+    if (!tauri || !tauri.core) {
+      document.getElementById('loading').textContent =
+        '请在桌面客户端内打开（未检测到 Tauri 运行环境）。';
+      return;
+    }
+    // 托盘「服务器设置…」复用本窗口：Rust 侧置一次性标记，跳过自动进入，直接显示表单
+    invoke('get_server_state').then(function (st) {
+      if (st.open_setup) {
+        // 托盘「服务器设置…」：保持主窗口尺寸，只换页面
+        showSetup(st.server_url || '', '', false);
+      } else if (st.has_url) {
+        enter(st.server_url);
+      } else {
+        showSetup('', '', true);
+      }
+    }).catch(function (e) {
+      showSetup('', '初始化失败：' + e, true);
+    });
+  }
+
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var server = document.getElementById('server').value.trim();
+    var ws = document.getElementById('wsserver').value.trim();
+    err.style.display = 'none';
+    if (!server) { showError('请填写网关地址'); return; }
+    btn.disabled = true;
+    btn.textContent = '正在连接…';
+    probe(server).then(function (failure) {
+      if (failure) {
+        btn.disabled = false;
+        btn.textContent = '测试连接并保存';
+        showError('无法连接服务器：' + server + '\n' + failure);
+        return;
+      }
+      invoke('set_server_urls', { serverUrl: server, wsUrl: ws || null }).catch(function (e) {
+        btn.disabled = false;
+        btn.textContent = '测试连接并保存';
+        showError(String(e));
+      });
+    });
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+# auth-service 配置示例（复制为 config/auth.toml 后修改）
+# 生产环境 jwt.secret 必须来自 Vault/KMS 注入，禁止明文提交
+
+[server]
+addr = "0.0.0.0:8081"
+
+[auth]
+# 主认证 provider: mock_ldap（开发）| ldap | oidc（后续迭代）
+primary = "mock_ldap"
+
+[auth.mfa]
+# 全局 MFA 开关：关闭后登录不要求动码令
+enabled = true
+
+[auth.mfa.totp]
+enabled = true
+issuer = "EnterpriseIM"
+step = 30
+digits = 6
+window = 1
+# 种子加密密钥：Base64 编码的 32 字节（AES-256-GCM），生产由 Vault 注入。
+# 生成：openssl rand -base64 32
+# 留空 = 随机密钥（种子不跨重启存活，仅限开发）
+seed_key = ""
+
+[auth.database]
+# 留空 = 内存存储（重启丢数据）；生产配置 PostgreSQL：
+# url = "postgres://eim:change-me@127.0.0.1:5432/eim"
+# max_connections = 10
+url = ""
+max_connections = 10
+
+[auth.lockout]
+max_failures = 5
+window_secs = 900
+lock_secs = 900
+
+[auth.jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800

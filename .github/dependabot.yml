@@ -1,0 +1,82 @@
+version: 2
+
+# 统一策略：只自动提 patch 与 minor，大版本由维护者按节奏手动处理。
+# 0.x 依赖的 minor 也可能含破坏性变更，合并前务必看 CHANGELOG。
+updates:
+  # Rust 依赖
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(deps)"
+
+  # 员工端
+  - package-ecosystem: npm
+    directory: "/clients/web"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      web-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(web)"
+
+  # 管理后台
+  - package-ecosystem: npm
+    directory: "/clients/admin"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      admin-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(admin)"
+
+  # 桌面端
+  - package-ecosystem: npm
+    directory: "/clients/desktop"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      desktop-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(desktop)"
+
+  # CI 自身
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    ignore:
+      # 该 action 的 tag 是 Rust 工具链版本号，不是 action 版本号。
+      # 自动升级会指向不存在的 Rust 版本，必须与 rust-toolchain.toml 手工同步。
+      - dependency-name: "dtolnay/rust-toolchain"
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore(ci)"

@@ -1,0 +1,56 @@
+# 方案 A：Ingress（员工端 / 管理后台分开域名）
+#
+# 关键点：WebSocket（/ws）需要长连接，Nginx Ingress 需放宽 read/send timeout，
+# 并允许 Upgrade 头（nginx ingress controller 默认已支持，显式写上更稳）。
+# TLS：证书由 cert-manager 或运维预先创建为 Secret `eim-tls`；
+# 未启用 TLS 时 JWT 会以明文经公网传输（架构评审 H-04）。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eim-web
+  namespace: eim
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "2048m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [eim.example.com]
+      secretName: eim-tls
+  rules:
+    - host: eim.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: gateway
+                port: { number: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: eim-admin
+  namespace: eim
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "600"
+    # 管理后台仅限内网：配合网络策略/白名单使用
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [admin.eim.example.com]
+      secretName: eim-tls
+  rules:
+    - host: admin.eim.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-service
+                port: { number: 8090 }

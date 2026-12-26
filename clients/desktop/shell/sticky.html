@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>待办提醒</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { background: transparent; overflow: hidden; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
+  .note {
+    margin: 6px; padding: 12px 12px 11px; border-radius: 12px; cursor: pointer;
+    background: linear-gradient(180deg, #fff8d6, #ffefb8);
+    border: 1px solid #ecd98a; color: #5b4a12;
+    box-shadow: 0 10px 26px rgba(20, 27, 45, .22);
+    display: flex; gap: 9px; align-items: flex-start;
+    -webkit-user-select: none; user-select: none;
+  }
+  .note.end { background: linear-gradient(180deg, #ffeae4, #ffd9cf); border-color: #f0b9a9; color: #6b2b1d; }
+  .note.mail { background: linear-gradient(180deg, #e8f1ff, #d3e4ff); border-color: #a9c4f0; color: #1d3a6b; }
+  .ico {
+    flex: none; width: 24px; height: 24px; border-radius: 8px; font-size: 13px;
+    display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .07);
+  }
+  .main { flex: 1; min-width: 0; }
+  .head { font-size: 12px; font-weight: 700; display: flex; justify-content: space-between; gap: 6px; }
+  .head small { font-weight: 600; opacity: .65; }
+  .title { margin-top: 3px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .meta { margin-top: 3px; font-size: 10.5px; opacity: .72; display: flex; justify-content: space-between; gap: 8px; }
+  .close {
+    flex: none; border: 0; background: transparent; color: inherit; opacity: .45; cursor: pointer;
+    font-size: 14px; line-height: 1; padding: 2px 3px; border-radius: 6px;
+  }
+  .close:hover { opacity: .9; background: rgba(0, 0, 0, .08); }
+</style>
+</head>
+<body>
+  <div class="note" id="note" role="button" tabindex="0" title="点击查看待办">
+    <span class="ico" id="ico">⏰</span>
+    <div class="main">
+      <div class="head"><span id="head">待办即将开始</span><small id="left"></small></div>
+      <div class="title" id="title">—</div>
+      <div class="meta"><span id="time"></span><span>点击查看待办</span></div>
+    </div>
+    <button class="close" id="close" aria-label="关闭提醒">×</button>
+  </div>
+<script>
+(function () {
+  var tauri = window.__TAURI__;
+  if (!tauri || !tauri.core) return;
+  function invoke(cmd) { return tauri.core.invoke(cmd, {}); }
+
+  var payload = null;
+  var expires = 0;
+
+  function render() {
+    var end = payload.kind === 'end';
+    var mail = payload.page === 'mail';
+    var note = document.getElementById('note');
+    note.className = 'note' + (mail ? ' mail' : end ? ' end' : '');
+    note.title = mail ? '点击查看邮件' : '点击查看待办';
+    document.title = mail ? '新邮件提醒' : '待办提醒';
+    document.getElementById('ico').textContent = mail ? '✉' : end ? '🔔' : '⏰';
+    document.getElementById('head').textContent = mail
+      ? '收到新邮件'
+      : end ? '待办已到期' : '待办即将开始';
+    document.getElementById('title').textContent = payload.title || '';
+    document.getElementById('time').textContent = mail
+      ? (payload.sender || '')
+      : (payload.time || '');
+    document.querySelector('.meta span:last-child').textContent = mail ? '点击查看邮件' : '点击查看待办';
+  }
+
+  function tick() {
+    var left = Math.max(0, Math.ceil((expires - Date.now()) / 1000));
+    document.getElementById('left').textContent = left + 's 后关闭';
+  }
+
+  invoke('get_todo_sticky').then(function (raw) {
+    if (!raw) { invoke('close_todo_sticky'); return; }
+    payload = JSON.parse(raw);
+    var seconds = payload.seconds || 30;
+    expires = Date.now() + seconds * 1000;
+    render();
+    tick();
+    setInterval(tick, 1000);
+    setTimeout(function () { invoke('close_todo_sticky'); }, seconds * 1000);
+  }).catch(function () { invoke('close_todo_sticky'); });
+
+  var note = document.getElementById('note');
+  note.addEventListener('click', function () { invoke('open_todo_page'); });
+  note.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); invoke('open_todo_page'); }
+  });
+  document.getElementById('close').addEventListener('click', function (event) {
+    event.stopPropagation();
+    invoke('close_todo_sticky');
+  });
+})();
+</script>
+</body>
+</html>

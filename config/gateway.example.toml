@@ -1,0 +1,29 @@
+# gateway 配置示例（复制为 config/gateway.toml 后修改）
+# jwt.secret 必须与 auth-service 一致（生产来自 Vault 注入）
+
+[server]
+addr = "0.0.0.0:8080"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 无需认证的路径前缀
+public_paths = ["/healthz", "/api/v1/auth/", "/api/v1/brand"]
+# 静态资源目录（相对进程工作目录；不存在时回退占位页）
+# web_dist = "clients/web/dist"
+
+# 上游服务地址（静态兜底）。
+# 动态路由：网关每 3s 轮询 admin-service 的 /api/v1/internal/registry
+# （服务实例注册表，管理后台"服务管理"页维护扩容节点），同服务多实例
+# 轮询负载均衡；注册表不可达或为空时回退以下静态地址，服务不中断。
+# [upstream]
+# auth_url = "http://127.0.0.1:8081"
+# im_url = "http://127.0.0.1:8082"
+# file_url = "http://127.0.0.1:8083"
+# ai_url = "http://127.0.0.1:8084"
+# admin_url = "http://127.0.0.1:8090"
+# task_url = "http://127.0.0.1:8085"
+# mail_url = "http://127.0.0.1:8086"
+# meet_url = "http://127.0.0.1:8087"

@@ -1,0 +1,12 @@
+# Docker Compose 环境配置：task-service
+[server]
+addr = "0.0.0.0:8085"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[database]
+url = "postgres://eim:eim@postgres:5432/eim"
+max_connections = 10

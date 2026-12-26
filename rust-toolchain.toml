@@ -1,0 +1,5 @@
+# 统一本地、CI 与镜像的 Rust 版本，避免 rustfmt/clippy 行为漂移
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

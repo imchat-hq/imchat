@@ -1,0 +1,263 @@
+# 方案 A：单集群多副本（Docker Compose 版）
+#
+# 用途：在没有 K8s 的机器上用一套 compose 起完整栈（PG + Redis + LiveKit + 10 个服务），
+#       验证多副本/WS 网关代理/消息总线接线；K8s 生产清单见 deploy/k8s/。
+#
+# 启动：
+#   docker compose -f deploy/compose/docker-compose.a.yml up -d --build
+# 入口：
+#   员工端 http://localhost:8080    管理后台 http://localhost:8090
+#
+# 注意：镜像构建较慢（Rust release），首次约 10–20 分钟；本地开发仍建议 cargo run。
+name: eim-a
+
+# 公共环境变量：默认值为本地验证用的开发配置。
+# 生产部署必须显式设置 EIM_ENV=production，并通过环境/Secret 注入
+# 强随机 EIM_JWT_SECRET、EIM_TOTP_SEED_KEY、EIM_LIVEKIT_API_SECRET，
+# 同时把 auth.toml 的 primary 改为 local/ldap（mock_ldap 在生产会被拒绝启动）。
+x-common-env: &common-env
+  EIM_ENV: ${EIM_ENV:-dev}
+  EIM_CONFIG_SHARED_CACHE: "1"
+  EIM_JWT_SECRET: ${EIM_JWT_SECRET:-dev-only-secret-change-me}
+  EIM_TOTP_SEED_KEY: ${EIM_TOTP_SEED_KEY:-}
+  EIM_DATABASE_URL: ${EIM_DATABASE_URL:-postgres://eim:eim@postgres:5432/eim}
+  EIM_REDIS_URL: ${EIM_REDIS_URL:-redis://redis:6379/0}
+  # 仅信任来自 LB/Ingress 的 X-Forwarded-For；直连拓扑留空即可
+  EIM_TRUSTED_PROXIES: ${EIM_TRUSTED_PROXIES:-}
+  EIM_LIVEKIT_API_KEY: ${EIM_LIVEKIT_API_KEY:-devkey}
+  EIM_LIVEKIT_API_SECRET: ${EIM_LIVEKIT_API_SECRET:-devsecret}
+
+x-service: &service
+  restart: unless-stopped
+  # 与镜像内 UID 对齐；Linux 下若 ../../data 属主不是 10001，
+  # 可用 EIM_UID=$(id -u) EIM_GID=$(id -g) docker compose ... 启动
+  user: "${EIM_UID:-10001}:${EIM_GID:-10001}"
+  networks: [eim]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+  volumes:
+    - ../../data:/app/data
+    - ./config:/app/config:ro
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: eim
+      POSTGRES_PASSWORD: ${EIM_POSTGRES_PASSWORD:-eim}
+      POSTGRES_DB: eim
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eim -d eim"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [eim]
+
+  redis:
+    image: redis:8.8.5-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [eim]
+
+  livekit:
+    image: livekit/livekit-server:v1.13.11
+    restart: unless-stopped
+    command: ["--config", "/etc/livekit.yaml"]
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+    networks: [eim]
+
+  # 初始化运行时数据：能力配置（部署模式=cluster / 总线=Redis）
+  seed:
+    image: alpine:3.20
+    volumes:
+      - ../../data:/data
+      - ./seed:/seed:ro
+    command:
+      - sh
+      - -c
+      - mkdir -p /data/capabilities && cp -n /seed/capabilities/*.json /data/capabilities/ || true
+    restart: "no"
+
+  auth-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: auth-service }
+    environment:
+      <<: *common-env
+      EIM_AUTH_CONFIG: /app/config/auth.toml
+      # 配置中心接入（M2-2）：security.* 热更；中心不可达时自动降级本地配置
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: auth
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+
+  im-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: im-service }
+    environment:
+      <<: *common-env
+      EIM_IM_CONFIG: /app/config/im.toml
+      EIM_ADMIN_URL: http://admin-service:8090
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      admin-service:
+        condition: service_started
+
+  file-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: file-service }
+    environment:
+      <<: *common-env
+      EIM_FILE_CONFIG: /app/config/file.toml
+      # 文件下载 ACL 校验（会话/会议成员）内部地址与令牌
+      EIM_IM_URL: http://im-service:8082
+      EIM_MEET_URL: http://meet-service:8087
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # 配置中心接入（M2-4）：storage.* 热更 5 项；上限/类型管控为重启项
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: file
+
+  ai-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: ai-service }
+    environment:
+      <<: *common-env
+      EIM_AI_CONFIG: /app/config/ai.toml
+      # 配置中心接入（M2-4）：llm 开关/模型/地址/密钥热更；向量化与知识库为重启项
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: ai
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+
+  task-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: task-service }
+    environment:
+      <<: *common-env
+      EIM_TASK_CONFIG: /app/config/task.toml
+
+  mail-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: mail-service }
+    environment:
+      <<: *common-env
+      EIM_MAIL_CONFIG: /app/config/mail.toml
+      EIM_FILE_URL: http://file-service:8083
+
+  meet-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: meet-service }
+    environment:
+      <<: *common-env
+      EIM_MEET_CONFIG: /app/config/meet.toml
+      # 配置中心接入（M2-2）：meet.* 热更；中心不可达时自动降级本地配置
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: meet
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+
+  admin-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.admin
+    environment:
+      <<: *common-env
+      EIM_ADMIN_CONFIG: /app/config/admin.toml
+      EIM_ADMIN_URL: http://admin-service:8090
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # 配置中心接入（M2-4）：订阅 platform 品牌配置热更；面板品牌保存经写透发布到中心
+      EIM_CONFIG_URL: http://config-service:8088
+      EIM_APP_ID: platform
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seed:
+        condition: service_completed_successfully
+    # 管理后台不直接暴露公网：仅绑定宿主机回环，需通过 SSH 隧道 / VPN / 内网反代访问
+    ports:
+      - "127.0.0.1:8090:8090"
+
+  config-service:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.backend
+      args: { SERVICE: config-service }
+    environment:
+      <<: *common-env
+      EIM_CONFIG_SERVICE_CONFIG: /app/config/config-service.toml
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+      # secret 信封加密主密钥（Base64 32 字节）；生产必须注入并随备份保存
+      EIM_CONFIG_MASTER_KEY: ${EIM_CONFIG_MASTER_KEY:-}
+
+  gateway:
+    <<: *service
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    environment:
+      <<: *common-env
+      EIM_GATEWAY_CONFIG: /app/config/gateway.toml
+      # 注册表轮询令牌：须与 admin-service 的 EIM_INTERNAL_TOKEN 一致
+      EIM_INTERNAL_TOKEN: ${EIM_INTERNAL_TOKEN:-dev-internal-token}
+    depends_on:
+      auth-service:
+        condition: service_started
+      admin-service:
+        condition: service_started
+    ports:
+      - "8080:8080"
+
+volumes:
+  pgdata:
+
+networks:
+  eim:
+    driver: bridge

@@ -1,0 +1,44 @@
+[package]
+name = "mail-service"
+description = "邮件桥接服务：企业邮箱（IMAP/SMTP）接入与员工端邮件页面数据源（M2 W11-12；未配置服务器时为演示邮箱）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+protocol.workspace = true
+common.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+sha2.workspace = true
+futures-util.workspace = true
+tokio-native-tls.workspace = true
+aes-gcm = "0.10"
+base64 = "0.22"
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+# full_encoding：启用 GBK/GB2312/GB18030 等字符集解码。
+# 默认特性为空，不支持这些字符集时国内邮箱（163/QQ）中文正文会变成替换字符。
+mail-parser = { version = "0.11.9", features = ["full_encoding"] }
+# HTML 正文消毒（白名单过滤脚本/内联事件，保留表格与内联样式）
+ammonia = "4"
+# 中文邮件乱码修复：按字符集解码（GB18030 / GBK 等）
+encoding_rs = "0.8"
+native-tls = "0.2.18"
+lettre = { version = "0.11.26", features = ["tokio1-native-tls", "builder"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }
+

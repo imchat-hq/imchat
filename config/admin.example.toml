@@ -1,0 +1,42 @@
+# admin-service 配置示例（复制为 config/admin.toml 后修改）
+#
+# 管理后台服务：独立部署（:8090），托管管理前端 + 全部管理 API + 监控聚合。
+# 部署约定：仅限内网管理网段访问；jwt.secret 必须与 auth-service / gateway 一致
+# （共享签发密钥，登录代理校验 auth-service 签发的 JWT）。
+
+[server]
+addr = "0.0.0.0:8090"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 运行时数据目录（模块开关 / 安全策略 / 邮箱配置 JSON 持久化）
+# 与 auth-service 同机部署时保持 "data" 共享文件（安全策略热加载生效）
+# data_dir = "data"
+
+# 管理后台前端构建产物目录（pnpm build 输出；未构建时返回引导页）
+# admin_dist = "clients/admin/dist"
+
+# 模块注册表基础配置（TOML；员工端导航经网关代理到这里）
+# modules_config = "config/modules.toml"
+
+# 内部端点令牌：im-service 轮询能力配置（部署模式/消息总线）时携带
+# 未配置时 /api/v1/internal/capabilities/* 拒绝所有请求；生产从环境变量注入
+# internal_token = "change-me-internal-token"
+
+[upstream]
+# auth-service：登录代理 + 用户管理代理 + 监控采集
+auth_url = "http://127.0.0.1:8081"
+# 其余服务：监控聚合采集 /api/v1/system/stats
+gateway_url = "http://127.0.0.1:8080"
+im_url = "http://127.0.0.1:8082"
+file_url = "http://127.0.0.1:8083"
+ai_url = "http://127.0.0.1:8084"
+meet_url = "http://127.0.0.1:8087"
+# 统一配置中心（管理面板「配置中心」页 BFF 透传；默认 http://127.0.0.1:8088）
+# config_url = "http://127.0.0.1:8088"
+# 安全策略只写中心，Auth 需启用同环境 SDK（EIM_APP_ID=auth）。会议仍保留本地投影。
+# 需要 config-service 在线；关闭（默认）则仅写本地共享文件，行为与接入前一致。
+# config_write_through = true

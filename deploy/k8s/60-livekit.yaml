@@ -1,0 +1,154 @@
+# 方案 A：LiveKit 媒体节点（K8s 多节点基线，审计 H-01）
+#
+# 拓扑：每个媒体节点一个 Pod（hostNetwork，独占 7880/7881/7882 与 TURN 端口），
+# 共享同一个 Redis（LiveKit 自动进入分布式模式：房间归属 + 信令路由）。
+# 客户端统一连 wss://<统一域名>（L4 LB → 任意节点 7880），媒体 UDP 直连节点。
+#
+# 单机集群（kind/minikube 单节点）请把 replicas 改回 1（hostPort 冲突）。
+#
+# TURN/TLS：
+# - 生产需创建 TLS Secret `livekit-turn-tls`（tls.crt/tls.key），或改用云 LB 终止 TLS；
+# - 开启后客户端在 UDP 受阻时可经 turn.example.com:5349 建连。
+#
+# 密钥：不再写入 ConfigMap，统一由 Secret `eim-secrets` 注入
+# （LIVEKIT_KEYS = "<key>: <secret>"，与 meet-service 的 api_key/api_secret 一致）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: livekit-config
+  namespace: eim
+data:
+  livekit.yaml: |
+    port: 7880
+    rtc:
+      tcp_port: 7881
+      udp_port: 7882
+      # 云主机/多网卡环境开启自动公网 IP 探测；也可显式 node_ip
+      use_external_ip: true
+    # 共享 Redis → 分布式模式（多节点房间归属/路由）
+    redis:
+      address: redis:6379
+      db: 0
+    turn:
+      enabled: true
+      domain: turn.example.com
+      tls_port: 5349
+      udp_port: 3478
+      cert_file: /etc/livekit/tls/turn.crt
+      key_file: /etc/livekit/tls/turn.key
+    room:
+      auto_create: true
+    logging:
+      level: info
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: livekit
+  namespace: eim
+spec:
+  # 多节点集群建议 2+（每个节点一个副本）；单机集群改回 1
+  replicas: 2
+  selector: { matchLabels: { app: livekit } }
+  template:
+    metadata: { labels: { app: livekit } }
+    spec:
+      # 媒体端口需要每 Pod 独占宿主机端口
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # 尽量分散到不同节点，避免单节点故障影响全部房间
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector: { matchLabels: { app: livekit } }
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector: { matchLabels: { app: livekit } }
+      containers:
+        - name: livekit
+          image: livekit/livekit-server:v1.13.11
+          args: ["--config", "/etc/livekit/livekit.yaml"]
+          env:
+            # 格式 "key: secret"；两侧（LiveKit 与 meet-service）必须一致
+            - name: LIVEKIT_KEYS
+              value: "$(EIM_LIVEKIT_API_KEY): $(EIM_LIVEKIT_API_SECRET)"
+            - name: EIM_LIVEKIT_API_KEY
+              valueFrom: { secretKeyRef: { name: eim-secrets, key: EIM_LIVEKIT_API_KEY } }
+            - name: EIM_LIVEKIT_API_SECRET
+              valueFrom: { secretKeyRef: { name: eim-secrets, key: EIM_LIVEKIT_API_SECRET } }
+          ports:
+            - { containerPort: 7880, hostPort: 7880 }
+            - { containerPort: 7881, hostPort: 7881 }
+            - { containerPort: 7882, hostPort: 7882, protocol: UDP }
+            - { containerPort: 5349, hostPort: 5349 }
+            - { containerPort: 3478, hostPort: 3478, protocol: UDP }
+          readinessProbe:
+            httpGet: { path: /, port: 7880 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /, port: 7880 }
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - { name: config, mountPath: /etc/livekit }
+            - { name: turn-tls, mountPath: /etc/livekit/tls, readOnly: true }
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "4", memory: 4Gi }
+      volumes:
+        - name: config
+          configMap: { name: livekit-config }
+        # 未创建 TLS Secret 时不阻断 Pod 启动（TURN/TLS 需补齐证书后生效）
+        - name: turn-tls
+          secret:
+            secretName: livekit-turn-tls
+            optional: true
+            items:
+              - { key: tls.crt, path: turn.crt }
+              - { key: tls.key, path: turn.key }
+---
+# 信令入口（集群内）：wss 由 Ingress/LB 终止 TLS 后转发到 7880
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit
+  namespace: eim
+spec:
+  selector: { app: livekit }
+  ports:
+    - { name: signal, port: 7880, targetPort: 7880 }
+    - { name: rtc-tcp, port: 7881, targetPort: 7881 }
+---
+# 媒体与 TURN 入口（四层）：UDP 不能走七层 Ingress，
+# 用 LoadBalancer/NodePort 暴露；externalTrafficPolicy=Local 保留客户端源 IP。
+# 云厂商 LB 需为同一 Service 开启 UDP 支持；自建可用 NodePort + 外部 L4 LB。
+apiVersion: v1
+kind: Service
+metadata:
+  name: livekit-media
+  namespace: eim
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector: { app: livekit }
+  ports:
+    - { name: rtc-udp, port: 7882, targetPort: 7882, protocol: UDP }
+    - { name: rtc-tcp, port: 7881, targetPort: 7881 }
+    - { name: turn-udp, port: 3478, targetPort: 3478, protocol: UDP }
+    - { name: turn-tls, port: 5349, targetPort: 5349 }
+---
+# 驱逐保护：节点维护时至少保留一个媒体节点
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: livekit
+  namespace: eim
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: livekit } }

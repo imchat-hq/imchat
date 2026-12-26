@@ -1,0 +1,69 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/common",
+    "crates/auth-service",
+    "crates/admin-service",
+    "crates/gateway",
+    "crates/im-service",
+    "crates/file-service",
+    "crates/ai-service",
+    "crates/task-service",
+    "crates/mail-service",
+    "crates/meet-service",
+    "crates/config-service",
+    "clients/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "企业级统一通讯协作平台：Rust 后端 + React 三端 + Tauri 桌面壳，支持私有化交付"
+authors = ["Enterprise IM Team"]
+
+[workspace.dependencies]
+# ---- internal crates ----
+protocol = { path = "crates/protocol" }
+common = { path = "crates/common" }
+
+# ---- data ----
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "uuid", "json", "macros"] }
+
+# ---- web / async ----
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+
+# ---- serialization ----
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# ---- observability ----
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sysinfo = "0.30"
+
+# ---- errors / utils ----
+thiserror = "2"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# ---- auth / security ----
+jsonwebtoken = "9"
+otpauth = "0.5"
+argon2 = "0.5"
+async-trait = "0.1"
+sha2 = "0.10"
+hex = "0.4"
+tokio-native-tls = "0.3"
+
+[profile.release]
+lto = "thin"
+strip = true

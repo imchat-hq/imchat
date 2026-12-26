@@ -1,0 +1,44 @@
+# PostgreSQL 每日备份（审计 A-02）
+#
+# 备份写入 PVC eim-backup（需与 PG 同可用区/存储类）；保留 7 天。
+# 恢复：kubectl exec -i postgres-0 -- psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" < backup.sql
+#
+# 注意：eim 库包含配置中心表（config_entries/releases/audit 等），随本备份一并覆盖；
+# 但 EIM_CONFIG_MASTER_KEY 不在库中——必须另行安全保存（Secret 管理工具/离线介质），
+# 丢失后配置中心 secret 项无法解密。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: eim
+spec:
+  schedule: "0 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: backup
+              image: postgres:16-alpine
+              envFrom:
+                - secretRef: { name: eim-postgres }
+              volumeMounts:
+                - { name: backup, mountPath: /backup }
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  ts=$(date +%Y%m%d%H%M)
+                  out="/backup/eim-${ts}.sql"
+                  pg_dump -h postgres -U "$POSTGRES_USER" -d "$POSTGRES_DB" > "$out"
+                  # 只保留最近 7 天
+                  find /backup -name 'eim-*.sql' -mtime +7 -delete
+                  echo "backup written: $out"
+          volumes:
+            - name: backup
+              persistentVolumeClaim: { claimName: eim-backup }

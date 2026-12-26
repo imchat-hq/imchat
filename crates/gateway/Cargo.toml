@@ -1,0 +1,27 @@
+[package]
+name = "gateway"
+description = "API 网关：JWT 校验、路由分发（WS 消息网关为后续迭代）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+protocol.workspace = true
+common.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+reqwest = { version = "0.12", features = ["stream", "json"] }
+# WebSocket 代理：/ws → im-service（多副本时按注册表选择上游）
+tokio-tungstenite = "0.29"
+futures-util.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"

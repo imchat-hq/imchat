@@ -1,0 +1,84 @@
+# 模块注册表配置（auth-service 加载）
+#
+# 前端导航栏按此清单渲染：enabled=false 的模块前端完全不显示。
+# 开发完成某模块后，可改此文件（重启生效）或通过管理后台 API 运行时开关：
+#   PATCH /api/v1/admin/modules/{id}  {"enabled": true}
+# 运行时开关持久化于 data/modules-overrides.json（优先于本文件）。
+#
+# 字段：id 稳定标识 | label 显示名 | icon 图标 | route 前端路由
+#       enabled 是否启用 | ready 前端是否已实现 | description 说明
+# 数组顺序即导航栏顺序。环境变量 EIM_MODULES_CONFIG 可覆盖本文件路径。
+
+[[modules]]
+id = "chat"
+label = "消息"
+icon = "msg"
+route = "/chat"
+enabled = true
+ready = true
+description = "单聊 / 群聊 / 文件传输"
+
+[[modules]]
+id = "contacts"
+label = "通讯录"
+icon = "users"
+route = "/contacts"
+enabled = true
+ready = true
+description = "组织目录与部门"
+
+[[modules]]
+id = "ai"
+label = "AI 助手"
+icon = "ai"
+route = "/ai"
+enabled = true
+ready = true
+description = "企业知识库 RAG 问答（引用溯源 + 部门权限）"
+
+[[modules]]
+id = "files"
+label = "文件"
+icon = "folder"
+route = "/files"
+enabled = true
+ready = true
+description = "我的文件：上传列表 / 搜索 / 下载（聊天内文件传输已可用）"
+
+[[modules]]
+id = "mail"
+label = "邮件"
+icon = "mail"
+route = "/mail"
+enabled = true
+ready = true
+description = "邮件集成（当前为演示邮箱；企业 IMAP/SMTP 桥接待接入）"
+
+[[modules]]
+id = "todos"
+label = "待办"
+icon = "todo"
+route = "/todos"
+enabled = true
+ready = true
+description = "个人与团队任务清单（指派 / 优先级 / 截止时间）"
+
+[[modules]]
+id = "meetings"
+label = "会议"
+icon = "video"
+route = "/meetings"
+enabled = false
+ready = false
+description = "LiveKit 音视频会议（M3）"
+
+[[modules]]
+id = "toolbox"
+label = "工具箱"
+icon = "toolbox"
+route = "/toolbox"
+enabled = false
+ready = false
+description = "企业内部应用统一入口（M3）"
+# 模块可选字段 roles = ["admin", "产品部"]：非空 = 仅这些角色的用户可见（留空/省略 = 全员）
+# 运行时开关与角色分组由管理后台（admin-service :8090）维护，存于 data/modules-overrides.json

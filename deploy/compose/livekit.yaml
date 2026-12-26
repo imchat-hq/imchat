@@ -1,0 +1,18 @@
+# LiveKit 开发节点（docker compose 单节点；生产多节点见 livekit-cluster.example.yaml）
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  # 容器内运行且客户端在宿主机/局域网时，使用宿主可达 IP
+  # use_external_ip: true
+  # node_ip: 127.0.0.1
+
+keys:
+  devkey: devsecret
+
+room:
+  auto_create: true
+
+logging:
+  level: info

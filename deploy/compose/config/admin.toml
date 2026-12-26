@@ -1,0 +1,28 @@
+# Docker Compose 环境配置：admin-service
+[server]
+addr = "0.0.0.0:8090"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+data_dir = "data"
+admin_dist = "clients/admin/dist"
+modules_config = "config/modules.toml"
+
+# 内部令牌：im-service 读取能力配置时携带（生产从 Secret 注入）
+internal_token = "dev-internal-token"
+
+[upstream]
+task_url = "http://task-service:8085"
+mail_url = "http://mail-service:8086"
+auth_url = "http://auth-service:8081"
+gateway_url = "http://gateway:8080"
+im_url = "http://im-service:8082"
+file_url = "http://file-service:8083"
+ai_url = "http://ai-service:8084"
+meet_url = "http://meet-service:8087"
+config_url = "http://config-service:8088"
+# 安全策略只写中心，Auth 需启用同环境 SDK（EIM_APP_ID=auth）。会议仍保留本地投影。
+config_write_through = true

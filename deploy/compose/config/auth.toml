@@ -1,0 +1,34 @@
+# Docker Compose 环境配置：auth-service（服务名走 compose DNS）
+[server]
+addr = "0.0.0.0:8081"
+
+[auth]
+primary = "mock_ldap"
+
+[auth.mfa]
+enabled = true
+
+[auth.mfa.totp]
+enabled = true
+issuer = "EnterpriseIM"
+step = 30
+digits = 6
+window = 1
+# 生产从 Vault/环境变量注入；留空 = 随机密钥（仅开发）
+seed_key = ""
+
+[auth.database]
+url = "postgres://eim:eim@postgres:5432/eim"
+max_connections = 10
+
+[auth.lockout]
+max_failures = 5
+window_secs = 900
+lock_secs = 900
+
+[auth.jwt]
+secret = "dev-only-secret-change-me"
+# access token 短 TTL（审计 S-01）：配合 refresh 轮换与 Redis 吊销；
+# 可用 EIM_ACCESS_TTL_SECS 覆盖（默认 1800 秒）
+ttl_secs = 1800
+idle_ttl_secs = 1800

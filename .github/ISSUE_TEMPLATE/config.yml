@@ -1,0 +1,12 @@
+# 仓库地址变更时，请同步更新下文的组织名与仓库名。
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞
+    url: https://github.com/imchat-hq/imchat/security/advisories/new
+    about: 请勿公开提交安全问题，使用私密漏洞报告渠道
+  - name: 使用与部署问题
+    url: https://github.com/imchat-hq/imchat/discussions
+    about: 安装、配置、部署类问题请在 Discussions 讨论
+  - name: 贡献指南
+    url: https://github.com/imchat-hq/imchat/blob/main/CONTRIBUTING.md
+    about: 提交代码前请先阅读环境搭建与提交规范

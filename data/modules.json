@@ -1,0 +1,82 @@
+[
+  {
+    "id": "chat",
+    "label": "消息",
+    "icon": "msg",
+    "route": "/chat",
+    "enabled": true,
+    "ready": true,
+    "description": "单聊 / 群聊 / 文件传输",
+    "roles": []
+  },
+  {
+    "id": "contacts",
+    "label": "通讯录",
+    "icon": "users",
+    "route": "/contacts",
+    "enabled": true,
+    "ready": true,
+    "description": "组织目录与部门",
+    "roles": []
+  },
+  {
+    "id": "ai",
+    "label": "AI 助手",
+    "icon": "ai",
+    "route": "/ai",
+    "enabled": true,
+    "ready": true,
+    "description": "企业知识库 RAG 问答（引用溯源 + 部门权限）",
+    "roles": []
+  },
+  {
+    "id": "files",
+    "label": "文件",
+    "icon": "folder",
+    "route": "/files",
+    "enabled": true,
+    "ready": true,
+    "description": "我的文件：上传列表 / 搜索 / 下载（聊天内文件传输已可用）",
+    "roles": []
+  },
+  {
+    "id": "mail",
+    "label": "邮件",
+    "icon": "mail",
+    "route": "/mail",
+    "enabled": true,
+    "ready": true,
+    "description": "邮件集成：按用户绑定 IMAP/SMTP 企业邮箱（未绑定时为演示邮箱）",
+    "roles": []
+  },
+  {
+    "id": "todos",
+    "label": "待办",
+    "icon": "todo",
+    "route": "/todos",
+    "enabled": true,
+    "ready": true,
+    "description": "个人与团队任务清单（指派 / 优先级 / 截止时间）",
+    "roles": []
+  },
+  {
+    "id": "meetings",
+    "label": "会议",
+    "icon": "video",
+    "route": "/meetings",
+    "enabled": true,
+    "ready": true,
+    "description": "LiveKit 音视频会议（M3）",
+    "roles": []
+  },
+  {
+    "id": "toolbox",
+    "label": "工具箱",
+    "icon": "toolbox",
+    "route": "/toolbox",
+    "enabled": false,
+    "ready": false,
+    "description": "企业内部应用统一入口（M3）",
+    "roles": []
+  }
+]

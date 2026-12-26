@@ -1,0 +1,145 @@
+# GitLab CI 流水线（仓库托管在 GitLab；.github/workflows/ci.yml 在本平台不会执行）
+#
+# 与 GitHub Actions 对齐的门禁：
+# - verify：Rust 格式 / clippy / 单元与集成测试、依赖漏洞扫描（cargo audit）、
+#   Web/Admin 构建 + Playwright 登录与消息回归、Web 单元测试、
+#   PostgreSQL/Redis 集成测试（含跨进程会话恢复）、桌面端 cargo check
+# - build：Docker 镜像构建（admin / gateway / backend，仅默认分支）
+# 需要跑真实库的集成测试使用 services 提供 PostgreSQL 与 Redis。
+
+stages:
+  - verify
+  - build
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+variables:
+  CARGO_TERM_COLOR: always
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+
+default:
+  interruptible: true
+
+backend:
+  stage: verify
+  image: rust:1.97.0-bookworm
+  cache:
+    key: "cargo-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cargo/registry
+      - .cargo/git
+      - target
+  before_script:
+    - rustup component add rustfmt clippy
+  script:
+    - cargo fmt --all -- --check
+    - cargo clippy --workspace --exclude eim-desktop --all-targets -- -D warnings
+    - cargo test --workspace --exclude eim-desktop
+
+audit:
+  stage: verify
+  image: rust:1.97.0-bookworm
+  cache:
+    key: "cargo-audit-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cargo/registry
+      - .cargo/git
+  script:
+    - cargo install cargo-audit --locked
+    - "$CARGO_HOME/bin/cargo-audit audit"
+
+frontend:
+  stage: verify
+  image: node:20-bookworm
+  parallel:
+    matrix:
+      - APP: [web, admin]
+  cache:
+    key: "pnpm-$APP-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .pnpm-store
+      - clients/$APP/node_modules
+  before_script:
+    - npm install -g pnpm@9
+    - pnpm config set store-dir "$CI_PROJECT_DIR/.pnpm-store"
+  script:
+    - cd "clients/$APP"
+    - pnpm install --frozen-lockfile
+    - pnpm build
+    - apt-get update -qq
+    - apt-get install -y -qq python3 python3-venv
+    - python3 -m venv /tmp/pw
+    - /tmp/pw/bin/pip install playwright==1.55.0
+    - /tmp/pw/bin/python -m playwright install --with-deps chromium
+    - /tmp/pw/bin/python ../../scripts/test-browser.py
+
+web-unit:
+  stage: verify
+  image: node:24-bookworm
+  script:
+    - node --experimental-strip-types --test clients/web/tests/*.test.mjs
+
+integration:
+  stage: verify
+  image: rust:1.97.0-bookworm
+  timeout: 30m
+  services:
+    - name: postgres:16
+      alias: postgres
+      variables:
+        POSTGRES_PASSWORD: ci-only
+    - name: redis:7
+      alias: redis
+  variables:
+    POSTGRES_PASSWORD: ci-only
+    EIM_TEST_DATABASE_URL: postgres://postgres:ci-only@postgres:5432/postgres
+    EIM_TEST_REDIS_URL: redis://redis:6379/0
+  cache:
+    key: "cargo-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cargo/registry
+      - .cargo/git
+      - target
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq postgresql-client redis-server python3
+    - until pg_isready -h postgres -p 5432 -U postgres; do sleep 1; done
+    - until redis-cli -h redis ping; do sleep 1; done
+    - bash scripts/test-postgres.sh
+    - cargo test --locked -p common --test device_redis -- --ignored
+    - bash scripts/test-session.sh
+    - cargo build --locked -p auth-service --bin auth-service
+    - TEST_REDIS_BIN="$(command -v redis-server)" python3 scripts/test-auth-failover.py
+
+desktop:
+  stage: verify
+  image: rust:1.97.0-bookworm
+  cache:
+    key: "cargo-$CI_COMMIT_REF_SLUG"
+    paths:
+      - .cargo/registry
+      - .cargo/git
+      - target
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq libwebkit2gtk-4.1-dev build-essential pkg-config curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+    - cargo check --locked -p eim-desktop --all-targets
+
+images:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  parallel:
+    matrix:
+      - IMAGE: [admin, gateway, backend]
+  script:
+    - docker build -f "deploy/docker/Dockerfile.$IMAGE" --build-arg SERVICE=auth-service .
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

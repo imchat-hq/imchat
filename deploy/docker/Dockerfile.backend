@@ -1,0 +1,30 @@
+# 通用后端服务镜像（auth/im/file/ai/task/mail/meet/config-service 等除 gateway/admin 外的服务）
+#
+# 用法：
+#   docker build -f deploy/docker/Dockerfile.backend --build-arg SERVICE=auth-service -t eim/auth-service:0.1.0 .
+#
+# 说明：工作区包含 desktop（Tauri）成员，但只构建指定 -p 包，Tauri 依赖不会被编译。
+ARG RUST_VERSION=1.97.0
+
+FROM rust:${RUST_VERSION}-bookworm AS build
+WORKDIR /src
+COPY . .
+ARG SERVICE
+RUN cargo build --release -p ${SERVICE}
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 passwd \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 eim \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /bin/false eim \
+    && mkdir -p /app/data \
+    && chown -R eim:eim /app
+WORKDIR /app
+ARG SERVICE
+COPY --from=build /src/target/release/${SERVICE} /app/service
+# 配置由 ConfigMap / 挂载提供到 /app/config/<name>.toml，运行时数据在 /app/data
+# 非 root 运行；bind mount 场景需保证 /app/data 对 10001 可写
+USER 10001:10001
+EXPOSE 8081 8082 8083 8084 8085 8086 8087 8088 8090
+ENTRYPOINT ["/app/service"]

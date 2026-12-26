@@ -1,0 +1,29 @@
+# mail-service 配置示例（复制为 config/mail.toml 后修改）
+[server]
+addr = "0.0.0.0:8086"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 邮箱账号库：每个用户通过客户端绑定自己的上游邮箱（凭据加密保存）。
+# 留空 = 演示邮箱（内存种子数据，仅限本地联调）；生产必须配置，
+# 也可用环境变量 EIM_DATABASE_URL 覆盖。
+# 邮箱密码加密密钥由环境变量 EIM_MAIL_KEY 提供（生产必填，开发未设置会告警并使用固定开发密钥）。
+[database]
+url = ""
+max_connections = 5
+
+# 旧版全局企业邮箱配置（已废弃，仅为兼容旧配置文件保留，新部署无需填写）
+[mail]
+imap_host = ""
+imap_port = 993
+imap_user = ""
+imap_pass = ""
+smtp_host = ""
+smtp_port = 465
+smtp_user = ""
+smtp_pass = ""
+from_name = "企业助手"
+use_tls = true

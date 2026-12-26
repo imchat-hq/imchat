@@ -1,0 +1,21 @@
+# im-service 配置示例（复制为 config/im.toml 后修改）
+# jwt.secret 必须与 auth-service / gateway 一致（生产来自 Vault 注入）
+
+# 管理面地址 + 内部令牌：启用后轮询能力配置（部署模式/消息总线），
+# 默认不配置 = 单机 + 内存总线，不产生任何外部依赖。
+# 也可用环境变量 EIM_ADMIN_URL / EIM_INTERNAL_TOKEN 覆盖。
+# admin_url = "http://127.0.0.1:8090"
+# internal_token = "change-me-internal-token"
+
+[server]
+addr = "0.0.0.0:8082"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 留空 = 内存存储（重启丢数据，仅限开发）；生产配置 PostgreSQL：
+# [database]
+# url = "postgres://eim:change-me@127.0.0.1:5432/eim"
+# max_connections = 20

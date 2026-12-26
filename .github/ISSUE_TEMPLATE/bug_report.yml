@@ -1,0 +1,110 @@
+name: 缺陷报告
+description: 报告一个可复现的问题
+title: "[缺陷] "
+labels: ["bug", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请在提交前确认：
+        - 已搜索过现有 Issue，没有重复
+        - 使用的是最新版本
+        - **安全漏洞请勿在此提交**，见 [SECURITY.md](../blob/main/SECURITY.md)
+        - 请勿粘贴真实用户数据、密钥、内网地址
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 发生了什么，一句话说清
+      placeholder: 例如：Windows 桌面端待办便利贴到点后不显示
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 越具体越好，能稳定复现最关键
+      placeholder: |
+        1. 登录 admin 账号
+        2. 创建待办，开始时间设为 1 分钟后
+        3. 等待到点
+        4. 观察屏幕右上角
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望行为
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: 实际行为
+      description: 附截图或录屏会大幅提高定位效率
+    validations:
+      required: true
+
+  - type: dropdown
+    id: version
+    attributes:
+      label: 版本
+      options:
+        - v0.1.0
+        - main 分支最新提交
+        - 其他（请在下方说明）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行环境
+      multiple: true
+      options:
+        - macOS 桌面端
+        - Windows 桌面端
+        - Linux 桌面端
+        - 浏览器（Chrome / Edge）
+        - 浏览器（Safari / Firefox）
+        - 自行部署的后端
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy
+    attributes:
+      label: 部署方式
+      options:
+        - 本地开发（无 PostgreSQL）
+        - 本地开发（有 PostgreSQL）
+        - 单机私有化部署
+        - 多实例部署
+        - 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 请删除其中的密钥、内网地址与用户数据
+      render: shell
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索过现有 Issue，没有重复
+          required: true
+        - label: 我使用的是最新版本
+          required: true
+        - label: 日志与截图已脱敏
+          required: true

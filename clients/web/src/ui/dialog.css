@@ -1,0 +1,197 @@
+.ui-dialog__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--ui-z-modal);
+  background: rgba(0, 0, 0, .55);
+  /* 遮罩快速淡入：聊天区模糊层较多，长动画容易掉帧 */
+  animation: ui-fade-in 90ms linear;
+}
+
+.ui-dialog__popup {
+  position: fixed;
+  z-index: calc(var(--ui-z-modal) + 1);
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(92vw, 460px);
+  max-height: min(86vh, 720px);
+  overflow: auto;
+  padding: var(--ui-space-5);
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--ui-shadow-lg);
+  animation: ui-dialog-in var(--ui-duration-normal) var(--ui-ease);
+}
+
+.ui-dialog__title {
+  margin: 0 0 var(--ui-space-2);
+  font-size: var(--ui-font-lg);
+  font-weight: 600;
+  line-height: var(--ui-leading-tight);
+}
+
+.ui-dialog__desc {
+  margin: 0 0 var(--ui-space-3);
+  color: var(--muted);
+  font-size: var(--ui-font-sm);
+}
+
+.ui-dialog__body {
+  font-size: var(--ui-font-md);
+}
+
+.ui-dialog__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--ui-space-2);
+  margin-top: var(--ui-space-5);
+}
+
+.ui-dialog__close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--ui-radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.ui-dialog__close:hover {
+  background: var(--conv-hover);
+  color: var(--text);
+}
+
+.ui-dialog__close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@keyframes ui-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* 原地淡入（不做上下位移，避免观感上「从窗口顶部弹出」） */
+@keyframes ui-dialog-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(.985); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+/* 个人资料卡：轻量浮层（不用 Dialog，避免焦点陷阱/滚动锁定导致的开卡顿） */
+.ucm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--ui-z-modal);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  /* 不压暗背景：仅保留透明点击层用于点击空白处关闭 */
+  background: transparent;
+}
+.ucm-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(92vw, 420px);
+  max-height: min(86vh, 720px);
+  overflow: hidden;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--ui-shadow-lg);
+}
+.ucm-card .ui-dialog__close {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 2;
+}
+.ucm-card .ui-dialog__footer {
+  flex: none;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+}
+.ucm-card .ui-dialog__body { padding: 0; }
+.ucm-card .ucm-body { padding: 8px 0 0; }
+
+/* 导航设置弹窗（试点迁移） */
+.nav-settings-dialog {
+  width: min(92vw, 420px);
+  padding: 16px;
+}
+.nav-settings-dialog .ui-dialog__body { padding: 0; }
+.nav-settings-dialog .nav-settings-list { max-height: 48vh; }
+
+/* 头像选择弹窗（试点迁移） */
+.avpick-dialog {
+  width: min(92vw, 560px);
+  padding: 16px;
+}
+.avpick-dialog .ui-dialog__body { padding: 0; }
+.avpick-dialog .ui-dialog__footer { margin-top: 8px; }
+
+/* 个人中心弹窗（试点迁移） */
+.setm-dialog {
+  width: min(94vw, 780px);
+  height: min(86vh, 580px);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.setm-dialog .ui-dialog__title {
+  padding: 16px 20px 0;
+  margin-bottom: 0;
+}
+.setm-dialog .ui-dialog__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  padding: 0;
+}
+.setm-dialog .setm-body { flex: 1; min-height: 0; display: flex; }
+
+/* 截图方式选择弹窗 */
+.shot-mode-dialog {
+  width: min(92vw, 420px);
+  padding: 16px;
+}
+.shot-mode-dialog .ui-dialog__body { padding: 0; }
+
+/* 图片查看/标注弹窗 */
+.img-viewer-dialog {
+  width: min(1180px, 96vw);
+  height: min(840px, 92vh);
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.img-viewer-dialog .ui-dialog__title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.img-viewer-dialog .ui-dialog__close { display: none; }
+.img-viewer-dialog .ui-dialog__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+}
+@media (max-width: 720px) {
+  .img-viewer-dialog { width: 100%; height: 100dvh; border-radius: 0; border: 0; }
+}

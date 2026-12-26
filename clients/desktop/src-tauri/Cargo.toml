@@ -1,0 +1,39 @@
+[package]
+name = "eim-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "企业通讯助手桌面客户端（Tauri）：窗口壳 + 服务器配置 + 原生消息通知 + 托盘常驻 + 开机自启"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+protocol.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["time"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+reqwest = { version = "0.12", features = ["stream", "json"] }
+futures-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+uuid = { workspace = true }
+base64 = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.8"
+winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[lib]
+name = "eim_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eim-desktop"
+path = "src/main.rs"

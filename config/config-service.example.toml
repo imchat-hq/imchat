@@ -1,0 +1,36 @@
+# config-service 配置示例（复制为 config/config-service.toml 后修改）
+#
+# 统一配置中心（第 10 个服务单元，:8088）：配置生产 / 发布 / 热更 / 回滚 / 审计。
+# 降级约定：中心异常不影响已运行服务（各服务 SDK 内存值 + 本地缓存兜底）。
+# jwt.secret 必须与 auth-service / gateway 一致（管理 API 校验同一套 JWT）。
+#
+# 环境变量（优先级高于本文件）：
+#   EIM_CONFIG_SERVICE_CONFIG  本文件路径（默认 config/config-service.toml）
+#   EIM_JWT_SECRET             覆盖 [jwt].secret
+#   EIM_INTERNAL_TOKEN         内部令牌（SDK 快照/导入/实例上报端点鉴权）
+#   EIM_CONFIG_MASTER_KEY      secret 信封加密主密钥：Base64 编码的 32 字节强随机值
+#                              生成：openssl rand -base64 32
+#                              不入库、不进本文件；必须随备份保存，丢失后 secret 无法解密
+#                              生产模式（EIM_ENV=prod）缺失时拒绝启动
+
+[server]
+addr = "0.0.0.0:8088"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[database]
+# PostgreSQL 连接串（事实源，多副本部署必填）；留空 = 内存存储 + 落盘单文件（仅限开发/单机）
+url = ""
+max_connections = 5
+
+# 内存存储落盘文件目录（<data_dir>/config-center.json，0600）
+data_dir = "data"
+
+# 内部令牌（生产从 EIM_INTERNAL_TOKEN 注入）；未配置时内部端点拒绝所有请求
+# internal_token = "change-me-internal-token"
+
+# 应用清单种子文件（缺失时用内置 11 应用清单）
+apps_config = "config/apps.toml"

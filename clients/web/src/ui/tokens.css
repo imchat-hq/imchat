@@ -1,0 +1,56 @@
+/* ============================================================
+   统一设计 Token（基础层）
+   颜色沿用 styles.css 的主题变量，这里补充间距/圆角/层级/动效。
+   业务组件禁止再手写 9999 之类的 z-index。
+   ============================================================ */
+
+:root {
+  /* 间距 */
+  --ui-space-0: 0;
+  --ui-space-1: 4px;
+  --ui-space-2: 8px;
+  --ui-space-3: 12px;
+  --ui-space-4: 16px;
+  --ui-space-5: 20px;
+  --ui-space-6: 24px;
+  --ui-space-8: 32px;
+
+  /* 圆角 */
+  --ui-radius-xs: 4px;
+  --ui-radius-sm: 6px;
+  --ui-radius-md: 8px;
+  --ui-radius-lg: 12px;
+  --ui-radius-xl: 16px;
+  --ui-radius-full: 999px;
+
+  /* 字号/行高 */
+  --ui-font-xs: 11px;
+  --ui-font-sm: 12px;
+  --ui-font-md: 13px;
+  --ui-font-lg: 15px;
+  --ui-font-xl: 18px;
+  --ui-leading-tight: 1.35;
+  --ui-leading-normal: 1.6;
+
+  /* 控件高度 */
+  --ui-control-h-sm: 28px;
+  --ui-control-h-md: 34px;
+  --ui-control-h-lg: 40px;
+
+  /* 层级：统一入口，禁止业务硬编码 */
+  --ui-z-dropdown: 1000;
+  --ui-z-popover: 1100;
+  --ui-z-modal: 1200;
+  --ui-z-toast: 1300;
+  --ui-z-screenshot: 2000;
+
+  /* 动效 */
+  --ui-duration-fast: 120ms;
+  --ui-duration-normal: 180ms;
+  --ui-ease: cubic-bezier(.2, .8, .2, 1);
+
+  /* 阴影 */
+  --ui-shadow-sm: 0 2px 8px rgba(0, 0, 0, .18);
+  --ui-shadow-md: 0 8px 24px rgba(0, 0, 0, .28);
+  --ui-shadow-lg: 0 20px 48px rgba(0, 0, 0, .38);
+}

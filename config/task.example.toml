@@ -1,0 +1,14 @@
+# task-service 配置示例（复制为 config/task.toml 后修改）
+[server]
+addr = "0.0.0.0:8085"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+# 存储：url 留空 = 内存存储（重启丢数据，仅限开发）；
+# 生产示例：url = "postgres://eim:eim@127.0.0.1:5432/eim"
+[database]
+url = ""
+max_connections = 10

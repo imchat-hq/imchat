@@ -1,0 +1,42 @@
+# Docker Compose 环境配置：file-service
+[server]
+addr = "0.0.0.0:8083"
+
+[jwt]
+secret = "dev-only-secret-change-me"
+ttl_secs = 28800
+idle_ttl_secs = 1800
+
+[storage]
+dir = "data/files"
+max_size_mb = 2048
+# 内部 IM 允许任意文件类型；对公网开放建议改为 false 并配置 blocked_exts
+allow_any_file_type = true
+
+# 分片上传策略（M7）
+chunk_size_mb = 5
+chunk_threshold_mb = 8
+max_concurrency = 3
+upload_ttl_hours = 24
+download_ticket_ttl_secs = 300
+
+# 后端选择：disk（默认，本地磁盘）或 s3（MinIO 预签名直传）
+# 以下存储项均可在后台「统一配置中心 → 文件传输」修改（后端切换与对象存储参数为重启生效）
+# backend = "s3"
+# 直传开关：true 时下发预签名 URL，客户端直连对象存储（仅 backend = "s3" 生效）
+# MinIO 默认回显任意 Origin 并暴露 ETag，直传开箱可用；换成 AWS S3（默认无跨域规则）
+# 或需要收敛来源时才配下面的 cors_origins
+# direct_upload = true
+#
+# [storage.s3]
+# endpoint = "http://minio:9000"
+# region = "us-east-1"
+# bucket = "eim-files"
+# access_key = "eim"
+# secret_key = "change-me"
+# force_path_style = true
+# presign_ttl_secs = 900
+# 桶 CORS 允许来源；启动时调用 PutBucketCors 下发（留空不动桶策略）
+# 注意：MinIO 未实现桶级 CORS（返回 501，仅告警）；在 MinIO 上收敛来源请用
+# 其环境变量 MINIO_API_CORS_ALLOW_ORIGIN
+# cors_origins = ["https://im.example.com"]
