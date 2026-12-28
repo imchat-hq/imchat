@@ -326,7 +326,10 @@ async fn role_isolation_and_admin_override() {
     let user_docs = list_names(zhangming_token(), router.clone()).await;
     assert!(user_docs.contains(&"薪酬保密.md".to_string()));
     let hr_docs = list_names(wangfang_token(), router.clone()).await;
-    assert!(!hr_docs.contains(&"薪酬保密.md".to_string()), "受限文档不应出现在列表中");
+    assert!(
+        !hr_docs.contains(&"薪酬保密.md".to_string()),
+        "受限文档不应出现在列表中"
+    );
     assert!(hr_docs.contains(&"考勤.md".to_string()));
 
     // admin：可见全部

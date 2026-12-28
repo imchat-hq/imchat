@@ -367,9 +367,7 @@ struct LoginAuditContext {
 
 impl LoginAuditContext {
     fn from_request(headers: &HeaderMap, ip: Option<std::net::IpAddr>) -> Self {
-        let ip = ip
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "—".to_string());
+        let ip = ip.map(|v| v.to_string()).unwrap_or_else(|| "—".to_string());
         let user_agent = headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())

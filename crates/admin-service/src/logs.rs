@@ -153,9 +153,7 @@ impl LogStore {
             .filter(|op| op.at_ms >= cutoff)
             .filter(|op| category.is_empty() || op.category == category)
             .filter(|op| result.is_empty() || op.result == result)
-            .filter(|op| {
-                actor_filter.is_empty() || op.actor.to_lowercase().contains(&actor_filter)
-            })
+            .filter(|op| actor_filter.is_empty() || op.actor.to_lowercase().contains(&actor_filter))
             .filter(|op| {
                 needle.is_empty()
                     || op.actor.to_lowercase().contains(&needle)
@@ -165,7 +163,7 @@ impl LogStore {
                     || op.action.to_lowercase().contains(&needle)
             })
             .collect();
-        items.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+        items.sort_by_key(|x| std::cmp::Reverse(x.at_ms));
         let total = items.len();
         let page = q.page.unwrap_or(1).max(1);
         let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
@@ -196,7 +194,7 @@ impl LogStore {
                     || l.reason.to_lowercase().contains(&needle)
             })
             .collect();
-        items.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+        items.sort_by_key(|x| std::cmp::Reverse(x.at_ms));
         let total = items.len();
         let page = q.page.unwrap_or(1).max(1);
         let page_size = q.page_size.unwrap_or(50).clamp(1, 200);
@@ -258,11 +256,10 @@ impl LogStore {
                     .modified()
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| {
+                    .and_then(|d| {
                         DateTime::<Utc>::from_timestamp(d.as_secs() as i64, 0)
                             .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
-                    })
-                    .flatten(),
+                    }),
             },
             Err(_) => AppLogService {
                 name: name.to_string(),
@@ -658,7 +655,7 @@ pub fn classify_operation(
     let mut verb = category.to_string();
 
     let tail = segments.last().copied().unwrap_or("");
-    let has = |name: &str| segments.iter().any(|s| *s == name);
+    let has = |name: &str| segments.contains(&name);
     // 特殊动作映射（子动作通常位于 `/资源/{id}/{action}` 的末尾）
     match root {
         "config-center" => {
@@ -723,11 +720,11 @@ pub fn classify_operation(
                 verb = "reorder".into();
             }
         }
-        "capabilities" | "services" | "meet" | "ldap" | "security" | "file" | "brand" => {
-            if tail == "test" {
-                category = "other";
-                verb = "test".into();
-            }
+        "capabilities" | "services" | "meet" | "ldap" | "security" | "file" | "brand"
+            if tail == "test" =>
+        {
+            category = "other";
+            verb = "test".into();
         }
         _ => {}
     }
@@ -779,7 +776,11 @@ fn build_target(
                 return format!("配置项 {key}");
             }
             if !app.is_empty() || !env.is_empty() {
-                return format!("{}/{}", if app.is_empty() { "—" } else { &app }, if env.is_empty() { "—" } else { &env });
+                return format!(
+                    "{}/{}",
+                    if app.is_empty() { "—" } else { &app },
+                    if env.is_empty() { "—" } else { &env }
+                );
             }
             resource_label.to_string()
         }
@@ -1140,7 +1141,10 @@ pub fn should_capture_body(content_type: &str, content_length: Option<u64>) -> b
     let is_json = content_type
         .to_ascii_lowercase()
         .starts_with("application/json");
-    is_json && content_length.map(|n| n as usize <= MAX_BODY_CAPTURE).unwrap_or(false)
+    is_json
+        && content_length
+            .map(|n| n as usize <= MAX_BODY_CAPTURE)
+            .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -1220,7 +1224,14 @@ mod tests {
         assert_eq!(page.total, 1);
         assert_eq!(page.items[0].actor, "admin");
 
-        let login = build_login("admin", false, "密码错误", "10.0.0.1", "Chrome/131.0 Mac OS X", "trace-2");
+        let login = build_login(
+            "admin",
+            false,
+            "密码错误",
+            "10.0.0.1",
+            "Chrome/131.0 Mac OS X",
+            "trace-2",
+        );
         store.append_login(&login);
         let logins = store.query_logins(&LoginQuery {
             range: Some("1h".into()),

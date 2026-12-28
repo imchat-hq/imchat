@@ -313,7 +313,10 @@ mod sanitize_tests {
         );
         assert!(!html.contains("script"), "{html}");
         assert!(html.contains("style="), "{html}");
-        assert!(html.contains("https://images.example.test/pixel.png"), "{html}");
+        assert!(
+            html.contains("https://images.example.test/pixel.png"),
+            "{html}"
+        );
         assert!(html.contains("referrerpolicy=\"no-referrer\""), "{html}");
         assert!(html.contains(r#"alt="image""#), "{html}");
         assert!(html.contains("https://example.test/help"), "{html}");
