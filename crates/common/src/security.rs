@@ -278,7 +278,8 @@ pub fn internal_token() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+/// Compare opaque credentials without early exit on differing bytes.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

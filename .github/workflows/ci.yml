@@ -60,6 +60,8 @@ jobs:
           cache-dependency-path: clients/${{ matrix.app }}/pnpm-lock.yaml
       - name: Install
         run: pnpm install --frozen-lockfile
+      - name: Audit dependencies
+        run: pnpm --registry=https://registry.npmjs.org audit --audit-level high
       - name: Build
         run: pnpm build
       - uses: actions/setup-python@v6
@@ -125,13 +127,57 @@ jobs:
   desktop:
     strategy:
       matrix:
-        os: [macos-15-intel, windows-latest]
+        include:
+          - os: macos-15-intel
+            bundle: app
+          - os: windows-latest
+            bundle: nsis
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.97.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --locked -p eim-desktop --all-targets
+      - run: cargo test --locked -p eim-desktop --all-targets
+      - uses: actions/setup-node@v5
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          node-version: 20
+      - uses: actions/setup-python@v6
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          python-version: '3.12'
+      - name: Build desktop test package
+        if: github.event_name == 'workflow_dispatch'
+        working-directory: clients/desktop
+        run: |
+          npm ci
+          npm exec tauri -- build --debug --bundles ${{ matrix.bundle }} --ci --no-sign
+      - name: Test the macOS WebView
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'macOS'
+        run: |
+          app="$(find target/debug/bundle/macos -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app"
+          codesign --force --deep --sign - "$app"
+          python scripts/test-desktop-webview.py "$app" --timeout 90
+      - name: Install and test the Windows WebView
+        if: github.event_name == 'workflow_dispatch' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem target/debug/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw 'Missing NSIS test package' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'imchat-webview-test'
+          $installer = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$installDir" -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Setup exited with $($installer.ExitCode)" }
+          try {
+            python scripts/test-desktop-webview.py (Join-Path $installDir 'eim-desktop.exe') --timeout 90
+            if ($LASTEXITCODE -ne 0) { throw "WebView smoke test exited with $LASTEXITCODE" }
+          } finally {
+            $uninstaller = Join-Path $installDir 'uninstall.exe'
+            if (Test-Path $uninstaller) {
+              Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait
+            }
+          }
+
 
   images:
     if: github.event_name == 'push'

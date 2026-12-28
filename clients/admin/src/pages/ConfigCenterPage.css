@@ -1,0 +1,272 @@
+/* 配置中心页（原型 .cfg-bar / .tabs-card / .schema-tbl / .tbl 视觉） */
+
+.cc-page .cc-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.cc-page .cfg-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.cc-page .cfg-bar .sp {
+  flex: 1;
+}
+
+.cc-page .cc-bar-label {
+  font-size: 12px;
+}
+
+.cc-page .cc-app-select {
+  width: 170px;
+}
+
+.cc-page .cc-env-select {
+  width: 140px;
+}
+
+.cc-page .cc-summary {
+  font-size: 12px;
+}
+
+.cc-page .cc-panel {
+  padding: 0;
+}
+
+.cc-page .cc-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.cc-page .schema-tbl td {
+  padding: 9px 14px;
+  font-size: 12px;
+}
+
+.cc-page .schema-tbl th {
+  padding: 9px 14px;
+}
+
+.cc-page .schema-tbl .def {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+
+.cc-page .cc-schema-tbl {
+  min-width: 1120px;
+}
+
+.cc-page .cc-release-tbl {
+  min-width: 920px;
+}
+
+.cc-page .cc-audit-tbl {
+  min-width: 960px;
+}
+
+.cc-page .cc-inst-tbl {
+  min-width: 900px;
+}
+
+.cc-page .cc-item-title {
+  font-weight: 550;
+}
+
+.cc-page .cc-item-key {
+  font-size: 11px;
+  margin-top: 2px;
+}
+
+.cc-page .cc-val {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+  word-break: break-all;
+}
+
+.cc-page .cc-schema-tbl .cc-val {
+  display: inline-block;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.cc-page .cc-ops {
+  flex-wrap: wrap;
+}
+
+.cc-page .cc-note {
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-page .cc-empty {
+  text-align: center;
+  color: var(--muted);
+  padding: 26px 16px;
+}
+
+.cc-page .cc-current-tag {
+  height: 18px;
+  font-size: 10px;
+}
+
+.cc-page .cc-snap {
+  margin-top: 6px;
+}
+
+.cc-page .cc-snap summary {
+  cursor: pointer;
+  list-style: none;
+  display: inline-flex;
+}
+
+.cc-page .cc-snap summary::-webkit-details-marker {
+  display: none;
+}
+
+.cc-page .cc-snap pre {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.6;
+  max-width: 420px;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cc-page .cc-inst-note {
+  margin: 14px 18px;
+}
+
+.cc-page .cc-inst-note .tag {
+  margin-right: 6px;
+}
+
+/* ---------- 服务实际配置（ConfigRuntime） ---------- */
+.cc-runtime-card {
+  margin-bottom: 16px;
+}
+
+.cc-runtime-wrap {
+  margin-top: 12px;
+}
+
+.cc-runtime-tbl {
+  min-width: 1050px;
+}
+
+/* ---------- 配置项编辑整页（对齐原型 view-config-item） ---------- */
+.cc-edit-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.cc-edit-layout {
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  align-items: start;
+}
+
+.cc-edit-card {
+  overflow: hidden;
+}
+
+.form-grid.cc-edit-form {
+  padding: 14px 20px 18px;
+  border-bottom: none;
+}
+
+.cc-json {
+  min-height: 180px;
+}
+
+.cc-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+  flex-wrap: wrap;
+}
+
+.cc-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.cc-impact-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.cc-impact-row .tag {
+  flex: none;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cc-impact-desc {
+  flex: 1 1 180px;
+  min-width: 0;
+  word-break: break-word;
+  line-height: 1.55;
+}
+
+.cc-impact-row time {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.cc-impact-empty {
+  font-size: 12px;
+  padding: 6px 0;
+}
+
+.cc-impact-alert {
+  margin-top: 12px;
+}
+
+.cc-impact-alert + .cc-impact-alert {
+  margin-top: 10px;
+}
+
+@media (max-width: 960px) {
+  .cc-edit-layout {
+    grid-template-columns: 1fr;
+  }
+}

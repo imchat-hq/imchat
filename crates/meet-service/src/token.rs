@@ -24,6 +24,8 @@ const NO_SCREEN_SOURCES: &[&str] = &["camera", "microphone"];
 #[serde(rename_all = "camelCase", default)]
 #[derive(Default)]
 pub struct VideoGrants {
+    /// LiveKit v1.13 的 RoomService 管理接口（如 DeleteRoom）需要 roomCreate 授权
+    pub room_create: bool,
     pub room_join: bool,
     pub room: Option<String>,
     pub can_publish: bool,
@@ -97,6 +99,7 @@ pub fn sign_access_token(
         name: (!name.is_empty()).then(|| name.to_string()),
         metadata,
         video: VideoGrants {
+            room_create: false,
             room_join: true,
             room: Some(room.to_string()),
             can_publish: true,
@@ -122,6 +125,7 @@ pub fn sign_room_admin_token(cfg: &LiveKitConfig, room: &str, now: i64) -> anyho
         name: None,
         metadata: None,
         video: VideoGrants {
+            room_create: true,
             room: Some(room.to_string()),
             room_admin: true,
             ..Default::default()
@@ -209,6 +213,15 @@ mod tests {
         decode::<AccessTokenClaims>(token, &DecodingKey::from_secret(b"devsecret"), &validation)
             .unwrap()
             .claims
+    }
+
+    #[test]
+    fn room_admin_token_grants_room_create() {
+        let token = sign_room_admin_token(&cfg(), "mtg_x", 1_700_000_000).unwrap();
+        let claims = decode_token(&token);
+        assert!(claims.video.room_admin);
+        assert!(claims.video.room_create, "DeleteRoom 需要 roomCreate 授权");
+        assert_eq!(claims.video.room.as_deref(), Some("mtg_x"));
     }
 
     #[test]

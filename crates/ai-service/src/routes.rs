@@ -1,6 +1,6 @@
 //! ai-service HTTP 路由
 //!
-//! - `POST   /api/v1/ai/kb/documents`        知识库文档摄取（multipart：file + 可选 visible_depts）
+//! - `POST   /api/v1/ai/kb/documents`        知识库文档摄取（multipart：file + 可选 visible_roles）
 //! - `GET    /api/v1/ai/kb/documents`        文档列表
 //! - `DELETE /api/v1/ai/kb/documents/{id}`   删除文档
 //! - `POST   /api/v1/ai/chat`                RAG 问答（SSE 流式：delta/citations/answer/done）
@@ -184,7 +184,7 @@ struct IngestResponse {
     document: DocMeta,
 }
 
-/// 文档摄取：multipart 字段 file（文档）+ 可选 visible_depts（逗号分隔部门，空=全部可见）
+/// 文档摄取：multipart 字段 file（文档）+ 可选 visible_roles（逗号分隔角色，空=全部可见）
 async fn ingest_document(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -196,7 +196,7 @@ async fn ingest_document(
         .user_id()
         .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
     let mut file_bytes: Option<(String, Vec<u8>)> = None;
-    let mut visible_depts = String::new();
+    let mut visible_roles = String::new();
 
     let mut mp = multipart;
     while let Some(field) = mp
@@ -218,12 +218,12 @@ async fn ingest_document(
                 }
                 file_bytes = Some((fname, buf));
             }
-            "visible_depts" => {
+            "visible_roles" => {
                 let mut s = String::new();
                 while let Ok(Some(chunk)) = field.chunk().await {
                     s.push_str(&String::from_utf8_lossy(&chunk));
                 }
-                visible_depts = s;
+                visible_roles = s;
             }
             _ => {
                 // 未识别字段：跳过（读尽避免流错位）
@@ -239,7 +239,7 @@ async fn ingest_document(
     if bytes.is_empty() {
         return Err(ApiError::msg(ErrorCode::BadRequest, "文件内容为空"));
     }
-    let visibility = Visibility::parse_csv(&visible_depts);
+    let visibility = Visibility::parse_csv(&visible_roles);
     let meta = state
         .kb
         .ingest(&fname, &bytes, uploader, visibility)
@@ -259,10 +259,19 @@ struct ListResponse {
     documents: Vec<DocMeta>,
 }
 
-async fn list_documents(State(state): State<AppState>) -> Json<ListResponse> {
-    Json(ListResponse {
-        documents: state.kb.list().await,
-    })
+async fn list_documents(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+) -> Json<ListResponse> {
+    let roles = claims.roles;
+    let documents = state
+        .kb
+        .list()
+        .await
+        .into_iter()
+        .filter(|d| d.visibility.is_visible_to(&roles))
+        .collect();
+    Json(ListResponse { documents })
 }
 
 async fn delete_document(
@@ -349,12 +358,11 @@ async fn chat(
             "问题为空或超过 2000 字",
         ));
     }
-    let dept = claims.dept.clone();
     let roles = claims.roles.clone();
 
     // 检索（权限过滤在检索层，FR-AI-04）
     let top_k = req.top_k.unwrap_or(state.settings.kb.top_k);
-    let hits = state.kb.search(&question, &dept, &roles, top_k).await;
+    let hits = state.kb.search(&question, &roles, top_k).await;
     let citations: Vec<Citation> = hits
         .iter()
         .enumerate()

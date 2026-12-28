@@ -1,0 +1,72 @@
+/* 文件服务页（原型 .page-head / .card / .form-grid / .cfg-foot / .tbl 视觉） */
+
+.file-page .fs-head-tag {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.file-page .fs-env-label {
+  font-size: 12px;
+}
+
+.file-page .fs-env-select {
+  width: 150px;
+}
+
+.file-page .fs-s3-alert {
+  margin-bottom: 16px;
+}
+
+.file-page .fs-card {
+  overflow: hidden;
+}
+
+.file-page .fs-card .form-grid {
+  padding: 16px 18px 18px;
+  border-bottom: none;
+}
+
+.file-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+  flex-wrap: wrap;
+}
+
+.file-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.file-page .cfg-foot.fs-foot-end {
+  justify-content: flex-end;
+}
+
+.file-page .fs-json {
+  min-height: 110px;
+}
+
+.file-page .fs-compat-body {
+  padding-bottom: 8px;
+}
+
+.file-page .fs-compat-body p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.file-page .fs-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.file-page .fs-compat-tbl {
+  min-width: 720px;
+}

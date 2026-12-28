@@ -1,0 +1,188 @@
+/* 客户端配置页（品牌表单 + 员工端实时预览，颜色全部走设计令牌） */
+
+.brand-page .brand-grid {
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+}
+
+.brand-page .card > .form-grid {
+  padding: 16px 18px 18px;
+  border-bottom: none;
+}
+
+.brand-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.brand-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+/* ---------- LOGO 上传 ---------- */
+.brand-page .upload-box {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 16px;
+  border: 1px dashed var(--line-2);
+  border-radius: 12px;
+  background: var(--panel-2);
+  min-width: 0;
+  transition: border-color .15s, background .15s;
+}
+
+.brand-page .brand-logo-box.over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.brand-page .brand-logo-tile {
+  width: 42px;
+  height: 42px;
+  flex: none;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #fff;
+  background: linear-gradient(145deg, #6f8bff, #4f46e5);
+}
+
+.brand-page .brand-logo-tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.brand-page .brand-logo-box .uf-info .uf-name {
+  font-size: 12.5px;
+}
+
+.brand-page .brand-logo-box .uf-info .hint {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.brand-page .uf-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.brand-page .brand-logo-error { margin: 0; }
+
+/* ---------- 员工端效果预览 ---------- */
+.brand-page .brand-preview-card { align-self: start; }
+
+.brand-page .preview-brand {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+}
+
+.brand-page .preview-brand .pb-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.brand-page .preview-brand .pb-logo {
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  background: linear-gradient(145deg, #6f8bff, #4f46e5);
+}
+
+.brand-page .preview-brand .pb-logo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.brand-page .pb-title { min-width: 0; }
+
+.brand-page .pb-title b {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brand-page .pb-title span {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.brand-page .pb-welcome {
+  font-size: 13px;
+  font-weight: 600;
+  margin-top: 6px;
+}
+
+.brand-page .pb-login {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.brand-page .pb-login .input {
+  width: 100%;
+  height: 36px;
+  cursor: default;
+}
+
+.brand-page .pb-btn {
+  height: 34px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 600;
+  background: linear-gradient(180deg, #6b98ff, #4f7cf0);
+}
+
+.brand-page .pb-caption {
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.6;
+}
+
+@media (max-width: 1000px) {
+  .brand-page .brand-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 720px) {
+  .brand-page .upload-box { flex-wrap: wrap; }
+  .brand-page .uf-actions { width: 100%; justify-content: flex-end; }
+}

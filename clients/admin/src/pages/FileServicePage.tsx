@@ -1,26 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import {
-  Alert,
-  Button,
-  Card,
-  Col,
-  Input,
-  InputNumber,
-  Modal,
-  Row,
-  Select,
-  Space,
-  Switch,
-  Table,
-  Tag,
-} from 'antd';
+import { Modal } from 'antd';
 import {
   ccEntries,
   ccItems,
   ccPutEntry,
   type CcItemMeta,
 } from '../api';
+import Icon from '../components/Icons';
 import { useI18n, type MessageKey } from '../i18n';
+import './FileServicePage.css';
 
 /**
  * 文件服务配置（file-service）
@@ -38,10 +26,16 @@ const ENVS: { value: string; labelKey: MessageKey }[] = [
 ];
 
 /** 分组只影响展示顺序，配置项本身仍由中心 schema 驱动 */
-const GROUPS: { titleKey: MessageKey; hintKey: MessageKey; keys: string[] }[] = [
+const GROUPS: {
+  titleKey: MessageKey;
+  hintKey: MessageKey;
+  footHintKey: MessageKey;
+  keys: string[];
+}[] = [
   {
     titleKey: 'fileService.group.backend.title',
     hintKey: 'fileService.group.backend.hint',
+    footHintKey: 'fileService.group.backend.footHint',
     keys: [
       'storage.backend',
       'storage.direct_upload',
@@ -58,6 +52,7 @@ const GROUPS: { titleKey: MessageKey; hintKey: MessageKey; keys: string[] }[] = 
   {
     titleKey: 'fileService.group.chunk.title',
     hintKey: 'fileService.group.chunk.hint',
+    footHintKey: 'fileService.group.chunk.footHint',
     keys: [
       'storage.chunk_size_mb',
       'storage.chunk_threshold_mb',
@@ -69,11 +64,28 @@ const GROUPS: { titleKey: MessageKey; hintKey: MessageKey; keys: string[] }[] = 
   {
     titleKey: 'fileService.group.limit.title',
     hintKey: 'fileService.group.limit.hint',
+    footHintKey: 'fileService.secretNote',
     keys: ['storage.max_size_mb', 'storage.allow_any_file_type', 'storage.blocked_exts'],
   },
 ];
 
-const MASK = '******';
+/** 中心 schema 未提供 description 的配置项，用页面侧提示补齐（与原型一致） */
+const FIELD_HINTS: Record<string, MessageKey> = {
+  'storage.direct_upload': 'fileService.field.directUploadHint',
+  'storage.s3.secret_key': 'fileService.field.secretKeyHint',
+  'storage.s3.force_path_style': 'fileService.field.forcePathStyleHint',
+  'storage.chunk_threshold_mb': 'fileService.field.chunkThresholdHint',
+  'storage.allow_any_file_type': 'fileService.field.allowAnyHint',
+  'storage.blocked_exts': 'fileService.field.blockedExtsHint',
+};
+
+function enumLabel(key: string, option: string, t: (key: MessageKey) => string): string {
+  if (key === 'storage.backend') {
+    if (option === 'disk') return t('fileService.enum.backend.disk');
+    if (option === 's3') return t('fileService.enum.backend.s3');
+  }
+  return option;
+}
 
 /**
  * 对象存储兼容性：按文件服务实际用到的 S3 API 逐项列出，
@@ -172,10 +184,13 @@ export default function FileServicePage() {
   const meta = (key: string): CcItemMeta | undefined => items.find((i) => i.key === key);
   const patch = (key: string, value: unknown) => setValues((v) => ({ ...v, [key]: value }));
 
-  function control(m: CcItemMeta) {
+  function control(m: CcItemMeta, hint: string) {
     if (m.sensitivity === 'secret') {
       return (
-        <Input.Password
+        <input
+          type="password"
+          className="input"
+          autoComplete="new-password"
           placeholder={t('fileService.secretPlaceholder')}
           value={secret}
           onChange={(e) => setSecret(e.target.value)}
@@ -185,29 +200,50 @@ export default function FileServicePage() {
     const value = values[m.key];
     switch (m.type) {
       case 'bool':
-        return <Switch checked={!!value} onChange={(c) => patch(m.key, c)} />;
+        return (
+          <div className="field-row">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={!!value}
+              aria-label={m.title}
+              className={`switch${value ? ' on' : ''}`}
+              onClick={() => patch(m.key, !value)}
+            />
+            {hint && <span className="hint">{hint}</span>}
+          </div>
+        );
       case 'int':
         return (
-          <InputNumber
+          <input
+            type="number"
+            className="input mono"
             min={m.min}
             max={m.max}
-            value={value as number}
-            onChange={(n) => patch(m.key, n)}
-            style={{ width: 180 }}
+            value={value == null ? '' : String(value)}
+            onChange={(e) =>
+              patch(m.key, e.target.value === '' ? null : Number(e.target.value))
+            }
           />
         );
       case 'enum':
         return (
-          <Select
-            value={value as string}
-            onChange={(v) => patch(m.key, v)}
-            options={(m.options ?? []).map((o) => ({ value: o, label: o }))}
-            style={{ width: 180 }}
-          />
+          <select
+            className="select"
+            value={String(value ?? '')}
+            onChange={(e) => patch(m.key, e.target.value)}
+          >
+            {(m.options ?? []).map((o) => (
+              <option key={o} value={o}>
+                {enumLabel(m.key, o, t)}
+              </option>
+            ))}
+          </select>
         );
       case 'json':
         return (
-          <Input.TextArea
+          <textarea
+            className="json-area fs-json"
             rows={6}
             value={drafts[m.key] ?? ''}
             onChange={(e) => setDrafts((d) => ({ ...d, [m.key]: e.target.value }))}
@@ -215,10 +251,17 @@ export default function FileServicePage() {
         );
       default:
         return (
-          <Input
+          <input
+            className="input"
             value={String(value ?? '')}
             onChange={(e) => patch(m.key, e.target.value)}
-            placeholder={m.type === 'url' ? 'http://minio:9000' : ''}
+            placeholder={
+              m.type === 'url'
+                ? 'http://minio:9000'
+                : m.key === 'storage.s3.access_key'
+                  ? t('fileService.field.accessKeyPlaceholder')
+                  : ''
+            }
           />
         );
     }
@@ -312,132 +355,159 @@ export default function FileServicePage() {
   }
 
   return (
-    <div>
-      <h2 className="page-title">{t('nav.file')}</h2>
-      <p className="page-desc">
-        {t('fileService.desc.lead')}
-        {rev != null && (
-          <Tag style={{ marginLeft: 8 }}>{t('fileService.baseline', { rev })}</Tag>
-        )}
-      </p>
-
-      <Card style={{ marginBottom: 16 }}>
-        <Space wrap>
-          <span>{t('fileService.envLabel')}</span>
-          <Select
+    <div className="file-page">
+      <div className="page-head">
+        <div>
+          <h1>
+            {t('nav.file')}
+            {env === 'prod' && (
+              <span className="tag warn fs-head-tag">{t('fileService.prodTag')}</span>
+            )}
+          </h1>
+          <p>{t('fileService.desc.lead')}</p>
+        </div>
+        <div className="actions">
+          <select
+            className="select fs-env-select"
             value={env}
-            onChange={setEnv}
-            style={{ width: 160 }}
-            options={ENVS.map((e) => ({ value: e.value, label: t(e.labelKey) }))}
-          />
-          <Button onClick={() => void load()}>{t('fileService.reload')}</Button>
-          <Button type="primary" loading={busy} onClick={save}>
+            onChange={(e) => setEnv(e.target.value)}
+            aria-label={t('fileService.envLabel')}
+          >
+            {ENVS.map((e) => (
+              <option key={e.value} value={e.value}>
+                {t(e.labelKey)}
+              </option>
+            ))}
+          </select>
+          <button type="button" className="btn" onClick={() => void load()}>
+            <Icon name="refresh" size="sm" />
+            {t('fileService.reload')}
+          </button>
+          <button type="button" className="btn primary" disabled={busy} onClick={save}>
+            <Icon name="check" size="sm" />
             {t('fileService.savePublish')}
-          </Button>
-          {env === 'prod' && <Tag color="red">{t('fileService.prodTag')}</Tag>}
-        </Space>
-      </Card>
-
-      <Card
-        title={t('fileService.compat.title')}
-        style={{ marginBottom: 16 }}
-        extra={
-          <span style={{ opacity: 0.6, fontSize: 12 }}>{t('fileService.compat.extra')}</span>
-        }
-      >
-        <p style={{ opacity: 0.65, fontSize: 12, marginTop: 0 }}>
-          {t('fileService.compat.desc')}
-        </p>
-        <Table
-          size="small"
-          pagination={false}
-          rowKey="key"
-          dataSource={COMPAT_ROWS}
-          columns={[
-            {
-              title: t('fileService.col.ability'),
-              dataIndex: 'abilityKey',
-              width: 220,
-              render: (key: MessageKey) => t(key),
-            },
-            {
-              title: t('fileService.col.api'),
-              dataIndex: 'api',
-              render: (api: string | undefined, row) =>
-                row.apiKey ? t(row.apiKey) : api,
-            },
-            {
-              title: 'MinIO',
-              dataIndex: 'minio',
-              width: 130,
-              render: (ok: boolean) =>
-                ok ? (
-                  <Tag color="green">{t('fileService.supported')}</Tag>
-                ) : (
-                  <Tag color="orange">{t('fileService.unsupported501')}</Tag>
-                ),
-            },
-            {
-              title: t('fileService.col.other'),
-              dataIndex: 'other',
-              width: 170,
-              render: (ok: boolean) =>
-                ok ? (
-                  <Tag color="green">{t('fileService.supported')}</Tag>
-                ) : (
-                  <Tag color="orange">{t('fileService.unsupported')}</Tag>
-                ),
-            },
-          ]}
-        />
-        <p style={{ opacity: 0.65, fontSize: 12, marginBottom: 0 }}>
-          {t('fileService.compat.corsNote')}
-        </p>
-      </Card>
+          </button>
+        </div>
+      </div>
 
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
-      {values['storage.backend'] === 's3' && (
-        <Alert
-          type="info"
-          showIcon
-          style={{ marginBottom: 16 }}
-          message={t('fileService.s3.alertTitle')}
-          description={t('fileService.s3.alertDesc')}
-        />
-      )}
+
+      <div className="alert warn fs-s3-alert">
+        <Icon name="zap" size="sm" />
+        <div>
+          <b>{t('fileService.s3.alertTitle')}</b>
+          {t('fileService.s3.alertDesc')}
+        </div>
+      </div>
 
       {GROUPS.map((group) => {
         const rows = groupKeys(group.keys);
         if (!rows.length) return null;
+        const hasHot = rows.some((r) => r.reload === 'hot');
+        const hasRestart = rows.some((r) => r.reload !== 'hot');
         return (
-          <Card key={group.titleKey} title={t(group.titleKey)} style={{ marginBottom: 16 }}>
-            <p style={{ opacity: 0.6, fontSize: 12, marginTop: 0 }}>{t(group.hintKey)}</p>
-            {rows.map((m) => (
-              <Row key={m.key} gutter={16} align="middle" style={{ marginBottom: 12 }}>
-                <Col span={7}>
-                  <div>{m.title}</div>
-                  <div style={{ opacity: 0.5, fontSize: 12 }}>{m.key}</div>
-                </Col>
-                <Col span={12}>{control(m)}</Col>
-                <Col span={5}>
-                  {m.reload === 'hot' ? (
-                    <Tag color="green">{t('fileService.reloadHot')}</Tag>
-                  ) : (
-                    <Tag color="orange">{t('fileService.reloadRestart')}</Tag>
-                  )}
-                </Col>
-              </Row>
-            ))}
-          </Card>
+          <div key={group.titleKey} className="card fs-card mt16">
+            <div className="card-head">
+              <div>
+                <h3>{t(group.titleKey)}</h3>
+                <div className="sub">{t(group.hintKey)}</div>
+              </div>
+              <div className="more">
+                {hasHot && <span className="tag ok">{t('fileService.reloadHot')}</span>}
+                {hasRestart && (
+                  <span className="tag warn">{t('fileService.reloadRestart')}</span>
+                )}
+              </div>
+            </div>
+            <div className="form-grid">
+              {rows.map((m) => {
+                const hint = m.description || (FIELD_HINTS[m.key] ? t(FIELD_HINTS[m.key]) : '');
+                return (
+                  <div
+                    key={m.key}
+                    className={`field${m.type === 'json' ? ' full' : ''}`}
+                  >
+                    <label>
+                      {m.title}
+                      <small>{m.key}</small>
+                    </label>
+                    {control(m, hint)}
+                    {m.type !== 'bool' && hint && <span className="hint">{hint}</span>}
+                  </div>
+                );
+              })}
+            </div>
+            <div className="cfg-foot">
+              <span className="hint">{t(group.footHintKey)}</span>
+              <button type="button" className="btn primary" disabled={busy} onClick={save}>
+                {t('fileService.savePublish')}
+              </button>
+            </div>
+          </div>
         );
       })}
 
-      {items.some((m) => m.sensitivity === 'secret') && (
-        <p style={{ opacity: 0.55, fontSize: 12 }}>
-          {t('fileService.secretNote', { mask: MASK })}
-        </p>
-      )}
+      <div className="card fs-card mt16">
+        <div className="card-head">
+          <div>
+            <h3>{t('fileService.compat.title')}</h3>
+            <div className="sub">{t('fileService.compat.extra')}</div>
+          </div>
+          <div className="more">
+            <span className="tag ok">
+              {t('fileService.compat.supportedCount', {
+                count: COMPAT_ROWS.filter((r) => r.minio).length,
+              })}
+            </span>
+            <span className="tag warn">
+              {t('fileService.compat.partialCount', {
+                count: COMPAT_ROWS.filter((r) => !r.minio).length,
+              })}
+            </span>
+          </div>
+        </div>
+        <div className="card-body fs-compat-body">
+          <p className="muted">{t('fileService.compat.desc')}</p>
+        </div>
+        <div className="fs-table-wrap">
+          <table className="tbl fs-compat-tbl">
+            <thead>
+              <tr>
+                <th>{t('fileService.col.ability')}</th>
+                <th>{t('fileService.col.api')}</th>
+                <th>MinIO</th>
+                <th>{t('fileService.col.other')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {COMPAT_ROWS.map((row) => (
+                <tr key={row.key}>
+                  <td>{t(row.abilityKey)}</td>
+                  <td className="mono muted">{row.apiKey ? t(row.apiKey) : row.api}</td>
+                  <td>
+                    {row.minio ? (
+                      <span className="tag ok">{t('fileService.supported')}</span>
+                    ) : (
+                      <span className="tag bad">{t('fileService.unsupported501')}</span>
+                    )}
+                  </td>
+                  <td>
+                    {row.other ? (
+                      <span className="tag ok">{t('fileService.supported')}</span>
+                    ) : (
+                      <span className="tag warn">{t('fileService.unsupported')}</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="cfg-foot">
+          <span className="hint">{t('fileService.compat.corsNote')}</span>
+        </div>
+      </div>
     </div>
   );
 }

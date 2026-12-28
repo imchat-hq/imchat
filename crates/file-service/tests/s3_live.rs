@@ -11,13 +11,20 @@ use sha2::{Digest, Sha256};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::config::{FileSettings, FileStorageConfig, JwtConfig, ServerConfig, StorageBackend};
-use file_service::scan::NoopScanner;
-use file_service::store::DiskStore;
+use file_service::scan::{ClamdScanner, NoopScanner, VirusScanner};
+use file_service::store::{object_key, DiskStore};
 use file_service::AppState;
 use http_body_util::BodyExt;
 use std::sync::Arc;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+fn scanner() -> Arc<dyn VirusScanner> {
+    match std::env::var("EIM_TEST_CLAMD_ADDR") {
+        Ok(address) => Arc::new(ClamdScanner::new(address)),
+        Err(_) => Arc::new(NoopScanner),
+    }
+}
 
 fn env_cfg() -> Option<S3Config> {
     Some(S3Config {
@@ -47,7 +54,7 @@ async fn bucket_cors_does_not_break_preflight() {
         .put_bucket_cors(&["https://cors.eim.test".to_string()])
         .await;
 
-    let url = s3.presign_put(&"0".repeat(64));
+    let url = s3.presign_staged_put(Uuid::new_v4());
     let resp = reqwest::Client::new()
         .request(reqwest::Method::OPTIONS, &url)
         .header("Origin", "https://cors.eim.test")
@@ -92,7 +99,8 @@ async fn presigned_put_head_and_get_roundtrip() {
     assert_eq!(s3.head(&sha).await, None, "随机内容不应已存在");
 
     // 预签名直传：客户端 PUT，服务端不参与
-    let put_url = s3.presign_put(&sha);
+    let upload = Uuid::new_v4();
+    let put_url = s3.presign_staged_put(upload);
     let resp = http
         .put(&put_url)
         .body(payload.clone())
@@ -101,12 +109,14 @@ async fn presigned_put_head_and_get_roundtrip() {
         .expect("PUT 请求发送失败");
     assert!(resp.status().is_success(), "PUT 失败：{}", resp.status());
 
-    // HEAD 校验大小（complete 时的登记依据）
-    assert_eq!(
-        s3.head(&sha).await,
-        Some(payload.len() as u64),
-        "HEAD 大小不符"
-    );
+    assert_eq!(s3.head(&sha).await, None, "暂存对象不可在发布键下读取");
+    let path = std::env::temp_dir().join(format!("imchat-s3-fixture-{upload}"));
+    tokio::fs::write(&path, payload.as_bytes()).await.unwrap();
+    s3.put_file(&sha, &path, payload.len() as u64)
+        .await
+        .unwrap();
+    tokio::fs::remove_file(path).await.unwrap();
+    assert_eq!(s3.head(&sha).await, Some(payload.len() as u64));
 
     // 预签名 GET：带下载文件名，内容必须逐字节一致
     let get_url = s3.presign_get(&sha, Some("attachment; filename=\"report.txt\""));
@@ -175,7 +185,7 @@ async fn http_direct_upload_flow_end_to_end() {
         .with_s3(Arc::new(S3Store::new(&cfg).unwrap()));
     let state = AppState {
         store: Arc::new(store),
-        scanner: Arc::new(NoopScanner),
+        scanner: scanner(),
         settings: Arc::new(settings.clone()),
         tickets: Arc::new(file_service::ticket::DownloadTickets::in_memory()),
         policy: Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings)),
@@ -264,6 +274,19 @@ async fn http_direct_upload_flow_end_to_end() {
         .expect("缺少 Location");
     assert!(location.contains(&cfg.bucket), "直链应指向桶内对象");
 
+    // 原预签名 PUT 只允许写入暂存对象，重复使用不能修改已发布内容。
+    let http = reqwest::Client::new();
+    let replay = http
+        .put(&put_url)
+        .body("synthetic replay")
+        .send()
+        .await
+        .unwrap();
+    assert!(replay.status().is_success());
+    let download = http.get(location).send().await.unwrap();
+    assert!(download.status().is_success());
+    assert_eq!(download.bytes().await.unwrap().as_ref(), payload.as_bytes());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -296,7 +319,7 @@ fn s3_app(cfg: &S3Config, max_size_mb: u64) -> (axum::Router, FileSettings, std:
         .with_s3(Arc::new(S3Store::new(cfg).unwrap()));
     let state = AppState {
         store: Arc::new(store),
-        scanner: Arc::new(NoopScanner),
+        scanner: scanner(),
         settings: Arc::new(settings.clone()),
         tickets: Arc::new(file_service::ticket::DownloadTickets::in_memory()),
         policy: Arc::new(file_service::policy::ConfigFilePolicyProvider::from_settings(&settings)),
@@ -317,15 +340,22 @@ async fn multipart_primitives_roundtrip() {
     let sha = hex::encode(Sha256::digest(&payload));
     assert_eq!(s3.head(&sha).await, None, "随机内容不应已存在");
 
-    let upload_id = s3.create_multipart(&sha).await.expect("发起分片上传");
-    assert!(s3.list_parts(&sha, &upload_id).await.unwrap().is_empty());
+    let upload_id = s3
+        .create_multipart(&object_key(&sha))
+        .await
+        .expect("发起分片上传");
+    assert!(s3
+        .list_parts(&object_key(&sha), &upload_id)
+        .await
+        .unwrap()
+        .is_empty());
 
     let split = 5 * 1024 * 1024;
     for (position, body) in [payload[..split].to_vec(), payload[split..].to_vec()]
         .into_iter()
         .enumerate()
     {
-        let url = s3.presign_upload_part(&sha, &upload_id, position as u32 + 1);
+        let url = s3.presign_upload_part(&object_key(&sha), &upload_id, position as u32 + 1);
         let resp = http
             .put(&url)
             .body(body)
@@ -339,13 +369,16 @@ async fn multipart_primitives_roundtrip() {
         );
     }
 
-    let parts = s3.list_parts(&sha, &upload_id).await.expect("分片列表失败");
+    let parts = s3
+        .list_parts(&object_key(&sha), &upload_id)
+        .await
+        .expect("分片列表失败");
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0].number, 1);
     assert_eq!(parts[0].size, split as u64);
     assert_eq!(parts[1].size, (payload.len() - split) as u64);
 
-    s3.complete_multipart(&sha, &upload_id, &parts)
+    s3.complete_multipart(&object_key(&sha), &upload_id, &parts)
         .await
         .expect("合并分片失败");
     assert_eq!(s3.head(&sha).await, Some(payload.len() as u64));
@@ -365,8 +398,11 @@ async fn abort_multipart_discards_staged_parts() {
     let s3 = S3Store::new(&cfg).expect("构造 S3 客户端");
     let payload = format!("eim-abort-{}", Uuid::new_v4()).repeat(64);
     let sha = hex::encode(Sha256::digest(payload.as_bytes()));
-    let upload_id = s3.create_multipart(&sha).await.expect("发起分片上传");
-    let url = s3.presign_upload_part(&sha, &upload_id, 1);
+    let upload_id = s3
+        .create_multipart(&object_key(&sha))
+        .await
+        .expect("发起分片上传");
+    let url = s3.presign_upload_part(&object_key(&sha), &upload_id, 1);
     let resp = reqwest::Client::new()
         .put(&url)
         .body(payload.clone())
@@ -375,7 +411,7 @@ async fn abort_multipart_discards_staged_parts() {
         .unwrap();
     assert!(resp.status().is_success());
 
-    s3.abort_multipart(&sha, &upload_id)
+    s3.abort_multipart(&object_key(&sha), &upload_id)
         .await
         .expect("放弃分片上传失败");
     assert_eq!(s3.head(&sha).await, None, "放弃后不应生成对象");

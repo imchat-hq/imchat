@@ -19,6 +19,7 @@ import { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import {
   getServerState,
   isDesktopShell,
+  openNativeServerSetup,
   probeServer,
   setAuthWindowMode,
   setServerUrls,
@@ -594,7 +595,7 @@ export default function LoginPage() {
                 title={showPassword ? t('login.hidePassword') : t('login.showPassword')}
                 onClick={() => setShowPassword((v) => !v)}
               >
-                {showPassword ? t('common.hide') : t('common.show')}
+                <Icon name={showPassword ? 'eye-off' : 'eye'} />
               </button>
             </label>
             <button type="submit" className="bigbtn" disabled={busy}>
@@ -822,7 +823,8 @@ export default function LoginPage() {
                       <button
                         type="button"
                         className="linkbtn"
-                        onClick={() => {
+                        onClick={async () => {
+                          if (await openNativeServerSetup()) return;
                           setPane('server');
                           setServerError(null);
                         }}

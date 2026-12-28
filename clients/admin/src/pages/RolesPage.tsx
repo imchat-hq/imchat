@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Checkbox, Col, Form, Input, Popconfirm, Row, Space, Table, Tag, Typography } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { Popconfirm } from 'antd';
 import {
   api,
   createRole,
@@ -10,7 +9,9 @@ import {
   type ModuleView,
   type Role,
 } from '../api';
+import Icon from '../components/Icons';
 import { useI18n } from '../i18n';
+import './RolesPage.css';
 
 interface RoleDraft {
   /** 角色标识：仅创建时可填，保存后不可改 */
@@ -31,6 +32,8 @@ const EMPTY_DRAFT: RoleDraft = {
   menu_ids: [],
   permissions: '',
 };
+
+const ROLE_ICONS = ['shield', 'users', 'key', 'eye'];
 
 /** 角色管理（RBAC）：角色 → 菜单/操作权限；用户管理中把角色分配给用户 */
 export default function RolesPage() {
@@ -139,6 +142,7 @@ export default function RolesPage() {
       const v = await deleteRole(r.id);
       setRoles(v.roles);
       setNotice(t('roles.deletedNotice', { name: r.name }));
+      if (editing !== null && editing !== 'new' && editing.id === r.id) setEditing(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : t('roles.deleteFailed'));
     }
@@ -150,205 +154,240 @@ export default function RolesPage() {
   // ---------- 表单视图（新建/编辑） ----------
   if (editing !== null) {
     const isNew = editing === 'new';
+    const editingRole = isNew ? null : editing;
     return (
-      <div className="page-fill">
-        <h2 className="page-title">
-          {isNew ? t('roles.createTitle') : t('roles.editTitle', { name: editing.name })}
-        </h2>
-        <p className="page-desc">{t('roles.formDesc')}</p>
+      <div className="roles-page page-fill">
+        <div className="page-head roles-edit-head">
+          <button type="button" className="btn" onClick={() => setEditing(null)}>
+            <Icon name="chevron" size="sm" className="roles-back-ico" />
+            {t('roles.backToList')}
+          </button>
+          <div className="roles-edit-title">
+            <h1>
+              {isNew || !editingRole
+                ? t('roles.createTitle')
+                : t('roles.editTitle', { name: editingRole.name })}
+            </h1>
+            <p>
+              {isNew || !editingRole
+                ? t('roles.formDesc')
+                : t('roles.editSub', { id: editingRole.id })}
+            </p>
+          </div>
+          <div className="actions">
+            {editingRole && !editingRole.builtin && (
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => void remove(editingRole)}
+              >
+                {t('roles.deleteInEdit')}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => setEditing(null)}>
+              {t('roles.cancel')}
+            </button>
+            <button type="button" className="btn primary" onClick={() => void save()}>
+              <Icon name="check2" size="sm" />
+              {t('roles.save')}
+            </button>
+          </div>
+        </div>
         {notice && <div className="form-notice">{notice}</div>}
         {error && <div className="form-error">{error}</div>}
 
-        <Card className="page-fill-card">
-          <Form layout="vertical">
-            <Row gutter={16}>
-              <Col span={8}>
-                <Form.Item
-                  label={t('roles.idLabel')}
-                  extra={!isNew ? t('roles.idExtra') : undefined}
-                >
-                  <Input
-                    value={draft.id}
-                    disabled={!isNew}
-                    placeholder={t('roles.idPlaceholder')}
-                    onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item label={t('roles.nameLabel')}>
-                  <Input
-                    value={draft.name}
-                    placeholder={t('roles.namePlaceholder')}
-                    onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={8}>
-                <Form.Item label={t('roles.descLabel')}>
-                  <Input
-                    value={draft.description}
-                    placeholder={t('roles.optionalPlaceholder')}
-                    onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
+        <div className="card">
+          <div className="card-head">
+            <div>
+              <h3>{t('roles.basicInfoTitle')}</h3>
+            </div>
+          </div>
+          <div className="form-grid roles-form-grid">
+            <div className="field">
+              <label>{t('roles.idLabel')}</label>
+              <input
+                className="input mono"
+                value={draft.id}
+                disabled={!isNew}
+                placeholder={t('roles.idPlaceholder')}
+                onChange={(e) => setDraft((d) => ({ ...d, id: e.target.value }))}
+              />
+              <span className="hint">{t('roles.idExtra')}</span>
+            </div>
+            <div className="field">
+              <label>{t('roles.nameLabel')}</label>
+              <input
+                className="input"
+                value={draft.name}
+                placeholder={t('roles.namePlaceholder')}
+                onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+              />
+            </div>
+            <div className="field full">
+              <label>{t('roles.descLabel')}</label>
+              <input
+                className="input"
+                value={draft.description}
+                placeholder={t('roles.optionalPlaceholder')}
+                onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
+              />
+            </div>
+          </div>
+        </div>
 
-            <Form.Item label={t('roles.menusLabel')}>
-              <Checkbox
+        <div className="card mt16">
+          <div className="card-head">
+            <div>
+              <h3>{t('roles.menusLabel')}</h3>
+              <div className="sub">{t('roles.menusSub')}</div>
+            </div>
+          </div>
+          <div className="card-body">
+            <label className="check-item roles-all-menus">
+              <input
+                type="checkbox"
                 checked={draft.all_menus}
                 onChange={(e) => setDraft((d) => ({ ...d, all_menus: e.target.checked }))}
-              >
-                {t('roles.allMenusLabel')}
-              </Checkbox>
-              {!draft.all_menus && (
-                <div className="menu-grid" style={{ marginTop: 10 }}>
-                  {modules.map((m) => (
-                    <Checkbox
-                      key={m.id}
-                      checked={draft.menu_ids.includes(m.id)}
-                      onChange={() => toggleMenu(m.id)}
-                    >
-                      {m.label}
-                      <span className="cell-sub mono" style={{ marginLeft: 6 }}>
-                        {m.id}
-                      </span>
-                      {!m.enabled && (
-                        <Tag style={{ marginLeft: 6 }}>{t('roles.disabledTag')}</Tag>
-                      )}
-                    </Checkbox>
-                  ))}
-                </div>
-              )}
-            </Form.Item>
+              />
+              <span>{t('roles.allMenusLabel')}</span>
+            </label>
+            <div className="role-menu-grid">
+              {modules.map((m) => (
+                <label
+                  key={m.id}
+                  className={`check-item${draft.all_menus ? ' disabled' : ''}`}
+                  title={m.label}
+                >
+                  <input
+                    type="checkbox"
+                    checked={draft.menu_ids.includes(m.id)}
+                    disabled={draft.all_menus}
+                    onChange={() => toggleMenu(m.id)}
+                  />
+                  <Icon name={m.icon} size="sm" />
+                  <span className="role-menu-name">{m.label}</span>
+                  <span className="mono muted role-menu-id">{m.id}</span>
+                  {!m.enabled && (
+                    <span className="tag warn role-menu-tag">{t('roles.disabledTag')}</span>
+                  )}
+                </label>
+              ))}
+            </div>
+          </div>
+        </div>
 
-            <Form.Item label={t('roles.permissionsLabel')}>
-              <Input
+        <div className="card mt16">
+          <div className="card-head">
+            <div>
+              <h3>{t('roles.permissionsTitle')}</h3>
+              <div className="sub">{t('roles.permissionsSub')}</div>
+            </div>
+          </div>
+          <div className="form-grid roles-perms-form">
+            <div className="field full">
+              <label>{t('roles.permissionsLabel')}</label>
+              <input
+                className="input mono"
                 value={draft.permissions}
-                placeholder={t('roles.optionalPlaceholder')}
+                placeholder={t('roles.permissionsPlaceholder')}
                 onChange={(e) => setDraft((d) => ({ ...d, permissions: e.target.value }))}
               />
-            </Form.Item>
-
-            <Space>
-              <Button type="primary" onClick={save}>
-                {t('roles.save')}
-              </Button>
-              <Button onClick={() => setEditing(null)}>{t('roles.cancel')}</Button>
-            </Space>
-          </Form>
-        </Card>
+              <span className="hint">{t('roles.permissionsHint')}</span>
+            </div>
+          </div>
+          <div className="cfg-foot">
+            <span className="hint">{t('roles.saveFooterHint')}</span>
+            <button type="button" className="btn primary" onClick={() => void save()}>
+              {t('roles.save')}
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
 
   // ---------- 列表视图 ----------
-  const columns: ColumnsType<Role> = [
-    {
-      title: t('roles.colRole'),
-      width: 220,
-      render: (_, r) => (
-        <>
-          <div className="cell-title">{r.name}</div>
-          <div className="cell-sub mono">{r.id}</div>
-          {r.description && <div className="cell-sub">{r.description}</div>}
-        </>
-      ),
-    },
-    {
-      title: t('roles.colType'),
-      width: 90,
-      render: (_, r) => (
-        <Tag color={r.builtin ? 'blue' : 'default'}>
-          {r.builtin ? t('roles.builtin') : t('roles.custom')}
-        </Tag>
-      ),
-    },
-    {
-      title: t('roles.colMenus'),
-      render: (_, r) =>
-        r.all_menus ? (
-          <Tag color="green">{t('roles.allMenusTag')}</Tag>
-        ) : r.menu_ids.length === 0 ? (
-          <Typography.Text type="secondary">{t('roles.noMenus')}</Typography.Text>
-        ) : (
-          <div className="role-chips">
-            {r.menu_ids.map((id) => (
-              <Tag key={id}>{modLabel(id)}</Tag>
-            ))}
-          </div>
-        ),
-    },
-    {
-      title: t('roles.colPermissions'),
-      width: 200,
-      render: (_, r) =>
-        r.permissions.length === 0 ? (
-          <Typography.Text type="secondary">—</Typography.Text>
-        ) : (
-          <div className="role-chips">
-            {r.permissions.map((p) => (
-              <Tag key={p} color="blue" className="mono">
-                {p}
-              </Tag>
-            ))}
-          </div>
-        ),
-    },
-    {
-      title: t('roles.colActions'),
-      width: 140,
-      render: (_, r) => (
-        <Space size={4}>
-          <Button type="link" size="small" onClick={() => startEdit(r)}>
-            {t('roles.edit')}
-          </Button>
-          <Popconfirm
-            title={t('roles.deleteConfirmShort', { name: r.name })}
-            description={t('roles.deleteDesc')}
-            okText={t('roles.delete')}
-            cancelText={t('roles.cancel')}
-            okButtonProps={{ danger: true }}
-            disabled={r.builtin}
-            onConfirm={() => void remove(r)}
-          >
-            <Button type="link" size="small" danger disabled={r.builtin}>
-              {t('roles.delete')}
-            </Button>
-          </Popconfirm>
-        </Space>
-      ),
-    },
-  ];
-
   return (
-    <div className="page-fill">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+    <div className="roles-page page-fill">
+      <div className="page-head">
         <div>
-          <h2 className="page-title" style={{ marginBottom: 4 }}>
-            {t('nav.roles')}
-          </h2>
-          <p className="page-desc" style={{ marginBottom: 0 }}>
-            {t('roles.pageDesc')}
-          </p>
+          <h1>{t('nav.roles')}</h1>
+          <p>{t('roles.pageDesc')}</p>
         </div>
-        <Button type="primary" onClick={startCreate}>
-          {t('roles.addRole')}
-        </Button>
+        <div className="actions">
+          <button type="button" className="btn primary" onClick={startCreate}>
+            <Icon name="plus" size="sm" />
+            {t('roles.addRole')}
+          </button>
+        </div>
       </div>
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 
-      <Card className="page-fill-card">
-        <Table<Role>
-          rowKey="id"
-          dataSource={roles}
-          columns={columns}
-          pagination={false}
-          size="middle"
-        />
-      </Card>
+      {roles.length === 0 ? (
+        <div className="plan-empty">
+          <span>—</span>
+        </div>
+      ) : (
+        <div className="role-grid">
+          {roles.map((r, idx) => (
+            <div className="role-card" key={r.id}>
+              <div className="role-top">
+                <span className="role-icon">
+                  <Icon name={ROLE_ICONS[idx % ROLE_ICONS.length]} />
+                </span>
+                <div className="role-title">
+                  <b>{r.name}</b>
+                  <small>{r.id}</small>
+                </div>
+                <span className={`tag ${r.builtin ? 'info' : ''} role-type-tag`}>
+                  {r.builtin ? t('roles.builtin') : t('roles.custom')}
+                </span>
+              </div>
+              <p>{r.description || '—'}</p>
+              <div className="chips">
+                {r.all_menus ? (
+                  <span className="tag violet">{t('roles.allMenusTag')}</span>
+                ) : (
+                  <span className="tag" title={r.menu_ids.map(modLabel).join(', ')}>
+                    {t('roles.specifiedMenus', { count: r.menu_ids.length })}
+                  </span>
+                )}
+                {r.permissions.length > 0 ? (
+                  <span className="tag" title={r.permissions.join(', ')}>
+                    {t('roles.reservedPerms', { count: r.permissions.length })}
+                  </span>
+                ) : (
+                  <span className="tag">{t('roles.noReservedPerms')}</span>
+                )}
+                {r.builtin && <span className="tag warn">{t('roles.notDeletable')}</span>}
+              </div>
+              <div className="role-foot">
+                <span>{r.all_menus ? t('roles.autoAllFuture') : t('roles.visibleByMenu')}</span>
+                <div className="ops">
+                  <button type="button" className="btn sm" onClick={() => startEdit(r)}>
+                    {t('roles.edit')}
+                  </button>
+                  {!r.builtin && (
+                    <Popconfirm
+                      title={t('roles.deleteConfirmShort', { name: r.name })}
+                      description={t('roles.deleteDesc')}
+                      okText={t('roles.delete')}
+                      cancelText={t('roles.cancel')}
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void remove(r)}
+                    >
+                      <button type="button" className="btn sm">
+                        {t('roles.delete')}
+                      </button>
+                    </Popconfirm>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

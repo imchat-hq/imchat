@@ -1,0 +1,189 @@
+/* 监控面板（DashboardPage）页面级样式，颜色全部走设计令牌 */
+
+.dash-autorefresh {
+  color: var(--accent-2);
+  font-family: var(--mono);
+}
+
+/* ---------- 指标卡 ---------- */
+.dash-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 16px;
+}
+.dash-kpi {
+  position: relative;
+  overflow: hidden;
+  padding: 16px 17px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.dash-kpi::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto auto;
+  width: 120px;
+  height: 120px;
+  background: radial-gradient(circle at 70% 20%, var(--kpi-glow, rgba(91, 140, 255, .16)), transparent 65%);
+  pointer-events: none;
+}
+.dash-kpi-cpu { --kpi-glow: rgba(91, 140, 255, .18); }
+.dash-kpi-mem { --kpi-glow: rgba(56, 189, 248, .16); }
+.dash-kpi-swap { --kpi-glow: rgba(251, 191, 36, .16); }
+.dash-kpi-disk { --kpi-glow: rgba(52, 211, 153, .18); }
+.dash-kpi-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.dash-kpi-top .si { color: var(--text-2); flex: none; }
+.dash-kpi-val {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 8px;
+}
+.dash-kpi-val b {
+  font-size: 26px;
+  font-weight: 650;
+  letter-spacing: -.02em;
+  font-family: var(--mono);
+  line-height: 1.1;
+}
+.dash-kpi-val span { font-size: 12px; color: var(--muted); }
+.dash-kpi-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.dash-kpi-foot b { color: var(--text-2); font-weight: 500; }
+
+/* 迷你趋势图铺满卡片宽度 */
+.dash-kpi .spark {
+  width: 100%;
+  height: 34px;
+  margin-top: 8px;
+  display: block;
+}
+
+/* ---------- 进度条 ---------- */
+.dash-bar-track {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--panel-3);
+  overflow: hidden;
+  margin-top: 10px;
+}
+.dash-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), #7dd3fc);
+  transition: width .4s ease;
+}
+.dash-bar-fill.ok { background: linear-gradient(90deg, #10b981, #34d399); }
+.dash-bar-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.dash-bar-fill.danger { background: linear-gradient(90deg, #ef4444, #f87171); }
+
+/* ---------- 磁盘明细表 ---------- */
+.dash-table-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.dash-disk-table { min-width: 620px; }
+.dash-mini-meter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 160px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.dash-mini-meter .dash-bar-track {
+  margin: 0;
+  flex: 1;
+  height: 4px;
+}
+.dash-mini-meter span { width: 46px; text-align: right; }
+
+/* ---------- 服务运行状态列表 ---------- */
+.dash-svc-body { margin-top: 10px; }
+.dash-svc-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.dash-svc-head,
+.dash-svc-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1.35fr) 84px 82px 110px 120px 150px 92px 72px;
+  gap: 12px;
+  align-items: center;
+  min-width: 880px;
+  padding: 0 18px;
+}
+.dash-svc-head {
+  padding-top: 8px;
+  padding-bottom: 10px;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: .04em;
+  border-bottom: 1px solid var(--line);
+}
+.dash-svc-row {
+  padding-top: 11px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  transition: background .15s;
+}
+.dash-svc-row:last-child { border-bottom: none; }
+.dash-svc-row:hover { background: var(--panel-2); }
+.dash-svc-row > span { min-width: 0; overflow-wrap: anywhere; }
+.dash-svc-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.dash-svc-name .si { color: var(--muted); flex: none; }
+.dash-svc-name > div { min-width: 0; }
+.dash-svc-name b {
+  display: block;
+  font-weight: 550;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dash-svc-name small {
+  display: block;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dash-svc-empty {
+  padding: 22px 18px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+@media (max-width: 1100px) {
+  .dash-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .dash-kpis { grid-template-columns: 1fr; }
+}

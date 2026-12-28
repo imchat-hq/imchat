@@ -161,6 +161,15 @@ pub fn router(state: GatewayState) -> Router {
         ))
         .with_state(state.clone());
 
+    let upstream_proxy = if common::security::strict_security() {
+        upstream_proxy.route(
+            "/api/v1/auth/bootstrap-admin",
+            axum::routing::any(|| async { StatusCode::NOT_FOUND }),
+        )
+    } else {
+        upstream_proxy
+    };
+
     // LiveKit Webhook：不经业务 JWT（由 meet-service 校验 LiveKit 签名），
     // 必须单独注册在免鉴权路由中；静态路径优先于 `/api/v1/meetings/{*rest}`。
     let public_proxy = Router::new()
@@ -175,7 +184,7 @@ pub fn router(state: GatewayState) -> Router {
         .merge(upstream_proxy)
         .merge(public_proxy)
         // WebSocket 代理：客户端只连网关同源 /ws，网关按注册表选择 im-service 副本
-        // （JWT 仍由 im-service 在握手时校验，token 走查询参数）
+        // 一次性票据由 im-service 在握手时校验。
         .route("/ws", get(crate::ws_proxy::ws_proxy))
         // 本节点指标（管理后台监控面板采集用；内网端口，不经网关代理）
         .route("/api/v1/system/stats", get(system_stats))

@@ -297,3 +297,25 @@ pub(super) fn strip_html(html: &str) -> String {
         .trim()
         .to_string()
 }
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_html;
+
+    #[test]
+    fn mail_body_keeps_inline_styles_and_images_but_strips_scripts() {
+        let html = sanitize_html(
+            r#"<script>alert(1)</script>
+            <div style="color: #333; background: #fff">
+            <img src="https://images.example.test/pixel.png" alt="image">
+            <a href="https://example.test/help">documentation</a>
+            </div>"#,
+        );
+        assert!(!html.contains("script"), "{html}");
+        assert!(html.contains("style="), "{html}");
+        assert!(html.contains("https://images.example.test/pixel.png"), "{html}");
+        assert!(html.contains("referrerpolicy=\"no-referrer\""), "{html}");
+        assert!(html.contains(r#"alt="image""#), "{html}");
+        assert!(html.contains("https://example.test/help"), "{html}");
+    }
+}

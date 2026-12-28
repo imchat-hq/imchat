@@ -975,9 +975,11 @@ pub(crate) async fn delete_pending(
     room: &str,
 ) {
     if let Err(e) = token::delete_room(cfg, room).await {
-        tracing::warn!(%id,%e,"删除房间失败，稍后重试");
+        tracing::warn!(%id,%room,%e,"删除房间失败，稍后重试");
     } else if let Err(e) = store.room_deleted(id).await {
-        tracing::warn!(%id,?e,"保存房间清理结果失败");
+        tracing::warn!(%id,%room,?e,"保存房间清理结果失败");
+    } else {
+        tracing::info!(%id,%room,"会议房间清理成功");
     }
 }
 
@@ -985,10 +987,7 @@ pub async fn retry_rooms(state: AppState) {
     loop {
         match state.store.pending_rooms().await {
             Ok(rooms) => {
-                for (id, room, since) in rooms {
-                    if chrono::Utc::now().timestamp_millis() - since > 300_000 {
-                        tracing::error!(%id,"房间清理超过五分钟");
-                    }
+                for (id, room, _since) in rooms {
                     clean_room(state.clone(), id, room).await;
                 }
             }

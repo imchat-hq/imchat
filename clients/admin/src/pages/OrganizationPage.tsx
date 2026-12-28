@@ -1,42 +1,33 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Button,
-  Card,
-  Empty,
-  Form,
-  Input,
-  InputNumber,
-  Select,
-  Space,
-  Tree,
-  TreeSelect,
-  type TreeDataNode,
-} from 'antd';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Empty, Select, TreeSelect } from 'antd';
 import {
   adminUsers,
   createDepartment,
   deleteDepartment,
   listDepartmentAudit,
   listDepartments,
+  listRoles,
   mergeDepartment,
   moveDepartment,
+  putUserDepartments,
   updateDepartment,
   type AdminUser,
   type ApiError,
   type Department,
   type DepartmentAuditEntry,
+  type Role,
 } from '../api';
 import Modal from '../components/Modal';
 import Icon from '../components/Icons';
 import {
   buildDeptTree,
-  collectDeptKeys,
   deptPathIndex,
   excludeDeptSubtree,
   type DeptNode,
 } from '../components/departments';
 import { fmtTime } from '../components/monitor';
 import { useI18n, type MessageKey } from '../i18n';
+import './OrganizationPage.css';
 
 const ACTION_LABEL_KEY: Record<string, MessageKey> = {
   create: 'org.actionCreate',
@@ -53,16 +44,32 @@ const STATUS_LABEL_KEY: Record<AdminUser['status'], MessageKey> = {
   pending: 'org.statusPending',
 };
 
+const STATUS_TAG_CLASS: Record<AdminUser['status'], string> = {
+  active: 'ok',
+  disabled: 'bad',
+  pending: 'warn',
+};
+
 function initialOf(name: string): string {
   return name.trim().slice(0, 1).toUpperCase() || '?';
 }
 
 type DeptModal =
-  | { kind: 'create'; parent: DeptNode | null }
-  | { kind: 'edit'; dept: DeptNode }
   | { kind: 'move'; dept: DeptNode }
   | { kind: 'merge'; dept: DeptNode }
+  | { kind: 'delete'; dept: DeptNode }
   | null;
+
+type DeptEditor = { mode: 'create'; parent: DeptNode | null } | { mode: 'edit'; dept: DeptNode } | null;
+
+const AUDIT_TAG_CLASS: Record<string, string> = {
+  create: 'ok',
+  rename: 'info',
+  move: 'info',
+  merge: 'warn',
+  delete: 'bad',
+  assign: '',
+};
 
 interface DeptForm {
   name: string;
@@ -102,6 +109,26 @@ function findDeptNode(nodes: DeptNode[], id: string): DeptNode | null {
     if (hit) return hit;
   }
   return null;
+}
+
+/** 部门子树扁平化（含自身） */
+function flattenNodes(nodes: DeptNode[]): DeptNode[] {
+  const out: DeptNode[] = [];
+  const walk = (list: DeptNode[]) => {
+    for (const n of list) {
+      out.push(n);
+      walk(n.children);
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
+/** 用户是否归属指定部门（优先主部门 id；缺失时按部门路径/名称文本兜底） */
+function userInDept(u: AdminUser, node: DeptNode, paths: Map<string, string>): boolean {
+  if (u.department_id) return u.department_id === node.id;
+  if (u.department_path) return u.department_path === (paths.get(node.id) ?? node.name);
+  return u.department === node.name;
 }
 
 function toSelectNodes(nodes: DeptNode[], paths: Map<string, string>): SelectTreeNode[] {
@@ -148,19 +175,22 @@ export default function OrganizationPage() {
   const [departments, setDepartments] = useState<Department[] | null>(null);
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
   const [search, setSearch] = useState('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [modal, setModal] = useState<DeptModal>(null);
+  const [editor, setEditor] = useState<DeptEditor>(null);
+  const [editorParentId, setEditorParentId] = useState<string | undefined>(undefined);
+  const [editorError, setEditorError] = useState('');
   const [form, setForm] = useState<DeptForm>(EMPTY_FORM);
   const [modalError, setModalError] = useState('');
   const [conflicts, setConflicts] = useState<string[]>([]);
   const [targetId, setTargetId] = useState<string | undefined>(undefined);
+  const [moveOrder, setMoveOrder] = useState<number | null>(0);
+  const [roles, setRoles] = useState<Role[]>([]);
   const [audit, setAudit] = useState<DepartmentAuditEntry[]>([]);
   const [auditError, setAuditError] = useState('');
   const [busy, setBusy] = useState(false);
-  const loadedRef = useRef(false);
 
   async function reload(selectId?: string) {
     try {
@@ -168,12 +198,6 @@ export default function OrganizationPage() {
       setDepartments(list);
       setError('');
       const roots = buildDeptTree(list);
-      setExpandedKeys((prev) => {
-        if (!loadedRef.current) return list.map((d) => d.id);
-        const ids = new Set(list.map((d) => d.id));
-        return prev.filter((k) => ids.has(k));
-      });
-      loadedRef.current = true;
       setSelectedId((prev) => {
         const wanted = selectId ?? prev;
         if (wanted && list.some((d) => d.id === wanted)) return wanted;
@@ -200,6 +224,9 @@ export default function OrganizationPage() {
     adminUsers()
       .then(setUsers)
       .catch(() => setUsers([]));
+    listRoles()
+      .then((v) => setRoles(v.roles))
+      .catch(() => setRoles([]));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -216,37 +243,28 @@ export default function OrganizationPage() {
 
   const usersById = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
 
-  // 顶部概览：部门数 / 成员数 / 最大层级（成员数取根部门合计，避免逐部门请求）
-  const memberTotal = useMemo(
-    () =>
-      tree.reduce((sum, n) => sum + (n.total_member_count ?? n.member_count ?? 0), 0),
-    [tree],
-  );
-
-  const maxDepth = useMemo(() => {
-    let depth = 0;
-    const walk = (nodes: DeptNode[], level: number) => {
-      depth = Math.max(depth, level);
-      nodes.forEach((n) => walk(n.children, level + 1));
-    };
-    walk(tree, 1);
-    return depth;
-  }, [tree]);
-
   // 成员归属：优先主部门 id；用户目录接口未回填时按部门路径/名称文本兜底
-  const members = useMemo(() => {
-    if (!selected) return [];
-    const targetPath = paths.get(selected.id) ?? selected.name;
+  function membersInDept(dept: DeptNode): AdminUser[] {
+    const nodes = flattenNodes([dept]);
     return users
-      .filter((u) => {
-        if (u.department_id) return u.department_id === selected.id;
-        if (u.department_path) return u.department_path === targetPath;
-        return u.department === selected.name;
-      })
+      .filter((u) => nodes.some((n) => userInDept(u, n, paths)))
       .sort((a, b) =>
         (a.display_name || a.username).localeCompare(b.display_name || b.username, 'zh-Hans-CN'),
       );
-  }, [users, selected, paths]);
+  }
+
+  // 部门详情成员：含下级部门（与原型 deptUsers 一致）
+  const members = useMemo(
+    () => (selected ? membersInDept(selected) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [users, selected, paths],
+  );
+
+  const adminCount = members.filter((u) => u.roles.includes('admin')).length;
+
+  function roleLabel(id: string): string {
+    return roles.find((r) => r.id === id)?.name ?? id;
+  }
 
   function actorName(id: string | null): string {
     if (!id) return '—';
@@ -254,41 +272,35 @@ export default function OrganizationPage() {
     return u ? u.display_name || u.username : id;
   }
 
-  // 树标题：名称 + 合计人数 + 悬停「＋」快捷新建子部门
-  function deptTreeData(nodes: DeptNode[]): TreeDataNode[] {
+  function renderTreeNodes(nodes: DeptNode[]): ReactNode {
     return nodes.map((n) => {
-      const children = deptTreeData(n.children);
-      return {
-        key: n.id,
-        title: (
-          <span className="org-tree-title">
-            <span className="org-tree-name">{n.name}</span>
-            <span className="org-count">
-              {t('org.memberCount', { count: n.total_member_count ?? n.member_count ?? 0 })}
-            </span>
-            <button
-              type="button"
-              className="org-add-btn"
-              title={t('org.addChildTitle', { name: n.name })}
-              onClick={(e) => {
-                e.stopPropagation();
-                openCreate(n);
-              }}
-            >
-              ＋
-            </button>
-          </span>
-        ),
-        ...(children.length > 0 ? { children } : {}),
-      };
+      const count = n.total_member_count ?? n.member_count ?? 0;
+      return (
+        <div key={n.id}>
+          <div
+            className={`tree-node${selectedId === n.id ? ' active' : ''}`}
+            role="treeitem"
+            tabIndex={0}
+            aria-selected={selectedId === n.id}
+            onClick={() => setSelectedId(n.id)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setSelectedId(n.id);
+              }
+            }}
+          >
+            <Icon name={n.parent_id ? 'folder' : 'sitemap'} size="sm" />
+            <span className="tree-name">{n.name}</span>
+            <span className="count">{count}</span>
+          </div>
+          {n.children.length > 0 && (
+            <div className="tree-children">{renderTreeNodes(n.children)}</div>
+          )}
+        </div>
+      );
     });
   }
-
-  const treeData = deptTreeData(filteredTree);
-
-
-  const searching = search.trim().length > 0;
-  const activeExpanded = searching ? collectDeptKeys(filteredTree) : expandedKeys;
 
   /** 移动/合并的可选目标：排除自身及子树 */
   const targetNodes = useMemo(() => {
@@ -302,17 +314,37 @@ export default function OrganizationPage() {
     return toSelectNodes(excludeDeptSubtree(tree, exclude), paths);
   }, [modal, tree, paths]);
 
+  /** 部门编辑页的上级部门选项：编辑时排除自身及子树 */
+  const editorParentNodes = useMemo(() => {
+    if (!editor) return [];
+    if (editor.mode === 'create') return toSelectNodes(tree, paths);
+    const exclude = new Set<string>();
+    const current = findDeptNode(tree, editor.dept.id) ?? editor.dept;
+    const walk = (n: DeptNode) => {
+      exclude.add(n.id);
+      n.children.forEach(walk);
+    };
+    walk(current);
+    return toSelectNodes(excludeDeptSubtree(tree, exclude), paths);
+  }, [editor, tree, paths]);
+
   const manager = selected?.manager_user_id
     ? usersById.get(selected.manager_user_id)
     : undefined;
 
-  // ==================== 弹窗 ====================
+  // ==================== 整页新建/编辑部门 ====================
 
   function openCreate(parent: DeptNode | null) {
-    setForm(EMPTY_FORM);
-    setModal({ kind: 'create', parent });
-    setModalError('');
-    setConflicts([]);
+    const siblings = parent ? parent.children.length : tree.length;
+    setForm({
+      name: '',
+      sort_order: siblings + 1,
+      manager_user_id: null,
+    });
+    setEditorParentId(parent?.id ?? undefined);
+    setEditor({ mode: 'create', parent });
+    setEditorError('');
+    setNotice('');
     setBusy(false);
   }
 
@@ -322,14 +354,29 @@ export default function OrganizationPage() {
       sort_order: dept.sort_order ?? 0,
       manager_user_id: dept.manager_user_id ?? null,
     });
-    setModal({ kind: 'edit', dept });
-    setModalError('');
-    setConflicts([]);
+    setEditorParentId(dept.parent_id ?? undefined);
+    setEditor({ mode: 'edit', dept });
+    setEditorError('');
+    setNotice('');
     setBusy(false);
   }
 
+  function closeEditor() {
+    setEditor(null);
+    setEditorError('');
+    setNotice('');
+  }
+
+  function addDeptChild() {
+    setEditorError('');
+    setNotice(t('org.addChildSaveFirst'));
+  }
+
+  // ==================== 弹窗（移动/合并/删除） ====================
+
   function openMove(dept: DeptNode) {
     setTargetId(dept.parent_id ?? undefined);
+    setMoveOrder(dept.sort_order ?? 0);
     setModal({ kind: 'move', dept });
     setModalError('');
     setConflicts([]);
@@ -344,58 +391,59 @@ export default function OrganizationPage() {
     setBusy(false);
   }
 
-  async function submitCreate() {
-    if (modal?.kind !== 'create' || busy) return;
-    const nameErr = checkDeptName(form.name);
-    if (nameErr) {
-      setModalError(t(nameErr));
-      return;
-    }
-    setBusy(true);
+  function openDelete(dept: DeptNode) {
+    setModal({ kind: 'delete', dept });
     setModalError('');
-    try {
-      const created = await createDepartment({
-        parent_id: modal.parent?.id ?? null,
-        name: form.name.trim(),
-        sort_order: form.sort_order ?? 0,
-        manager_user_id: form.manager_user_id,
-      });
-      if (modal.parent) {
-        setExpandedKeys((prev) => Array.from(new Set([...prev, modal.parent!.id])));
-      }
-      setModal(null);
-      setNotice(t('org.createdNotice', { name: created.name }));
-      await reload(created.id);
-      void loadAudit();
-    } catch (e) {
-      setModalError(errText(e, t('org.operationFailed')));
-    } finally {
-      setBusy(false);
-    }
+    setConflicts([]);
+    setBusy(false);
   }
 
-  async function submitEdit() {
-    if (modal?.kind !== 'edit' || busy) return;
+  async function submitEditor() {
+    if (!editor || busy) return;
     const nameErr = checkDeptName(form.name);
     if (nameErr) {
-      setModalError(t(nameErr));
+      setEditorError(t(nameErr));
+      return;
+    }
+    const order = form.sort_order;
+    if (order === null || !Number.isInteger(order) || order < 0) {
+      setEditorError(t('org.sortOrderInvalid'));
       return;
     }
     setBusy(true);
-    setModalError('');
+    setEditorError('');
+    setNotice('');
+    const name = form.name.trim();
     try {
-      await updateDepartment(modal.dept.id, {
-        name: form.name.trim(),
-        sort_order: form.sort_order ?? 0,
-        manager_user_id: form.manager_user_id,
-      });
-      const id = modal.dept.id;
-      setModal(null);
-      setNotice(t('org.savedNotice', { name: form.name.trim() }));
-      await reload(id);
-      void loadAudit();
+      if (editor.mode === 'create') {
+        const created = await createDepartment({
+          parent_id: editorParentId ?? null,
+          name,
+          sort_order: order,
+          manager_user_id: form.manager_user_id,
+        });
+        setEditor(null);
+        setNotice(t('org.createdNotice', { name: created.name }));
+        await reload(created.id);
+        void loadAudit();
+      } else {
+        const dept = editor.dept;
+        await updateDepartment(dept.id, {
+          name,
+          sort_order: order,
+          manager_user_id: form.manager_user_id,
+        });
+        // 上级部门变更等同于移动部门（原型行为；使用真实 move 接口）
+        if ((editorParentId ?? null) !== (dept.parent_id ?? null)) {
+          await moveDepartment(dept.id, { parent_id: editorParentId ?? null, sort_order: order });
+        }
+        setEditor(null);
+        setNotice(t('org.savedNotice', { name }));
+        await reload(dept.id);
+        void loadAudit();
+      }
     } catch (e) {
-      setModalError(errText(e, t('org.operationFailed')));
+      setEditorError(errText(e, t('org.operationFailed')));
     } finally {
       setBusy(false);
     }
@@ -403,10 +451,17 @@ export default function OrganizationPage() {
 
   async function submitMove() {
     if (modal?.kind !== 'move' || busy) return;
+    if (moveOrder === null || !Number.isInteger(moveOrder) || moveOrder < 0) {
+      setModalError(t('org.sortOrderInvalid'));
+      return;
+    }
     setBusy(true);
     setModalError('');
     try {
-      await moveDepartment(modal.dept.id, { parent_id: targetId ?? null });
+      await moveDepartment(modal.dept.id, {
+        parent_id: targetId ?? null,
+        sort_order: moveOrder,
+      });
       const id = modal.dept.id;
       setModal(null);
       setNotice(t('org.movedNotice', { name: modal.dept.name }));
@@ -445,16 +500,35 @@ export default function OrganizationPage() {
     }
   }
 
-  async function doDelete(dept: DeptNode) {
-    if (!window.confirm(t('org.deleteConfirm', { name: dept.name }))) {
-      return;
+  async function submitDelete(dept: DeptNode) {
+    if (busy) return;
+    setBusy(true);
+    setModalError('');
+    try {
+      await deleteDepartment(dept.id);
+      setModal(null);
+      setNotice(t('org.deletedNotice', { name: dept.name }));
+      await reload();
+      void loadAudit();
+    } catch (e) {
+      setModalError(errText(e, t('org.operationFailed')));
+    } finally {
+      setBusy(false);
     }
+  }
+
+  async function removeMember(u: AdminUser) {
+    const name = u.display_name || u.username;
+    if (!window.confirm(t('org.removeMemberConfirm', { name }))) return;
     setError('');
     setNotice('');
     try {
-      await deleteDepartment(dept.id);
-      setNotice(t('org.deletedNotice', { name: dept.name }));
+      await putUserDepartments(u.id, { department_ids: [] });
+      setNotice(t('org.removedNotice', { name }));
       await reload();
+      adminUsers()
+        .then(setUsers)
+        .catch(() => undefined);
       void loadAudit();
     } catch (e) {
       setError(errText(e, t('org.operationFailed')));
@@ -481,7 +555,8 @@ export default function OrganizationPage() {
         }))}
       />
     ) : (
-      <Input
+      <input
+        className="input"
         placeholder={t('org.managerUuidPlaceholder')}
         value={form.manager_user_id ?? ''}
         onChange={(e) => setForm({ ...form, manager_user_id: e.target.value.trim() || null })}
@@ -493,79 +568,297 @@ export default function OrganizationPage() {
 
   const empty = departments.length === 0;
 
-  return (
-    <div className="org-page page-fill">
-      <div className="org-head">
-        <div>
-          <h2 className="page-title">{t('nav.organization')}</h2>
-          <p className="page-desc">{t('org.pageDesc')}</p>
+  // ==================== 新建/编辑部门（整页子视图） ====================
+  if (editor) {
+    const editing = editor.mode === 'edit';
+    const editDept = editing ? (findDeptNode(tree, editor.dept.id) ?? editor.dept) : null;
+    const children = editDept?.children ?? [];
+    const editMembers = editDept ? membersInDept(editDept) : [];
+    const parentLabel =
+      editor.mode === 'create'
+        ? editor.parent
+          ? editor.parent.name
+          : t('org.rootLevel')
+        : '';
+    return (
+      <div className="org-page org-edit-page page-fill">
+        <div className="page-head org-edit-head">
+          <button type="button" className="btn" onClick={closeEditor} disabled={busy}>
+            <Icon name="chevron" size="sm" className="org-back-ico" />
+            {t('org.backToOrg')}
+          </button>
+          <div className="org-edit-title">
+            <h1>
+              {editing && editDept
+                ? t('org.editTitle', { name: editDept.name })
+                : t('org.newDeptTitle')}
+            </h1>
+            <p>
+              {editing
+                ? t('org.deptEditSubEdit')
+                : t('org.deptEditSubCreate', { parent: parentLabel })}
+            </p>
+          </div>
+          <div className="actions">
+            <button type="button" className="btn" onClick={closeEditor} disabled={busy}>
+              {t('org.cancel')}
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void submitEditor()}
+              disabled={busy}
+            >
+              <Icon name="check2" size="sm" />
+              {t('org.save')}
+            </button>
+          </div>
         </div>
-        <div className="org-head-side">
-          <div className="org-stats">
-            <div className="org-stat">
-              <b>{departments.length}</b>
-              <span>{t('org.statDepartments')}</span>
+        {notice && <div className="form-notice">{notice}</div>}
+        {editorError && <div className="form-error">{editorError}</div>}
+
+        <div className="org-edit-grid">
+          <div className="card">
+            <div className="card-head">
+              <div>
+                <h3>{t('org.deptInfoTitle')}</h3>
+                <div className="sub">{t('org.deptInfoSub')}</div>
+              </div>
             </div>
-            <div className="org-stat">
-              <b>{memberTotal}</b>
-              <span>{t('org.statMembers')}</span>
+            <div className="form-grid org-edit-form">
+              <div className="field">
+                <label>{t('org.deptNameLabel')}</label>
+                <input
+                  className="input"
+                  autoFocus
+                  maxLength={32}
+                  placeholder={t('org.deptNamePlaceholder')}
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>{t('org.parentDeptLabel')}</label>
+                <TreeSelect
+                  allowClear
+                  showSearch
+                  treeNodeFilterProp="title"
+                  treeDefaultExpandAll
+                  treeData={editorParentNodes}
+                  placeholder={t('org.parentDeptPlaceholder')}
+                  value={editorParentId}
+                  onChange={(v?: string) => setEditorParentId(v)}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div className="field">
+                <label>{t('org.managerOptionalLabel')}</label>
+                {managerField}
+                <span className="hint">{t('org.managerHint')}</span>
+              </div>
+              <div className="field">
+                <label>{t('org.sortOrderLabel')}</label>
+                <input
+                  className="input mono"
+                  type="number"
+                  min={0}
+                  max={99999}
+                  step={1}
+                  value={form.sort_order ?? ''}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setForm({ ...form, sort_order: raw === '' ? null : Number(raw) });
+                  }}
+                />
+              </div>
             </div>
-            <div className="org-stat">
-              <b>{maxDepth}</b>
-              <span>{t('org.statLevels')}</span>
+            <div className="cfg-foot">
+              <span className="hint">{t('org.saveFooterHint')}</span>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void submitEditor()}
+                disabled={busy}
+              >
+                {t('org.save')}
+              </button>
             </div>
           </div>
-          <Space>
-            <Button onClick={() => void reload()} disabled={empty}>
-              {t('org.refresh')}
-            </Button>
-            <Button type="primary" onClick={() => openCreate(null)}>
-              {t('org.addRootDept')}
-            </Button>
-          </Space>
+
+          <div className="card org-children-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('org.childrenTitle')}</h3>
+                <div className="sub">{t('org.childrenCount', { count: children.length })}</div>
+              </div>
+              <div className="more">
+                <button type="button" className="btn sm" onClick={addDeptChild}>
+                  <Icon name="plus" size="sm" />
+                  {t('org.addChild')}
+                </button>
+              </div>
+            </div>
+            <div className="card-body org-children-body">
+              {children.length === 0 ? (
+                <div className="muted org-empty-line">{t('org.childrenEmpty')}</div>
+              ) : (
+                children.map((c) => (
+                  <div className="audit-row" key={c.id}>
+                    <Icon name="folder" size="sm" />
+                    <span>{c.name}</span>
+                    <span className="muted mono org-child-order">
+                      {t('org.childOrder', { order: c.sort_order ?? 0 })}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sm org-child-edit"
+                      onClick={() => openEdit(c)}
+                    >
+                      {t('org.edit')}
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="card mt16 org-edit-members-card">
+          <div className="card-head">
+            <div>
+              <h3>{t('org.deptMembersTitle')}</h3>
+              <div className="sub">
+                {editing
+                  ? t('org.deptEditMembersSubEdit', { count: editMembers.length })
+                  : t('org.deptEditMembersSubCreate')}
+              </div>
+            </div>
+          </div>
+          <div className="table-scroll">
+            <table className="tbl org-members-table">
+              <thead>
+                <tr>
+                  <th>{t('org.deptMembers')}</th>
+                  <th>{t('users.colRoles')}</th>
+                  <th>{t('users.colStatus')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {editMembers.length === 0 ? (
+                  <tr>
+                    <td colSpan={3} className="empty-cell">
+                      {t('org.noMembers')}
+                    </td>
+                  </tr>
+                ) : (
+                  editMembers.map((u) => (
+                    <tr key={u.id}>
+                      <td>
+                        <div className="user-cell" title={u.username}>
+                          <span className="org-member-avatar">
+                            {initialOf(u.display_name || u.username)}
+                          </span>
+                          <div>
+                            <b>{u.display_name || u.username}</b>
+                            <small>{u.username}</small>
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        {u.roles.length === 0 ? (
+                          <span className="cell-sub">{t('users.unassigned')}</span>
+                        ) : (
+                          <div className="role-chips">
+                            {u.roles.map((r) => (
+                              <span key={r} className={`tag${r === 'admin' ? ' info' : ''}`}>
+                                {roleLabel(r)}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`tag ${STATUS_TAG_CLASS[u.status]}`}>
+                          <span className="dot" />
+                          {t(STATUS_LABEL_KEY[u.status])}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="org-page page-fill">
+      <div className="page-head">
+        <div>
+          <h1>{t('nav.organization')}</h1>
+          <p>{t('org.pageDesc')}</p>
+        </div>
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void reload()}
+            disabled={empty}
+          >
+            <Icon name="refresh" size="sm" />
+            {t('org.refresh')}
+          </button>
+          <button type="button" className="btn" onClick={() => openCreate(null)}>
+            <Icon name="plus" size="sm" />
+            {t('org.addRootDept')}
+          </button>
         </div>
       </div>
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 
       {empty ? (
-        <Card>
-          <Empty description={t('org.emptyDesc')}>
-            <Button type="primary" onClick={() => openCreate(null)}>
-              {t('org.createRootDept')}
-            </Button>
-          </Empty>
-        </Card>
+        <div className="card">
+          <div className="card-body">
+            <Empty description={t('org.emptyDesc')}>
+              <button type="button" className="btn primary" onClick={() => openCreate(null)}>
+                {t('org.createRootDept')}
+              </button>
+            </Empty>
+          </div>
+        </div>
       ) : (
-        <div className="org-layout">
-          <Card className="org-pane">
-            <Input
-              allowClear
-              placeholder={t('org.searchPlaceholder')}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ marginBottom: 10 }}
-            />
-            <div className="org-tree-scroll">
-              {treeData.length === 0 ? (
-                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t('org.noMatchingDept')} />
+        <div className="org-grid">
+          <div className="card org-tree-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('org.deptTree')}</h3>
+              </div>
+              <div className="more">
+                <div className="input-wrap org-search">
+                  <Icon name="search" size="sm" />
+                  <input
+                    className="input"
+                    placeholder={t('org.searchPlaceholder')}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="tree" role="tree">
+              {filteredTree.length === 0 ? (
+                <div className="muted org-tree-empty">{t('org.noMatchingDept')}</div>
               ) : (
-                <Tree
-                  blockNode
-                  showLine
-                  treeData={treeData}
-                  selectedKeys={selectedId ? [selectedId] : []}
-                  expandedKeys={activeExpanded}
-                  onExpand={(keys) => setExpandedKeys(keys.map(String))}
-                  onSelect={(keys) => {
-                    if (keys.length > 0) setSelectedId(String(keys[0]));
-                  }}
-                />
+                renderTreeNodes(filteredTree)
               )}
             </div>
-          </Card>
+          </div>
 
-          <Card className="org-pane org-pane--detail">
+          <div className="card org-detail-card">
             {!selected ? (
               <div className="org-detail org-detail-empty">
                 <Empty description={t('org.selectDeptHint')} />
@@ -573,113 +866,146 @@ export default function OrganizationPage() {
             ) : (
               <div className="org-detail">
                 <div className="org-detail-head">
-                  <div className="org-detail-title">
-                    <span className="org-dept-mark">
-                      <Icon name="sitemap" size="sm" />
-                    </span>
-                    <div style={{ minWidth: 0 }}>
-                      <div className="org-detail-name">{selected.name}</div>
-                      <div className="org-detail-path" title={selected.id}>
-                        {paths.get(selected.id) ?? selected.name}
-                      </div>
+                  <div>
+                    <h3 className="org-detail-name">{selected.name}</h3>
+                    <p className="org-detail-desc">
+                      {(() => {
+                        const owner = manager
+                          ? t('org.userOptionLabel', {
+                              name: manager.display_name || manager.username,
+                              username: manager.username,
+                            })
+                          : selected.manager_user_id || t('org.notSet');
+                        if (selected.parent_id) {
+                          const parentNode = findDeptNode(tree, selected.parent_id);
+                          return t('org.deptDescChild', {
+                            parent:
+                              parentNode?.name ??
+                              paths.get(selected.parent_id) ??
+                              selected.parent_id,
+                            order: selected.sort_order ?? 0,
+                            owner,
+                          });
+                        }
+                        return t('org.deptDescRoot', { order: selected.sort_order ?? 0, owner });
+                      })()}
+                    </p>
+                  </div>
+                  <div className="org-stats">
+                    <div className="org-stat">
+                      <b>{selected.total_member_count ?? selected.member_count ?? 0}</b>
+                      <span>{t('org.totalMembers')}</span>
+                    </div>
+                    <div className="org-stat">
+                      <b>{selected.children.length}</b>
+                      <span>{t('org.subDepartments')}</span>
+                    </div>
+                    <div className="org-stat">
+                      <b>{adminCount}</b>
+                      <span>{t('org.admins')}</span>
                     </div>
                   </div>
-                  <div className="org-detail-actions">
-                    <Button size="small" type="primary" onClick={() => openCreate(selected)}>
-                      {t('org.addSubDept')}
-                    </Button>
-                    <Button size="small" onClick={() => openEdit(selected)}>
-                      {t('org.edit')}
-                    </Button>
-                    <Button size="small" onClick={() => openMove(selected)}>
-                      {t('org.move')}
-                    </Button>
-                    <Button size="small" onClick={() => openMerge(selected)}>
-                      {t('org.merge')}
-                    </Button>
-                    <Button size="small" danger onClick={() => void doDelete(selected)}>
-                      {t('org.delete')}
-                    </Button>
-                  </div>
                 </div>
 
-                <div className="org-meta">
-                  <div className="org-meta-item">
-                    <span>{t('org.directMembers')}</span>
-                    <b>{selected.member_count ?? 0}</b>
-                  </div>
-                  <div className="org-meta-item">
-                    <span>{t('org.totalMembers')}</span>
-                    <b>{selected.total_member_count ?? selected.member_count ?? 0}</b>
-                  </div>
-                  <div className="org-meta-item">
-                    <span>{t('org.subDepartments')}</span>
-                    <b>{selected.children.length}</b>
-                  </div>
-                  <div className="org-meta-item">
-                    <span>{t('org.sortOrder')}</span>
-                    <b>{selected.sort_order ?? 0}</b>
-                  </div>
+                <div className="toolbar org-actions">
+                  <button type="button" className="btn sm" onClick={() => openCreate(selected)}>
+                    <Icon name="plus" size="sm" />
+                    {t('org.addSubDept')}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => openEdit(selected)}>
+                    <Icon name="edit" size="sm" />
+                    {t('org.edit')}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => openMove(selected)}>
+                    <Icon name="chevron" size="sm" className="org-move-ico" />
+                    {t('org.move')}
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => openMerge(selected)}>
+                    <Icon name="sitemap" size="sm" />
+                    {t('org.merge')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn sm danger"
+                    onClick={() => openDelete(selected)}
+                  >
+                    <Icon name="trash" size="sm" />
+                    {t('org.delete')}
+                  </button>
+                  <span className="grow" />
+                  <span className="muted org-hint">{t('org.membersManageHint')}</span>
                 </div>
 
-                <div className="org-manager">
-                  <span className="org-kv-label">{t('org.managerLabel')}</span>
-                  {manager ? (
-                    <span className="org-manager-name">
-                      <span className="org-member-avatar">
-                        {initialOf(manager.display_name || manager.username)}
-                      </span>
-                      <span>{manager.display_name || manager.username}</span>
-                      <span className="mono">{manager.username}</span>
-                    </span>
-                  ) : (
-                    <span className="org-manager-none">
-                      {t('org.notSet')}
-                      {selected.manager_user_id
-                        ? t('org.managerIdSuffix', { id: selected.manager_user_id })
-                        : ''}
-                    </span>
-                  )}
+                <div className="table-scroll">
+                  <table className="tbl org-members-table">
+                    <thead>
+                      <tr>
+                        <th>{t('org.deptMembers')}</th>
+                        <th>{t('users.colRoles')}</th>
+                        <th>{t('users.colStatus')}</th>
+                        <th style={{ textAlign: 'right' }}>{t('users.colActions')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {members.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="empty-cell">
+                            {t('org.noDirectMembers')}
+                          </td>
+                        </tr>
+                      ) : (
+                        members.map((u) => (
+                          <tr key={u.id}>
+                            <td>
+                              <div className="user-cell" title={u.username}>
+                                <span className="org-member-avatar">
+                                  {initialOf(u.display_name || u.username)}
+                                </span>
+                                <div>
+                                  <b>{u.display_name || u.username}</b>
+                                  <small>{u.username}</small>
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              {u.roles.length === 0 ? (
+                                <span className="cell-sub">{t('users.unassigned')}</span>
+                              ) : (
+                                <div className="role-chips">
+                                  {u.roles.map((r) => (
+                                    <span key={r} className={`tag${r === 'admin' ? ' info' : ''}`}>
+                                      {roleLabel(r)}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                            <td>
+                              <span className={`tag ${STATUS_TAG_CLASS[u.status]}`}>
+                                <span className="dot" />
+                                {t(STATUS_LABEL_KEY[u.status])}
+                              </span>
+                            </td>
+                            <td>
+                              <div className="ops">
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => void removeMember(u)}
+                                >
+                                  {t('org.removeMember')}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
                 </div>
 
-                <div className="org-block">
-                  <div className="org-block-head">
-                    <span className="org-block-title">
-                      {t('org.deptMembers')}
-                      <span className="org-count">
-                        {t('org.memberCount', { count: members.length })}
-                      </span>
-                    </span>
-                    <span className="cell-sub">{t('org.membersManageHint')}</span>
-                  </div>
-                  {members.length === 0 ? (
-                    <div className="org-empty-line">{t('org.noDirectMembers')}</div>
-                  ) : (
-                    <div className="org-member-list">
-                      {members.map((u) => (
-                        <div className="org-member" key={u.id} title={u.username}>
-                          <span className="org-member-avatar">
-                            {initialOf(u.display_name || u.username)}
-                          </span>
-                          <div className="org-member-main">
-                            <div className="org-member-name">
-                              {u.display_name || u.username}
-                            </div>
-                            <div className="org-member-sub mono">{u.username}</div>
-                          </div>
-                          <span className={`org-status ${u.status}`}>
-                            {t(STATUS_LABEL_KEY[u.status])}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="org-block">
-                  <div className="org-block-head">
-                    <span className="org-block-title">{t('org.recentActions')}</span>
-                  </div>
+                <div className="org-audit-block">
+                  <div className="section-label">{t('org.recentActions')}</div>
                   {auditError && (
                     <div className="cell-sub">
                       {t('org.auditUnavailable', { error: auditError })}
@@ -689,110 +1015,23 @@ export default function OrganizationPage() {
                     <div className="org-empty-line">{t('org.noRecords')}</div>
                   )}
                   {audit.slice(0, 8).map((a) => (
-                    <div className="org-audit-item" key={a.id}>
-                      <span>{fmtTime(a.created_at)}</span>
-                      <span className="org-audit-action">{actionLabel(a.action)}</span>
-                      <span>{actorName(a.actor_id)}</span>
-                      <span className="mono org-audit-target">
+                    <div className="audit-row" key={a.id}>
+                      <span className={`tag ${AUDIT_TAG_CLASS[a.action] ?? ''}`}>
+                        {actionLabel(a.action)}
+                      </span>
+                      <span>
                         {a.target_id ? (paths.get(a.target_id) ?? a.target_id) : '—'}
                       </span>
+                      <time>
+                        {fmtTime(a.created_at)} · {actorName(a.actor_id)}
+                      </time>
                     </div>
                   ))}
                 </div>
               </div>
             )}
-          </Card>
+          </div>
         </div>
-      )}
-
-      {/* ==================== 新建部门 ==================== */}
-      {modal?.kind === 'create' && (
-        <Modal
-          title={
-            modal.parent
-              ? t('org.createChildTitle', { name: modal.parent.name })
-              : t('org.createRootDept')
-          }
-          onClose={() => setModal(null)}
-          footer={
-            <Space>
-              <Button onClick={() => setModal(null)} disabled={busy}>
-                {t('org.cancel')}
-              </Button>
-              <Button type="primary" onClick={() => void submitCreate()} loading={busy}>
-                {t('org.create')}
-              </Button>
-            </Space>
-          }
-        >
-          {modalError && <div className="form-error">{modalError}</div>}
-          <Form layout="vertical">
-            <Form.Item label={t('org.deptNameLabel')} required>
-              <Input
-                autoFocus
-                maxLength={32}
-                showCount
-                placeholder={t('org.deptNamePlaceholder')}
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-              />
-            </Form.Item>
-            <Form.Item label={t('org.sortOrderLabel')}>
-              <InputNumber
-                min={0}
-                max={99999}
-                precision={0}
-                value={form.sort_order}
-                onChange={(v: number | null) => setForm({ ...form, sort_order: v })}
-                style={{ width: 160 }}
-              />
-            </Form.Item>
-            <Form.Item label={t('org.managerOptionalLabel')}>{managerField}</Form.Item>
-          </Form>
-          <div className="cell-sub">{t('org.createHint')}</div>
-        </Modal>
-      )}
-
-      {/* ==================== 编辑（重命名/排序/负责人） ==================== */}
-      {modal?.kind === 'edit' && (
-        <Modal
-          title={t('org.editTitle', { name: modal.dept.name })}
-          onClose={() => setModal(null)}
-          footer={
-            <Space>
-              <Button onClick={() => setModal(null)} disabled={busy}>
-                {t('org.cancel')}
-              </Button>
-              <Button type="primary" onClick={() => void submitEdit()} loading={busy}>
-                {t('org.save')}
-              </Button>
-            </Space>
-          }
-        >
-          {modalError && <div className="form-error">{modalError}</div>}
-          <Form layout="vertical">
-            <Form.Item label={t('org.deptNameLabel')} required>
-              <Input
-                autoFocus
-                maxLength={32}
-                showCount
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-              />
-            </Form.Item>
-            <Form.Item label={t('org.sortOrderLabel')}>
-              <InputNumber
-                min={0}
-                max={99999}
-                precision={0}
-                value={form.sort_order}
-                onChange={(v: number | null) => setForm({ ...form, sort_order: v })}
-                style={{ width: 160 }}
-              />
-            </Form.Item>
-            <Form.Item label={t('org.managerOptionalLabel')}>{managerField}</Form.Item>
-          </Form>
-        </Modal>
       )}
 
       {/* ==================== 移动 ==================== */}
@@ -800,34 +1039,66 @@ export default function OrganizationPage() {
         <Modal
           title={t('org.moveTitle', { name: modal.dept.name })}
           onClose={() => setModal(null)}
+          width={520}
           footer={
-            <Space>
-              <Button onClick={() => setModal(null)} disabled={busy}>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setModal(null)}
+                disabled={busy}
+              >
                 {t('org.cancel')}
-              </Button>
-              <Button type="primary" onClick={() => void submitMove()} loading={busy}>
-                {t('org.move')}
-              </Button>
-            </Space>
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void submitMove()}
+                disabled={busy}
+              >
+                {t('org.confirmMove')}
+              </button>
+            </div>
           }
         >
-          {modalError && <div className="form-error">{modalError}</div>}
-          <Form layout="vertical">
-            <Form.Item label={t('org.targetParentLabel')}>
-              <TreeSelect
-                treeData={targetNodes}
-                value={targetId}
-                onChange={(v?: string) => setTargetId(v ?? undefined)}
-                allowClear
-                showSearch
-                treeNodeFilterProp="title"
-                treeDefaultExpandAll
-                placeholder={t('org.targetParentPlaceholder')}
-                style={{ width: '100%' }}
-              />
-            </Form.Item>
-          </Form>
-          <div className="cell-sub">{t('org.moveHint')}</div>
+          <div className="org-modal">
+            {modalError && <div className="form-error">{modalError}</div>}
+            <div className="form-grid org-form-grid">
+              <div className="field full">
+                <label>{t('org.moveTargetLabel', { name: modal.dept.name })}</label>
+                <TreeSelect
+                  treeData={targetNodes}
+                  value={targetId}
+                  onChange={(v?: string) => setTargetId(v ?? undefined)}
+                  allowClear
+                  showSearch
+                  treeNodeFilterProp="title"
+                  treeDefaultExpandAll
+                  placeholder={t('org.targetParentPlaceholder')}
+                  style={{ width: '100%' }}
+                />
+              </div>
+              <div className="field full">
+                <label>{t('org.moveOrderLabel')}</label>
+                <input
+                  className="input mono"
+                  type="number"
+                  min={0}
+                  max={99999}
+                  step={1}
+                  value={moveOrder ?? ''}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setMoveOrder(raw === '' ? null : Number(raw));
+                  }}
+                />
+              </div>
+            </div>
+            <div className="alert org-modal-alert">
+              <Icon name="sitemap" size="sm" />
+              <div>{t('org.moveHint')}</div>
+            </div>
+          </div>
         </Modal>
       )}
 
@@ -836,45 +1107,112 @@ export default function OrganizationPage() {
         <Modal
           title={t('org.mergeTitle', { name: modal.dept.name })}
           onClose={() => setModal(null)}
+          width={520}
           footer={
-            <Space>
-              <Button onClick={() => setModal(null)} disabled={busy}>
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setModal(null)}
+                disabled={busy}
+              >
                 {t('org.cancel')}
-              </Button>
-              <Button type="primary" onClick={() => void submitMerge()} loading={busy}>
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => void submitMerge()}
+                disabled={busy}
+              >
                 {t('org.confirmMerge')}
-              </Button>
-            </Space>
+              </button>
+            </div>
           }
         >
-          {modalError && <div className="form-error">{modalError}</div>}
-          {conflicts.length > 0 && (
-            <div className="form-error">
-              {t('org.mergeConflict')}
-              <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-                {conflicts.map((c, i) => (
-                  <li key={`${c}-${i}`}>{c}</li>
-                ))}
-              </ul>
+          <div className="org-modal">
+            {modalError && <div className="form-error">{modalError}</div>}
+            {conflicts.length > 0 && (
+              <div className="form-error">
+                {t('org.mergeConflict')}
+                <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+                  {conflicts.map((c, i) => (
+                    <li key={`${c}-${i}`}>{c}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div className="form-grid org-form-grid">
+              <div className="field full">
+                <label>{t('org.mergeTargetLabel', { name: modal.dept.name })}</label>
+                <TreeSelect
+                  treeData={targetNodes}
+                  value={targetId}
+                  onChange={(v?: string) => setTargetId(v ?? undefined)}
+                  showSearch
+                  treeNodeFilterProp="title"
+                  treeDefaultExpandAll
+                  placeholder={t('org.targetDeptPlaceholder')}
+                  style={{ width: '100%' }}
+                />
+              </div>
             </div>
-          )}
-          <Form layout="vertical">
-            <Form.Item label={t('org.targetDeptLabel')}>
-              <TreeSelect
-                treeData={targetNodes}
-                value={targetId}
-                onChange={(v?: string) => setTargetId(v ?? undefined)}
-                showSearch
-                treeNodeFilterProp="title"
-                treeDefaultExpandAll
-                placeholder={t('org.targetDeptPlaceholder')}
-                style={{ width: '100%' }}
-              />
-            </Form.Item>
-          </Form>
-          <div className="cell-sub">{t('org.mergeHint')}</div>
+            <div className="alert warn org-modal-alert">
+              <Icon name="sitemap" size="sm" />
+              <div>{t('org.mergeHint')}</div>
+            </div>
+          </div>
         </Modal>
       )}
+
+      {/* ==================== 删除 ==================== */}
+      {modal?.kind === 'delete' &&
+        (() => {
+          const dept = findDeptNode(tree, modal.dept.id) ?? modal.dept;
+          const direct = users.filter((u) => userInDept(u, dept, paths));
+          const can = dept.children.length === 0 && direct.length === 0;
+          return (
+            <Modal
+              title={t('org.deleteTitle')}
+              onClose={() => setModal(null)}
+              width={460}
+              footer={
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setModal(null)}
+                    disabled={busy}
+                  >
+                    {t('org.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn ${can ? 'danger' : 'primary'}`}
+                    onClick={() => void submitDelete(dept)}
+                    disabled={!can || busy}
+                  >
+                    {t('org.confirmDelete')}
+                  </button>
+                </div>
+              }
+            >
+              <div className="org-modal">
+                {modalError && <div className="form-error">{modalError}</div>}
+                <div className={`alert${can ? ' warn' : ''}`}>
+                  <Icon name={can ? 'trash' : 'lock'} size="sm" />
+                  <div>
+                    {can
+                      ? t('org.deleteModalConfirm', { name: dept.name })
+                      : t('org.deleteModalBlocked', {
+                          children: dept.children.length,
+                          members: direct.length,
+                        })}
+                  </div>
+                </div>
+              </div>
+            </Modal>
+          );
+        })()}
     </div>
   );
 }

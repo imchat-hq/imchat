@@ -112,3 +112,44 @@ async fn disabled_static_file_server_is_never_retried() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn failed_file_proxy_does_not_log_download_ticket() {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let buffer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || LogBuffer(buffer.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let unavailable = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = unavailable.local_addr().unwrap();
+    drop(unavailable);
+    let request = Request::get("/api/v1/files/file?ticket=synthetic-ticket-leak-check")
+        .body(Body::empty())
+        .unwrap();
+    let response = gateway::proxy::proxy_stream(&format!("http://{address}"), request).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("文件代理转发失败"));
+    assert!(!captured.contains("synthetic-ticket-leak-check"));
+    assert!(!captured.contains("ticket="));
+}

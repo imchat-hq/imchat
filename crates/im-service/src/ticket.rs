@@ -23,7 +23,7 @@ impl WsTickets {
     pub fn new() -> Self {
         let redis = RedisClient::from_env();
         if redis.is_none() {
-            tracing::warn!("EIM_REDIS_URL 未配置：WS 票据仅在本副本有效（多副本部署可能握手失败）");
+            tracing::info!("EIM_REDIS_URL 未配置：WS 票据仅在本副本有效（多副本部署可能握手失败）");
         }
         Self {
             redis,

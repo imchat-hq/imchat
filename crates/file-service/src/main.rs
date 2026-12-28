@@ -5,7 +5,7 @@
 
 use common::config::{FileSettings, StorageBackend};
 use file_service::routes;
-use file_service::scan::NoopScanner;
+use file_service::scan::{ClamdScanner, NoopScanner, VirusScanner, CLAMD_MAX_SIZE_MB};
 use file_service::store::DiskStore;
 use file_service::AppState;
 use std::sync::Arc;
@@ -13,6 +13,14 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
+
+    let mut args = std::env::args().skip(1);
+    let history = match (args.next().as_deref(), args.next().as_deref(), args.next()) {
+        (None, None, None) => None,
+        (Some("scan-history"), None, None) => Some(false),
+        (Some("scan-history"), Some("--rescan"), None) => Some(true),
+        _ => anyhow::bail!("仅支持 scan-history [--rescan]"),
+    };
 
     let config_path =
         std::env::var("EIM_FILE_CONFIG").unwrap_or_else(|_| "config/file.toml".into());
@@ -42,6 +50,19 @@ async fn main() -> anyhow::Result<()> {
         center = Some(c);
     }
 
+    let clamd = common::security::env_nonempty("EIM_FILE_CLAMD_ADDR");
+    if clamd.is_some() && settings.storage.max_size_mb > CLAMD_MAX_SIZE_MB {
+        settings.storage.max_size_mb = CLAMD_MAX_SIZE_MB;
+        tracing::info!(
+            max_size_mb = CLAMD_MAX_SIZE_MB,
+            "上传上限已按扫描器能力下调"
+        );
+    }
+    let scanner: Arc<dyn VirusScanner> = match clamd {
+        Some(address) => Arc::new(ClamdScanner::new(address)),
+        None => Arc::new(NoopScanner),
+    };
+
     let mut store = DiskStore::new(
         &settings.storage.dir,
         settings.storage.max_size_mb,
@@ -69,6 +90,16 @@ async fn main() -> anyhow::Result<()> {
         );
         store = store.with_s3(s3);
     }
+    if let Some(force) = history {
+        anyhow::ensure!(
+            scanner.enforces_downloads(),
+            "scan-history 需要配置 EIM_FILE_CLAMD_ADDR"
+        );
+        let summary = store.scan_history(scanner.as_ref(), force).await?;
+        println!("{}", serde_json::to_string(&summary)?);
+        anyhow::ensure!(summary.unverified == 0, "存在扫描未确认的历史对象");
+        return Ok(());
+    }
     let store = Arc::new(store);
     tracing::info!(dir = %settings.storage.dir, max_size_mb = settings.storage.max_size_mb, "文件存储就绪");
 
@@ -92,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState {
         store,
-        scanner: Arc::new(NoopScanner),
+        scanner,
         settings: Arc::new(settings.clone()),
         tickets: Arc::new(file_service::ticket::DownloadTickets::new()),
         policy,

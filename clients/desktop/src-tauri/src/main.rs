@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eim_desktop_lib::notifier::Notifier;
-use eim_desktop_lib::settings::{validate_server_url, SettingsStore};
+use eim_desktop_lib::settings::{
+    gateway_url, is_gateway_origin_allowed, same_webview_origin, validate_server_url, SettingsStore,
+};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,7 +50,7 @@ const TAURI_BRIDGE: &str = r#"
   var internals = window.__TAURI_INTERNALS__;
   if (!internals) return;
   var allowed = {
-    get_server_state: 1, probe_server: 1, set_server_urls: 1, set_session: 1, clear_session: 1,
+    get_server_state: 1, probe_server: 1, set_server_urls: 1, open_server_setup: 1, set_session: 1, clear_session: 1,
     capture_screen: 1, open_meeting_window: 1, close_meeting_window: 1,
     download_url: 1, download_status: 1, download_pause: 1, download_cancel: 1,
     open_file: 1, reveal_file: 1, locate_local_file: 1, set_main_fullscreen: 1,
@@ -158,7 +160,15 @@ fn main() {
                     }
                 }
             }
+            let saved = settings.get();
+            if !saved.server_url.is_empty() && uuid::Uuid::parse_str(&saved.session_scope).is_err()
+            {
+                settings.set_server(saved.server_url, Some(saved.ws_url))?;
+            }
             let settings = Arc::new(settings);
+            if let Ok(gateway) = gateway_url(&settings.get().server_url) {
+                bind_gateway_capabilities(app.handle(), &gateway)?;
+            }
             let notifier = Notifier::new(settings.clone());
             app.manage(DesktopState {
                 session_lock: tokio::sync::Mutex::new(()),
@@ -185,8 +195,18 @@ fn main() {
             } else {
                 (980.0, 640.0, 760.0, 520.0)
             };
+            let navigation_settings = settings.clone();
+            let shell = shell_base_url(app.handle());
             let mut builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .on_navigation(move |target| {
+                        same_webview_origin(&shell, target)
+                            || is_gateway_origin_allowed(
+                                &navigation_settings.get().server_url,
+                                target,
+                            )
+                    })
+                    .on_new_window(|url, _| open_external_popup(url))
                     .title(title)
                     .inner_size(start_w, start_h)
                     .min_inner_size(min_w, min_h)
@@ -327,6 +347,7 @@ fn main() {
             get_server_state,
             probe_server,
             set_server_urls,
+            open_server_setup,
             set_session,
             clear_session,
             capture_screen,
@@ -360,7 +381,7 @@ fn main() {
             take_shot_result,
             show_notification
         ])
-        .run(tauri::generate_context!())
+        .run(desktop_context())
         .expect("桌面客户端启动失败");
 }
 
@@ -376,6 +397,134 @@ fn show_main(app: &AppHandle) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
+    }
+}
+
+fn desktop_context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
+fn bind_gateway_capabilities<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    gateway: &tauri::Url,
+) -> anyhow::Result<()> {
+    let origin = gateway.origin().ascii_serialization();
+    for (identifier, template) in [
+        (
+            "configured-gateway-main",
+            include_str!("../capabilities/default.json"),
+        ),
+        (
+            "configured-gateway-meeting",
+            include_str!("../capabilities/meeting.json"),
+        ),
+    ] {
+        let mut capability: serde_json::Value = serde_json::from_str(template)?;
+        capability["identifier"] = identifier.into();
+        capability["local"] = false.into();
+        capability["remote"] = serde_json::json!({"urls": [format!("{origin}/*")]});
+        app.add_capability(serde_json::to_string(&capability)?)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod gateway_capability_tests {
+    use super::{bind_gateway_capabilities, desktop_context};
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{get_ipc_response, mock_builder, MockRuntime, INVOKE_KEY};
+    use tauri::webview::InvokeRequest;
+    use tauri::{Url, WebviewWindow, WebviewWindowBuilder};
+
+    #[tauri::command]
+    fn get_server_state() -> bool {
+        true
+    }
+
+    #[tauri::command]
+    fn probe_server() -> bool {
+        true
+    }
+
+    #[tauri::command]
+    fn get_shot_token() -> bool {
+        true
+    }
+
+    #[tauri::command]
+    fn close_meeting_window() -> bool {
+        true
+    }
+
+    fn invoke(window: &WebviewWindow<MockRuntime>, origin: &str, command: &str) -> bool {
+        get_ipc_response(
+            window,
+            InvokeRequest {
+                cmd: command.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: origin.parse().unwrap(),
+                body: InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.into(),
+            },
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn ipc_permissions_require_both_the_authorized_gateway_and_window() {
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![
+                get_server_state,
+                probe_server,
+                get_shot_token,
+                close_meeting_window
+            ])
+            .build(desktop_context())
+            .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let meeting = WebviewWindowBuilder::new(&app, "meeting", Default::default())
+            .build()
+            .unwrap();
+        let shot = WebviewWindowBuilder::new(&app, "shot", Default::default())
+            .build()
+            .unwrap();
+        let gateway = Url::parse("https://gateway.example.test:18443/team").unwrap();
+        let remote = "https://gateway.example.test:18443/login?client=desktop";
+        let local = if cfg!(windows) {
+            "http://tauri.localhost/index.html"
+        } else {
+            "tauri://localhost/index.html"
+        };
+
+        assert!(!invoke(&main, remote, "get_server_state"));
+        bind_gateway_capabilities(app.handle(), &gateway).unwrap();
+        assert!(invoke(&main, remote, "get_server_state"));
+        assert!(!invoke(
+            &main,
+            "https://gateway.example.test/login",
+            "get_server_state"
+        ));
+        assert!(!invoke(
+            &main,
+            "https://gateway.example.test:18444/login",
+            "get_server_state"
+        ));
+        assert!(!invoke(
+            &main,
+            "https://external.example.test:18443/login",
+            "get_server_state"
+        ));
+        assert!(!invoke(&main, remote, "probe_server"));
+        assert!(invoke(&main, local, "probe_server"));
+        assert!(invoke(&meeting, remote, "close_meeting_window"));
+        assert!(!invoke(&meeting, remote, "get_server_state"));
+        assert!(!invoke(&shot, remote, "get_shot_token"));
+        assert!(!invoke(&main, local, "get_shot_token"));
+        assert!(invoke(&shot, local, "get_shot_token"));
     }
 }
 
@@ -423,6 +572,32 @@ fn shell_base_url(app: &AppHandle) -> tauri::Url {
     #[cfg(not(target_os = "windows"))]
     let raw = "tauri://localhost/";
     tauri::Url::parse(raw).expect("内置协议地址恒定有效")
+}
+
+fn open_external_popup(url: tauri::Url) -> tauri::webview::NewWindowResponse<tauri::Wry> {
+    if matches!(url.scheme(), "https" | "http")
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        #[cfg(target_os = "windows")]
+        let result = shell_execute(url.as_str(), "");
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open")
+            .arg(url.as_str())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open")
+            .arg(url.as_str())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        if result.is_err() {
+            tracing::warn!("无法用系统浏览器打开外部链接");
+        }
+    }
+    tauri::webview::NewWindowResponse::Deny
 }
 
 fn toggle_autostart(app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) -> anyhow::Result<()> {
@@ -492,8 +667,11 @@ async fn show_todo_sticky(
         map.insert(label.clone(), payload);
     }
 
+    let shell = shell_base_url(&app);
     let mut builder =
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("sticky.html".into()))
+            .on_navigation(move |target| same_webview_origin(&shell, target))
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
             .title(if is_mail {
                 "新邮件提醒"
             } else {
@@ -609,19 +787,21 @@ fn open_todo_page(app: AppHandle, win: tauri::WebviewWindow) {
 
 /// 在独立窗口打开会议页面（主窗口保持可用）
 ///
-/// 已存在会议窗口时复用并导航到新会议；URL 仅允许 http/https。
+/// 新建、复用和导航统一限制到配置好的网关来源。
 #[tauri::command]
 async fn open_meeting_window(
     app: AppHandle,
     url: String,
     title: Option<String>,
 ) -> Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("仅支持 http/https 会议地址".into());
-    }
     let parsed = url
         .parse::<tauri::Url>()
         .map_err(|_| "无效的会议地址".to_string())?;
+    let settings = &app.state::<DesktopState>().settings;
+    if !is_gateway_origin_allowed(&settings.get().server_url, &parsed) {
+        return Err("会议地址必须与当前网关同源".into());
+    }
+    let settings = settings.clone();
     let title = title.unwrap_or_else(|| "会议".into());
 
     if let Some(win) = app.get_webview_window("meeting") {
@@ -635,6 +815,10 @@ async fn open_meeting_window(
 
     let ctx = app.state::<ProfileContext>();
     let mut builder = WebviewWindowBuilder::new(&app, "meeting", WebviewUrl::External(parsed))
+        .on_navigation(move |destination| {
+            is_gateway_origin_allowed(&settings.get().server_url, destination)
+        })
+        .on_new_window(|url, _| open_external_popup(url))
         .title(title)
         .inner_size(1200.0, 800.0)
         .min_inner_size(900.0, 600.0)
@@ -830,28 +1014,62 @@ async fn download_url(
             );
         };
 
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("仅支持 http/https 下载地址".into());
+    let target = tauri::Url::parse(&url).map_err(|_| "无效的下载地址")?;
+    let server = app.state::<DesktopState>().settings.get().server_url;
+    let id = target
+        .path()
+        .strip_prefix("/api/v1/files/")
+        .and_then(|id| uuid::Uuid::parse_str(id).ok());
+    if !is_gateway_origin_allowed(&server, &target)
+        || !id.is_some_and(|id| {
+            file_id
+                .as_ref()
+                .is_none_or(|value| uuid::Uuid::parse_str(value).ok() == Some(id))
+        })
+        || !target
+            .query_pairs()
+            .any(|(name, value)| name == "ticket" && !value.is_empty())
+    {
+        return Err("下载地址必须是当前网关签发的文件下载票据".into());
     }
+    let gateway = target.clone();
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            let next = attempt.url();
+            let same_origin = same_webview_origin(&gateway, next);
+            let object_storage = attempt.previous().len() == 1
+                && next.scheme() == "https"
+                && next.username().is_empty()
+                && next.password().is_none()
+                && next
+                    .query_pairs()
+                    .any(|(key, value)| key == "X-Amz-Signature" && !value.is_empty());
+            if attempt.previous().len() <= 3 && (same_origin || object_storage) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(3600))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let dir = downloads_dir();
+    let dir = managed_download_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    reject_symlink_directory(&dir)?;
 
     // 续传：只在上次失败/暂停留下的部分文件存在时使用
     let mut path = std::path::PathBuf::new();
     let mut start_offset: u64 = 0;
     if resume && !key.is_empty() {
         if let Some(partial) = partial_map().lock().ok().and_then(|m| m.get(&key).cloned()) {
-            let candidate = std::path::PathBuf::from(&partial);
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if meta.len() > 0 {
-                    path = candidate;
-                    start_offset = meta.len();
+            if let Ok(candidate) = managed_file(&dir, std::path::Path::new(&partial)) {
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    if meta.len() > 0 {
+                        path = candidate;
+                        start_offset = meta.len();
+                    }
                 }
             }
         }
@@ -865,14 +1083,15 @@ async fn download_url(
         }
     }
 
-    let mut request = client.get(&url);
+    let resume_existing = start_offset > 0;
+    let mut request = client.get(target);
     if start_offset > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={start_offset}-"));
     }
     let resp = request
         .send()
         .await
-        .map_err(|e| format!("下载请求失败：{e}"))?;
+        .map_err(|e| format!("下载请求失败：{}", e.without_url()))?;
     let status = resp.status();
     if !status.is_success() {
         let msg = format!("下载失败：HTTP {status}");
@@ -909,7 +1128,11 @@ async fn download_url(
             .await
             .map_err(|e| format!("打开文件失败：{e}"))?
     } else {
-        tokio::fs::File::create(&path)
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(!resume_existing)
+            .truncate(resume_existing)
+            .open(&path)
             .await
             .map_err(|e| format!("创建文件失败：{e}"))?
     };
@@ -951,7 +1174,7 @@ async fn download_url(
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
-                let msg = format!("下载中断：{e}");
+                let msg = format!("下载中断：{}", e.without_url());
                 if !key.is_empty() {
                     if let Ok(mut map) = partial_map().lock() {
                         map.insert(key.clone(), path_text.clone());
@@ -986,115 +1209,20 @@ async fn download_url(
     Ok(path_text)
 }
 
-/// 发送人本地文件定位：按文件名 + 大小在常用目录中查找，供“打开文件/打开位置”使用。
-/// 仅做有限深度扫描并带 5s 时间上限，避免卡顿。
+/// Locate a matching artifact previously downloaded by this desktop profile.
 #[tauri::command]
-async fn locate_local_file(name: String, size: u64) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || locate_in_dirs(&name, size))
-        .await
-        .ok()
-        .flatten()
-}
-
-fn locate_in_dirs(name: &str, size: u64) -> Option<String> {
-    use std::time::{Duration, Instant};
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("USERPROFILE") {
-        for sub in ["Downloads", "Desktop", "Documents"] {
-            roots.push(std::path::PathBuf::from(&home).join(sub));
-        }
-    }
-    roots.push(std::path::PathBuf::from("D:\\"));
-    roots.push(std::path::PathBuf::from("C:\\Users\\Public\\Desktop"));
-    for drive in ["E:\\", "F:\\"] {
-        let p = std::path::PathBuf::from(drive);
-        if p.exists() {
-            roots.push(p);
-        }
-    }
-    let started = Instant::now();
-    let budget = Duration::from_secs(6);
-    let mut matches: Vec<(std::time::SystemTime, String)> = Vec::new();
-    for root in roots {
-        collect_matches(&root, name, size, 0, started, budget, &mut matches);
-        if matches.len() >= 64 {
-            break;
-        }
-    }
-    // 同一文件可能在原目录和 Downloads 各有一份：优先取创建/修改时间最早的那份（通常是用户原始选择）
-    matches
-        .into_iter()
-        .min_by_key(|(time, _)| *time)
-        .map(|(_, path)| path)
-}
-
-fn collect_matches(
-    dir: &std::path::Path,
-    name: &str,
-    size: u64,
-    depth: u8,
-    started: std::time::Instant,
-    budget: std::time::Duration,
-    out: &mut Vec<(std::time::SystemTime, String)>,
-) {
-    if depth > 3 || started.elapsed() > budget || out.len() >= 64 {
-        return;
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
-    };
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_file() {
-            if path.file_name().and_then(|s| s.to_str()) == Some(name) && meta.len() == size {
-                let time = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                out.push((time, path.to_string_lossy().to_string()));
-            }
-        } else if meta.is_dir() {
-            let child = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if child.starts_with('.')
-                || matches!(
-                    child,
-                    "target"
-                        | "node_modules"
-                        | "Windows"
-                        | "$Recycle.Bin"
-                        | "System Volume Information"
-                )
-            {
-                continue;
-            }
-            subdirs.push(path);
-        }
-    }
-    for sub in subdirs {
-        collect_matches(&sub, name, size, depth + 1, started, budget, out);
-        if out.len() >= 64 {
-            return;
-        }
-    }
-}
-
-/// 用系统默认程序打开文件
-#[cfg(target_os = "windows")]
-#[link(name = "shell32")]
-extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        lp_operation: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show_cmd: i32,
-    ) -> *mut std::ffi::c_void;
+async fn locate_local_file(app: AppHandle, name: String, size: u64) -> Option<String> {
+    let dir = managed_download_dir(&app).ok()?;
+    let candidate = dir.join(sanitize_file_name(&name));
+    let candidate = managed_file(&dir, &candidate).ok()?;
+    let meta = tokio::fs::metadata(&candidate).await.ok()?;
+    (meta.len() == size).then(|| candidate.to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "windows")]
 fn shell_execute(file: &str, params: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let wide = |s: &str| -> Vec<u16> {
         std::ffi::OsStr::new(s)
             .encode_wide()
@@ -1122,60 +1250,52 @@ fn shell_execute(file: &str, params: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_file(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        return Err("文件不存在（可能已被移动或删除）".into());
+fn open_file(app: AppHandle, path: String) -> Result<(), String> {
+    let p = managed_file(&managed_download_dir(&app)?, std::path::Path::new(&path))?;
+    if !can_open_attachment(&p) {
+        return Err("此文件类型请在文件管理器中打开".into());
     }
     #[cfg(target_os = "windows")]
     {
-        let absolute = p
-            .canonicalize()
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .to_string();
-        return shell_execute(&absolute, "");
+        let absolute = p.to_string_lossy();
+        shell_execute(&absolute, "")
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(&path)
+            .arg(&p)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(&path)
+            .arg(&p)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
-    Ok(())
 }
 
 /// 在文件管理器中定位文件（选中）
 #[tauri::command]
-fn reveal_file(path: String) -> Result<(), String> {
-    let p = std::path::Path::new(&path);
-    if !p.exists() {
-        return Err("文件不存在（可能已被移动或删除）".into());
-    }
+fn reveal_file(app: AppHandle, path: String) -> Result<(), String> {
+    let p = managed_file(&managed_download_dir(&app)?, std::path::Path::new(&path))?;
     #[cfg(target_os = "windows")]
     {
-        let absolute = p
-            .canonicalize()
-            .unwrap_or_else(|_| p.to_path_buf())
-            .to_string_lossy()
-            .to_string();
+        let absolute = p.to_string_lossy();
         // 用 ShellExecuteW 传原始参数，避免 Rust 参数转义把引号破坏导致 explorer 打开默认目录
-        return shell_execute("explorer.exe", &format!("/select,\"{absolute}\""));
+        shell_execute("explorer.exe", &format!("/select,\"{absolute}\""))
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .args(["-R", &path])
+            .arg("-R")
+            .arg(&p)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -1183,19 +1303,131 @@ fn reveal_file(path: String) -> Result<(), String> {
         std::process::Command::new("xdg-open")
             .arg(dir)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn managed_download_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    let scope = app.state::<DesktopState>().settings.get().session_scope;
+    let scope = uuid::Uuid::parse_str(&scope).map_err(|_| "请先配置服务器")?;
+    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
+    Ok(downloads.join("IM-Chat").join(scope.to_string()))
+}
+
+fn reject_symlink_directory(dir: &std::path::Path) -> Result<(), String> {
+    for path in [dir, dir.parent().ok_or("下载目录无效")?] {
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| "下载目录不可用")?;
+        if !metadata.file_type().is_dir() {
+            return Err("下载目录无效".into());
+        }
     }
     Ok(())
 }
 
-fn downloads_dir() -> std::path::PathBuf {
-    if let Ok(p) = std::env::var("USERPROFILE") {
-        return std::path::PathBuf::from(p).join("Downloads");
+fn managed_file(dir: &std::path::Path, path: &std::path::Path) -> Result<PathBuf, String> {
+    reject_symlink_directory(dir)?;
+    let root = dir.canonicalize().map_err(|_| "下载目录不可用")?;
+    if !path.is_absolute()
+        || (path.parent() != Some(dir) && path.parent() != Some(root.as_path()))
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_none_or(|name| name.contains(':'))
+    {
+        return Err("只能打开此服务器下载目录中的文件".into());
     }
-    if let Ok(p) = std::env::var("HOME") {
-        return std::path::PathBuf::from(p).join("Downloads");
+    let candidate_metadata = std::fs::symlink_metadata(path).map_err(|_| "文件不存在")?;
+    if !candidate_metadata.file_type().is_file() {
+        return Err("只能打开普通文件".into());
     }
-    std::path::PathBuf::from(".")
+    let resolved = path.canonicalize().map_err(|_| "文件不存在")?;
+    if resolved.parent() != Some(root.as_path()) {
+        return Err("只能打开此服务器下载目录中的文件".into());
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
+mod managed_attachment_tests {
+    use super::{can_open_attachment, managed_file};
+    use std::path::{Path, PathBuf};
+
+    struct TrialDir(PathBuf);
+
+    impl Drop for TrialDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_regular_files_within_the_managed_directory_are_available() {
+        let trial = TrialDir(
+            std::env::temp_dir().join(format!("imchat-file-policy-{}", uuid::Uuid::new_v4())),
+        );
+        let managed = trial.0.join("managed");
+        std::fs::create_dir_all(&managed).unwrap();
+        let within = managed.join("sample.pdf");
+        let outside = trial.0.join("sample.pdf");
+        std::fs::write(&within, b"test").unwrap();
+        std::fs::write(&outside, b"test").unwrap();
+        assert_eq!(
+            managed_file(&managed, &within).unwrap(),
+            within.canonicalize().unwrap()
+        );
+        assert!(managed_file(&managed, &outside).is_err());
+        assert!(managed_file(&managed, &managed).is_err());
+        #[cfg(unix)]
+        {
+            let alias = managed.join("alias.pdf");
+            std::os::unix::fs::symlink(&outside, &alias).unwrap();
+            assert!(managed_file(&managed, &alias).is_err());
+        }
+        assert!(can_open_attachment(Path::new("REPORT.PDF")));
+        assert!(!can_open_attachment(Path::new("report.pdf.exe")));
+        assert!(!can_open_attachment(Path::new("shortcut.url")));
+    }
+}
+
+fn can_open_attachment(path: &std::path::Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default();
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "csv"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "heic"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "zip"
+            | "7z"
+            | "rar"
+    )
 }
 
 fn sanitize_file_name(name: &str) -> String {
@@ -1232,13 +1464,16 @@ fn get_server_state(state: tauri::State<'_, DesktopState>) -> ServerState {
 /// 客户端启动时先用它判断能否进入登录页：不可达时停留在服务端配置页，
 /// 避免直接导航到坏地址后窗口一片空白（透明窗口下等于"没启动"）。
 #[tauri::command]
-async fn probe_server(url: String) -> Result<bool, String> {
-    let base = url.trim().trim_end_matches('/').to_string();
-    if base.is_empty() {
-        return Err("服务器地址不能为空".into());
-    }
+async fn probe_server(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    url: String,
+) -> Result<bool, String> {
+    require_setup_window(&app, &window)?;
+    let base = validate_server_url(&url)?;
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1262,27 +1497,64 @@ async fn probe_server(url: String) -> Result<bool, String> {
     }
 }
 
-/// 切换环境前结束原生会话，保存成功后导航到登录页
+fn require_setup_window(app: &AppHandle, window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() == "main"
+        && window
+            .url()
+            .is_ok_and(|url| same_webview_origin(&shell_base_url(app), &url))
+    {
+        Ok(())
+    } else {
+        Err("请在客户端内置的服务器设置页操作".into())
+    }
+}
+
+#[tauri::command]
+fn open_server_setup(app: AppHandle) -> Result<(), String> {
+    show_server_setup(&app).map_err(|error| error.to_string())
+}
+
+/// 地址同源时复用窗口，切换网关来源时重启并重新绑定权限。
 #[tauri::command]
 async fn set_server_urls(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: tauri::State<'_, DesktopState>,
     server_url: String,
     ws_url: Option<String>,
 ) -> Result<ServerState, String> {
-    let url = server_url.trim().to_string();
-    let url = validate_server_url(&url)?;
+    require_setup_window(&app, &window)?;
+    let url = validate_server_url(&server_url)?;
+    let gateway = gateway_url(&url)?;
     let _guard = state.session_lock.lock().await;
+    let origin_changed = gateway_url(&state.settings.get().server_url)
+        .map_or(true, |current| !same_webview_origin(&current, &gateway));
+    let cfg = state
+        .settings
+        .set_server(url, ws_url)
+        .map_err(|e| format!("保存服务器设置失败：{e}"))?;
     state.notifier.clear_session().await;
     for slot in [&SHOT_TOKEN, &SHOT_CONV] {
         if let Some(value) = slot.get() {
             *value.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
-    let cfg = state
-        .settings
-        .set_server(url, ws_url)
-        .map_err(|e| format!("保存服务器设置失败：{e}"))?;
+    for label in ["meeting", "shot"] {
+        if let Some(other) = app.get_webview_window(label) {
+            let _ = other.close();
+        }
+    }
+    if origin_changed {
+        // Tauri 的动态权限在当前进程内只能添加。重启使旧网关权限随进程退出。
+        app.request_restart();
+        return Ok(ServerState {
+            has_url: true,
+            session_scope: cfg.session_scope,
+            server_url: cfg.server_url,
+            ws_url: cfg.ws_url,
+            open_setup: false,
+        });
+    }
     let win = app.get_webview_window("main").ok_or("主窗口不存在")?;
     let target = tauri::Url::parse(&format!("{}/login", cfg.server_url.trim_end_matches('/')))
         .map_err(|e| e.to_string())?;
@@ -1761,7 +2033,10 @@ async fn open_shot_overlay(
         let _ = old.close();
     }
     let bridge = format!("{TAURI_BRIDGE}\nwindow.__EIM_SHOT__ = true;");
+    let shell = shell_base_url(&app);
     let win = WebviewWindowBuilder::new(&app, "shot", WebviewUrl::App("index.html".into()))
+        .on_navigation(move |target| same_webview_origin(&shell, target))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
         .title("截图")
         .decorations(false)
         .always_on_top(true)
@@ -1783,7 +2058,10 @@ async fn open_shot_overlay(
 }
 
 #[tauri::command]
-fn get_shot_token() -> Option<String> {
+fn get_shot_token(window: tauri::WebviewWindow) -> Option<String> {
+    if window.label() != "shot" {
+        return None;
+    }
     SHOT_TOKEN
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()

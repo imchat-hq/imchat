@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "meeting",
+  "description": "会议窗口控制。",
+  "windows": [
+    "meeting"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-window-minimize",
+    "allow-window-toggle-maximize",
+    "allow-window-close",
+    "allow-window-start-drag",
+    "allow-window-move-by",
+    "core:window:allow-start-dragging",
+    "allow-close-meeting-window"
+  ]
+}
