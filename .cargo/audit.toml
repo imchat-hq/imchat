@@ -1,0 +1,8 @@
+# cargo-audit 配置
+#
+# RUSTSEC-2026-0724：zbus 5.19.1 已修复“未知 header 字段导致 D-Bus 断连”漏洞
+# （见 zbus 5.19.1 CHANGELOG Security 一节），但 RustSec 公告目前仅标注 patched >= 6.9.0。
+# tauri-plugin-notification 2.8.1 仍依赖 zbus 5.x，升级到 zbus 6 需要上游适配阻塞 API。
+# 待 RustSec 公告更新或上游插件升级后移除该忽略项。
+[advisories]
+ignore = ["RUSTSEC-2026-0724"]

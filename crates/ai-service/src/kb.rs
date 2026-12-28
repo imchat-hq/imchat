@@ -51,9 +51,7 @@ impl Visibility {
         }
         match self {
             Visibility::All => true,
-            Visibility::Roles(list) => {
-                list.iter().any(|r| roles.iter().any(|held| held == r))
-            }
+            Visibility::Roles(list) => list.iter().any(|r| roles.iter().any(|held| held == r)),
         }
     }
 }
@@ -325,12 +323,7 @@ impl KbStore {
     }
 
     /// 混合检索（FR-AI-02）：向量余弦 + BM25 → RRF 融合，权限过滤在检索层（FR-AI-04）
-    pub async fn search(
-        &self,
-        query: &str,
-        roles: &[String],
-        top_k: usize,
-    ) -> Vec<SearchHit> {
+    pub async fn search(&self, query: &str, roles: &[String], top_k: usize) -> Vec<SearchHit> {
         if !self.ready().await {
             return Vec::new();
         }

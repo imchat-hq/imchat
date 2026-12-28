@@ -561,9 +561,13 @@ fn parse_login_body(bytes: &[u8]) -> (String, bool) {
         .unwrap_or("")
         .trim()
         .to_string();
-    let has_otp = ["code", "otp", "totp"]
-        .iter()
-        .any(|k| value.get(*k).and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false));
+    let has_otp = ["code", "otp", "totp"].iter().any(|k| {
+        value
+            .get(*k)
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    });
     (username, has_otp)
 }
 
@@ -1595,46 +1599,6 @@ async fn check_redis_bus(url: &str) -> BusTestResult {
     }
 }
 
-#[cfg(test)]
-mod redis_bus_probe_tests {
-    use super::check_redis_bus;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    #[tokio::test]
-    async fn probe_authenticates_before_ping() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            for auth_ok in [true, false] {
-                let (mut connection, _) = listener.accept().await.unwrap();
-                let expected = b"*3\r\n$4\r\nAUTH\r\n$5\r\nimapp\r\n$8\r\nfixture1\r\n";
-                let mut request = vec![0; expected.len()];
-                connection.read_exact(&mut request).await.unwrap();
-                assert_eq!(request, expected);
-                if !auth_ok {
-                    connection
-                        .write_all(b"-WRONGPASS fixture1\r\n")
-                        .await
-                        .unwrap();
-                    continue;
-                }
-                connection.write_all(b"+OK\r\n").await.unwrap();
-                let expected = b"*1\r\n$4\r\nPING\r\n";
-                let mut request = vec![0; expected.len()];
-                connection.read_exact(&mut request).await.unwrap();
-                assert_eq!(request, expected);
-                connection.write_all(b"+PONG\r\n").await.unwrap();
-            }
-        });
-        let url = format!("redis://imapp:fixture1@{address}/0");
-        assert!(check_redis_bus(&url).await.reachable);
-        let failure = check_redis_bus(&url).await;
-        assert!(!failure.reachable);
-        assert!(!failure.detail.contains("fixture1"));
-        server.await.unwrap();
-    }
-}
-
 /// 内部端点（服务轮询）：完整配置（含 Redis 地址），需内部令牌
 ///
 /// 响应头 `ETag: "<name>-<version>"`；请求带 `If-None-Match` 且版本一致时返回 304。
@@ -1720,5 +1684,45 @@ impl IntoResponse for ApiErr {
             None => ApiErrorBody::with_code(self.0),
         };
         (status, Json(body)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod redis_bus_probe_tests {
+    use super::check_redis_bus;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn probe_authenticates_before_ping() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for auth_ok in [true, false] {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let expected = b"*3\r\n$4\r\nAUTH\r\n$5\r\nimapp\r\n$8\r\nfixture1\r\n";
+                let mut request = vec![0; expected.len()];
+                connection.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                if !auth_ok {
+                    connection
+                        .write_all(b"-WRONGPASS fixture1\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                connection.write_all(b"+OK\r\n").await.unwrap();
+                let expected = b"*1\r\n$4\r\nPING\r\n";
+                let mut request = vec![0; expected.len()];
+                connection.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                connection.write_all(b"+PONG\r\n").await.unwrap();
+            }
+        });
+        let url = format!("redis://imapp:fixture1@{address}/0");
+        assert!(check_redis_bus(&url).await.reachable);
+        let failure = check_redis_bus(&url).await;
+        assert!(!failure.reachable);
+        assert!(!failure.detail.contains("fixture1"));
+        server.await.unwrap();
     }
 }

@@ -402,14 +402,12 @@ impl ConfigCenter {
                         failures = failures.saturating_add(1);
                         if center.opts.env == "prod" {
                             // 启动/重启瞬间配置中心可能尚未就绪，连续失败达到阈值才升级为 WARN
-                            if failures == 3 || failures % 10 == 0 {
+                            if failures == 3 || failures.is_multiple_of(10) {
                                 tracing::warn!(
                                     "配置中心轮询连续失败 {failures} 次（{e}），退避 {interval}s（当前使用内存/缓存值）"
                                 );
                             } else {
-                                tracing::debug!(
-                                    "配置中心轮询暂时失败（{e}），退避 {interval}s"
-                                );
+                                tracing::debug!("配置中心轮询暂时失败（{e}），退避 {interval}s");
                             }
                         } else {
                             tracing::debug!("配置轮询失败（{e}），退避 {interval}s");

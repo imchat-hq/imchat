@@ -123,7 +123,9 @@ pub fn init_tracing() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "info,warp=warn,hyper=warn".to_string());
     let filter = EnvFilter::try_new(format!("{base},html5ever=error,ammonia=error"))
-        .unwrap_or_else(|_| EnvFilter::new("info,warp=warn,hyper=warn,html5ever=error,ammonia=error"));
+        .unwrap_or_else(|_| {
+            EnvFilter::new("info,warp=warn,hyper=warn,html5ever=error,ammonia=error")
+        });
     let registry = tracing_subscriber::registry().with(filter);
     match build_file_writer() {
         Some(writer) => {
