@@ -1,8 +1,7 @@
 //! 文件安全校验：扩展名黑名单、魔数嗅探、MIME 映射、病毒扫描钩子
 //!
 //! M2 实现：扩展名黑名单（可配置）+ 魔数 sniff（伪装可执行文件拦截、
-//! 图片扩展名与内容一致性）+ 病毒扫描 trait（当前空实现，生产接
-//! ClamAV ICAP / 沙箱，见 docs/03 §2.4 异步扫描钩子）。
+//! 图片扩展名与内容一致性）+ 可配置的 ClamAV 扫描。
 
 use protocol::error::ErrorCode;
 use std::path::Path;
@@ -10,17 +9,120 @@ use std::path::Path;
 /// 病毒扫描钩子（FR-FILE-05：上传前病毒扫描）
 #[async_trait::async_trait]
 pub trait VirusScanner: Send + Sync {
+    fn enforces_downloads(&self) -> bool {
+        false
+    }
+
     /// 扫描已落盘的文件；返回 Err(ErrorCode::FileQuarantined) 表示检出并隔离
     async fn scan(&self, path: &Path) -> Result<(), ErrorCode>;
 }
 
-/// M2 开发版空实现（生产替换为 ClamAV ICAP 客户端）
+/// 未配置扫描器时保留现有部署行为。
 pub struct NoopScanner;
 
 #[async_trait::async_trait]
 impl VirusScanner for NoopScanner {
     async fn scan(&self, _path: &Path) -> Result<(), ErrorCode> {
         Ok(())
+    }
+}
+
+/// ClamAV INSTREAM scanner. The daemon is reachable only over the trusted service network.
+pub const CLAMD_MAX_SIZE_MB: u64 = 2047;
+
+pub struct ClamdScanner {
+    address: String,
+    slots: tokio::sync::Semaphore,
+    timeout: std::time::Duration,
+}
+
+impl ClamdScanner {
+    pub fn new(address: String) -> Self {
+        Self {
+            address,
+            slots: tokio::sync::Semaphore::new(2),
+            timeout: std::time::Duration::from_secs(660),
+        }
+    }
+
+    async fn scan_stream(&self, path: &Path) -> Result<(), ErrorCode> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+        let mut file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?
+            .len();
+        if size > CLAMD_MAX_SIZE_MB * 1024 * 1024 {
+            return Err(ErrorCode::FileTooLarge);
+        }
+        let mut socket = tokio::net::TcpStream::connect(&self.address)
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        socket
+            .write_all(b"zINSTREAM\0")
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let len = file
+                .read(&mut buffer)
+                .await
+                .map_err(|_| ErrorCode::ServiceUnavailable)?;
+            socket
+                .write_u32(len as u32)
+                .await
+                .map_err(|_| ErrorCode::ServiceUnavailable)?;
+            if len == 0 {
+                break;
+            }
+            socket
+                .write_all(&buffer[..len])
+                .await
+                .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        }
+
+        let mut response = Vec::new();
+        tokio::io::BufReader::new(socket)
+            .take(4096)
+            .read_until(0, &mut response)
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if response == b"stream: OK\0" {
+            Ok(())
+        } else if response.starts_with(b"stream: ")
+            && !response.starts_with(b"stream: Heuristics.Limits.Exceeded.")
+            && response.ends_with(b" FOUND\0")
+        {
+            Err(ErrorCode::FileQuarantined)
+        } else {
+            Err(ErrorCode::ServiceUnavailable)
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl VirusScanner for ClamdScanner {
+    fn enforces_downloads(&self) -> bool {
+        true
+    }
+
+    async fn scan(&self, path: &Path) -> Result<(), ErrorCode> {
+        let _permit = tokio::time::timeout(std::time::Duration::from_secs(5), self.slots.acquire())
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        let result = tokio::time::timeout(self.timeout, self.scan_stream(path))
+            .await
+            .unwrap_or(Err(ErrorCode::ServiceUnavailable));
+        if matches!(result, Err(ErrorCode::ServiceUnavailable)) {
+            tracing::warn!("ClamAV 扫描未确认通过，附件未发布");
+        }
+        result
     }
 }
 

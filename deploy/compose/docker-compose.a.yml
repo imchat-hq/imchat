@@ -136,6 +136,7 @@ services:
     environment:
       <<: *common-env
       EIM_FILE_CONFIG: /app/config/file.toml
+      EIM_FILE_CLAMD_ADDR: ${EIM_FILE_CLAMD_ADDR:-}
       # 文件下载 ACL 校验（会话/会议成员）内部地址与令牌
       EIM_IM_URL: http://im-service:8082
       EIM_MEET_URL: http://meet-service:8087

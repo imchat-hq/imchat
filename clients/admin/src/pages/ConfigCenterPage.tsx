@@ -1,18 +1,7 @@
 import ConfigRuntime from '../components/ConfigRuntime';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Button,
-  Card,
-  Input,
-  InputNumber,
-  Modal,
-  Select,
-  Switch,
-  Table,
-  Tabs,
-  Tag,
-  Tooltip,
-} from 'antd';
+import { Modal } from 'antd';
+import Icon from '../components/Icons';
 import {
   ccApps,
   ccAudit,
@@ -31,6 +20,7 @@ import {
   type CcRelease,
 } from '../api';
 import { useI18n, type Locale, type MessageKey } from '../i18n';
+import './ConfigCenterPage.css';
 
 const ENVS: { value: string; labelKey: MessageKey }[] = [
   { value: 'dev', labelKey: 'configCenter.envDev' },
@@ -39,9 +29,9 @@ const ENVS: { value: string; labelKey: MessageKey }[] = [
 ];
 
 const RELOAD_LABEL: Record<string, { textKey: MessageKey; color: string }> = {
-  hot: { textKey: 'configCenter.reloadHot', color: 'green' },
-  restart: { textKey: 'configCenter.reloadRestart', color: 'orange' },
-  snapshot: { textKey: 'configCenter.reloadSnapshot', color: 'blue' },
+  hot: { textKey: 'configCenter.reloadHot', color: 'ok' },
+  restart: { textKey: 'configCenter.reloadRestart', color: 'warn' },
+  snapshot: { textKey: 'configCenter.reloadSnapshot', color: 'info' },
 };
 
 function fmtTs(secs: number, locale: Locale): string {
@@ -96,6 +86,7 @@ export default function ConfigCenterPage() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [edit, setEdit] = useState<EditState | null>(null);
+  const [tab, setTab] = useState<'items' | 'releases' | 'audit' | 'instances'>('items');
 
   useEffect(() => {
     ccApps()
@@ -211,6 +202,8 @@ export default function ConfigCenterPage() {
   function openEdit(row: Row) {
     const secret = row.sensitivity === 'secret';
     const initial = secret ? '' : row.value;
+    setError('');
+    setNotice('');
     setEdit({
       row,
       value: initial,
@@ -219,6 +212,11 @@ export default function ConfigCenterPage() {
           ? JSON.stringify(row.value ?? null, null, 2)
           : '',
     });
+  }
+
+  function closeEdit() {
+    setEdit(null);
+    setError('');
   }
 
   async function doSave(row: Row, value: unknown) {
@@ -345,368 +343,708 @@ export default function ConfigCenterPage() {
     });
   }
 
-  const configColumns = [
-    {
-      title: t('configCenter.colItem'),
-      dataIndex: 'title',
-      render: (_: unknown, r: Row) => (
-        <div>
-          <div>{r.title}</div>
-          <div style={{ opacity: 0.55, fontSize: 12 }}>{r.key}</div>
-        </div>
-      ),
-    },
-    { title: t('configCenter.colDomain'), dataIndex: 'domain', width: 80 },
-    {
-      title: t('configCenter.colCurrentValue'),
-      render: (_: unknown, r: Row) => (
-        <Tooltip title={showValue(r.value, false)}>
-          <code>{showValue(r.value, r.sensitivity === 'secret')}</code>
-        </Tooltip>
-      ),
-    },
-    {
-      title: t('configCenter.colReload'),
-      dataIndex: 'reload',
-      width: 110,
-      render: (v: string) => {
-        const m = RELOAD_LABEL[v];
-        return <Tag color={m?.color ?? 'default'}>{m ? t(m.textKey) : v}</Tag>;
-      },
-    },
-    {
-      title: t('configCenter.colSensitivity'),
-      dataIndex: 'sensitivity',
-      width: 90,
-      render: (v: string) =>
-        v === 'secret' ? (
-          <Tag color="red">secret</Tag>
-        ) : v === 'public' ? (
-          <Tag color="blue">public</Tag>
-        ) : (
-          <Tag>internal</Tag>
-        ),
-    },
-    {
-      title: t('configCenter.colLastModified'),
-      width: 170,
-      render: (_: unknown, r: Row) =>
-        r.hasEntry ? (
-          <div style={{ fontSize: 12 }}>
-            <div>{r.updatedBy}</div>
-            <div style={{ opacity: 0.55 }}>{fmtTs(r.updatedAt, locale)}</div>
+  function defaultText(r: Row): string {
+    if (!r.meta) return '—';
+    if (r.sensitivity === 'secret') return r.meta.default ? '******' : '—';
+    return showValue(r.meta.default, false);
+  }
+
+  function reloadTag(v: string) {
+    const m = RELOAD_LABEL[v];
+    return <span className={`tag ${m?.color ?? ''}`}>{m ? t(m.textKey) : v}</span>;
+  }
+
+  function sensitivityTag(v: string) {
+    if (v === 'secret') return <span className="tag warn">{t('configCenter.sensSecret')}</span>;
+    if (v === 'public') return <span className="tag">{t('configCenter.sensPublic')}</span>;
+    return <span className="tag">{t('configCenter.sensInternal')}</span>;
+  }
+
+  function sensitivityText(v: string): string {
+    if (v === 'secret') return t('configCenter.sensSecret');
+    if (v === 'public') return t('configCenter.sensPublic');
+    return t('configCenter.sensInternal');
+  }
+
+  function auditActionTag(action: string) {
+    const labelKey: MessageKey | null =
+      action === 'delete'
+        ? 'configCenter.actionDelete'
+        : action === 'rollback'
+          ? 'configCenter.actionRollback'
+          : action === 'create'
+            ? 'configCenter.actionCreate'
+            : action === 'update'
+              ? 'configCenter.actionUpdate'
+              : null;
+    const tone = action === 'delete' ? 'bad' : action === 'rollback' ? 'violet' : 'info';
+    return <span className={`tag ${tone}`}>{labelKey ? t(labelKey) : action}</span>;
+  }
+
+  function stateInfo(r: CcInstance): { key: MessageKey; tone: string } {
+    if (Date.now() / 1000 - r.heartbeat_at > 60) return { key: 'configCenter.heartbeatExpired', tone: '' };
+    if (!r.delivery) return { key: 'configCenter.legacyUnconfirmed', tone: '' };
+    if (r.last_error) return { key: 'configCenter.applyFailed', tone: 'bad' };
+    if (r.delivery.pending_restart?.length) return { key: 'configCenter.pendingRestart', tone: 'warn' };
+    if (r.delivery.runtime?.apply_failed) return { key: 'configCenter.applyFailed', tone: 'bad' };
+    if (r.revision === '0') return { key: 'configCenter.localBaseline', tone: '' };
+    if (stale) return { key: 'configCenter.awaitingRecollect', tone: '' };
+    if (target != null && r.revision !== String(target)) return { key: 'configCenter.versionMismatch', tone: 'warn' };
+    if (r.applied_ok && applied(r)) return { key: 'configCenter.applied', tone: 'ok' };
+    return { key: 'configCenter.pendingConfirm', tone: '' };
+  }
+
+  function instanceStatus(r: CcInstance) {
+    const info = stateInfo(r);
+    const title = r.last_error || r.delivery?.pending_restart?.join(', ') || undefined;
+    return (
+      <span className={`tag ${info.tone}`} title={title}>
+        {t(info.key)}
+      </span>
+    );
+  }
+
+  const hasTargetProgress = target != null && instances.length > 0 && !stale;
+
+  // ===== 配置项编辑整页（对齐原型 view-config-item） =====
+  if (edit) {
+    const row = edit.row;
+    const reloadText = RELOAD_LABEL[row.reload]
+      ? t(RELOAD_LABEL[row.reload].textKey)
+      : row.reload;
+    const reloadHint =
+      row.reload === 'restart'
+        ? t('configCenter.impactRestartHint')
+        : row.reload === 'snapshot'
+          ? t('configCenter.impactSnapshotHint')
+          : t('configCenter.impactHotHint');
+    const saveLabel =
+      env === 'prod' ? t('configCenter.saveAndPublishProd') : t('configCenter.saveAndPublish');
+    const isNumberType = row.type === 'int' || row.type === 'port' || row.type === 'duration';
+    const rangeHint =
+      isNumberType && (row.meta?.min != null || row.meta?.max != null)
+        ? t('configCenter.intRange', {
+            min: row.meta?.min ?? '-',
+            max: row.meta?.max ?? '-',
+          })
+        : '';
+
+    return (
+      <div className="cc-page cc-edit-page">
+        <div className="page-head">
+          <button type="button" className="btn" onClick={closeEdit}>
+            <Icon name="chevron" size="sm" style={{ transform: 'rotate(180deg)' }} />
+            {t('configCenter.back')}
+          </button>
+          <div className="cc-edit-title">
+            <h1>{t('configCenter.editTitle', { title: row.title, key: row.key })}</h1>
+            <p>{t('configCenter.editSub', { app, env })}</p>
           </div>
-        ) : (
-          <span style={{ opacity: 0.45 }}>{t('configCenter.defaultValue')}</span>
-        ),
-    },
-    {
-      title: t('configCenter.colActions'),
-      width: 140,
-      render: (_: unknown, r: Row) => (
-        <>
-          <Button size="small" type="link" onClick={() => openEdit(r)}>
-            {t('configCenter.edit')}
-          </Button>
-          {r.hasEntry && (
-            <Button size="small" type="link" danger onClick={() => removeEntry(r)}>
-              {t('configCenter.delete')}
-            </Button>
-          )}
-        </>
-      ),
-    },
-  ];
+          <div className="actions">
+            <button type="button" className="btn" onClick={closeEdit}>
+              {t('configCenter.cancel')}
+            </button>
+            <button type="button" className="btn primary" disabled={busy} onClick={saveEdit}>
+              <Icon name="check2" size="sm" />
+              {saveLabel}
+            </button>
+          </div>
+        </div>
 
-  const releaseColumns = [
-    {
-      title: t('configCenter.colVersion'),
-      dataIndex: 'revision',
-      width: 90,
-      render: (v: number, r: CcRelease) => (
-        <>
-          r{v} {r.active && <Tag color="green">active</Tag>}
-        </>
-      ),
-    },
-    {
-      title: t('configCenter.colReleaseAck'), width: 172,
-      render: (_: unknown, row: CcRelease) => {
-        if (!row.targets) return t('configCenter.noHistory');
-        const entries = Object.entries(row.targets);
-        if (!entries.length) return t('configCenter.noHeartbeatAtRelease');
-        const missing = entries.filter(([, at]) => at == null);
-        const count = entries.length - missing.length;
-        return <Tooltip title={missing.length ? t('configCenter.unconfirmed', { ids: missing.map(([id]) => id).join(', ') }) : t('configCenter.allTargetsConfirmed')}>
-          <Tag color={missing.length ? 'orange' : 'green'}>{count}/{entries.length} · {Math.floor(100 * count / entries.length)}%</Tag>
-        </Tooltip>;
-      },
-    },
-    { title: t('configCenter.colSource'), dataIndex: 'source', width: 90 },
-    { title: t('configCenter.colNote'), dataIndex: 'note', ellipsis: true },
-    { title: t('configCenter.colActor'), dataIndex: 'created_by', width: 110 },
-    {
-      title: t('configCenter.colTime'),
-      dataIndex: 'created_at',
-      width: 170,
-      render: (v: number) => fmtTs(v, locale),
-    },
-    {
-      title: t('configCenter.colActions'),
-      width: 100,
-      render: (_: unknown, r: CcRelease) =>
-        !r.active && (
-          <Button size="small" type="link" onClick={() => rollback(r)}>
-            {t('configCenter.rollbackHere')}
-          </Button>
-        ),
-    },
-  ];
+        {notice && <div className="form-notice">{notice}</div>}
+        {error && <div className="form-error">{error}</div>}
 
-  const auditColumns = [
-    { title: t('configCenter.colTime'), dataIndex: 'at', width: 170, render: (v: number) => fmtTs(v, locale) },
-    { title: t('configCenter.colAction'), dataIndex: 'action', width: 90 },
-    { title: 'key', dataIndex: 'key', ellipsis: true },
-    {
-      title: t('configCenter.colBefore'),
-      dataIndex: 'before',
-      ellipsis: true,
-      render: (v: unknown) => <code>{showValue(v, false)}</code>,
-    },
-    {
-      title: t('configCenter.colAfter'),
-      dataIndex: 'after',
-      ellipsis: true,
-      render: (v: unknown) => <code>{showValue(v, false)}</code>,
-    },
-    { title: t('configCenter.colActor'), dataIndex: 'actor', width: 110 },
-    { title: t('configCenter.colSource'), dataIndex: 'source', width: 80 },
-  ];
+        <div className="grid cc-edit-layout">
+          <div className="card cc-edit-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('configCenter.colItem')}</h3>
+                <div className="sub">
+                  {t('configCenter.editCardSub', { domain: row.domain, app, env })}
+                </div>
+              </div>
+            </div>
+            <div className="form-grid cc-edit-form">
+              <div className="field full">
+                <label>{t('configCenter.keyLabel')}</label>
+                <input className="input mono" value={row.key} readOnly />
+              </div>
+              <div className="field">
+                <label>{t('configCenter.typeLabel')}</label>
+                <input className="input mono" value={row.type} readOnly />
+              </div>
+              <div className="field">
+                <label>{t('configCenter.reloadFieldLabel')}</label>
+                <input className="input" value={reloadText} readOnly />
+              </div>
+              <div className="field">
+                <label>{t('configCenter.sensitivityFieldLabel')}</label>
+                <input className="input" value={sensitivityText(row.sensitivity)} readOnly />
+              </div>
+              <div className="field">
+                <label>{t('configCenter.defaultValue')}</label>
+                <input className="input mono" value={defaultText(row)} readOnly />
+              </div>
+              <div className="field full">
+                <label>{t('configCenter.descLabel')}</label>
+                <input className="input" value={row.meta?.description || '—'} readOnly />
+              </div>
+              <div className="field full">
+                <label>
+                  {t('configCenter.valueLabel')}
+                  {row.sensitivity === 'secret' ? (
+                    <small>{t('configCenter.secretFieldHint')}</small>
+                  ) : row.type === 'json' ? (
+                    <small>{t('configCenter.jsonHint')}</small>
+                  ) : rangeHint ? (
+                    <small>{rangeHint}</small>
+                  ) : null}
+                </label>
+                {row.sensitivity === 'secret' ? (
+                  <input
+                    type="password"
+                    className="input"
+                    autoComplete="new-password"
+                    value={String(edit.value ?? '')}
+                    placeholder={t('configCenter.secretPlaceholder')}
+                    onChange={(e) => setEdit({ ...edit, value: e.target.value })}
+                  />
+                ) : row.type === 'bool' ? (
+                  <div className="field-row">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={!!edit.value}
+                      className={`switch${edit.value ? ' on' : ''}`}
+                      onClick={() => setEdit({ ...edit, value: !edit.value })}
+                    />
+                    <span className="hint">
+                      {edit.value ? t('configCenter.boolTrue') : t('configCenter.boolFalse')}
+                    </span>
+                  </div>
+                ) : isNumberType ? (
+                  <input
+                    type="number"
+                    className="input mono"
+                    min={row.meta?.min}
+                    max={row.meta?.max}
+                    value={edit.value == null ? '' : String(edit.value)}
+                    onChange={(e) =>
+                      setEdit({
+                        ...edit,
+                        value: e.target.value === '' ? null : Number(e.target.value),
+                      })
+                    }
+                  />
+                ) : row.type === 'enum' ? (
+                  <select
+                    className="select"
+                    value={String(edit.value ?? '')}
+                    onChange={(e) => setEdit({ ...edit, value: e.target.value })}
+                  >
+                    {(row.meta?.options ?? []).map((o) => (
+                      <option key={o} value={o}>
+                        {o}
+                      </option>
+                    ))}
+                  </select>
+                ) : row.type === 'json' ? (
+                  <textarea
+                    className="json-area cc-json"
+                    rows={8}
+                    spellCheck={false}
+                    value={edit.jsonText}
+                    onChange={(e) => setEdit({ ...edit, jsonText: e.target.value })}
+                  />
+                ) : row.type === 'url' ? (
+                  <>
+                    <input
+                      className="input mono"
+                      value={String(edit.value ?? '')}
+                      placeholder={t('configCenter.urlPlaceholder')}
+                      onChange={(e) => setEdit({ ...edit, value: e.target.value })}
+                    />
+                    <span className="hint">{t('configCenter.urlHint')}</span>
+                  </>
+                ) : (
+                  <input
+                    className="input"
+                    value={String(edit.value ?? '')}
+                    onChange={(e) => setEdit({ ...edit, value: e.target.value })}
+                  />
+                )}
+              </div>
+            </div>
+            <div className="cfg-foot cc-edit-foot">
+              <span className="hint">
+                {activeRev != null
+                  ? t('configCenter.editBaseHint', {
+                      revision: activeRev,
+                      nextRevision: activeRev + 1,
+                    })
+                  : ''}
+              </span>
+              <button type="button" className="btn primary" disabled={busy} onClick={saveEdit}>
+                <Icon name="check2" size="sm" />
+                {saveLabel}
+              </button>
+            </div>
+          </div>
 
-  const instanceColumns = [
-    { title: t('configCenter.colInstance'), dataIndex: 'instance_id' },
-    { title: t('configCenter.colEnv'), dataIndex: 'env', width: 80 },
-    { title: t('configCenter.colReceivedRevision'), render: (_: unknown, r: CcInstance) => r.delivery?.received ?? '—', width: 100 },
-    { title: t('configCenter.colHotRevision'), dataIndex: 'revision', width: 100 },
-    {
-      title: t('configCenter.colBackupRevision'), width: 120,
-      render: (_: unknown, r: CcInstance) => {
-        const runtime = r.delivery?.runtime;
-        if (!runtime) return '—';
-        return <>{runtime.backup_revision || '—'} {runtime.backup_failed && <Tag color="red">{t('configCenter.backupFailed')}</Tag>}</>;
-      },
-    },
-    {
-      title: t('configCenter.colStatus'),
-      dataIndex: 'applied_ok',
-      width: 130,
-      render: (ok: boolean, r: CcInstance) => {
-        if (Date.now() / 1000 - r.heartbeat_at > 60) return <Tag>{t('configCenter.heartbeatExpired')}</Tag>;
-        if (!r.delivery) return <Tag>{t('configCenter.legacyUnconfirmed')}</Tag>;
-        if (r.last_error) return <Tooltip title={r.last_error}><Tag color="red">{t('configCenter.applyFailed')}</Tag></Tooltip>;
-        if (r.delivery.pending_restart?.length) {
-          return <Tooltip title={r.delivery.pending_restart.join(', ')}><Tag color="orange">{t('configCenter.pendingRestart')}</Tag></Tooltip>;
-        }
-        if (r.delivery.runtime?.apply_failed) return <Tag color="red">{t('configCenter.applyFailed')}</Tag>;
-        if (r.revision === '0') return <Tag>{t('configCenter.localBaseline')}</Tag>;
-        if (stale) return <Tag>{t('configCenter.awaitingRecollect')}</Tag>;
-        if (target != null && r.revision !== String(target)) return <Tag color="orange">{t('configCenter.versionMismatch')}</Tag>;
-        if (ok && applied(r)) return <Tag color="green">{t('configCenter.applied')}</Tag>;
-        return <Tag>{t('configCenter.pendingConfirm')}</Tag>;
-      },
-    },
-    {
-      title: t('configCenter.colHeartbeat'),
-      dataIndex: 'heartbeat_at',
-      width: 170,
-      render: (v: number) => fmtTs(v, locale),
-    },
-  ];
+          <div className="card cc-impact-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('configCenter.impactTitle')}</h3>
+                <div className="sub">{t('configCenter.impactDesc')}</div>
+              </div>
+            </div>
+            <div className="card-body">
+              {instances.length === 0 && (
+                <div className="muted cc-impact-empty">{t('configCenter.noInstances')}</div>
+              )}
+              {instances.map((r) => {
+                const info = stateInfo(r);
+                const pendingRestart = !!r.delivery?.pending_restart?.length;
+                const desc = pendingRestart
+                  ? t('configCenter.impactPendingRestart', { revision: r.revision })
+                  : r.last_error
+                    ? r.last_error
+                    : t('configCenter.impactApplied', {
+                        revision: r.revision,
+                        heartbeat: fmtTs(r.heartbeat_at, locale),
+                      });
+                return (
+                  <div className="cc-impact-row" key={r.instance_id}>
+                    <span className={`tag ${info.tone}`}>{r.instance_id}</span>
+                    <span className="cc-impact-desc">{desc}</span>
+                    <time>{t(info.key)}</time>
+                  </div>
+                );
+              })}
+              <div className="alert cc-impact-alert">
+                <Icon name="activity" size="sm" />
+                <div>
+                  {env === 'prod' && <b>{t('configCenter.impactProdPrefix')}</b>}
+                  {reloadHint}
+                </div>
+              </div>
+              <div className="alert cc-impact-alert">
+                <Icon name="lock" size="sm" />
+                <div>
+                  {t('configCenter.optimisticLockHint', { revision: activeRev ?? '—' })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
-    <div>
-      <h2 className="page-title">{t('configCenter.title')}</h2>
-      <p className="page-desc">
-        {t('configCenter.pageDesc')}
-        {activeRev != null && (
-          <Tag style={{ marginLeft: 8 }}>
-            {t('configCenter.editBaseline', { revision: activeRev })}
-          </Tag>
-        )}
-      </p>
-      <ConfigRuntime />
+    <div className="cc-page">
+      <div className="page-head">
+        <div>
+          <h1>{t('configCenter.title')}</h1>
+          <p>{t('configCenter.pageDesc')}</p>
+        </div>
+        <div className="actions">
+          <button type="button" className="btn" onClick={() => void reload()}>
+            <Icon name="refresh" size="sm" />
+            {t('configCenter.refresh')}
+          </button>
+        </div>
+      </div>
+
       {notice && <div className="form-notice">{notice}</div>}
       {error && <div className="form-error">{error}</div>}
 
-      <Card style={{ marginBottom: 16 }}>
-        <div style={{ display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span>{t('configCenter.appLabel')}</span>
-          <Select
+      <div className="card cc-card">
+        <div className="cfg-bar">
+          <label className="muted cc-bar-label">{t('configCenter.appLabel')}</label>
+          <select
+            className="select cc-app-select"
             value={app}
-            onChange={setApp}
-            style={{ width: 200 }}
-            options={apps.map((a) => ({
-              value: a.app_id,
-              label: t('configCenter.appOption', { name: a.name, id: a.app_id }),
-            }))}
-          />
-          <span>{t('configCenter.envLabel')}</span>
-          <Select
+            onChange={(e) => setApp(e.target.value)}
+            aria-label={t('configCenter.appLabel')}
+          >
+            {apps.map((a) => (
+              <option key={a.app_id} value={a.app_id}>
+                {t('configCenter.appOption', { name: a.name, id: a.app_id })}
+              </option>
+            ))}
+          </select>
+          <label className="muted cc-bar-label">{t('configCenter.envLabel')}</label>
+          <select
+            className="select cc-env-select"
             value={env}
-            onChange={setEnv}
-            style={{ width: 160 }}
-            options={ENVS.map((e) => ({ value: e.value, label: t(e.labelKey) }))}
-          />
-          <Button onClick={reload}>{t('configCenter.refresh')}</Button>
-          {env === 'prod' && <Tag color="red">{t('configCenter.prodTag')}</Tag>}
+            onChange={(e) => setEnv(e.target.value)}
+            aria-label={t('configCenter.envLabel')}
+          >
+            {ENVS.map((e) => (
+              <option key={e.value} value={e.value}>
+                {t(e.labelKey)}
+              </option>
+            ))}
+          </select>
+          {env === 'prod' && <span className="tag warn">{t('configCenter.prodTag')}</span>}
+          <span className="sp" />
+          {(activeRev != null || hasTargetProgress) && (
+            <span className="cc-summary muted">
+              {activeRev != null && t('configCenter.currentRevision', { revision: activeRev })}
+              {activeRev != null && hasTargetProgress && ' · '}
+              {hasTargetProgress &&
+                t('configCenter.targetProgress', {
+                  target,
+                  complete,
+                  total: instances.length,
+                  percent: Math.floor((100 * complete) / instances.length),
+                })}
+            </span>
+          )}
         </div>
-      </Card>
 
-      <Tabs
-        items={[
-          {
-            key: 'items',
-            label: t('configCenter.tabItems', { count: rows.length }),
-            children: (
-              <Table
-                rowKey="key"
-                size="small"
-                columns={configColumns}
-                dataSource={rows}
-                pagination={false}
-              />
-            ),
-          },
-          {
-            key: 'releases',
-            label: t('configCenter.tabReleases', { count: releases.length }),
-            children: (
-              <Table
-                rowKey="id"
-                size="small"
-                columns={releaseColumns}
-                dataSource={releases}
-                expandable={{
-                  expandedRowRender: (r: CcRelease) => (
-                    <pre style={{ margin: 0, fontSize: 12 }}>
-                      {JSON.stringify(r.snapshot, null, 2)}
-                    </pre>
-                  ),
-                }}
-                pagination={{ pageSize: 10 }}
-              />
-            ),
-          },
-          {
-            key: 'audit',
-            label: t('configCenter.tabAudit'),
-            children: (
-              <Table
-                rowKey="id"
-                size="small"
-                columns={auditColumns}
-                dataSource={audit}
-                pagination={{ pageSize: 15 }}
-              />
-            ),
-          },
-          {
-            key: 'instances',
-            label: t('configCenter.tabInstances', { count: instances.length }),
-            children: (
-              <>
-              <p>
-                {stale ? <Tag color="red">{t('configCenter.staleTag')}</Tag> :
-                  target == null ? t('configCenter.notReleased') : !instances.length ? t('configCenter.noInstances') :
-                  <Tag color={complete === instances.length ? 'green' : 'orange'}>
+        <div className="tabs-card" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'items'}
+            className={tab === 'items' ? 'on' : ''}
+            onClick={() => setTab('items')}
+          >
+            {t('configCenter.tabItems')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'releases'}
+            className={tab === 'releases' ? 'on' : ''}
+            onClick={() => setTab('releases')}
+          >
+            {t('configCenter.tabReleases')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'audit'}
+            className={tab === 'audit' ? 'on' : ''}
+            onClick={() => setTab('audit')}
+          >
+            {t('configCenter.tabAudit')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'instances'}
+            className={tab === 'instances' ? 'on' : ''}
+            onClick={() => setTab('instances')}
+          >
+            {t('configCenter.tabInstances')}
+          </button>
+        </div>
+
+        {tab === 'items' && (
+          <div className="sub-panel on cc-panel">
+            <div className="cc-table-wrap">
+              <table className="tbl schema-tbl cc-schema-tbl">
+                <thead>
+                  <tr>
+                    <th>{t('configCenter.colItem')}</th>
+                    <th>{t('configCenter.colDomain')}</th>
+                    <th>{t('configCenter.typeLabel')}</th>
+                    <th>{t('configCenter.colCurrentValue')}</th>
+                    <th>{t('configCenter.defaultValue')}</th>
+                    <th>{t('configCenter.colReload')}</th>
+                    <th>{t('configCenter.colSensitivity')}</th>
+                    <th>{t('configCenter.colSource')}</th>
+                    <th style={{ textAlign: 'right' }}>{t('configCenter.colActions')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={r.key}>
+                      <td>
+                        <div className="cc-item-title">{r.title}</div>
+                        <div className="cc-item-key mono muted">{r.key}</div>
+                      </td>
+                      <td>
+                        <span className="tag">{r.domain}</span>
+                      </td>
+                      <td>
+                        <span className="mono muted">{r.type}</span>
+                      </td>
+                      <td>
+                        <code className="cc-val" title={showValue(r.value, false)}>
+                          {showValue(r.value, r.sensitivity === 'secret')}
+                        </code>
+                      </td>
+                      <td>
+                        <span className="def mono">{defaultText(r)}</span>
+                      </td>
+                      <td>{reloadTag(r.reload)}</td>
+                      <td>{sensitivityTag(r.sensitivity)}</td>
+                      <td>
+                        {r.hasEntry
+                          ? t('configCenter.sourceCenter')
+                          : t('configCenter.sourceDefault')}
+                        {r.hasEntry && (
+                          <div className="cell-sub">
+                            {r.updatedBy} · {fmtTs(r.updatedAt, locale)}
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        <div className="ops cc-ops">
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => openEdit(r)}
+                          >
+                            {t('configCenter.edit')}
+                          </button>
+                          {r.hasEntry && (
+                            <button
+                              type="button"
+                              className="btn sm danger"
+                              onClick={() => removeEntry(r)}
+                            >
+                              {t('configCenter.delete')}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'releases' && (
+          <div className="sub-panel on cc-panel">
+            <div className="cc-table-wrap">
+              <table className="tbl cc-release-tbl">
+                <thead>
+                  <tr>
+                    <th>{t('configCenter.colVersion')}</th>
+                    <th>{t('configCenter.colActor')}</th>
+                    <th>{t('configCenter.colTime')}</th>
+                    <th>{t('configCenter.colNote')}</th>
+                    <th>{t('configCenter.colReleaseAck')}</th>
+                    <th style={{ textAlign: 'right' }}>{t('configCenter.colActions')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {releases.length ? (
+                    releases.map((r) => {
+                      const targets = r.targets ? Object.entries(r.targets) : null;
+                      const missing = targets ? targets.filter(([, at]) => at == null) : [];
+                      const count = targets ? targets.length - missing.length : 0;
+                      const ack = !targets
+                        ? t('configCenter.noHistory')
+                        : !targets.length
+                          ? t('configCenter.noHeartbeatAtRelease')
+                          : `${count}/${targets.length} · ${Math.floor((100 * count) / targets.length)}%`;
+                      const ackTitle = missing.length
+                        ? t('configCenter.unconfirmed', {
+                            ids: missing.map(([id]) => id).join(', '),
+                          })
+                        : t('configCenter.allTargetsConfirmed');
+                      return (
+                        <tr key={r.id}>
+                          <td>
+                            <div className="mono">
+                              r{r.revision}{' '}
+                              {r.active && (
+                                <span className="tag ok cc-current-tag">
+                                  {t('configCenter.currentTag')}
+                                </span>
+                              )}
+                            </div>
+                            <details className="cc-snap">
+                              <summary className="tag">snapshot</summary>
+                              <pre>{JSON.stringify(r.snapshot, null, 2)}</pre>
+                            </details>
+                          </td>
+                          <td>{r.created_by}</td>
+                          <td className="mono muted">{fmtTs(r.created_at, locale)}</td>
+                          <td className="cc-note">
+                            {r.note || '—'}
+                            {r.source && <div className="cell-sub">{r.source}</div>}
+                          </td>
+                          <td>
+                            {targets ? (
+                              <span
+                                className={`tag ${missing.length ? 'warn' : 'ok'}`}
+                                title={ackTitle}
+                              >
+                                {ack}
+                              </span>
+                            ) : (
+                              <span className="muted">{ack}</span>
+                            )}
+                          </td>
+                          <td>
+                            <div className="ops">
+                              {!r.active && (
+                                <button
+                                  type="button"
+                                  className="btn sm"
+                                  onClick={() => rollback(r)}
+                                >
+                                  {t('configCenter.rollbackHere')}
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  ) : (
+                    <tr>
+                      <td colSpan={6} className="cc-empty">
+                        {t('configCenter.noHistory')}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'audit' && (
+          <div className="sub-panel on cc-panel">
+            <div className="cc-table-wrap">
+              <table className="tbl cc-audit-tbl">
+                <thead>
+                  <tr>
+                    <th>{t('configCenter.colTime')}</th>
+                    <th>{t('configCenter.colActor')}</th>
+                    <th>{t('configCenter.colAction')}</th>
+                    <th>{t('configCenter.colItem')}</th>
+                    <th>{t('configCenter.colBefore')}</th>
+                    <th>{t('configCenter.colAfter')}</th>
+                    <th>{t('configCenter.colSource')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {audit.length ? (
+                    audit.map((a) => (
+                      <tr key={a.id}>
+                        <td className="mono muted">{fmtTs(a.at, locale)}</td>
+                        <td>{a.actor}</td>
+                        <td>{auditActionTag(a.action)}</td>
+                        <td className="mono cc-note">{a.key}</td>
+                        <td>
+                          <code className="cc-val">{showValue(a.before, false)}</code>
+                        </td>
+                        <td>
+                          <code className="cc-val">{showValue(a.after, false)}</code>
+                        </td>
+                        <td>{a.source}</td>
+                      </tr>
+                    ))
+                  ) : (
+                    <tr>
+                      <td colSpan={7} className="cc-empty">
+                        —
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {tab === 'instances' && (
+          <div className="sub-panel on cc-panel">
+            <div className="alert cc-inst-note">
+              <Icon name="activity" size="sm" />
+              <div>
+                {stale ? (
+                  <span className="tag bad">{t('configCenter.staleTag')}</span>
+                ) : target == null ? (
+                  <span className="muted">{t('configCenter.notReleased')}</span>
+                ) : !instances.length ? (
+                  <span className="muted">{t('configCenter.noInstances')}</span>
+                ) : (
+                  <span className={`tag ${complete === instances.length ? 'ok' : 'warn'}`}>
                     {t('configCenter.targetProgress', {
                       target,
                       complete,
                       total: instances.length,
-                      percent: Math.floor(100 * complete / instances.length),
+                      percent: Math.floor((100 * complete) / instances.length),
                     })}
-                  </Tag>}
+                  </span>
+                )}{' '}
                 {t('configCenter.instancesNote')}
-              </p>
-              <Table
-                rowKey="instance_id"
-                size="small"
-                columns={instanceColumns}
-                dataSource={instances}
-                pagination={false}
-              />
-              </>
-            ),
-          },
-        ]}
-      />
-
-      <Modal
-        title={edit ? t('configCenter.editTitle', { title: edit.row.title, key: edit.row.key }) : ''}
-        open={!!edit}
-        onOk={saveEdit}
-        onCancel={() => setEdit(null)}
-        okText={
-          env === 'prod'
-            ? t('configCenter.saveAndPublishProd')
-            : t('configCenter.saveAndPublish')
-        }
-        cancelText={t('configCenter.cancel')}
-        confirmLoading={busy}
-        destroyOnClose
-      >
-        {edit && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ opacity: 0.65, fontSize: 12 }}>
-              {edit.row.meta?.description || edit.row.key}
-              {edit.row.sensitivity === 'secret' && t('configCenter.secretEditHint')}
+              </div>
             </div>
-            {edit.row.sensitivity === 'secret' ? (
-              <Input.Password
-                value={String(edit.value ?? '')}
-                placeholder={t('configCenter.secretPlaceholder')}
-                onChange={(e) => setEdit({ ...edit, value: e.target.value })}
-              />
-            ) : edit.row.type === 'bool' ? (
-              <Switch
-                checked={!!edit.value}
-                onChange={(checked) => setEdit({ ...edit, value: checked })}
-              />
-            ) : edit.row.type === 'int' ||
-              edit.row.type === 'port' ||
-              edit.row.type === 'duration' ? (
-              <InputNumber
-                min={edit.row.meta?.min}
-                max={edit.row.meta?.max}
-                value={edit.value as number}
-                onChange={(v) => setEdit({ ...edit, value: v })}
-                style={{ width: 200 }}
-              />
-            ) : edit.row.type === 'enum' ? (
-              <Select
-                value={edit.value as string}
-                onChange={(v) => setEdit({ ...edit, value: v })}
-                options={(edit.row.meta?.options ?? []).map((o) => ({
-                  value: o,
-                  label: o,
-                }))}
-                style={{ width: 240 }}
-              />
-            ) : edit.row.type === 'json' ? (
-              <Input.TextArea
-                rows={8}
-                value={edit.jsonText}
-                onChange={(e) => setEdit({ ...edit, jsonText: e.target.value })}
-              />
-            ) : (
-              <Input
-                value={String(edit.value ?? '')}
-                onChange={(e) => setEdit({ ...edit, value: e.target.value })}
-              />
-            )}
+            <div className="cc-table-wrap">
+              <table className="tbl cc-inst-tbl">
+                <thead>
+                  <tr>
+                    <th>{t('configCenter.colInstance')}</th>
+                    <th>{t('configCenter.colEnv')}</th>
+                    <th>{t('configCenter.colReceivedRevision')}</th>
+                    <th>{t('configCenter.colHotRevision')}</th>
+                    <th>{t('configCenter.colBackupRevision')}</th>
+                    <th>{t('configCenter.colStatus')}</th>
+                    <th>{t('configCenter.colHeartbeat')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {instances.length ? (
+                    instances.map((r) => {
+                      const runtime = r.delivery?.runtime;
+                      return (
+                        <tr key={r.instance_id}>
+                          <td className="mono">{r.instance_id}</td>
+                          <td>
+                            <span className="tag">{r.env}</span>
+                          </td>
+                          <td className="mono">
+                            {r.delivery?.received ? `r${r.delivery.received}` : '—'}
+                          </td>
+                          <td className="mono">r{r.revision}</td>
+                          <td>
+                            {runtime ? (
+                              <>
+                                <span className="mono">
+                                  {runtime.backup_revision ? `r${runtime.backup_revision}` : '—'}
+                                </span>{' '}
+                                {runtime.backup_failed && (
+                                  <span className="tag bad">
+                                    {t('configCenter.backupFailed')}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              '—'
+                            )}
+                          </td>
+                          <td>{instanceStatus(r)}</td>
+                          <td className="mono muted">{fmtTs(r.heartbeat_at, locale)}</td>
+                        </tr>
+                      );
+                    })
+                  ) : (
+                    <tr>
+                      <td colSpan={7} className="cc-empty">
+                        {t('configCenter.noInstances')}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            <ConfigRuntime />
           </div>
         )}
-      </Modal>
+      </div>
     </div>
   );
 }

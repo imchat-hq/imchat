@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "shot-token",
+  "description": "内置截图窗口。",
+  "windows": [
+    "shot"
+  ],
+  "permissions": [
+    "allow-show-shot-window",
+    "allow-get-shot-payload",
+    "allow-get-shot-conv",
+    "allow-get-shot-token",
+    "allow-finish-shot",
+    "allow-cancel-shot"
+  ]
+}

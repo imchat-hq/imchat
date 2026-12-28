@@ -127,6 +127,18 @@ export async function probeServer(url: string): Promise<boolean> {
 }
 
 /** 保存服务器地址：桌面壳会把主窗口导航到新地址 */
+export async function openNativeServerSetup(): Promise<boolean> {
+  const core = tauriCore();
+  if (!core) return false;
+  try {
+    await core.invoke('open_server_setup');
+    return true;
+  } catch {
+    // 兼容较早的桌面客户端。
+    return false;
+  }
+}
+
 export async function setServerUrls(serverUrl: string, wsUrl?: string): Promise<void> {
   await tauriCore()?.invoke('set_server_urls', { serverUrl, wsUrl: wsUrl || null });
 }

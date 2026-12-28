@@ -35,6 +35,10 @@ pub struct S3Store {
     http: reqwest::Client,
 }
 
+pub(crate) fn staging_key(id: uuid::Uuid) -> String {
+    format!("staging/uploads/{id}")
+}
+
 impl S3Store {
     pub fn new(cfg: &common::config::S3Config) -> anyhow::Result<Self> {
         if !cfg.is_configured() {
@@ -73,9 +77,9 @@ impl S3Store {
         self.presign_ttl
     }
 
-    /// 单对象直传 URL：只授权该 key 的 PUT，TTL 由配置决定
-    pub fn presign_put(&self, sha: &str) -> String {
-        self.presign("PUT", &object_key(sha), &[])
+    /// Client write permission is scoped to this upload's staging object.
+    pub fn presign_staged_put(&self, upload_id: uuid::Uuid) -> String {
+        self.presign("PUT", &staging_key(upload_id), &[])
     }
 
     /// 下载直链；`disposition` 用于让浏览器按原文件名下载/内联预览
@@ -92,7 +96,11 @@ impl S3Store {
 
     /// 对象是否存在；存在返回字节数（秒传判定与大小校验共用）
     pub async fn head(&self, sha: &str) -> Option<u64> {
-        let url = self.presign("HEAD", &object_key(sha), &[]);
+        self.head_key(&object_key(sha)).await
+    }
+
+    pub(crate) async fn head_key(&self, key: &str) -> Option<u64> {
+        let url = self.presign("HEAD", key, &[]);
         let resp = self.http.head(&url).send().await.ok()?;
         if !resp.status().is_success() {
             return None;
@@ -114,6 +122,7 @@ impl S3Store {
         let resp = self
             .http
             .put(&url)
+            .timeout(Duration::from_secs(180))
             .header(reqwest::header::CONTENT_LENGTH, size)
             .body(body)
             .send()
@@ -126,11 +135,86 @@ impl S3Store {
         Ok(())
     }
 
+    /// Read one bounded snapshot of an object. Only these verified bytes may be published.
+    pub(crate) async fn download_snapshot(
+        &self,
+        key: &str,
+        target: &Path,
+        expected_size: u64,
+    ) -> Result<(String, Vec<u8>), ErrorCode> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut response = self
+            .http
+            .get(self.presign("GET", key, &[]))
+            .timeout(Duration::from_secs(180))
+            .send()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ErrorCode::NotFound);
+        }
+        if !response.status().is_success() {
+            return Err(ErrorCode::ServiceUnavailable);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length != expected_size)
+        {
+            return Err(ErrorCode::BadRequest);
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .await
+            .map_err(|_| ErrorCode::Internal)?;
+        let mut hash = Sha256::new();
+        let mut head = Vec::with_capacity(16);
+        let mut size = 0_u64;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?
+        {
+            size = size
+                .checked_add(chunk.len() as u64)
+                .ok_or(ErrorCode::FileTooLarge)?;
+            if size > expected_size {
+                return Err(ErrorCode::BadRequest);
+            }
+            head.extend_from_slice(&chunk[..chunk.len().min(16 - head.len())]);
+            hash.update(&chunk);
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| ErrorCode::Internal)?;
+        }
+        if size != expected_size {
+            return Err(ErrorCode::BadRequest);
+        }
+        file.flush().await.map_err(|_| ErrorCode::Internal)?;
+        Ok((hex::encode(hash.finalize()), head))
+    }
+
+    pub(crate) async fn remove_staged(&self, upload_id: uuid::Uuid) -> Result<(), ErrorCode> {
+        let response = self
+            .http
+            .delete(self.presign("DELETE", &staging_key(upload_id), &[]))
+            .send()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(ErrorCode::ServiceUnavailable)
+        }
+    }
+
     // ==================== Multipart（大文件分片直传） ====================
 
     /// 发起分片上传，返回对象存储分配的 uploadId
-    pub async fn create_multipart(&self, sha: &str) -> Result<String, ErrorCode> {
-        let url = self.presign("POST", &object_key(sha), &[("uploads", String::new())]);
+    pub async fn create_multipart(&self, key: &str) -> Result<String, ErrorCode> {
+        let url = self.presign("POST", key, &[("uploads", String::new())]);
         let resp = self
             .http
             .post(&url)
@@ -150,10 +234,10 @@ impl S3Store {
     }
 
     /// 单个分片的预签名直传 URL（`number` 从 1 开始，与 S3 一致）
-    pub fn presign_upload_part(&self, sha: &str, upload_id: &str, number: u32) -> String {
+    pub fn presign_upload_part(&self, key: &str, upload_id: &str, number: u32) -> String {
         self.presign(
             "PUT",
-            &object_key(sha),
+            key,
             &[
                 ("partNumber", number.to_string()),
                 ("uploadId", upload_id.to_string()),
@@ -162,7 +246,7 @@ impl S3Store {
     }
 
     /// 已上传分片（续传与合并的依据）；超过 1000 片时自动翻页取全量
-    pub async fn list_parts(&self, sha: &str, upload_id: &str) -> Result<Vec<PartInfo>, ErrorCode> {
+    pub async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<PartInfo>, ErrorCode> {
         let mut parts: Vec<PartInfo> = Vec::new();
         let mut marker: Option<String> = None;
         loop {
@@ -170,7 +254,7 @@ impl S3Store {
             if let Some(marker) = &marker {
                 extra.push(("part-number-marker", marker.clone()));
             }
-            let url = self.presign("GET", &object_key(sha), &extra);
+            let url = self.presign("GET", key, &extra);
             let resp = self
                 .http
                 .get(&url)
@@ -200,7 +284,7 @@ impl S3Store {
     /// 合并分片；`parts` 的 ETag 必须取自 `list_parts`（含引号的原值）
     pub async fn complete_multipart(
         &self,
-        sha: &str,
+        key: &str,
         upload_id: &str,
         parts: &[PartInfo],
     ) -> Result<(), ErrorCode> {
@@ -213,11 +297,7 @@ impl S3Store {
         }
         body.push_str("</CompleteMultipartUpload>");
 
-        let url = self.presign(
-            "POST",
-            &object_key(sha),
-            &[("uploadId", upload_id.to_string())],
-        );
+        let url = self.presign("POST", key, &[("uploadId", upload_id.to_string())]);
         let resp = self
             .http
             .post(&url)
@@ -232,7 +312,6 @@ impl S3Store {
         if !status.is_success() || text.contains("<Error>") {
             tracing::warn!(
                 %status,
-                body = %text.chars().take(300).collect::<String>(),
                 "合并分片失败"
             );
             return Err(ErrorCode::Internal);
@@ -241,12 +320,8 @@ impl S3Store {
     }
 
     /// 放弃分片上传：取消会话与过期清理时回收存储侧的未合并数据
-    pub async fn abort_multipart(&self, sha: &str, upload_id: &str) -> Result<(), ErrorCode> {
-        let url = self.presign(
-            "DELETE",
-            &object_key(sha),
-            &[("uploadId", upload_id.to_string())],
-        );
+    pub async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<(), ErrorCode> {
+        let url = self.presign("DELETE", key, &[("uploadId", upload_id.to_string())]);
         let resp = self
             .http
             .delete(&url)
@@ -519,9 +594,11 @@ mod tests {
     #[test]
     fn presign_contains_required_params() {
         let s3 = S3Store::new(&cfg()).unwrap();
-        let sha = "a".repeat(64);
-        let url = s3.presign_put(&sha);
-        assert!(url.starts_with("http://127.0.0.1:9000/eim-files/blobs/aa/"));
+        let id = uuid::Uuid::new_v4();
+        let url = s3.presign_staged_put(id);
+        assert!(url.starts_with(&format!(
+            "http://127.0.0.1:9000/eim-files/staging/uploads/{id}?"
+        )));
         assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
         assert!(url.contains("X-Amz-SignedHeaders=host"));
         assert!(url.contains("X-Amz-Expires=900"));

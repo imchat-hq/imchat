@@ -57,6 +57,59 @@ pub struct DiskStore {
     allow_any_file_type: bool,
     /// 文件本体存放位置（元数据始终在本地 `meta/`）
     blob: BlobBackend,
+    historical_scan: tokio::sync::Mutex<()>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ScanVerdict {
+    clean: bool,
+    checked_at: i64,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct HistoryScan {
+    pub clean: usize,
+    pub blocked: usize,
+    pub oversized: usize,
+    pub unverified: usize,
+}
+
+async fn verify_disk_blob(path: &Path, meta: &FileMeta) -> Result<(), ErrorCode> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| ErrorCode::NotFound)?;
+    if file
+        .metadata()
+        .await
+        .map_err(|_| ErrorCode::NotFound)?
+        .len()
+        != meta.size
+    {
+        return Err(ErrorCode::FileQuarantined);
+    }
+    let mut hash = Sha256::new();
+    let mut total = 0_u64;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let len = file
+            .read(&mut buffer)
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if len == 0 {
+            break;
+        }
+        total += len as u64;
+        if total > meta.size {
+            return Err(ErrorCode::FileQuarantined);
+        }
+        hash.update(&buffer[..len]);
+    }
+    if total != meta.size || hex::encode(hash.finalize()) != meta.sha256 {
+        return Err(ErrorCode::FileQuarantined);
+    }
+    Ok(())
 }
 
 impl DiskStore {
@@ -70,6 +123,7 @@ impl DiskStore {
         std::fs::create_dir_all(root.join("blobs"))?;
         std::fs::create_dir_all(root.join("meta"))?;
         std::fs::create_dir_all(root.join(".tmp"))?;
+        std::fs::create_dir_all(root.join("scan-verdicts"))?;
         let index = root.join("by-uploader");
         let ready = index.join(".ready");
         if !ready.try_exists()? {
@@ -84,6 +138,7 @@ impl DiskStore {
             blocked_exts,
             allow_any_file_type,
             blob: BlobBackend::Disk,
+            historical_scan: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -137,7 +192,7 @@ impl DiskStore {
         self.root.join(".tmp").join(Uuid::new_v4().to_string())
     }
 
-    /// 上传收尾：校验（大小/扩展名/魔数）→ 秒传判定 → 元数据落盘。
+    /// 上传收尾：校验 → 扫描暂存文件 → 内容与元数据发布。
     ///
     /// `head` 为文件前 16 字节（流式上传时截取），`sha`/`size` 由调用方
     /// 在流式写入过程中增量计算。tmp 文件无论成败都会被清理/转正。
@@ -145,6 +200,7 @@ impl DiskStore {
     pub async fn finalize_upload(
         &self,
         tmp: &Path,
+        scanner: &dyn crate::scan::VirusScanner,
         raw_name: &str,
         uploader: Uuid,
         head: &[u8],
@@ -156,6 +212,7 @@ impl DiskStore {
         let result = self
             .finalize_inner(
                 tmp,
+                scanner,
                 raw_name,
                 uploader,
                 head,
@@ -176,6 +233,7 @@ impl DiskStore {
     async fn finalize_inner(
         &self,
         tmp: &Path,
+        scanner: &dyn crate::scan::VirusScanner,
         raw_name: &str,
         uploader: Uuid,
         head: &[u8],
@@ -200,6 +258,8 @@ impl DiskStore {
             check_magic(&ext, head)?;
         }
 
+        scanner.scan(tmp).await?;
+
         match &self.blob {
             BlobBackend::Disk => {
                 let blob_path = self.root.join(object_key(sha));
@@ -218,17 +278,14 @@ impl DiskStore {
                 }
             }
             BlobBackend::S3(s3) => {
-                if s3.head(sha).await == Some(size) {
-                    // 秒传：对象已存在且大小一致，丢弃暂存文件
-                    let _ = tokio::fs::remove_file(tmp).await;
-                } else {
-                    // 服务端中转上传（阶段一；阶段二改为客户端 Multipart 直传）
-                    s3.put_file(sha, tmp, size).await?;
-                    let _ = tokio::fs::remove_file(tmp).await;
-                }
+                s3.put_file(sha, tmp, size).await?;
+                let _ = tokio::fs::remove_file(tmp).await;
             }
         }
 
+        if scanner.enforces_downloads() {
+            self.persist_scan_verdict(sha, true).await?;
+        }
         let meta = FileMeta {
             file_id: Uuid::new_v4(),
             name,
@@ -243,12 +300,11 @@ impl DiskStore {
         self.persist_meta(meta).await
     }
 
-    /// 直传完成后登记元数据：对象已在存储中，只校验大小，不再搬运字节。
-    ///
-    /// 内容哈希由客户端声明（直传时服务端看不到文件流），因此这里校验的是
-    /// 「对象存在且大小一致」；哈希真实性由 complete 后的异步复核任务保证。
+    /// Register a deduplicated object only after verifying the bytes already in storage.
+    #[allow(clippy::too_many_arguments)]
     pub async fn register_existing(
         &self,
+        scanner: &dyn crate::scan::VirusScanner,
         raw_name: &str,
         size: u64,
         sha: &str,
@@ -256,15 +312,66 @@ impl DiskStore {
         conversation_id: Option<Uuid>,
         meeting_id: Option<Uuid>,
     ) -> Result<FileMeta, ErrorCode> {
-        if self.exists_blob(sha).await != Some(size) {
-            return Err(ErrorCode::NotFound);
-        }
         let name = sanitize_name(raw_name);
         let ext = if self.allow_any_file_type {
             extension_of(&name)
         } else {
             check_extension(&name, &self.blocked_exts)?
         };
+        let cached = if scanner.enforces_downloads() {
+            self.cached_scan_verdict(sha).await.transpose()?.is_some()
+        } else {
+            false
+        };
+        match &self.blob {
+            BlobBackend::Disk => {
+                use tokio::io::AsyncReadExt;
+                let path = self.root.join(object_key(sha));
+                let mut file = tokio::fs::File::open(&path)
+                    .await
+                    .map_err(|_| ErrorCode::NotFound)?;
+                if file
+                    .metadata()
+                    .await
+                    .map_err(|_| ErrorCode::NotFound)?
+                    .len()
+                    != size
+                {
+                    return Err(ErrorCode::NotFound);
+                }
+                if !self.allow_any_file_type {
+                    let mut head = [0_u8; 16];
+                    let count = usize::try_from(size.min(16)).map_err(|_| ErrorCode::Internal)?;
+                    file.read_exact(&mut head[..count])
+                        .await
+                        .map_err(|_| ErrorCode::Internal)?;
+                    check_magic(&ext, &head[..count])?;
+                }
+                if !cached {
+                    scanner.scan(&path).await?;
+                }
+            }
+            BlobBackend::S3(s3) => {
+                let path = self.tmp_path();
+                let outcome = async {
+                    let (actual, head) =
+                        s3.download_snapshot(&object_key(sha), &path, size).await?;
+                    if actual != sha {
+                        return Err(ErrorCode::BadRequest);
+                    }
+                    if !self.allow_any_file_type {
+                        check_magic(&ext, &head)?;
+                    }
+                    scanner.scan(&path).await
+                }
+                .await;
+                let _ = tokio::fs::remove_file(&path).await;
+                outcome?;
+            }
+        }
+        if scanner.enforces_downloads() && !cached {
+            self.persist_scan_verdict(sha, true).await?;
+        }
         let meta = FileMeta {
             file_id: Uuid::new_v4(),
             name,
@@ -277,6 +384,145 @@ impl DiskStore {
             created_at: chrono::Utc::now().timestamp_millis(),
         };
         self.persist_meta(meta).await
+    }
+
+    async fn persist_scan_verdict(&self, sha: &str, clean: bool) -> Result<(), ErrorCode> {
+        let record = ScanVerdict {
+            clean,
+            checked_at: chrono::Utc::now().timestamp(),
+        };
+        let data = serde_json::to_vec(&record).map_err(|_| ErrorCode::Internal)?;
+        let tmp = self.tmp_path();
+        let result = async {
+            tokio::fs::write(&tmp, data).await?;
+            tokio::fs::rename(&tmp, self.verdict_path(sha)).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+        result.map_err(|_| ErrorCode::Internal)
+    }
+
+    fn verdict_path(&self, sha: &str) -> PathBuf {
+        self.root.join("scan-verdicts").join(format!("{sha}.json"))
+    }
+
+    async fn cached_scan_verdict(&self, sha: &str) -> Option<Result<(), ErrorCode>> {
+        let raw = tokio::fs::read(self.verdict_path(sha)).await.ok()?;
+        let record: ScanVerdict = serde_json::from_slice(&raw).ok()?;
+        if !record.clean {
+            return Some(Err(ErrorCode::FileQuarantined));
+        }
+        let age = chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(record.checked_at);
+        (0..7 * 24 * 3600).contains(&age).then_some(Ok(()))
+    }
+
+    pub async fn ensure_download_scanned(
+        &self,
+        scanner: &dyn crate::scan::VirusScanner,
+        meta: &FileMeta,
+    ) -> Result<(), ErrorCode> {
+        if !scanner.enforces_downloads() {
+            return Ok(());
+        }
+        self.scan_existing_blob(scanner, meta, false).await
+    }
+
+    async fn scan_existing_blob(
+        &self,
+        scanner: &dyn crate::scan::VirusScanner,
+        meta: &FileMeta,
+        force: bool,
+    ) -> Result<(), ErrorCode> {
+        let sha = &meta.sha256;
+        if sha.len() != 64 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ErrorCode::Internal);
+        }
+        if !force {
+            if let Some(result) = self.cached_scan_verdict(sha).await {
+                return result;
+            }
+        }
+        let _slot = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            self.historical_scan.lock(),
+        )
+        .await
+        .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if !force {
+            if let Some(result) = self.cached_scan_verdict(sha).await {
+                return result;
+            }
+        }
+        if meta.size > crate::scan::CLAMD_MAX_SIZE_MB * 1024 * 1024 {
+            return Err(ErrorCode::FileTooLarge);
+        }
+        let verdict = match &self.blob {
+            BlobBackend::Disk => {
+                let path = self.root.join(object_key(sha));
+                verify_disk_blob(&path, meta).await?;
+                scanner.scan(&path).await
+            }
+            BlobBackend::S3(s3) => {
+                let tmp = self.tmp_path();
+                let verdict = async {
+                    let (actual, _) = s3
+                        .download_snapshot(&object_key(sha), &tmp, meta.size)
+                        .await?;
+                    if actual != *sha {
+                        return Err(ErrorCode::FileQuarantined);
+                    }
+                    scanner.scan(&tmp).await
+                }
+                .await;
+                let _ = tokio::fs::remove_file(&tmp).await;
+                verdict
+            }
+        };
+        match verdict {
+            Ok(()) => self.persist_scan_verdict(sha, true).await,
+            Err(ErrorCode::FileQuarantined) => {
+                self.persist_scan_verdict(sha, false).await?;
+                Err(ErrorCode::FileQuarantined)
+            }
+            Err(code) => Err(code),
+        }
+    }
+
+    pub async fn scan_history(
+        &self,
+        scanner: &dyn crate::scan::VirusScanner,
+        force: bool,
+    ) -> std::io::Result<HistoryScan> {
+        let mut summary = HistoryScan::default();
+        let mut entries = tokio::fs::read_dir(self.root.join("meta")).await?;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(entry) = entries.next_entry().await? {
+            if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = tokio::fs::read(entry.path()).await else {
+                summary.unverified += 1;
+                continue;
+            };
+            let Ok(meta) = serde_json::from_slice::<FileMeta>(&raw) else {
+                summary.unverified += 1;
+                continue;
+            };
+            if !seen.insert(meta.sha256.clone()) {
+                continue;
+            }
+            match self.scan_existing_blob(scanner, &meta, force).await {
+                Ok(()) => summary.clean += 1,
+                Err(ErrorCode::FileQuarantined) => summary.blocked += 1,
+                Err(ErrorCode::FileTooLarge) => summary.oversized += 1,
+                Err(_) => summary.unverified += 1,
+            }
+        }
+        Ok(summary)
     }
 
     /// 写元数据（tmp + rename）并建上传者索引；索引失败回滚元数据
@@ -497,6 +743,7 @@ mod tests {
         let meta = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "tool.exe",
                 Uuid::new_v4(),
                 body,
@@ -524,6 +771,7 @@ mod tests {
         let m1 = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "../../报告.png",
                 uploader,
                 &png_head(),
@@ -544,6 +792,7 @@ mod tests {
         let m2 = store
             .finalize_upload(
                 &tmp2,
+                &crate::scan::NoopScanner,
                 "copy.png",
                 uploader,
                 &png_head(),
@@ -586,6 +835,7 @@ mod tests {
         let err = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "a.exe",
                 uploader,
                 b"MZ\x90\x00\x00",
@@ -605,6 +855,7 @@ mod tests {
         let err = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "big.bin",
                 uploader,
                 b"whatever",
@@ -624,6 +875,7 @@ mod tests {
         let err = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "empty.txt",
                 uploader,
                 b"",
@@ -642,6 +894,7 @@ mod tests {
         let err = store
             .finalize_upload(
                 &tmp,
+                &crate::scan::NoopScanner,
                 "fake.png",
                 uploader,
                 b"not an image!!!!",

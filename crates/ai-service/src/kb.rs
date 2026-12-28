@@ -2,10 +2,10 @@
 //!
 //! 开发形态：本地磁盘（docs/ 原文副本 + chunks/ 分块与向量 sidecar），
 //! 共享目录中的元数据是发布标记，读取时按不可变文档 ID 增量同步。生产形态：PG（原文块）+ Qdrant
-//! （向量，payload 带 dept_ids）+ PG FTS（BM25），接口保持不变。
+//! （向量，payload 带 role_ids）+ PG FTS（BM25），接口保持不变。
 //!
-//! 权限过滤在检索层（FR-AI-04）：文档带可见范围（全部 / 指定部门），
-//! 检索时按查询者部门与角色过滤，杜绝越权。
+//! 权限过滤在检索层（FR-AI-04）：文档带可见范围（全部 / 指定角色），
+//! 检索与列表均按查询者角色过滤，杜绝越权。
 
 use crate::bm25::Bm25;
 use crate::chunk::chunk_text;
@@ -20,38 +20,40 @@ use std::path::{Path, PathBuf};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
-/// 文档可见范围（FR-AI-04）
+/// 文档可见范围（FR-AI-04）：全员可见或限定角色（RBAC）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case", tag = "mode", content = "dept_ids")]
+#[serde(rename_all = "snake_case", tag = "mode", content = "role_ids")]
 #[derive(Default)]
 pub enum Visibility {
     #[default]
     All,
-    Depts(Vec<String>),
+    Roles(Vec<String>),
 }
 
 impl Visibility {
-    /// 解析 "产品部,人事部" 形式；空 → All
+    /// 解析 "user,hr" 形式；空 → All
     pub fn parse_csv(s: &str) -> Self {
-        let depts: Vec<String> = s
+        let roles: Vec<String> = s
             .split([',', '，'])
             .map(|x| x.trim().to_string())
             .filter(|x| !x.is_empty())
             .collect();
-        if depts.is_empty() {
+        if roles.is_empty() {
             Visibility::All
         } else {
-            Visibility::Depts(depts)
+            Visibility::Roles(roles)
         }
     }
 
-    pub fn is_visible_to(&self, dept: &str, roles: &[String]) -> bool {
+    pub fn is_visible_to(&self, roles: &[String]) -> bool {
         if roles.iter().any(|r| r == "admin") {
             return true; // 管理员可见全部（知识库管理语义）
         }
         match self {
             Visibility::All => true,
-            Visibility::Depts(list) => list.iter().any(|d| d == dept),
+            Visibility::Roles(list) => {
+                list.iter().any(|r| roles.iter().any(|held| held == r))
+            }
         }
     }
 }
@@ -326,7 +328,6 @@ impl KbStore {
     pub async fn search(
         &self,
         query: &str,
-        dept: &str,
         roles: &[String],
         top_k: usize,
     ) -> Vec<SearchHit> {
@@ -342,7 +343,7 @@ impl KbStore {
                 .values()
                 .filter(|c| {
                     docs.get(&c.doc_id)
-                        .map(|m| m.visibility.is_visible_to(dept, roles))
+                        .map(|m| m.visibility.is_visible_to(roles))
                         .unwrap_or(false)
                 })
                 .cloned()

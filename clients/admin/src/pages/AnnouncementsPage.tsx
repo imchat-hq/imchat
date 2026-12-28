@@ -1,30 +1,38 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Button, Input, Modal, Select, Table, Tag, message } from 'antd';
-import type { ColumnsType } from 'antd/es/table';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Modal as AntModal, message } from 'antd';
 import {
+  adminUsers,
   createAnnouncement,
   getAnnouncementStats,
   listAnnouncements,
+  listDepartments,
+  listRoles,
   previewAnnouncementAudience,
   publishAnnouncement,
   updateAnnouncement,
   withdrawAnnouncement,
+  type AdminUser,
   type Announcement,
   type AnnouncementAudience,
   type AnnouncementInput,
   type AnnouncementStats,
   type AnnouncementStatus,
+  type Department,
+  type Role,
 } from '../api';
-import { useI18n, type Locale, type MessageKey, type TranslateParams } from '../i18n';
+import Icon from '../components/Icons';
+import Modal from '../components/Modal';
+import { useI18n, type MessageKey, type TranslateParams } from '../i18n';
+import './AnnouncementsPage.css';
 
 type TranslateFn = (key: MessageKey, params?: TranslateParams) => string;
 
-const STATUS_META: Record<AnnouncementStatus, { labelKey: MessageKey; color: string }> = {
-  draft: { labelKey: 'announcements.status.draft', color: 'default' },
-  scheduled: { labelKey: 'announcements.status.scheduled', color: 'blue' },
-  publishing: { labelKey: 'announcements.status.publishing', color: 'processing' },
-  published: { labelKey: 'announcements.status.published', color: 'success' },
-  withdrawn: { labelKey: 'announcements.status.withdrawn', color: 'default' },
+const STATUS_META: Record<AnnouncementStatus, { labelKey: MessageKey; cls: string; icon: string }> = {
+  draft: { labelKey: 'announcements.status.draft', cls: '', icon: 'edit' },
+  scheduled: { labelKey: 'announcements.status.scheduled', cls: 'info', icon: 'clock' },
+  publishing: { labelKey: 'announcements.status.publishing', cls: 'warn', icon: 'activity' },
+  published: { labelKey: 'announcements.status.published', cls: 'ok', icon: 'bell' },
+  withdrawn: { labelKey: 'announcements.status.withdrawn', cls: 'bad', icon: 'close' },
 };
 
 const PRIORITY_OPTIONS: { value: number; labelKey: MessageKey }[] = [
@@ -34,16 +42,19 @@ const PRIORITY_OPTIONS: { value: number; labelKey: MessageKey }[] = [
   { value: 3, labelKey: 'announcements.priority.highest' },
 ];
 
-function fmtTime(ms: number | null | undefined, locale: Locale): string {
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function fmtTime(ms: number | null | undefined): string {
   if (!ms) return '—';
-  return new Intl.DateTimeFormat(locale, {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(new Date(ms));
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function fmtDate(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 }
 
 function toMs(localDateTime: string): number | undefined {
@@ -55,8 +66,7 @@ function toMs(localDateTime: string): number | undefined {
 function toLocalInput(ms?: number | null): string {
   if (!ms) return '';
   const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 interface EditorState {
@@ -65,11 +75,13 @@ interface EditorState {
   body: string;
   priority: number;
   all: boolean;
-  rolesText: string;
-  orgIdsText: string;
-  userIdsText: string;
+  roleIds: string[];
+  orgIds: string[];
+  userIds: string[];
   payloadText: string;
   expireAt: string;
+  createdBy?: string;
+  createdAt?: number;
 }
 
 const EMPTY_EDITOR: EditorState = {
@@ -77,29 +89,19 @@ const EMPTY_EDITOR: EditorState = {
   body: '',
   priority: 0,
   all: true,
-  rolesText: '',
-  orgIdsText: '',
-  userIdsText: '',
+  roleIds: [],
+  orgIds: [],
+  userIds: [],
   payloadText: '{}',
   expireAt: '',
 };
 
-function splitList(text: string): string[] {
-  return text
-    .split(/[\s,，;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-}
-
 function buildAudience(e: EditorState): AnnouncementAudience {
   const aud: AnnouncementAudience = {};
   if (e.all) aud.all = true;
-  const roles = splitList(e.rolesText);
-  if (roles.length) aud.role_ids = roles;
-  const orgs = splitList(e.orgIdsText);
-  if (orgs.length) aud.org_ids = orgs;
-  const users = splitList(e.userIdsText);
-  if (users.length) aud.user_ids = users;
+  if (e.roleIds.length) aud.role_ids = e.roleIds;
+  if (e.orgIds.length) aud.org_ids = e.orgIds;
+  if (e.userIds.length) aud.user_ids = e.userIds;
   return aud;
 }
 
@@ -135,7 +137,7 @@ function buildInput(e: EditorState, t: TranslateFn): AnnouncementInput {
 }
 
 export default function AnnouncementsPage() {
-  const { t, locale } = useI18n();
+  const { t } = useI18n();
   const [rows, setRows] = useState<Announcement[]>([]);
   const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>('');
@@ -143,11 +145,16 @@ export default function AnnouncementsPage() {
   const [saving, setSaving] = useState(false);
   const [previewTotal, setPreviewTotal] = useState<number | null>(null);
   const [previewing, setPreviewing] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [publishTarget, setPublishTarget] = useState<Announcement | null>(null);
   const [publishAt, setPublishAt] = useState('');
   const [publishPreview, setPublishPreview] = useState<number | null>(null);
   const [publishing, setPublishing] = useState(false);
   const [stats, setStats] = useState<AnnouncementStats | null>(null);
+  const [statsTarget, setStatsTarget] = useState<Announcement | null>(null);
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [depts, setDepts] = useState<Department[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -168,24 +175,44 @@ export default function AnnouncementsPage() {
     void refresh();
   }, [refresh]);
 
+  const loadAudienceOptions = useCallback(() => {
+    void Promise.allSettled([listRoles(), listDepartments(), adminUsers()]).then(([r, d, u]) => {
+      if (r.status === 'fulfilled') setRoles(r.value.roles);
+      if (d.status === 'fulfilled') setDepts(d.value);
+      if (u.status === 'fulfilled') setUsers(u.value);
+    });
+  }, []);
+
+  const closeEditor = () => {
+    setEditor(null);
+    setPreviewTotal(null);
+    setPreviewOpen(false);
+  };
+
   const openCreate = () => {
     setPreviewTotal(null);
+    setPreviewOpen(false);
+    loadAudienceOptions();
     setEditor({ ...EMPTY_EDITOR });
   };
 
   const openEdit = (a: Announcement) => {
     setPreviewTotal(null);
+    setPreviewOpen(false);
+    loadAudienceOptions();
     setEditor({
       id: a.id,
       title: a.title,
       body: a.body,
       priority: a.priority,
       all: a.audience?.all === true,
-      rolesText: (a.audience?.role_ids ?? a.audience?.roles ?? []).join(', '),
-      orgIdsText: (a.audience?.org_ids ?? []).join(', '),
-      userIdsText: (a.audience?.user_ids ?? []).join(', '),
+      roleIds: [...(a.audience?.role_ids ?? a.audience?.roles ?? [])],
+      orgIds: [...(a.audience?.org_ids ?? [])],
+      userIds: [...(a.audience?.user_ids ?? [])],
       payloadText: JSON.stringify(a.payload ?? {}, null, 2),
       expireAt: toLocalInput(a.expire_at),
+      createdBy: a.created_by,
+      createdAt: a.created_at,
     });
   };
 
@@ -194,12 +221,76 @@ export default function AnnouncementsPage() {
     [editor],
   );
 
+  const roleName = (id: string) => roles.find((r) => r.id === id)?.name ?? id;
+  const deptName = (id: string) => depts.find((d) => d.id === id)?.name ?? id;
+  const userName = (id: string) => {
+    const u = users.find((x) => x.id === id);
+    return u ? u.username : id;
+  };
+
+  const audienceLabelOf = (aud: AnnouncementAudience | undefined): string => {
+    const a = aud ?? {};
+    if (a.all === true) return t('announcements.field.allAudience');
+    const parts: string[] = [];
+    const sep = t('announcements.audience.sep');
+    const roleIds = a.role_ids ?? a.roles ?? [];
+    if (roleIds.length) {
+      parts.push(t('announcements.audience.rolesPrefix') + roleIds.map(roleName).join(sep));
+    }
+    if ((a.org_ids ?? []).length) {
+      parts.push(t('announcements.audience.orgsPrefix') + (a.org_ids ?? []).map(deptName).join(sep));
+    }
+    if ((a.user_ids ?? []).length) {
+      parts.push(t('announcements.audience.usersPrefix') + (a.user_ids ?? []).map(userName).join(sep));
+    }
+    return parts.length ? parts.join(' + ') : t('announcements.audience.none');
+  };
+
+  const audienceTags = (aud: AnnouncementAudience | undefined): ReactNode => {
+    const a = aud ?? {};
+    const tags: ReactNode[] = [];
+    if (a.all === true) {
+      tags.push(
+        <span key="all" className="tag info">
+          {t('announcements.field.allAudience')}
+        </span>,
+      );
+    }
+    const roleIds = a.role_ids ?? a.roles ?? [];
+    if (roleIds.length) {
+      tags.push(
+        <span key="roles" className="tag" title={roleIds.join(', ')}>
+          {t('announcements.audience.roleCount', { count: roleIds.length })}
+        </span>,
+      );
+    }
+    if ((a.org_ids ?? []).length) {
+      tags.push(
+        <span key="orgs" className="tag" title={(a.org_ids ?? []).join(', ')}>
+          {t('announcements.audience.orgCount', { count: (a.org_ids ?? []).length })}
+        </span>,
+      );
+    }
+    if ((a.user_ids ?? []).length) {
+      tags.push(
+        <span key="users" className="tag" title={(a.user_ids ?? []).join(', ')}>
+          {t('announcements.audience.userCount', { count: (a.user_ids ?? []).length })}
+        </span>,
+      );
+    }
+    if (!tags.length) {
+      return <span className="tag">{t('announcements.audience.none')}</span>;
+    }
+    return <>{tags}</>;
+  };
+
   const doPreviewEditor = async () => {
     if (!editorAudience) return;
     setPreviewing(true);
     try {
       const res = await previewAnnouncementAudience(editorAudience);
       setPreviewTotal(res.total);
+      setPreviewOpen(true);
     } catch (err) {
       message.error(err instanceof Error ? err.message : t('announcements.error.previewFailed'));
     } finally {
@@ -207,11 +298,12 @@ export default function AnnouncementsPage() {
     }
   };
 
-  const doSave = async () => {
+  const doSave = async (publishAfter: boolean) => {
     if (!editor) return;
     setSaving(true);
     try {
       const input = buildInput(editor, t);
+      let saved: Announcement;
       if (editor.id) {
         const patch: Partial<AnnouncementInput> = {
           title: input.title,
@@ -221,14 +313,17 @@ export default function AnnouncementsPage() {
           audience: input.audience,
         };
         if (input.expire_at) patch.expire_at = input.expire_at;
-        await updateAnnouncement(editor.id, patch);
+        saved = await updateAnnouncement(editor.id, patch);
         message.success(t('announcements.success.updated'));
       } else {
-        await createAnnouncement(input);
+        saved = await createAnnouncement(input);
         message.success(t('announcements.success.draftCreated'));
       }
-      setEditor(null);
+      closeEditor();
       await refresh();
+      if (publishAfter) {
+        await openPublish(saved);
+      }
     } catch (err) {
       message.error(err instanceof Error ? err.message : t('announcements.error.saveFailed'));
     } finally {
@@ -270,9 +365,18 @@ export default function AnnouncementsPage() {
   };
 
   const doWithdraw = (a: Announcement) => {
-    Modal.confirm({
+    AntModal.confirm({
       title: t('announcements.withdraw.title'),
-      content: t('announcements.withdraw.content', { title: a.title }),
+      content: (
+        <div className="alert warn">
+          <Icon name="zap" size="sm" />
+          <div>
+            {t('announcements.withdraw.contentLead')}
+            <b>{a.title}</b>
+            {t('announcements.withdraw.contentTail')}
+          </div>
+        </div>
+      ),
       okText: t('announcements.withdraw.ok'),
       okButtonProps: { danger: true },
       cancelText: t('announcements.action.cancel'),
@@ -291,292 +395,598 @@ export default function AnnouncementsPage() {
   const openStats = async (a: Announcement) => {
     try {
       const res = await getAnnouncementStats(a.id);
+      setStatsTarget(a);
       setStats(res);
     } catch (err) {
       message.error(err instanceof Error ? err.message : t('announcements.error.statsFailed'));
     }
   };
 
-  const columns: ColumnsType<Announcement> = [
-    {
-      title: t('announcements.col.title'),
-      dataIndex: 'title',
-      ellipsis: true,
-      render: (title: string, row) => (
-        <div>
-          <div style={{ fontWeight: 600 }}>{title}</div>
-          <div style={{ fontSize: 12, color: '#888' }}>
-            {t('announcements.col.meta', {
-              priority: row.priority,
-              targets: row.total_targets || '—',
-            })}
+  const closeStats = () => {
+    setStats(null);
+    setStatsTarget(null);
+  };
+
+  const toggleAudienceId = (
+    field: 'roleIds' | 'orgIds' | 'userIds',
+    id: string,
+  ) => {
+    if (!editor) return;
+    const cur = editor[field];
+    const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+    if (field === 'roleIds') setEditor({ ...editor, roleIds: next });
+    else if (field === 'orgIds') setEditor({ ...editor, orgIds: next });
+    else setEditor({ ...editor, userIds: next });
+    setPreviewTotal(null);
+  };
+
+  const renderAudiencePicker = (
+    options: { id: string; label: string }[],
+    selected: string[],
+    field: 'roleIds' | 'orgIds' | 'userIds',
+  ) => {
+    const known = new Set(options.map((o) => o.id));
+    const merged = [
+      ...options,
+      ...selected.filter((id) => !known.has(id)).map((id) => ({ id, label: id })),
+    ];
+    return merged.map((o) => (
+      <label key={o.id} className="ann-role-pick">
+        <input
+          type="checkbox"
+          checked={selected.includes(o.id)}
+          onChange={() => toggleAudienceId(field, o.id)}
+        />
+        {o.label}
+      </label>
+    ));
+  };
+
+  /* ==================== 新建 / 编辑公告（整页，含员工端预览） ==================== */
+  if (editor) {
+    const editing = !!editor.id;
+    const currentAudience = editorAudience ?? {};
+    const pushHint = previewing
+      ? t('announcements.preview.calculating')
+      : previewTotal !== null
+        ? t('announcements.edit.pushHint', {
+            count: previewTotal,
+            audience: audienceLabelOf(currentAudience),
+          })
+        : t('announcements.edit.pushHintUnknown');
+    const previewMeta = editor.createdBy
+      ? `${fmtDate(editor.createdAt ?? Date.now())} · ${editor.createdBy}`
+      : fmtDate(editor.createdAt ?? Date.now());
+    const roleOptions = roles.map((r) => ({ id: r.id, label: `${r.name}（${r.id}）` }));
+    const deptOptions = depts.map((d) => ({ id: d.id, label: `${d.name}（${d.id}）` }));
+    const userOptions = users.map((u) => ({
+      id: u.id,
+      label: `${u.display_name || u.username}（${u.username} / ${u.id}）`,
+    }));
+
+    return (
+      <div className="ann-page ann-edit page-fill">
+        <div className="page-head ann-edit-head">
+          <button type="button" className="btn" onClick={closeEditor}>
+            <Icon name="chevron" size="sm" className="ann-back-ico" />
+            {t('announcements.edit.back')}
+          </button>
+          <div className="ann-edit-title">
+            <h1>
+              {editing
+                ? t('announcements.modal.editTitle')
+                : t('announcements.modal.createTitle')}
+            </h1>
+            <p>
+              {editing
+                ? t('announcements.edit.subEdit', { title: editor.title })
+                : t('announcements.edit.subCreate')}
+            </p>
+          </div>
+          <div className="actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={previewing}
+              onClick={() => void doPreviewEditor()}
+            >
+              {previewing
+                ? t('announcements.preview.calculating')
+                : t('announcements.action.previewAudience')}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={saving}
+              onClick={() => void doSave(false)}
+            >
+              {t('announcements.action.saveDraft')}
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              disabled={saving}
+              onClick={() => void doSave(true)}
+            >
+              <Icon name="check" size="sm" />
+              {t('announcements.action.saveAndPublish')}
+            </button>
           </div>
         </div>
-      ),
-    },
-    {
-      title: t('announcements.col.status'),
-      dataIndex: 'status',
-      width: 110,
-      render: (s: AnnouncementStatus) => (
-        <Tag color={STATUS_META[s]?.color ?? 'default'}>
-          {STATUS_META[s] ? t(STATUS_META[s].labelKey) : s}
-        </Tag>
-      ),
-    },
-    {
-      title: t('announcements.col.createdAt'),
-      dataIndex: 'created_at',
-      width: 150,
-      render: (v: number) => fmtTime(v, locale),
-    },
-    {
-      title: t('announcements.col.publishedAt'),
-      width: 150,
-      render: (_, row) => fmtTime(row.dispatched_at ?? row.publish_at, locale),
-    },
-    {
-      title: t('announcements.col.actions'),
-      width: 300,
-      render: (_, row) => {
-        const editable = row.status === 'draft' || row.status === 'scheduled';
-        const publishable = editable;
-        const withdrawable = row.status !== 'withdrawn';
-        return (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            {editable && (
-              <Button size="small" onClick={() => openEdit(row)}>
-                {t('announcements.action.edit')}
-              </Button>
-            )}
-            {publishable && (
-              <Button size="small" type="primary" onClick={() => void openPublish(row)}>
-                {row.status === 'scheduled'
-                  ? t('announcements.action.scheduleOrPublish')
-                  : t('announcements.action.publish')}
-              </Button>
-            )}
-            {withdrawable && row.status !== 'draft' && (
-              <Button size="small" danger onClick={() => doWithdraw(row)}>
-                {t('announcements.action.withdraw')}
-              </Button>
-            )}
-            <Button size="small" onClick={() => void openStats(row)}>
-              {t('announcements.action.stats')}
-            </Button>
-          </div>
-        );
-      },
-    },
-  ];
 
-  return (
-    <div style={{ padding: 24 }}>
-      <div style={{ display: 'flex', alignItems: 'center', marginBottom: 16, gap: 12 }}>
-        <h2 style={{ margin: 0, flex: 1 }}>{t('nav.announcements')}</h2>
-        <Select
-          value={statusFilter}
-          style={{ width: 150 }}
-          onChange={(v) => setStatusFilter(v)}
-          options={[
-            { value: '', label: t('announcements.filter.all') },
-            { value: 'draft', label: t(STATUS_META.draft.labelKey) },
-            { value: 'scheduled', label: t(STATUS_META.scheduled.labelKey) },
-            { value: 'publishing', label: t(STATUS_META.publishing.labelKey) },
-            { value: 'published', label: t(STATUS_META.published.labelKey) },
-            { value: 'withdrawn', label: t(STATUS_META.withdrawn.labelKey) },
-          ]}
-        />
-        <Button onClick={() => void refresh()}>{t('announcements.action.refresh')}</Button>
-        <Button type="primary" onClick={openCreate}>
-          {t('announcements.action.create')}
-        </Button>
-      </div>
-
-      <Table
-        rowKey="id"
-        loading={loading}
-        columns={columns}
-        dataSource={rows}
-        pagination={false}
-        locale={{ emptyText: t('announcements.empty') }}
-      />
-
-      <Modal
-        open={editor !== null}
-        title={editor?.id ? t('announcements.modal.editTitle') : t('announcements.modal.createTitle')}
-        width={640}
-        confirmLoading={saving}
-        onCancel={() => setEditor(null)}
-        onOk={() => void doSave()}
-        okText={t('announcements.action.saveDraft')}
-        cancelText={t('announcements.action.cancel')}
-      >
-        {editor && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <label>
-              {t('announcements.field.title')}
-              <Input
-                value={editor.title}
-                maxLength={200}
-                onChange={(e) => setEditor({ ...editor, title: e.target.value })}
-                placeholder={t('announcements.field.titlePlaceholder')}
-              />
-            </label>
-            <label>
-              {t('announcements.field.body')}
-              <Input.TextArea
-                rows={4}
-                value={editor.body}
-                maxLength={4000}
-                onChange={(e) => setEditor({ ...editor, body: e.target.value })}
-                placeholder={t('announcements.field.bodyPlaceholder')}
-              />
-            </label>
-            <label>
-              {t('announcements.field.priority')}
-              <Select
-                style={{ width: '100%' }}
-                value={editor.priority}
-                options={PRIORITY_OPTIONS.map((o) => ({
-                  value: o.value,
-                  label: t(o.labelKey),
-                }))}
-                onChange={(v) => setEditor({ ...editor, priority: v })}
-              />
-            </label>
-            <div style={{ border: '1px solid #eee', borderRadius: 6, padding: 10 }}>
-              <div style={{ fontWeight: 600, marginBottom: 8 }}>{t('announcements.field.audience')}</div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <input
-                  type="checkbox"
-                  checked={editor.all}
-                  onChange={(e) => setEditor({ ...editor, all: e.target.checked })}
-                />
-                {t('announcements.field.allAudience')}
-              </label>
-              <div style={{ marginTop: 8 }}>{t('announcements.field.roleIds')}</div>
-              <Input
-                value={editor.rolesText}
-                onChange={(e) => setEditor({ ...editor, rolesText: e.target.value })}
-                placeholder="admin, user"
-              />
-              <div style={{ marginTop: 8 }}>{t('announcements.field.orgIds')}</div>
-              <Input
-                value={editor.orgIdsText}
-                onChange={(e) => setEditor({ ...editor, orgIdsText: e.target.value })}
-                placeholder="UUID, UUID"
-              />
-              <div style={{ marginTop: 8 }}>{t('announcements.field.userIds')}</div>
-              <Input
-                value={editor.userIdsText}
-                onChange={(e) => setEditor({ ...editor, userIdsText: e.target.value })}
-                placeholder="UUID, UUID"
-              />
-              <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 10 }}>
-                <Button size="small" loading={previewing} onClick={() => void doPreviewEditor()}>
-                  {t('announcements.action.previewAudience')}
-                </Button>
-                {previewTotal !== null && (
-                  <span style={{ color: '#1677ff' }}>
-                    {t('announcements.preview.estimate', { count: previewTotal })}
-                  </span>
-                )}
+        <div className="ann-edit-grid">
+          <div className="card ann-edit-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('announcements.edit.contentTitle')}</h3>
               </div>
             </div>
-            <label>
-              {t('announcements.field.payload')}
-              <Input.TextArea
-                rows={3}
-                value={editor.payloadText}
-                onChange={(e) => setEditor({ ...editor, payloadText: e.target.value })}
-                placeholder='{"deep_link":"/chat"}'
-              />
-            </label>
-            <label>
-              {t('announcements.field.expireAt')}
-              <Input
-                type="datetime-local"
-                value={editor.expireAt}
-                onChange={(e) => setEditor({ ...editor, expireAt: e.target.value })}
-              />
-            </label>
+            <div className="form-grid ann-edit-form">
+              <div className="field full">
+                <label>{t('announcements.field.title')}</label>
+                <input
+                  className="input"
+                  value={editor.title}
+                  maxLength={200}
+                  placeholder={t('announcements.field.titlePlaceholder')}
+                  onChange={(e) => setEditor({ ...editor, title: e.target.value })}
+                />
+                <span className="hint">{editor.title.length} / 200</span>
+              </div>
+              <div className="field full">
+                <label>{t('announcements.field.body')}</label>
+                <textarea
+                  className="json-area ann-body-area"
+                  rows={6}
+                  value={editor.body}
+                  maxLength={4000}
+                  placeholder={t('announcements.field.bodyPlaceholder')}
+                  onChange={(e) => setEditor({ ...editor, body: e.target.value })}
+                />
+                <span className="hint">{editor.body.length} / 4000</span>
+              </div>
+              <div className="field">
+                <label>{t('announcements.field.priority')}</label>
+                <select
+                  className="select"
+                  value={editor.priority}
+                  onChange={(e) => setEditor({ ...editor, priority: Number(e.target.value) })}
+                >
+                  {PRIORITY_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {t(o.labelKey)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="field">
+                <label>{t('announcements.field.expireAt')}</label>
+                <input
+                  className="input mono"
+                  type="datetime-local"
+                  value={editor.expireAt}
+                  onChange={(e) => setEditor({ ...editor, expireAt: e.target.value })}
+                />
+              </div>
+              <div className="field full">
+                <label>{t('announcements.field.audience')}</label>
+                <label className="ann-check-item">
+                  <input
+                    type="checkbox"
+                    checked={editor.all}
+                    onChange={(e) => {
+                      setEditor({ ...editor, all: e.target.checked });
+                      setPreviewTotal(null);
+                    }}
+                  />
+                  {t('announcements.field.allAudience')}
+                </label>
+                <div className="ann-section-label">
+                  {t('announcements.audience.rolesLabel')}
+                </div>
+                <div className="ann-role-picks">
+                  {renderAudiencePicker(roleOptions, editor.roleIds, 'roleIds')}
+                </div>
+                <div className="ann-section-label">
+                  {t('announcements.audience.orgsLabel')}
+                </div>
+                <div className="ann-role-picks">
+                  {renderAudiencePicker(deptOptions, editor.orgIds, 'orgIds')}
+                </div>
+                <div className="ann-section-label">
+                  {t('announcements.audience.usersLabel')}
+                </div>
+                <div className="ann-role-picks ann-users-picks">
+                  {renderAudiencePicker(userOptions, editor.userIds, 'userIds')}
+                </div>
+              </div>
+              <div className="field full">
+                <label>{t('announcements.field.payload')}</label>
+                <textarea
+                  className="json-area ann-payload-area"
+                  rows={4}
+                  spellCheck={false}
+                  value={editor.payloadText}
+                  onChange={(e) => setEditor({ ...editor, payloadText: e.target.value })}
+                />
+                <span className="hint">{t('announcements.edit.payloadHint')}</span>
+              </div>
+            </div>
+            <div className="cfg-foot">
+              <span className="hint">{pushHint}</span>
+              <button
+                type="button"
+                className="btn"
+                disabled={saving}
+                onClick={() => void doSave(false)}
+              >
+                {t('announcements.action.saveDraft')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={saving}
+                onClick={() => void doSave(true)}
+              >
+                {t('announcements.action.saveAndPublish')}
+              </button>
+            </div>
           </div>
-        )}
-      </Modal>
 
-      <Modal
-        open={publishTarget !== null}
-        title={t('announcements.publish.title')}
-        onCancel={() => setPublishTarget(null)}
-        onOk={() => void doPublish()}
-        confirmLoading={publishing}
-        okText={
-          publishAt
-            ? t('announcements.publish.okSchedule')
-            : t('announcements.publish.okNow')
-        }
-        cancelText={t('announcements.action.cancel')}
-      >
-        {publishTarget && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div>
-              {t('announcements.publish.announcement')}
-              <b>{publishTarget.title}</b>
+          <div className="card ann-preview-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('announcements.edit.previewTitle')}</h3>
+                <div className="sub">{t('announcements.edit.previewSub')}</div>
+              </div>
             </div>
-            <div>
-              {t('announcements.publish.audienceEstimate')}
-              {publishPreview === null
-                ? t('announcements.publish.calculating')
-                : t('announcements.publish.people', { count: publishPreview })}
+            <div className="card-body">
+              <div className="preview-brand">
+                <div className="ann-preview-tags">
+                  <span className={`tag ${editor.priority >= 2 ? 'warn' : ''}`}>
+                    {t('announcements.field.priority')} {editor.priority}
+                  </span>
+                  {audienceTags(currentAudience)}
+                </div>
+                <b className="ann-preview-title">
+                  {editor.title.trim() || t('announcements.edit.previewTitlePlaceholder')}
+                </b>
+                <p className="ann-preview-body">
+                  {editor.body || t('announcements.edit.previewBodyPlaceholder')}
+                </p>
+                <div className="muted ann-preview-meta">{previewMeta}</div>
+              </div>
+              <ul className="notes-list">
+                <li>{t('announcements.edit.note1')}</li>
+                <li>{t('announcements.edit.note2')}</li>
+                <li>{t('announcements.edit.note3')}</li>
+                <li>{t('announcements.edit.note4')}</li>
+              </ul>
             </div>
-            <div style={{ color: '#fa8c16' }}>
-              {t('announcements.publish.warning')}
-            </div>
-            <label>
-              {t('announcements.publish.scheduleLabel')}
-              <Input
-                type="datetime-local"
-                value={publishAt}
-                onChange={(e) => setPublishAt(e.target.value)}
-              />
-            </label>
           </div>
-        )}
-      </Modal>
+        </div>
 
-      <Modal
-        open={stats !== null}
-        title={t('announcements.stats.title')}
-        footer={null}
-        onCancel={() => setStats(null)}
-      >
-        {stats && (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-            <div>
-              {t('announcements.stats.status', {
-                status: STATUS_META[stats.status] ? t(STATUS_META[stats.status].labelKey) : stats.status,
-              })}
+        {/* ==================== 预估覆盖人数 ==================== */}
+        {previewOpen && previewTotal !== null && (
+          <Modal
+            title={t('announcements.preview.title')}
+            width={440}
+            onClose={() => setPreviewOpen(false)}
+            footer={
+              <div className="ann-modal-foot">
+                <button type="button" className="btn" onClick={() => setPreviewOpen(false)}>
+                  {t('announcements.action.cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => setPreviewOpen(false)}
+                >
+                  {t('announcements.action.gotIt')}
+                </button>
+              </div>
+            }
+          >
+            <div className="ann-modal">
+              <div className="muted ann-preview-aud">{audienceLabelOf(currentAudience)}</div>
+              <div className="ann-gauge ann-gauge-single">
+                <span>{t('announcements.preview.covered')}</span>
+                <b>{t('announcements.publish.people', { count: previewTotal })}</b>
+              </div>
+              <div className="hint ann-preview-note">{t('announcements.preview.note')}</div>
             </div>
-            <div>{t('announcements.stats.snapshot', { version: stats.snapshot_version ?? '—' })}</div>
-            <div>{t('announcements.stats.totalTargets', { count: stats.total_targets })}</div>
-            <div>{t('announcements.stats.total', { count: stats.total })}</div>
-            <div>{t('announcements.stats.read', { count: stats.read })}</div>
-            <div>{t('announcements.stats.unread', { count: stats.unread })}</div>
-            <div>{t('announcements.stats.deleted', { count: stats.deleted })}</div>
-            <div>
-              {t('announcements.stats.dispatchStatus', {
-                status: stats.dispatch?.status ?? '—',
-              })}
+          </Modal>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="ann-page page-fill">
+      <div className="page-head">
+        <div>
+          <h1>{t('nav.announcements')}</h1>
+          <p>{t('announcements.desc.lead')}</p>
+        </div>
+        <div className="actions">
+          <button type="button" className="btn" onClick={() => void refresh()}>
+            <Icon name="refresh" size="sm" />
+            {t('announcements.action.refresh')}
+          </button>
+          <button type="button" className="btn primary" onClick={openCreate}>
+            <Icon name="plus" size="sm" />
+            {t('announcements.action.create')}
+          </button>
+        </div>
+      </div>
+
+      <div className="card ann-card">
+        <div className="toolbar">
+          <select
+            className="select ann-status-filter"
+            value={statusFilter}
+            aria-label={t('announcements.col.status')}
+            onChange={(e) => setStatusFilter(e.target.value)}
+          >
+            <option value="">{t('announcements.filter.all')}</option>
+            <option value="draft">{t(STATUS_META.draft.labelKey)}</option>
+            <option value="scheduled">{t(STATUS_META.scheduled.labelKey)}</option>
+            <option value="publishing">{t(STATUS_META.publishing.labelKey)}</option>
+            <option value="published">{t(STATUS_META.published.labelKey)}</option>
+            <option value="withdrawn">{t(STATUS_META.withdrawn.labelKey)}</option>
+          </select>
+          <span className="grow" />
+          <span className="muted ann-count">
+            {t('announcements.count', { count: rows.length })}
+          </span>
+        </div>
+
+        <div className="ann-list">
+          {loading && rows.length === 0 ? (
+            <div className="ann-empty">…</div>
+          ) : rows.length === 0 ? (
+            <div className="ann-empty">{t('announcements.empty')}</div>
+          ) : (
+            rows.map((row) => {
+              const meta = STATUS_META[row.status] ?? STATUS_META.draft;
+              const editable = row.status === 'draft' || row.status === 'scheduled';
+              const publishable = row.status === 'draft' || row.status === 'scheduled';
+              const withdrawable =
+                row.status === 'scheduled' ||
+                row.status === 'publishing' ||
+                row.status === 'published';
+              const showStats = row.status !== 'draft';
+              const publishTime = row.publish_at ?? row.dispatched_at;
+              return (
+                <div key={row.id} className="ann">
+                  <span className={`ann-ico ${meta.cls}`}>
+                    <Icon name={meta.icon} />
+                  </span>
+                  <div className="ann-body">
+                    <div className="ann-title">
+                      <b>{row.title}</b>
+                      <span className={`tag ${meta.cls}`}>{t(meta.labelKey)}</span>
+                      <span className={`tag ${row.priority >= 2 ? 'warn' : ''}`}>
+                        {t('announcements.field.priority')} {row.priority}
+                      </span>
+                      {row.expire_at ? (
+                        <span className="tag">
+                          {t('announcements.list.expireAt', { time: fmtTime(row.expire_at) })}
+                        </span>
+                      ) : null}
+                    </div>
+                    {row.body && <p>{row.body}</p>}
+                    <div className="ann-meta">
+                      <span>
+                        <Icon name="users" size="sm" />
+                        {audienceLabelOf(row.audience)}
+                      </span>
+                      {publishTime ? (
+                        <span>
+                          <Icon name="clock" size="sm" />
+                          {row.status === 'scheduled'
+                            ? t('announcements.list.scheduledAt')
+                            : t('announcements.list.publishedAt')}
+                          {fmtTime(publishTime)}
+                        </span>
+                      ) : null}
+                      <span>{t('announcements.list.createdAt', { time: fmtTime(row.created_at) })}</span>
+                      {row.total_targets > 0 ? (
+                        <span>
+                          {t('announcements.list.targets', { count: row.total_targets })}
+                        </span>
+                      ) : null}
+                      <span className="ann-audience">
+                        <span>{t('announcements.list.audiencePrefix')}</span>
+                        {audienceTags(row.audience)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="ann-actions">
+                    {publishable && (
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        onClick={() => void openPublish(row)}
+                      >
+                        {t('announcements.action.publish')}
+                      </button>
+                    )}
+                    {withdrawable && (
+                      <button type="button" className="btn sm" onClick={() => doWithdraw(row)}>
+                        {t('announcements.action.withdraw')}
+                      </button>
+                    )}
+                    {editable && (
+                      <button type="button" className="btn sm" onClick={() => openEdit(row)}>
+                        {t('announcements.action.edit')}
+                      </button>
+                    )}
+                    {showStats && (
+                      <button type="button" className="btn sm" onClick={() => void openStats(row)}>
+                        {t('announcements.action.stats')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* ==================== 发布公告 ==================== */}
+      {publishTarget !== null && (
+        <Modal
+          title={t('announcements.publish.title')}
+          width={520}
+          onClose={() => setPublishTarget(null)}
+          footer={
+            <div className="ann-modal-foot">
+              <button type="button" className="btn" onClick={() => setPublishTarget(null)}>
+                {t('announcements.action.cancel')}
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={publishing}
+                onClick={() => void doPublish()}
+              >
+                {(() => {
+                  const ms = toMs(publishAt);
+                  return ms && ms > Date.now()
+                    ? t('announcements.publish.okSchedule')
+                    : t('announcements.publish.okNow');
+                })()}
+              </button>
             </div>
+          }
+        >
+          <div className="ann-modal">
+            <div className="ann-publish-info">
+              <div className="alert">
+                <Icon name="bell" size="sm" />
+                <div>
+                  <b>{t('announcements.publish.announcement')}</b>
+                  {publishTarget.title}
+                  <br />
+                  <b>{t('announcements.publish.audienceLabel')}</b>
+                  {audienceLabelOf(publishTarget.audience)}
+                </div>
+              </div>
+              <div className="field">
+                <label>{t('announcements.publish.estimateLabel')}</label>
+                <div className="field-row">
+                  <span className="tag info">
+                    {publishPreview === null
+                      ? t('announcements.publish.calculating')
+                      : t('announcements.publish.people', { count: publishPreview })}
+                  </span>
+                  <span className="hint">{t('announcements.publish.estimateHint')}</span>
+                </div>
+              </div>
+              <div className="field">
+                <label>{t('announcements.publish.scheduleLabel')}</label>
+                <input
+                  className="input mono"
+                  type="datetime-local"
+                  value={publishAt}
+                  onChange={(e) => setPublishAt(e.target.value)}
+                />
+              </div>
+              <div className="alert warn">
+                <Icon name="zap" size="sm" />
+                <div>{t('announcements.publish.warning')}</div>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* ==================== 阅读统计 ==================== */}
+      {stats !== null && (
+        <Modal
+          title={t('announcements.stats.title')}
+          width={520}
+          onClose={closeStats}
+          footer={
+            <div className="ann-modal-foot">
+              <button type="button" className="btn primary" onClick={closeStats}>
+                {t('announcements.action.close')}
+              </button>
+            </div>
+          }
+        >
+          <div className="ann-modal">
+            {statsTarget && <div className="ann-stats-title">{statsTarget.title}</div>}
+            <div className="ann-stats-head">
+              <span className={`tag ${STATUS_META[stats.status]?.cls ?? ''}`}>
+                {STATUS_META[stats.status] ? t(STATUS_META[stats.status].labelKey) : stats.status}
+              </span>
+              <span className="tag">
+                {t('announcements.stats.snapshot', { version: stats.snapshot_version ?? '—' })}
+              </span>
+              {statsTarget && (
+                <span className="tag">
+                  {t('announcements.field.priority')} {statsTarget.priority}
+                </span>
+              )}
+              <span className="tag">
+                {t('announcements.stats.dispatchStatus', {
+                  status: stats.dispatch?.status ?? '—',
+                })}
+              </span>
+            </div>
+            <div className="ann-gauge-row">
+              <div className="ann-gauge">
+                <span>{t('announcements.stats.gauge.targets')}</span>
+                <b>{stats.total_targets}</b>
+              </div>
+              <div className="ann-gauge">
+                <span>{t('announcements.stats.gauge.total')}</span>
+                <b>{stats.total}</b>
+              </div>
+              <div className="ann-gauge">
+                <span>{t('announcements.stats.gauge.read')}</span>
+                <b>{stats.read}</b>
+              </div>
+              <div className="ann-gauge">
+                <span>{t('announcements.stats.gauge.unread')}</span>
+                <b>{stats.unread}</b>
+              </div>
+              <div className="ann-gauge">
+                <span>{t('announcements.stats.gauge.deleted')}</span>
+                <b>{stats.deleted}</b>
+              </div>
+            </div>
+            <dl className="kv ann-stats-kv">
+              <div>
+                <dt>{t('announcements.stats.dispatchId')}</dt>
+                <dd className="mono">
+                  {stats.dispatch?.dispatch_id ?? statsTarget?.dispatch_id ?? '—'}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('announcements.stats.dispatchedAt')}</dt>
+                <dd className="mono">{statsTarget ? fmtTime(statsTarget.dispatched_at) : '—'}</dd>
+              </div>
+              <div>
+                <dt>{t('announcements.field.audience')}</dt>
+                <dd>{statsTarget ? audienceLabelOf(statsTarget.audience) : '—'}</dd>
+              </div>
+              <div>
+                <dt>{t('announcements.field.expireAt')}</dt>
+                <dd className="mono">{statsTarget ? fmtTime(statsTarget.expire_at) : '—'}</dd>
+              </div>
+            </dl>
             {stats.dispatch?.last_error && (
-              <div style={{ gridColumn: '1 / -1', color: '#ff4d4f' }}>
+              <div className="alert bad ann-stats-error">
                 {t('announcements.stats.lastError', { error: stats.dispatch.last_error })}
               </div>
             )}
           </div>
-        )}
-      </Modal>
+        </Modal>
+      )}
     </div>
   );
 }

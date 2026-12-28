@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Checkbox, Col, Form, Input, Row, Space, Switch, Table, Tag } from 'antd';
 import { Link } from 'react-router-dom';
 import {
   api,
@@ -11,9 +10,9 @@ import {
   type ModuleView,
   type Role,
 } from '../api';
-import Modal from '../components/Modal';
 import Icon, { MENU_ICON_NAMES } from '../components/Icons';
 import { useI18n } from '../i18n';
+import './ModulesPage.css';
 
 type ModalState = { kind: 'create' } | { kind: 'edit'; m: ModuleView } | null;
 
@@ -53,7 +52,7 @@ export default function ModulesPage() {
   const [modal, setModal] = useState<ModalState>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY);
   const [emojiInput, setEmojiInput] = useState('');
-  // 拖拽排序状态：dragId = 被拖行；overId = 当前悬停的目标行
+  // 拖拽排序状态：dragId = 被拖卡片；overId = 当前悬停的目标卡片
   const [dragId, setDragId] = useState<string | null>(null);
   const [overId, setOverId] = useState<string | null>(null);
 
@@ -70,20 +69,22 @@ export default function ModulesPage() {
   }
   useEffect(reload, []);
 
-  async function apply(p: Promise<{ modules: ModuleView[] }>, msg: string) {
+  async function apply(p: Promise<{ modules: ModuleView[] }>, msg: string): Promise<boolean> {
     setError('');
     setNotice('');
     try {
       const v = await p;
       setModules(v.modules);
       setNotice(msg);
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : t('modules.error.saveFailed'));
+      return false;
     }
   }
 
   function toggleEnabled(m: ModuleView) {
-    apply(
+    void apply(
       updateModule(m.id, { enabled: !m.enabled }),
       m.enabled
         ? t('modules.notice.disabled', { label: m.label })
@@ -99,7 +100,7 @@ export default function ModulesPage() {
     const to = ids.indexOf(targetId);
     if (from < 0 || to < 0) return;
     ids.splice(to, 0, ...ids.splice(from, 1));
-    apply(reorderModules(ids), t('modules.notice.reordered'));
+    void apply(reorderModules(ids), t('modules.notice.reordered'));
   }
 
   function onDragStart(e: React.DragEvent, id: string) {
@@ -176,7 +177,7 @@ export default function ModulesPage() {
       return;
     }
     if (modal?.kind === 'create') {
-      apply(
+      void apply(
         createModule({
           id,
           label,
@@ -187,9 +188,11 @@ export default function ModulesPage() {
           roles: draft.roles,
         }),
         t('modules.notice.created', { label }),
-      ).then(() => setModal(null));
+      ).then((ok) => {
+        if (ok) setModal(null);
+      });
     } else if (modal?.kind === 'edit') {
-      apply(
+      void apply(
         updateModule(modal.m.id, {
           label,
           icon: draft.icon.trim(),
@@ -200,7 +203,9 @@ export default function ModulesPage() {
           roles: draft.roles,
         }),
         t('modules.notice.updated', { label }),
-      ).then(() => setModal(null));
+      ).then((ok) => {
+        if (ok) setModal(null);
+      });
     }
   }
 
@@ -208,7 +213,9 @@ export default function ModulesPage() {
     if (!window.confirm(t('modules.confirm.delete', { label: m.label }))) {
       return;
     }
-    apply(deleteModule(m.id), t('modules.notice.deleted', { label: m.label }));
+    void apply(deleteModule(m.id), t('modules.notice.deleted', { label: m.label })).then((ok) => {
+      if (ok) setModal(null);
+    });
   }
 
   /** 授予该模块可见性的角色（all_menus 或 menu_ids 含该模块） */
@@ -219,207 +226,107 @@ export default function ModulesPage() {
   if (error && !modules) return <div className="page-error">{error}</div>;
   if (!modules) return <div className="page-center">{t('modules.loading')}</div>;
 
-  return (
-    <div className="page-fill">
-      <h2 className="page-title">{t('nav.modules')}</h2>
-      <p className="page-desc">
-        {t('modules.desc.lead')}
-        <Link to="/roles">{t('modules.desc.link')}</Link>
-        {t('modules.desc.tail')}
-      </p>
-      {notice && <div className="form-notice">{notice}</div>}
-      {error && !modal && <div className="form-error">{error}</div>}
+  const readyLabel = locale === 'zh-CN' ? '就绪' : 'Ready';
 
-      <div className="page-toolbar">
-        <div className="cell-sub">{t('modules.count', { count: modules.length })}</div>
-        <Button type="primary" onClick={openCreate}>
-          {t('modules.add')}
-        </Button>
-      </div>
+  /* ==================== 新增 / 编辑菜单（整页，含员工端预览） ==================== */
+  if (modal) {
+    const editing = modal.kind === 'edit';
+    const previewReady = editing ? draft.ready : false;
+    const previewLabel = draft.label.trim() || t('modules.edit.placeholderName');
+    const previewRoute = draft.route.trim() || t('modules.edit.placeholderRoute');
+    const otherModules = modules.filter((m) => !editing || m.id !== modal.m.id);
+    return (
+      <div className="modules-page modules-edit page-fill">
+        <div className="page-head modules-edit-head">
+          <button type="button" className="btn" onClick={() => setModal(null)}>
+            <Icon name="chevron" className="ico sm mod-back-ico" />
+            {t('modules.edit.back')}
+          </button>
+          <div className="modules-edit-title">
+            <h1>
+              {editing
+                ? t('modules.modal.editTitle', { id: modal.m.id })
+                : t('modules.modal.createTitle')}
+            </h1>
+            <p>
+              {editing
+                ? t('modules.edit.editSub', { id: modal.m.id })
+                : t('modules.edit.createSub')}
+            </p>
+          </div>
+          <div className="actions">
+            {editing && (
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => remove(modal.m)}
+              >
+                {t('modules.edit.delete')}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => setModal(null)}>
+              {t('modules.action.cancel')}
+            </button>
+            <button type="button" className="btn primary" onClick={submit}>
+              <Icon name="check2" className="ico sm" />
+              {t('modules.action.save')}
+            </button>
+          </div>
+        </div>
 
-      <Card className="page-fill-card">
-        <Table<ModuleView>
-          rowKey="id"
-          dataSource={modules}
-          pagination={false}
-          size="middle"
-          columns={[
-            {
-              title: t('modules.col.order'),
-              width: 72,
-              render: (_, __, idx) => (
-                <div className="drag-handle" title={t('modules.col.dragTitle')}>
-                  <span className="drag-grip">⠿</span>
-                  <span className="cell-sub">{idx + 1}</span>
-                </div>
-              ),
-            },
-            {
-              title: t('modules.col.menu'),
-              width: 250,
-              render: (_, m) => (
-                <>
-                  <div className="cell-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <Icon name={m.icon} />
-                    {m.label}
-                    {!m.ready && <Tag color="orange">{t('modules.tag.inDevelopment')}</Tag>}
-                  </div>
-                  {m.description && <div className="cell-sub">{m.description}</div>}
-                </>
-              ),
-            },
-            { title: 'ID', width: 110, dataIndex: 'id', render: (v: string) => <span className="mono cell-sub">{v}</span> },
-            { title: t('modules.col.route'), width: 130, dataIndex: 'route', render: (v: string) => <span className="mono cell-sub">{v}</span> },
-            {
-              title: t('modules.col.status'),
-              width: 100,
-              render: (_, m) => (
-                <>
-                  <Switch size="small" checked={m.enabled} onChange={() => toggleEnabled(m)} />
-                  <div className="cell-sub" style={{ marginTop: 6 }}>
-                    {m.enabled ? t('modules.status.enabled') : t('modules.status.disabled')}
-                  </div>
-                </>
-              ),
-            },
-            {
-              title: t('modules.col.visibility'),
-              render: (_, m) => {
-                const grants = grantingRoles(m);
-                return (
-                  <>
-                    <Space size={2} wrap>
-                      {grants.length === 0 && <span className="cell-sub">{t('modules.visibility.none')}</span>}
-                      {grants.map((r) => (
-                        <Tag
-                          key={r.id}
-                          color={r.all_menus ? 'green' : undefined}
-                          title={
-                            r.all_menus
-                              ? t('modules.visibility.roleAllTitle', { name: r.name })
-                              : t('modules.visibility.roleMenuTitle', { name: r.name, id: r.id })
-                          }
-                        >
-                          {r.name}
-                          {r.all_menus && t('modules.visibility.roleAllBadge')}
-                        </Tag>
-                      ))}
-                    </Space>
-                    {m.roles.length > 0 && (
-                      <div className="cell-sub" style={{ marginTop: 6 }}>
-                        {t('modules.visibility.configRestriction', {
-                          roles: m.roles.join(locale === 'zh-CN' ? '、' : ', '),
-                        })}
-                      </div>
-                    )}
-                  </>
-                );
-              },
-            },
-            {
-              title: t('modules.col.actions'),
-              width: 120,
-              render: (_, m) => (
-                <Space size={0}>
-                  <Button type="link" size="small" onClick={() => openEdit(m)}>
-                    {t('modules.action.edit')}
-                  </Button>
-                  <Button type="link" size="small" danger onClick={() => remove(m)}>
-                    {t('modules.action.delete')}
-                  </Button>
-                </Space>
-              ),
-            },
-          ]}
-          rowClassName={(m) => `${dragId === m.id ? 'drag-src' : ''}${overId === m.id && dragId && dragId !== m.id ? ' drop-target' : ''}`}
-          onRow={(m) => ({
-            draggable: true,
-            onDragStart: (e) => onDragStart(e, m.id),
-            onDragOver: (e) => onDragOver(e, m.id),
-            onDragLeave: () => {
-              if (overId === m.id) setOverId(null);
-            },
-            onDrop: (e) => onDrop(e, m.id),
-            onDragEnd: onDragEnd,
-          })}
-        />
-      </Card>
+        <div className="modules-edit-grid">
+          <div className="card modules-edit-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('modules.edit.infoTitle')}</h3>
+              </div>
+            </div>
+            {error && <div className="form-error modules-edit-error">{error}</div>}
+            <div className="form-grid modules-edit-form">
+              <div className="field">
+                <label>{t('modules.field.idLabel')}</label>
+                <input
+                  className="input mono"
+                  placeholder={t('modules.field.idPlaceholder')}
+                  value={draft.id}
+                  disabled={editing}
+                  onChange={(e) => setDraft({ ...draft, id: e.target.value })}
+                />
+                <span className="hint">{t('modules.edit.idHint')}</span>
+              </div>
+              <div className="field">
+                <label>{t('modules.field.nameLabel')}</label>
+                <input
+                  className="input"
+                  placeholder={t('modules.field.namePlaceholder')}
+                  value={draft.label}
+                  maxLength={16}
+                  onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>{t('modules.field.routeLabel')}</label>
+                <input
+                  className="input mono"
+                  placeholder={t('modules.field.routePlaceholder')}
+                  value={draft.route}
+                  onChange={(e) => setDraft({ ...draft, route: e.target.value })}
+                />
+                <span className="hint">{t('modules.edit.routeHint')}</span>
+              </div>
+              <div className="field">
+                <label>{t('modules.field.descriptionLabel')}</label>
+                <input
+                  className="input"
+                  placeholder={t('modules.field.descriptionPlaceholder')}
+                  value={draft.description}
+                  onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+                />
+              </div>
 
-      {/* ==================== 新增/编辑菜单 ==================== */}
-      {modal && draft && (
-        <Modal
-          title={
-            modal.kind === 'create'
-              ? t('modules.modal.createTitle')
-              : t('modules.modal.editTitle', { id: modal.m.id })
-          }
-          onClose={() => setModal(null)}
-          width={560}
-          footer={
-            <Space>
-              <Button onClick={() => setModal(null)}>{t('modules.action.cancel')}</Button>
-              <Button type="primary" onClick={submit}>
-                {modal.kind === 'create' ? t('modules.action.create') : t('modules.action.save')}
-              </Button>
-            </Space>
-          }
-        >
-          {error && <div className="form-error">{error}</div>}
-          <Form layout="vertical">
-            <Row gutter={16}>
-              <Col span={12}>
-                <Form.Item
-                  label={t('modules.field.idLabel')}
-                  required
-                  extra={modal.kind === 'edit' ? t('modules.field.idExtra') : undefined}
-                >
-                  <Input
-                    placeholder={t('modules.field.idPlaceholder')}
-                    value={draft.id}
-                    disabled={modal.kind === 'edit'}
-                    onChange={(e) => setDraft({ ...draft, id: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item label={t('modules.field.nameLabel')} required>
-                  <Input
-                    placeholder={t('modules.field.namePlaceholder')}
-                    value={draft.label}
-                    maxLength={16}
-                    onChange={(e) => setDraft({ ...draft, label: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item label={t('modules.field.routeLabel')} required>
-                  <Input
-                    className="mono"
-                    placeholder={t('modules.field.routePlaceholder')}
-                    value={draft.route}
-                    onChange={(e) => setDraft({ ...draft, route: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-              <Col span={12}>
-                <Form.Item label={t('modules.field.descriptionLabel')}>
-                  <Input
-                    placeholder={t('modules.field.descriptionPlaceholder')}
-                    value={draft.description}
-                    onChange={(e) => setDraft({ ...draft, description: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-
-          <div className="form-field">
-            <span className="form-label">{t('modules.field.iconLabel')}</span>
-            <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-              <span className="icon-preview" title={t('modules.field.iconPreviewTitle')}>
-                <Icon name={draft.icon} size="lg" />
-              </span>
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <div className="icon-picker">
+              <div className="field full">
+                <label>{t('modules.field.iconLabel')}</label>
+                <div className="icon-picker modules-icon-picker">
                   {MENU_ICON_NAMES.map((n) => (
                     <button
                       key={n}
@@ -432,9 +339,13 @@ export default function ModulesPage() {
                     </button>
                   ))}
                 </div>
-                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                  <Input
-                    size="small"
+                <div className="modules-icon-row">
+                  <span className="muted modules-icon-cur">{t('modules.edit.currentIcon')}</span>
+                  <span className="icon-preview" title={t('modules.field.iconPreviewTitle')}>
+                    <Icon name={draft.icon} size="lg" />
+                  </span>
+                  <input
+                    className="input"
                     placeholder={t('modules.field.emojiPlaceholder')}
                     value={emojiInput}
                     onChange={(e) => setEmojiInput(e.target.value)}
@@ -445,57 +356,264 @@ export default function ModulesPage() {
                       }
                     }}
                   />
-                  <Button size="small" onClick={useEmoji}>
+                  <button type="button" className="btn sm" onClick={useEmoji}>
                     {t('modules.action.use')}
-                  </Button>
+                  </button>
                 </div>
               </div>
-            </div>
-          </div>
 
-          <div className="form-field">
-            <span className="form-label">{t('modules.field.roleRestrictionLabel')}</span>
-            <div className="role-pick">
-              {roles.map((r) => (
-                <label key={r.id} className={`chip-pick${draft.roles.includes(r.id) ? ' on' : ''}`}>
-                  <input
-                    type="checkbox"
-                    checked={draft.roles.includes(r.id)}
-                    onChange={() =>
-                      setDraft({
-                        ...draft,
-                        roles: draft.roles.includes(r.id)
-                          ? draft.roles.filter((x) => x !== r.id)
-                          : [...draft.roles, r.id],
-                      })
-                    }
+              <div className="field full">
+                <label>{t('modules.field.roleRestrictionLabel')}</label>
+                <div className="modules-role-picks">
+                  {roles.map((r) => (
+                    <label
+                      key={r.id}
+                      className={`modules-role-pick${draft.roles.includes(r.id) ? ' on' : ''}`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={draft.roles.includes(r.id)}
+                        onChange={() =>
+                          setDraft({
+                            ...draft,
+                            roles: draft.roles.includes(r.id)
+                              ? draft.roles.filter((x) => x !== r.id)
+                              : [...draft.roles, r.id],
+                          })
+                        }
+                      />
+                      {t('modules.edit.roleOption', { name: r.name, id: r.id })}
+                    </label>
+                  ))}
+                  {roles.length === 0 && (
+                    <span className="cell-sub">{t('modules.roles.empty')}</span>
+                  )}
+                </div>
+                <span className="hint">{t('modules.edit.roleHint')}</span>
+              </div>
+
+              <div className="field">
+                <label>{t('modules.edit.enabledState')}</label>
+                <div className="field-row">
+                  <button
+                    type="button"
+                    className={`switch${draft.enabled ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={draft.enabled}
+                    aria-label={t('modules.field.enabledCheckbox')}
+                    onClick={() => setDraft({ ...draft, enabled: !draft.enabled })}
                   />
-                  {r.name}
-                  <span className="chip-id mono">{r.id}</span>
-                </label>
-              ))}
-              {roles.length === 0 && <span className="cell-sub">{t('modules.roles.empty')}</span>}
+                  <span className="hint">{t('modules.field.enabledCheckbox')}</span>
+                </div>
+              </div>
+              {editing && (
+                <div className="field">
+                  <label>{t('modules.edit.readyState')}</label>
+                  <div className="field-row">
+                    <button
+                      type="button"
+                      className={`switch${draft.ready ? ' on' : ''}`}
+                      role="switch"
+                      aria-checked={draft.ready}
+                      aria-label={t('modules.field.readyCheckbox')}
+                      onClick={() => setDraft({ ...draft, ready: !draft.ready })}
+                    />
+                    <span className="hint">{t('modules.field.readyCheckbox')}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="cfg-foot modules-edit-foot">
+              <span className="hint">{t('modules.edit.footerHint')}</span>
+              <button type="button" className="btn primary" onClick={submit}>
+                {t('modules.action.save')}
+              </button>
             </div>
           </div>
 
-          <Space size={24}>
-            <Checkbox
-              checked={draft.enabled}
-              onChange={(e) => setDraft({ ...draft, enabled: e.target.checked })}
-            >
-              {t('modules.field.enabledCheckbox')}
-            </Checkbox>
-            {modal.kind === 'edit' && (
-              <Checkbox
-                checked={draft.ready}
-                onChange={(e) => setDraft({ ...draft, ready: e.target.checked })}
+          <div className="card modules-preview-card">
+            <div className="card-head">
+              <div>
+                <h3>{t('modules.edit.previewTitle')}</h3>
+                <div className="sub">{t('modules.edit.previewSub')}</div>
+              </div>
+            </div>
+            <div className="card-body">
+              <div className="phone-prev">
+                <div className="pv-top">
+                  <Icon name="msg" />
+                  {t('modules.edit.appName')}
+                </div>
+                {otherModules.map((m) => (
+                  <div
+                    key={m.id}
+                    className="pv-item"
+                    style={m.enabled ? undefined : { opacity: 0.45 }}
+                  >
+                    <Icon name={m.icon} />
+                    <span>{m.label}</span>
+                    {!m.ready && (
+                      <span className="tag warn pv-tag">{t('modules.tag.inDevelopment')}</span>
+                    )}
+                  </div>
+                ))}
+                <div
+                  className="pv-item"
+                  style={
+                    draft.enabled
+                      ? undefined
+                      : { opacity: 0.45, border: '1px dashed var(--line-2)' }
+                  }
+                >
+                  <Icon name={draft.icon || 'file'} />
+                  <span>{previewLabel}</span>
+                  {!previewReady && (
+                    <span className="tag warn pv-tag">{t('modules.tag.inDevelopment')}</span>
+                  )}
+                </div>
+                <div className="pv-route">{previewRoute}</div>
+              </div>
+              <p className="hint modules-preview-note">{t('modules.edit.previewNote')}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  /* ==================== 菜单列表 ==================== */
+  return (
+    <div className="modules-page page-fill">
+      <div className="page-head">
+        <div>
+          <h1>{t('nav.modules')}</h1>
+          <p>
+            {t('modules.desc.lead')}
+            <Link to="/roles">{t('modules.desc.link')}</Link>
+            {t('modules.desc.tail')}
+          </p>
+        </div>
+        <div className="actions">
+          <button type="button" className="btn" onClick={reload}>
+            <Icon name="refresh" className="ico sm" />
+            {t('modules.action.reload')}
+          </button>
+          <button type="button" className="btn primary" onClick={openCreate}>
+            <Icon name="plus" className="ico sm" />
+            {t('modules.add')}
+          </button>
+        </div>
+      </div>
+      {notice && <div className="form-notice">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+
+      <div className="card modules-info-card">
+        <div className="card-body modules-info">
+          <span className="muted modules-count">
+            {t('modules.count', { count: modules.length })}
+          </span>
+          <span className="tag">{t('modules.info.dragTag')}</span>
+          <span className="muted modules-sync-note">{t('modules.info.syncNote')}</span>
+        </div>
+      </div>
+
+      {modules.length === 0 ? (
+        <div className="card">
+          <div className="card-body muted">—</div>
+        </div>
+      ) : (
+        <div className="mod-grid">
+          {modules.map((m) => {
+            const grants = grantingRoles(m);
+            const cls = [
+              'mod-card',
+              dragId === m.id ? 'dragging' : '',
+              overId === m.id && dragId && dragId !== m.id ? 'drag-over' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return (
+              <div
+                key={m.id}
+                className={cls}
+                draggable
+                onDragStart={(e) => onDragStart(e, m.id)}
+                onDragOver={(e) => onDragOver(e, m.id)}
+                onDragLeave={() => {
+                  if (overId === m.id) setOverId(null);
+                }}
+                onDrop={(e) => onDrop(e, m.id)}
+                onDragEnd={onDragEnd}
               >
-                {t('modules.field.readyCheckbox')}
-              </Checkbox>
-            )}
-          </Space>
-          </Form>
-        </Modal>
+                <div className="mod-head">
+                  <span className="drag-grip" title={t('modules.col.dragTitle')}>
+                    <Icon name="menu" className="ico sm" />
+                  </span>
+                  <span className="mod-icon">
+                    <Icon name={m.icon} />
+                  </span>
+                  <div className="mod-title">
+                    <b>{m.label}</b>
+                    <small>
+                      {m.id} · {m.route}
+                    </small>
+                  </div>
+                  <button
+                    type="button"
+                    className={`switch${m.enabled ? ' on' : ''}`}
+                    role="switch"
+                    aria-checked={m.enabled}
+                    aria-label={m.label}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleEnabled(m);
+                    }}
+                  />
+                </div>
+                <p>{m.description || '—'}</p>
+                <div className="mod-meta mod-meta-tags">
+                  <span className={`tag ${m.enabled ? 'ok' : ''}`}>
+                    <span className="dot" />
+                    {m.enabled ? t('modules.status.enabled') : t('modules.status.disabled')}
+                  </span>
+                  <span className={`tag ${m.ready ? 'info' : 'warn'}`}>
+                    {m.ready ? readyLabel : t('modules.tag.inDevelopment')}
+                  </span>
+                  <button
+                    type="button"
+                    className="link mod-edit-link"
+                    onClick={() => openEdit(m)}
+                  >
+                    {t('modules.action.edit')} →
+                  </button>
+                </div>
+                <div className="mod-meta mod-meta-visibility">
+                  <span className="muted mod-vis-label">{t('modules.col.visibility')}</span>
+                  <span className="mod-vis-tags">
+                    {grants.length === 0 ? (
+                      <span className="tag">{t('modules.visibility.none')}</span>
+                    ) : (
+                      grants.map((r) => (
+                        <span
+                          key={r.id}
+                          className={`tag ${r.all_menus ? 'info' : ''}`}
+                          title={
+                            r.all_menus
+                              ? t('modules.visibility.roleAllTitle', { name: r.name })
+                              : t('modules.visibility.roleMenuTitle', { name: r.name, id: r.id })
+                          }
+                        >
+                          {r.name}
+                          {r.all_menus && t('modules.visibility.roleAllBadge')}
+                        </span>
+                      ))
+                    )}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       )}
     </div>
   );

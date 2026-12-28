@@ -96,7 +96,7 @@
 
 - 可插拔 `AuthProvider`：`local` / `mock_ldap`（开发）/ LDAP / AD；OIDC、SAML 与扫码登录为预留入口（当前启用会明确报错）
 - 本地账号自助注册 + 管理员审核
-- 首启管理员引导：无启用中管理员时登录页自动显示「初始化管理员」，通过 `POST /api/v1/auth/bootstrap-admin` 创建首个管理员（重复初始化返回 409）
+- 首启管理员引导：开发环境支持登录页初始化。生产只允许使用受控的 `auth-service bootstrap-admin` 命令。
 - 普通用户自助修改本地账号密码（`POST /api/v1/auth/change-password`），改密后旧会话立即失效；LDAP/AD 账号需在企业目录修改
 - TOTP 动码令：绑定/验证/时间窗容差，种子 AES-256-GCM 信封加密落库
 - 登录锁定（5 次 / 15 分钟）、登录 IP 限流（支持 Redis 共享计数）
@@ -266,7 +266,19 @@ config-service :8088 ──→ PostgreSQL / data/config-center.json
 ## 快速开始
 
 > **快速体验（Docker Compose）**：已安装 Docker 的环境可直接执行
-> `docker compose -f deploy/compose/docker-compose.a.yml up -d --build`，一次启动 PostgreSQL、Redis、LiveKit 与全部 10 个服务。首次启动自动执行版本化数据库迁移；系统尚无启用中管理员时，登录页会显示「初始化管理员」入口用于创建首个管理员账号。生产部署请参考[构建与部署](#构建与部署)并设置 `EIM_ENV=production`。
+> `docker compose -f deploy/compose/docker-compose.a.yml up -d --build`，一次启动 PostgreSQL、Redis、LiveKit 与全部 10 个服务。首次启动自动执行版本化数据库迁移；开发环境尚未初始化时，登录页会显示「初始化管理员」。生产部署请设置 `EIM_ENV=production`，并参照下方的初始化流程。
+
+### 生产环境初始化管理员
+
+生产环境的网关和认证服务会关闭公开的管理员初始化入口。新建 PostgreSQL 实例时，在受信任的运维环境运行一次 `auth-service bootstrap-admin`。容器内对应的命令为 `/app/service bootstrap-admin`。命令使用该环境现有的认证服务配置和数据库连接，须用使用新版本镜像的一次性受控任务执行。
+
+通过临时 Secret 注入至少 32 字节的强随机 `EIM_BOOTSTRAP_ADMIN_TOKEN`，通过受保护的标准输入提供包含 `token`、`username` 和 `password` 的 JSON，可选 `display_name`。成功后移除临时 Secret。管理员创建记录与账号一起写入数据库，后续停用管理员不会重新开启初始化。升级前确认现有管理员可登录并保留独立恢复通路。
+
+自管 Nginx 入口可使用 [部署片段](deploy/compose/nginx/)。将 `access-log-format.conf` 放入 `http` 块，将 `block-bootstrap.conf` 放入每个员工端与管理端 `server` 块。用 `include` 引入文件时，将文件挂载到入口容器可读的位置，并在配置中填写容器内路径。
+
+将员工端和管理端实际使用的 `access_log` 格式设为 `imchat_no_query`，例如 `access_log /var/log/nginx/access.log imchat_no_query;`。检查 `server` 和 `location` 内的覆盖项，避免同时写入默认 `combined` 日志。管理入口的来源白名单和宿主机端口映射沿用各环境的部署配置。
+
+运行 `nginx -t` 后再重载。检查每个入口的初始化路径均返回 404，并用含虚构票据的请求确认访问日志保留路径、状态和耗时，且未记录票据。错误日志和集中采集另行核对。
 
 ### 前置要求
 
@@ -351,7 +363,7 @@ cd clients/admin && pnpm build   # dist/ 由 admin-service 托管
 
 演示账号（仅 mock_ldap）：`admin/admin123`、`zhangming/pass123`、`wangfang/pass123`。
 
-> 首次启动且系统尚无启用中管理员时，登录页会自动显示「初始化管理员」入口，用于创建首个管理员账号；创建后该入口自动关闭，后续可通过「安全设置 → 修改密码」自助修改本地账号密码。
+> 开发环境尚未初始化时，登录页会显示「初始化管理员」。生产环境使用受控命令。创建后可通过「安全设置 → 修改密码」自助修改本地账号密码。
 
 ### 5. 冒烟验证
 
@@ -515,6 +527,8 @@ openssl rand -base64 32
 - OpenLDAP 使用 `entryUUID`，AD 使用 `objectGUID`。目录标识默认由 Base DN 推导。首次同步前可以指定固定的目录标识。更换同一目录的搜索范围时保持该标识，并在目录更名或迁移前运行一次成功同步以绑定已有用户。
 - 同步刷新姓名和部门文本，保留 IM-Chat 用户 ID、应用角色、动码令和历史消息。AD 明确停用后撤销在线会话。目录范围内连续两轮完整同步均缺失的账号也会被停用。空结果保留旧状态，超过半数已关联账号缺失且涉及的在册目录达到 20 人时暂停按缺失停用。
 - 管理后台展示最近尝试、最近成功、读取和停用数量。目录不可用时，企业账号登录返回服务暂时不可用。
+- 保留至少一名启用中的本地管理员，作为与企业目录独立的恢复入口。账号管理会阻止禁用或降权最后一名本地管理员；LDAP 同步会继续执行目录撤权，并在缺少本地管理员时显示警告。
+- 已初始化的 PostgreSQL 实例若没有可用的本地管理员，运维人员可在宿主机或容器控制台运行 `auth-service recover-admin`。通过 Secret 临时注入独立的强随机 `EIM_ADMIN_RECOVERY_TOKEN`，从标准输入传入包含 `token`、新 `username`、新 `password` 的 JSON。命令仅创建新身份，成功后移除临时令牌。
 
 ### 存储切换
 
@@ -775,6 +789,16 @@ clients/desktop/
 
 ---
 
+### 附件病毒扫描与历史盘点
+
+为 `file-service` 设置 `EIM_FILE_CLAMD_ADDR=clamd:3310` 并重启。ClamAV TCP 端口只放在文件服务专用容器网络，启用病毒库更新。普通上传、磁盘分片和 S3 直传均先验证暂存内容，再发布文件。内容未确认安全时拒绝发布。启用扫描后，读取历史附件或换取下载票据前也要确认扫描结果。通过记录缓存 7 天，确认被隔离的对象保留原数据和元数据。
+
+启用扫描时上传上限最多为 2047 MiB。ClamAV 的 `StreamMaxLength`、`MaxFileSize` 需覆盖应用上限，并配置足够的 `MaxScanSize` 与 `MaxScanTime`，同时启用 `AlertExceedsMax`。单实例同时扫描 2 个文件，获取扫描槽最多等待 5 秒，扫描本身限时 660 秒。
+
+部署时用同一存储和扫描配置运行 `file-service scan-history`，按唯一内容汇总通过、拦截、超限和未验证的对象。处理未验证对象之后再复跑。处理签名误报或更新病毒库后需要重新判断时，可用 `file-service scan-history --rescan` 重新扫描。
+
+S3 客户端只持有 `staging/uploads/` 前缀下的会话写权限。服务端读取并验证字节数、SHA-256 和扫描结果，再将已验证的快照写到内容键。存储桶应保持私有，并对暂存前缀设置对象过期和未完成分片清理。升级前应允许旧版直传链接过期，或撤销旧版上传签名凭据。升级中的旧直传会话需要重新创建。
+
 ## 常见问题
 
 **登录返回 401，账号密码确认无误？**
@@ -827,7 +851,7 @@ clients/desktop/
 - AI 向量检索默认内置哈希向量，生产需配 `[llm].embed_base_url` 接真实 embedding 模型
 - 配置中心已接入 auth / meet / file / ai / admin（安全 / 会议 / 品牌为写穿透、中心优先）；im / gateway / task 未迁移，其运行态配置仍依赖 `data/*.json`，多副本需共享存储
 - 配置中心暂未接入网关代理，需直连 :8088
-- 文件病毒/内容扫描为空实现，无图片缩略图；会议 ASR 实时转写未实现
+- 图片缩略图和会议 ASR 实时转写未实现。
 - 移动端未开始；`toolbox` 模块为占位
 - 性能验证覆盖至单机 15,000 人在线稳定（15 分钟）与 20,000 人在线探测（180 秒）；更高容量、生产高可用与长时间稳定性仍需按实际环境验证
 

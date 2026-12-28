@@ -43,8 +43,6 @@ export interface ProfilePatch {
   bio?: string;
   avatar?: string;
   avatar_color?: string;
-  /** 部门：用户可自行维护（登录同步不覆盖） */
-  department?: string;
 }
 
 export interface MeInfo {
@@ -347,10 +345,10 @@ export const ErrCode = {
 
 // ==================== AI 助手（RAG） ====================
 
-/** 知识库文档可见范围 */
+/** 知识库文档可见范围（按角色 RBAC） */
 export type KbVisibility =
   | { mode: 'all' }
-  | { mode: 'depts'; dept_ids: string[] };
+  | { mode: 'roles'; role_ids: string[] };
 
 /** 知识库文档元数据 */
 export interface KbDoc {

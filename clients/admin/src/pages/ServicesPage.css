@@ -1,0 +1,206 @@
+/* 服务管理（ServicesPage）页面级样式，颜色全部走设计令牌 */
+
+.svc-collected {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* ---------- 节点资源卡 ---------- */
+.svc-node-card { margin-bottom: 16px; }
+.svc-res-row {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+.svc-res-item {
+  flex: 1;
+  min-width: 150px;
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.svc-res-item span {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.svc-res-item b {
+  display: block;
+  margin-top: 2px;
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 600;
+}
+.svc-bar-track {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--panel-3);
+  overflow: hidden;
+  margin-top: 8px;
+}
+.svc-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), #7dd3fc);
+  transition: width .4s ease;
+}
+.svc-bar-fill.ok { background: linear-gradient(90deg, #10b981, #34d399); }
+.svc-bar-fill.warn { background: linear-gradient(90deg, #f59e0b, #fbbf24); }
+.svc-bar-fill.danger { background: linear-gradient(90deg, #ef4444, #f87171); }
+
+.svc-host-kv {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0 24px;
+  margin-top: 14px;
+}
+
+.svc-alert { margin-bottom: 16px; }
+
+/* ---------- 实例注册表 ---------- */
+.svc-registry-card { margin-bottom: 16px; }
+.svc-registry-card .card-head { padding-bottom: 12px; }
+
+.svc-add-panel {
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+}
+.svc-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+.svc-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.svc-reg-error { margin: 0 18px 12px; }
+
+.svc-table { min-width: 900px; }
+.svc-inst-icon {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  background: var(--panel-3);
+  color: var(--text-2);
+}
+.svc-url { word-break: break-all; }
+.svc-ops { flex-wrap: wrap; justify-content: flex-end; }
+.svc-empty-cell {
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--muted);
+}
+
+.svc-registry-card .svc-registry-note {
+  margin: 0;
+  max-width: none;
+  padding: 12px 18px 16px;
+  border-top: 1px solid var(--line);
+}
+
+/* ---------- 新增实例弹窗 ---------- */
+.svc-add-form .svc-add-grid {
+  padding: 0;
+  border-bottom: none;
+}
+.svc-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+}
+
+/* ---------- 服务详情整页 ---------- */
+.svc-detail-title {
+  flex: 1;
+  min-width: 0;
+}
+.svc-detail-title h1 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.svc-detail-test { margin-bottom: 16px; }
+
+.svc-detail-gauges {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 16px;
+}
+.svc-detail-gauges .card-body { padding: 14px; }
+.svc-detail-gauges .svc-res-item { min-width: 0; }
+
+.svc-detail-grid {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: stretch;
+}
+.svc-detail-grid > .card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.svc-detail-grid > .card > .card-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.svc-detail-kv { margin-top: 0; }
+.svc-detail-kv > div {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr);
+  justify-content: initial;
+  gap: 12px;
+  padding: 4px 0;
+}
+.svc-detail-kv dd { text-align: left; }
+
+.svc-log-alert { margin-bottom: 12px; }
+.svc-log-view {
+  flex: 1;
+  min-height: 200px;
+  max-height: none;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 11px;
+  line-height: 1.7;
+  padding: 10px 14px;
+}
+.svc-log-empty {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-family: inherit;
+  font-size: 12px;
+  color: #93a4bd;
+}
+.svc-log-target { color: #93a4bd; }
+.svc-log-msg { color: #e2e8f0; }
+
+@media (max-width: 1100px) {
+  .svc-detail-gauges { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .svc-detail-grid { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 900px) {
+  .svc-host-kv { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 760px) {
+  .svc-form-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .svc-host-kv { grid-template-columns: 1fr; }
+  .svc-detail-gauges { grid-template-columns: 1fr; }
+}

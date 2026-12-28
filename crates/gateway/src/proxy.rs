@@ -184,7 +184,7 @@ pub async fn proxy_http(
                 if idempotent && is_gateway_failure(status) && idx + 1 < urls.len() {
                     state.registry.record_failure(upstream);
                     last_error = format!("HTTP {status}");
-                    tracing::warn!(%url, %status, "上游返回失败状态，切换下一实例");
+                    tracing::warn!(service, %status, "上游返回失败状态，切换下一实例");
                     continue;
                 }
                 state.registry.record_success(upstream);
@@ -193,8 +193,14 @@ pub async fn proxy_http(
             Err(e) => {
                 state.registry.record_failure(upstream);
                 timed_out = e.is_timeout();
-                last_error = e.to_string();
-                tracing::warn!(%url, error = %e, "代理转发失败");
+                last_error = if timed_out {
+                    "请求超时".into()
+                } else if e.is_connect() {
+                    "连接失败".into()
+                } else {
+                    "请求失败".into()
+                };
+                tracing::warn!(service, error_kind = %last_error, "代理转发失败");
                 // 连接失败（实例宕机）任何方法都可安全重试；
                 // 超时仅幂等请求重试（避免 POST 已执行但响应丢失时重复提交）
                 let retryable = e.is_connect() || (idempotent && e.is_timeout());
@@ -353,7 +359,11 @@ pub async fn proxy_stream(upstream: &str, req: Request) -> Response {
             out
         }
         Err(e) => {
-            tracing::error!("文件代理转发失败 {url}: {e}");
+            tracing::error!(
+                timeout = e.is_timeout(),
+                connect = e.is_connect(),
+                "文件代理转发失败"
+            );
             if e.is_timeout() {
                 (StatusCode::GATEWAY_TIMEOUT, "上游服务超时").into_response()
             } else {

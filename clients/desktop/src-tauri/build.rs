@@ -6,6 +6,8 @@ fn main() {
             "get_server_state",
             "probe_server",
             "set_server_urls",
+            "open_server_setup",
+            "show_notification",
             "set_session",
             "clear_session",
             "capture_screen",

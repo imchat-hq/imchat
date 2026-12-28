@@ -20,6 +20,8 @@ import BrandPage from './pages/BrandPage';
 import DeploymentPage from './pages/DeploymentPage';
 import ConfigCenterPage from './pages/ConfigCenterPage';
 import AnnouncementsPage from './pages/AnnouncementsPage';
+import LogsPage from './pages/LogsPage';
+import AppLogsPage from './pages/AppLogsPage';
 
 type GuardState =
   | { status: 'loading' }
@@ -90,6 +92,9 @@ export default function App() {
           <Route path="config/deployment" element={<DeploymentPage />} />
           <Route path="config/brand" element={<BrandPage />} />
           <Route path="config/config-center" element={<ConfigCenterPage />} />
+          {/* 日志与审计分组 */}
+          <Route path="logs" element={<LogsPage />} />
+          <Route path="logs/app" element={<AppLogsPage />} />
           {/* 旧路径重定向 */}
           <Route path="security" element={<Navigate to="/config/security" replace />} />
           <Route path="mail" element={<Navigate to="/config/mail" replace />} />

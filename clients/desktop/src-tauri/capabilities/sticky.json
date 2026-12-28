@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "sticky",
+  "description": "内置待办与邮件提醒窗口。",
+  "windows": [
+    "todo-sticky-*"
+  ],
+  "permissions": [
+    "allow-get-todo-sticky",
+    "allow-close-todo-sticky",
+    "allow-open-todo-page"
+  ]
+}

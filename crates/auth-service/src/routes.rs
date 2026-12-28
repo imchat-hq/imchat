@@ -70,7 +70,13 @@ pub struct AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new();
+    let router = if common::security::strict_security() {
+        router
+    } else {
+        router.route("/api/v1/auth/bootstrap-admin", post(bootstrap_admin))
+    };
+    router
         .route("/healthz", get(health))
         .route("/metrics", get(common::metrics::prometheus))
         .route("/api/v1/auth/public-config", get(public_config))
@@ -78,8 +84,6 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/refresh", post(refresh))
         .route("/api/v1/auth/logout", post(logout))
         .route("/api/v1/auth/register", post(register))
-        // 首启管理员初始化：仅在尚无启用中管理员时可用
-        .route("/api/v1/auth/bootstrap-admin", post(bootstrap_admin))
         // 已登录用户自助修改本地账号密码
         .route("/api/v1/auth/change-password", post(change_password))
         // 动码令绑定（需登录态；不再用账号密码换种子）
@@ -302,17 +306,112 @@ async fn login(
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<Response, ApiError> {
-    let mut resp = state
-        .service
-        .login_with_ip(&req, ip)
-        .await
-        .map_err(ApiError)?;
+    let audit = LoginAuditContext::from_request(&headers, ip);
+    let has_otp = req
+        .totp_code
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let result = state.service.login_with_ip(&req, ip).await;
+    match &result {
+        Ok(resp) => {
+            if !audit.skip {
+                let reason = if has_otp {
+                    "密码 + TOTP 验证通过"
+                } else if resp.mfa_bind_required {
+                    "密码验证通过（待绑定动码令）"
+                } else {
+                    "密码验证通过"
+                };
+                crate::login_audit::record_login(
+                    &req.username,
+                    true,
+                    reason,
+                    &audit.ip,
+                    &audit.user_agent,
+                    &audit.trace_id,
+                );
+            }
+        }
+        Err(err) => {
+            // 密码通过后客户端首次未携带动态口令属于正常两步流程，不记为失败登录
+            let is_mfa_challenge = matches!(err, AuthError::InvalidMfaCode) && !has_otp;
+            if !audit.skip && !is_mfa_challenge {
+                crate::login_audit::record_login(
+                    &req.username,
+                    false,
+                    login_failure_reason(err),
+                    &audit.ip,
+                    &audit.user_agent,
+                    &audit.trace_id,
+                );
+            }
+        }
+    }
+    let mut resp = result.map_err(ApiError)?;
     let refresh = resp.refresh_token.take();
     let expires_at = resp.refresh_expires_at;
     let response = Json(resp).into_response();
     Ok(attach_refresh_cookie(
         response, refresh, expires_at, &headers,
     ))
+}
+
+struct LoginAuditContext {
+    ip: String,
+    user_agent: String,
+    trace_id: String,
+    /// 管理后台登录代理会自行记录（含非 admin 拒绝等管理端原因），避免重复写入
+    skip: bool,
+}
+
+impl LoginAuditContext {
+    fn from_request(headers: &HeaderMap, ip: Option<std::net::IpAddr>) -> Self {
+        let ip = ip
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let user_agent = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let trace_id = headers
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
+        let admin_proxy = headers
+            .get("x-eim-admin-proxy")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false);
+        let skip = admin_proxy
+            && common::security::internal_token().is_some()
+            && common::security::internal_ok(headers);
+        Self {
+            ip,
+            user_agent,
+            trace_id,
+            skip,
+        }
+    }
+}
+
+fn login_failure_reason(err: &AuthError) -> &'static str {
+    match err {
+        AuthError::InvalidCredentials => "账号或密码错误",
+        AuthError::AccountLocked { .. } => "账号已锁定",
+        AuthError::RateLimited { .. } => "请求过于频繁",
+        AuthError::MfaRequired => "需先绑定动码令",
+        AuthError::InvalidMfaCode => "动态口令无效",
+        AuthError::AccountDisabled => "账号已停用",
+        AuthError::AccountPending => "账号待管理员审核",
+        AuthError::DirectoryUnavailable => "企业目录不可用",
+        AuthError::SessionUnavailable => "会话服务不可用",
+        AuthError::Internal(_) => "认证服务内部错误",
+        _ => "登录失败",
+    }
 }
 
 /// 刷新令牌（一次性消费，轮换签发新 access + refresh）
@@ -380,24 +479,28 @@ struct PublicConfigResponse {
 
 async fn public_config(State(state): State<AppState>) -> Json<PublicConfigResponse> {
     let policy = state.service.policy_store().current();
-    let needs_admin = state.service.bootstrap_needed().await.unwrap_or(false);
+    let needs_admin = !common::security::strict_security()
+        && state.service.bootstrap_needed().await.unwrap_or(false);
     Json(PublicConfigResponse {
         registration_enabled: policy.registration_enabled,
         needs_admin,
     })
 }
 
-/// 首启管理员初始化（无启用中管理员时公开可用；初始化完成后返回 409）
+/// 开发环境的首启管理员初始化。严格模式只允许本机控制面命令。
 async fn bootstrap_admin(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     Json(req): Json<BootstrapAdminRequest>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<StatusCode, Response> {
+    if common::security::strict_security() {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
     state
         .service
         .bootstrap_admin_with_ip(&req, ip)
         .await
-        .map_err(ApiError)?;
+        .map_err(|error| ApiError(error).into_response())?;
     Ok(StatusCode::CREATED)
 }
 
@@ -788,6 +891,8 @@ pub struct UpdateProfileRequest {
     pub bio: Option<String>,
     pub avatar: Option<String>,
     pub avatar_color: Option<String>,
+    /// 部门归属只能由管理员通过组织管理调整；个人资料接口仅用于显式拒绝该字段
+    #[serde(default)]
     pub department: Option<String>,
 }
 
@@ -797,6 +902,13 @@ fn build_profile_patch(
 ) -> Result<crate::auth::store::ProfilePatch, CodeError> {
     use crate::auth::store::ProfilePatch;
     let mut p = ProfilePatch::default();
+
+    // 部门归属：仅管理员可在组织管理中调整，个人资料接口拒绝修改
+    if req.department.is_some() {
+        return Err(CodeError::bad_request(
+            "部门归属由管理员维护，不能在个人资料中修改",
+        ));
+    }
 
     // 昵称：1~32 字符、去首尾空白、禁换行控制符
     if let Some(v) = req.display_name {
@@ -926,15 +1038,6 @@ fn build_profile_patch(
             return Err(CodeError::bad_request("头像底色应为 #rrggbb 格式"));
         }
         p.avatar_color = Some(c.to_string());
-    }
-
-    // 部门：≤32、禁换行；空 = 清空（部门由用户自行维护，登录同步不覆盖）
-    if let Some(v) = req.department {
-        let d = v.trim();
-        if d.chars().count() > 32 || d.contains('\n') || d.contains('\r') {
-            return Err(CodeError::bad_request("部门不能超过 32 个字符"));
-        }
-        p.department = Some(d.to_string());
     }
 
     if p.is_empty() {
@@ -1199,6 +1302,21 @@ async fn admin_patch_user(
         .apply_admin_patch(target, &clean)
         .await
         .map_err(|e| {
+            if matches!(e, crate::auth::store::UserStoreError::LastAdministrator) {
+                return CodeError(
+                    ErrorCode::Conflict,
+                    Some("不能禁用或降权最后一名启用中的管理员".into()),
+                );
+            }
+            if matches!(
+                e,
+                crate::auth::store::UserStoreError::LastLocalAdministrator
+            ) {
+                return CodeError(
+                    ErrorCode::Conflict,
+                    Some("请先启用另一名本地管理员，再禁用或降权此账号".into()),
+                );
+            }
             tracing::warn!(err = %e, "用户更新失败");
             CodeError(ErrorCode::Internal, None)
         })?

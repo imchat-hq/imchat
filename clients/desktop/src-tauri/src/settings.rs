@@ -49,6 +49,27 @@ pub fn allowed_origins() -> Vec<String> {
         .collect()
 }
 
+/// Compare origins including Tauri's platform-specific local application scheme.
+pub fn same_webview_origin(expected: &tauri::Url, destination: &tauri::Url) -> bool {
+    destination.username().is_empty()
+        && destination.password().is_none()
+        && destination.scheme() == expected.scheme()
+        && destination.host_str() == expected.host_str()
+        && destination.port_or_known_default() == expected.port_or_known_default()
+}
+
+pub fn is_gateway_origin_allowed(server: &str, destination: &tauri::Url) -> bool {
+    let Ok(server) = gateway_url(server) else {
+        return false;
+    };
+    same_webview_origin(&server, destination)
+}
+
+pub fn gateway_url(server: &str) -> Result<tauri::Url, String> {
+    validate_server_url(server)
+        .and_then(|url| tauri::Url::parse(&url).map_err(|error| error.to_string()))
+}
+
 /// 校验并规范化服务器地址（审计 S-04）：
 /// - 仅 https；本机调试允许 http；
 /// - 禁止 URL 内嵌账号密码；
@@ -62,7 +83,7 @@ pub fn validate_server_url(raw: &str) -> Result<String, String> {
     let host = url
         .host_str()
         .ok_or_else(|| "服务器地址缺少主机名".to_string())?;
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let is_local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
     match url.scheme() {
         "https" => {}
         "http" if is_local => {}
@@ -75,6 +96,9 @@ pub fn validate_server_url(raw: &str) -> Result<String, String> {
     };
     if !url.username().is_empty() || url.password().is_some() {
         return Err("服务器地址不能包含账号密码".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("服务器地址不能包含查询参数或片段".into());
     }
     let allowed = allowed_origins();
     if !allowed.is_empty() && !is_local {
@@ -121,7 +145,10 @@ impl SettingsStore {
             .unwrap_or_else(|| derive_ws_url(&server_url));
         let mut guard = self.data.lock().unwrap_or_else(|e| e.into_inner());
         let server_url = server_url.trim().to_string();
-        if guard.server_url == server_url && guard.ws_url == derived {
+        if guard.server_url == server_url
+            && guard.ws_url == derived
+            && uuid::Uuid::parse_str(&guard.session_scope).is_ok()
+        {
             return Ok(guard.clone());
         }
         let next = DesktopSettings {
@@ -256,5 +283,45 @@ mod tests {
         let store = SettingsStore::load(path);
         assert_eq!(store.get(), DesktopSettings::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod meeting_origin_tests {
+    use super::{is_gateway_origin_allowed, same_webview_origin};
+    use tauri::Url;
+
+    #[test]
+    fn local_shell_origin_is_checked_by_scheme_and_host() {
+        let shell = Url::parse("tauri://localhost/index.html").unwrap();
+        for (target, allowed) in [
+            ("tauri://localhost/sticky.html", true),
+            ("tauri://another-host/index.html", false),
+            ("https://localhost/index.html", false),
+            ("tauri://guest@localhost/index.html", false),
+            ("tauri://localhost:3819/index.html", false),
+        ] {
+            assert_eq!(
+                same_webview_origin(&shell, &Url::parse(target).unwrap()),
+                allowed,
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn meeting_navigation_requires_configured_origin() {
+        let server = "http://127.0.0.1:8080";
+        for (destination, expected) in [
+            ("http://127.0.0.1:8080/meetings/room/1", true),
+            ("http://127.0.0.1:8081/meetings/room/1", false),
+            ("https://127.0.0.1:8080/meetings/room/1", false),
+            ("http://user@127.0.0.1:8080/meetings/room/1", false),
+        ] {
+            assert_eq!(
+                is_gateway_origin_allowed(server, &Url::parse(destination).unwrap()),
+                expected
+            );
+        }
     }
 }

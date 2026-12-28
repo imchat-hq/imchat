@@ -789,7 +789,7 @@ impl BusSupervisor {
             }
             bus_mode @ (BusMode::Pubsub | BusMode::Stream) => {
                 if mode == DeploymentMode::Standalone {
-                    tracing::warn!(
+                    tracing::info!(
                         version = cfg.version,
                         "单机模式忽略 Redis 总线配置（部署模式需重启切换为 cluster）"
                     );
@@ -865,7 +865,7 @@ impl BusSupervisor {
                 }
             };
             let base = admin_url.trim_end_matches('/').to_string();
-            let mut warned = false;
+            let mut failures = 0u32;
             loop {
                 let dep: Result<CapabilityConfig<DeploymentParams>, _> =
                     fetch_capability(&client, &base, &token, "deployment").await;
@@ -873,17 +873,20 @@ impl BusSupervisor {
                     fetch_capability(&client, &base, &token, "bus").await;
                 match (dep, bus) {
                     (Ok(dep), Ok(bus)) => {
-                        if warned {
+                        if failures >= 3 {
                             tracing::info!("能力配置源已恢复");
-                            warned = false;
                         }
+                        failures = 0;
                         sup.apply_deployment(dep);
                         sup.apply_bus(bus).await;
                     }
                     (Err(e), _) | (_, Err(e)) => {
-                        if !warned {
-                            tracing::warn!(err = %e, "能力配置拉取失败（沿用当前配置）");
-                            warned = true;
+                        failures = failures.saturating_add(1);
+                        // 启动/重启瞬间管理端可能尚未就绪，连续失败达到阈值才升级为 WARN
+                        if failures == 3 {
+                            tracing::warn!(err = %e, "能力配置拉取连续失败，沿用当前配置（将自动重试）");
+                        } else {
+                            tracing::debug!(err = %e, "能力配置暂时拉取失败（沿用当前配置）");
                         }
                     }
                 }

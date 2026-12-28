@@ -1,0 +1,399 @@
+/* 组织架构页（原型部门树 / 部门详情 / 成员表格 / 审计） */
+
+.org-page .org-grid {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.org-page .org-tree-card,
+.org-page .org-detail-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.org-page .org-tree-card .card-head {
+  padding-bottom: 4px;
+}
+
+.org-page .org-search {
+  width: 140px;
+}
+
+.org-page .org-search .input {
+  height: 30px;
+  font-size: 12px;
+}
+
+.org-page .tree {
+  padding: 6px 8px 12px;
+  max-height: 620px;
+  overflow: auto;
+}
+
+.org-page .org-tree-empty {
+  padding: 14px;
+  font-size: 12px;
+}
+
+.org-page .tree-node {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.org-page .tree-node:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.org-page .tree-node.active {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.org-page .tree-node .si {
+  color: var(--muted);
+  width: 15px;
+  height: 15px;
+}
+
+.org-page .tree-node.active .si {
+  color: var(--accent);
+}
+
+.org-page .tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.org-page .tree-node .count {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-family: var(--mono);
+  flex: none;
+}
+
+.org-page .tree-caret,
+.org-page .tree-caret-space {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.org-page .tree-caret {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 4px;
+}
+
+.org-page .tree-caret .si {
+  width: 12px;
+  height: 12px;
+  transform: rotate(-90deg);
+  transition: transform .15s;
+}
+
+.org-page .tree-caret.open .si {
+  transform: rotate(0deg);
+}
+
+.org-page .tree-caret:hover {
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.org-page .tree-children {
+  margin-left: 17px;
+  padding-left: 10px;
+  border-left: 1px dashed var(--line);
+}
+
+.org-page .tree-node:hover .org-add-btn,
+.org-page .tree-node.active .org-add-btn,
+.org-page .tree-node:focus-visible .org-add-btn {
+  opacity: 1;
+}
+
+.org-page .tree-node .org-add-btn {
+  margin-left: 2px;
+}
+
+.org-page .org-detail {
+  flex: none;
+  min-height: 0;
+  overflow: visible;
+}
+
+.org-page .org-detail-empty {
+  min-height: 320px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.org-page .org-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 16px 18px;
+  margin: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.org-page .org-detail-title {
+  min-width: 0;
+}
+
+.org-page .org-detail-head h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.org-page .org-detail-desc {
+  color: var(--muted);
+  font-size: 12px;
+  margin-top: 3px;
+}
+
+.org-page .org-manager-inline {
+  margin-top: 6px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+}
+
+.org-page .org-detail-head .org-stats {
+  display: flex;
+  gap: 18px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.org-page .org-detail-head .org-stat {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+.org-page .org-detail-head .org-stat b {
+  display: block;
+  font-size: 17px;
+  font-family: var(--mono);
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.org-page .org-detail-head .org-stat span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.org-page .org-actions {
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.org-page .org-hint {
+  font-size: 11.5px;
+}
+
+.org-page .org-move-ico {
+  transform: rotate(-90deg);
+}
+
+.org-page .audit-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px dashed var(--line);
+  font-size: 12px;
+}
+
+.org-page .audit-row:last-child {
+  border-bottom: none;
+}
+
+.org-page .audit-row time {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 整页新建/编辑部门 */
+.org-edit-page .org-edit-head {
+  align-items: flex-start;
+}
+
+.org-edit-page .org-edit-head > .btn {
+  flex: none;
+  margin-top: 2px;
+}
+
+.org-edit-page .org-edit-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.org-edit-page .org-back-ico {
+  transform: rotate(90deg);
+}
+
+.org-edit-page .org-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.org-edit-page .org-edit-form {
+  padding: 16px 18px;
+  border-bottom: none;
+  gap: 14px 18px;
+}
+
+.org-edit-page .org-edit-form .field .hint {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.org-edit-page .org-edit-form .field .ant-select {
+  width: 100%;
+}
+
+.org-edit-page .org-children-body {
+  padding: 10px 18px 14px;
+}
+
+.org-edit-page .org-child-order {
+  font-size: 11px;
+}
+
+.org-edit-page .org-child-edit {
+  margin-left: auto;
+}
+
+.org-edit-page .org-edit-members-card .card-head {
+  padding-bottom: 12px;
+}
+
+.org-edit-page .org-members-table {
+  border-top: 1px solid var(--line);
+}
+
+.org-edit-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.org-edit-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.org-modal .org-modal-alert {
+  margin-top: 12px;
+}
+
+.org-page .org-members-table {
+  min-width: 520px;
+}
+
+.org-page .org-audit-block {
+  padding: 14px 18px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.org-page .section-label {
+  font-size: 11px;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  font-weight: 600;
+  margin: 0 0 8px;
+}
+
+.org-modal .org-form-grid {
+  padding: 0;
+  border-bottom: none;
+  gap: 12px 14px;
+}
+
+.org-modal .org-modal-hint {
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.org-modal .field label .req {
+  color: var(--danger);
+  margin-left: 4px;
+}
+
+.org-modal .field .ant-select {
+  width: 100%;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1000px) {
+  .org-page .org-grid,
+  .org-edit-page .org-edit-grid {
+    grid-template-columns: 1fr;
+  }
+  .org-page .tree {
+    max-height: 320px;
+  }
+  .org-page .org-detail-head .org-stats {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 720px) {
+  .org-page .org-search {
+    width: 140px;
+  }
+  .org-page .org-audit-item {
+    grid-template-columns: 1fr 1fr;
+  }
+}

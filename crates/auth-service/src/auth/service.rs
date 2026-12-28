@@ -272,17 +272,17 @@ impl AuthService {
         self.login_with_ip(req, None).await
     }
 
-    /// 是否需要首启管理员引导（尚无启用中的管理员）
+    /// 是否仍可进行首次管理员初始化。
     pub async fn bootstrap_needed(&self) -> Result<bool, AuthError> {
         let has_admin = self
             .users
-            .has_active_admin()
+            .admin_bootstrap_complete()
             .await
             .map_err(|e| AuthError::Internal(e.to_string()))?;
         Ok(!has_admin)
     }
 
-    /// 首次启动初始化管理员账号：仅在系统尚无启用中管理员时允许。
+    /// 在存储层原子约束下初始化首个管理员。
     pub async fn bootstrap_admin_with_ip(
         &self,
         req: &BootstrapAdminRequest,
@@ -294,6 +294,43 @@ impl AuthService {
                 return Err(AuthError::RateLimited { retry_after_secs });
             }
         }
+        let user = Self::local_admin_from_request(req)?;
+        let created = self
+            .users
+            .create_first_admin(&user)
+            .await
+            .map_err(|e| match e {
+                UserStoreError::UsernameTaken(_) => AuthError::UsernameTaken,
+                other => AuthError::Internal(other.to_string()),
+            })?;
+        if !created {
+            return Err(AuthError::BootstrapAlreadyDone);
+        }
+        tracing::info!(user = %user.username, "首启管理员账号已初始化");
+        Ok(())
+    }
+
+    /// Provision a separate recovery identity from the server control plane.
+    pub async fn recover_local_admin(&self, req: &BootstrapAdminRequest) -> Result<(), AuthError> {
+        let user = Self::local_admin_from_request(req)?;
+        let created =
+            self.users
+                .create_recovery_admin(&user)
+                .await
+                .map_err(|error| match error {
+                    UserStoreError::UsernameTaken(_) => AuthError::UsernameTaken,
+                    other => AuthError::Internal(other.to_string()),
+                })?;
+        if !created {
+            return Err(AuthError::BadRequest(
+                "恢复命令要求实例已初始化且没有可用的本地管理员".into(),
+            ));
+        }
+        tracing::info!(user = %user.username, "本地恢复管理员已创建");
+        Ok(())
+    }
+
+    fn local_admin_from_request(req: &BootstrapAdminRequest) -> Result<StoredUser, AuthError> {
         let username = req.username.trim();
         let valid = (3..=32).contains(&username.chars().count())
             && username
@@ -321,19 +358,7 @@ impl AuthService {
         let mut user = StoredUser::new_local(Uuid::new_v4(), username, display_name, "", hash);
         user.status = UserStatus::Active;
         user.roles = vec!["admin".into()];
-        let created = self
-            .users
-            .create_first_admin(&user)
-            .await
-            .map_err(|e| match e {
-                UserStoreError::UsernameTaken(_) => AuthError::UsernameTaken,
-                other => AuthError::Internal(other.to_string()),
-            })?;
-        if !created {
-            return Err(AuthError::BootstrapAlreadyDone);
-        }
-        tracing::info!(user = %username, "首启管理员账号已初始化");
-        Ok(())
+        Ok(user)
     }
 
     /// 登录（带来源 IP：启用 IP 级限流）

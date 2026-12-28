@@ -1,0 +1,109 @@
+/* 应用日志（AppLogsPage）页面级样式 */
+
+.applogs-page {
+  height: calc(100vh - var(--top-h) - 64px);
+  min-height: 420px;
+  overflow: hidden;
+}
+
+.applogs-head-title h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.applogs-status {
+  vertical-align: middle;
+}
+
+.applogs-alert {
+  margin-bottom: 16px;
+  word-break: break-word;
+}
+
+.card.applogs-card {
+  padding: 0;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.applogs-card > .toolbar { flex: none; }
+
+.applogs-toolbar {
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.applogs-toolbar-sub {
+  border-bottom: none;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+.applogs-page .applogs-service {
+  width: 210px;
+  flex: none;
+}
+
+.applogs-page .applogs-range {
+  width: 132px;
+  flex: none;
+}
+
+.applogs-page .applogs-toolbar .applogs-search {
+  width: 230px;
+}
+
+.applogs-page .applogs-lines {
+  width: 104px;
+  flex: none;
+}
+
+.applogs-summary {
+  font-size: 12px;
+}
+
+.applogs-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.log-view.applogs-view {
+  border-radius: 0 0 14px 14px;
+  flex: 1 1 0;
+  max-height: none;
+  min-height: 0;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  padding: 12px 16px;
+  overflow: auto;
+}
+
+.applogs-target {
+  color: #93a4bd;
+}
+
+.applogs-msg {
+  color: #e2e8f0;
+}
+
+.applogs-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12px;
+  color: #93a4bd;
+}
+
+@media (max-width: 900px) {
+  .applogs-page .applogs-service,
+  .applogs-page .applogs-toolbar .applogs-search {
+    width: 100%;
+  }
+}

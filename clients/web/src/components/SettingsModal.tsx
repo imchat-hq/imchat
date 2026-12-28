@@ -511,7 +511,6 @@ function ProfileTab() {
         bio: form.bio,
         avatar: form.avatar,
         avatar_color: form.avatar_color,
-        department: form.department,
       });
       setForm(updated);
       setMyProfile(updated); // 侧边栏头像/昵称/用户菜单即时同步
@@ -614,10 +613,9 @@ function ProfileTab() {
               <span className="pf-label">{t('settings.profile.department')}</span>
               <input
                 value={form.department}
-                onChange={(e) => set('department', e.target.value)}
                 placeholder={t('settings.profile.departmentPlaceholder')}
-                maxLength={32}
-                disabled={busy}
+                disabled
+                title={t('settings.profile.departmentReadonly')}
               />
             </div>
             <div className="pf-field">

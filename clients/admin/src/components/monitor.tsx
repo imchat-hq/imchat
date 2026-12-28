@@ -1,4 +1,5 @@
 // 监控面板共享组件：格式化 + 迷你趋势图（内联 SVG，无第三方依赖）
+import { useId } from 'react';
 import { getActiveLocale, msg, type Locale } from '../i18n/core';
 
 /** 字节 → 人类可读（GiB/MiB） */
@@ -47,11 +48,11 @@ export function fmtPct(v: number): string {
   return v < 10 ? v.toFixed(1) : v.toFixed(0);
 }
 
-/** 迷你趋势图：最近 N 个采样点（0-100 百分比） */
+/** 迷你趋势图：最近 N 个采样点（0-100 百分比），面积渐变 + 折线，铺满容器宽度 */
 export function Sparkline({
   data,
   color = 'var(--accent, #4f8cff)',
-  width = 132,
+  width = 220,
   height = 34,
 }: {
   data: number[];
@@ -59,19 +60,49 @@ export function Sparkline({
   width?: number;
   height?: number;
 }) {
+  const rawId = useId();
+  const gradId = `spark-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
   if (data.length < 2) {
-    return <svg width={width} height={height} className="spark" aria-hidden />;
+    return (
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio="none"
+        className="spark"
+        aria-hidden
+      />
+    );
   }
-  const pts = data
-    .map((v, i) => {
-      const x = (i / (data.length - 1)) * (width - 2) + 1;
-      const y = height - 2 - Math.min(Math.max(v, 0), 100) / 100 * (height - 4);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
+  const pts = data.map((v, i) => {
+    const x = (i / (data.length - 1)) * (width - 2) + 1;
+    const y = height - 2 - (Math.min(Math.max(v, 0), 100) / 100) * (height - 4);
+    return [x, y] as const;
+  });
+  const line = pts
+    .map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)} ${y.toFixed(1)}`)
     .join(' ');
+  const area = `${line} L${width - 1} ${height} L1 ${height} Z`;
   return (
-    <svg width={width} height={height} className="spark" aria-hidden>
-      <polyline points={pts} fill="none" stroke={color} strokeWidth="1.5" strokeLinejoin="round" />
+    <svg
+      viewBox={`0 0 ${width} ${height}`}
+      preserveAspectRatio="none"
+      className="spark"
+      aria-hidden
+    >
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor={color} stopOpacity="0.35" />
+          <stop offset="1" stopColor={color} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={area} fill={`url(#${gradId})`} />
+      <path
+        d={line}
+        fill="none"
+        stroke={color}
+        strokeWidth="1.8"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+      />
     </svg>
   );
 }

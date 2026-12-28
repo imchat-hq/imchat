@@ -191,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
         settings.announcements_path(),
         settings.announcements_audience_dir(),
     ));
+    let logs = Arc::new(admin_service::logs::LogStore::new(&settings.data_dir));
     let state = admin_service::AdminState {
         settings: Arc::new(settings.clone()),
         modules,
@@ -203,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
         deployment,
         bus,
         announcements,
+        logs,
         internal_token,
         http: admin_service::AdminState::build_http_client(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -220,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
         .layer(axum::middleware::from_fn(common::http::request_id));
     let listener = tokio::net::TcpListener::bind(&settings.server.addr).await?;
     tracing::info!(addr = %settings.server.addr, "admin-service 就绪（管理后台）");
-    tracing::warn!("管理后台仅限内网管理网段访问；jwt.secret 须与 auth-service/gateway 一致");
+    tracing::info!("管理后台仅限内网管理网段访问；jwt.secret 须与 auth-service/gateway 一致");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(common::shutdown::signal())

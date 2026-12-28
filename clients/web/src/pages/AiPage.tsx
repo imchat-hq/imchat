@@ -2,17 +2,15 @@
  * AI 助手页面（M2 W9-10）：企业知识库 RAG 问答
  *
  * - 左侧对话区：流式输出、引用溯源卡片、置信度、无依据降级提示
- * - 右侧知识库：文档列表（可见范围标识）、上传（可限定部门）、删除
- * - 权限：答案仅基于当前用户部门可见的文档（检索层过滤）
+ * - 右侧知识库：只读文档列表（可见范围标识）；上传/删除由知识库管理服务维护，员工端不提供入口
+ * - 权限：答案与列表仅基于当前用户角色可见的文档（检索层/列表层过滤）
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ChangeEvent } from 'react';
-import { askAi, deleteKbDoc, listKbDocs, uploadKbDoc } from '../api/ai';
+import { askAi, listKbDocs } from '../api/ai';
 import { fmtSize } from '../api/files';
 import type { AiCitation, KbDoc } from '../types';
 import Icon from '../components/Icons';
 import PageHeader from '../components/PageHeader';
-import { useAuth } from '../auth/AuthContext';
 import { useI18n } from '../i18n';
 
 const SUGGESTION_KEYS = [
@@ -36,23 +34,15 @@ let turnSeq = 1;
 
 export default function AiPage() {
   const { t, formatNumber } = useI18n();
-  const { me } = useAuth();
-  // 知识库仅管理员可维护；普通用户只能查询问答
-  const isAdmin = (me?.roles ?? []).includes('admin');
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
   const [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // 知识库
+  // 知识库（只读）
   const [docs, setDocs] = useState<KbDoc[]>([]);
   const [docsError, setDocsError] = useState('');
-  const [pickFile, setPickFile] = useState<File | null>(null);
-  const [depts, setDepts] = useState('');
-  const [uploadPct, setUploadPct] = useState<number | null>(null);
-  const [uploadError, setUploadError] = useState('');
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const refreshDocs = useCallback(async () => {
     setDocsError('');
@@ -125,51 +115,12 @@ export default function AiPage() {
     abortRef.current = ctrl;
   }, [input, busy]);
 
-  const onPickFile = (e: ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (f) {
-      setPickFile(f);
-      setUploadError('');
-    }
-    e.target.value = '';
-  };
-
-  const doUpload = useCallback(() => {
-    if (!pickFile || uploadPct !== null) return;
-    setUploadError('');
-    setUploadPct(0);
-    uploadKbDoc(pickFile, depts, (pct) => setUploadPct(pct))
-      .then(async () => {
-        setPickFile(null);
-        setDepts('');
-        setUploadPct(null);
-        await refreshDocs();
-      })
-      .catch((e: Error) => {
-        setUploadPct(null);
-        setUploadError(e.message);
-      });
-  }, [pickFile, depts, uploadPct, refreshDocs]);
-
-  const doDelete = useCallback(
-    async (doc: KbDoc) => {
-      if (!window.confirm(t('ai.deleteConfirm', { name: doc.name }))) return;
-      try {
-        await deleteKbDoc(doc.doc_id);
-        await refreshDocs();
-      } catch (e) {
-        setDocsError((e as Error).message);
-      }
-    },
-    [refreshDocs, t],
-  );
-
   const visLabel = (d: KbDoc): { text: string; cls: string } =>
     d.visibility.mode === 'all'
       ? { text: t('ai.visibleAll'), cls: 'pill g' }
       : {
           text: t('ai.visibleLimited', {
-            depts: d.visibility.dept_ids.join(t('ai.deptListSeparator')),
+            roles: d.visibility.role_ids.join(t('ai.roleListSeparator')),
           }),
           cls: 'pill y',
         };
@@ -314,78 +265,15 @@ export default function AiPage() {
                     {t('ai.chunkCount', { count: formatNumber(d.chunk_count) })} · {fmtSize(d.size)} · <span className={v.cls}>{v.text}</span>
                   </div>
                 </div>
-                {isAdmin && (
-                  <button
-                    className="kbd-doc-del"
-                    title={t('ai.deleteDoc')}
-                    onClick={() => void doDelete(d)}
-                  >
-                    <Icon name="close" size="xs" />
-                  </button>
-                )}
               </div>
             );
           })}
         </div>
 
         <div className="ai-upload">
-          {isAdmin ? (
-            <>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".md,.markdown,.txt,.log,.csv,.tsv,.json,.yaml,.yml,.ini,.conf,.pdf,.docx,.xlsx,.pptx"
-                hidden
-                onChange={onPickFile}
-              />
-              <button
-                className="btn ghost ai-upload-btn"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={uploadPct !== null}
-              >
-                <Icon name="plus" size="xs" /> {t('ai.uploadDoc')}
-              </button>
-              {pickFile && (
-                <div className="ai-upload-pick">
-                  <div className="ai-upload-name">
-                    <Icon name="file" size="xs" /> {pickFile.name}
-                    {t('ai.fileSizeSuffix', { size: fmtSize(pickFile.size) })}
-                  </div>
-                  <input
-                    className="ai-upload-depts"
-                    placeholder={t('ai.deptsPlaceholder')}
-                    value={depts}
-                    onChange={(e) => setDepts(e.target.value)}
-                  />
-                  <div className="ai-upload-actions">
-                    <button className="btn sm" onClick={doUpload} disabled={uploadPct !== null}>
-                      {uploadPct === null
-                        ? t('ai.startIngest')
-                        : t('ai.ingesting', { pct: uploadPct })}
-                    </button>
-                    <button
-                      className="btn ghost sm"
-                      onClick={() => {
-                        setPickFile(null);
-                        setUploadError('');
-                      }}
-                      disabled={uploadPct !== null}
-                    >
-                      {t('ai.cancel')}
-                    </button>
-                  </div>
-                </div>
-              )}
-              {uploadError && <div className="ai-side-err">{uploadError}</div>}
-              <div className="ai-side-note">
-                {t('ai.uploadNote')}
-              </div>
-            </>
-          ) : (
-            <div className="ai-side-note">
-              {t('ai.kbAdminNote')}
-            </div>
-          )}
+          <div className="ai-side-note">
+            {t('ai.kbAdminNote')}
+          </div>
         </div>
       </div>
       </div>
