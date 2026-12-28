@@ -38,10 +38,10 @@ fn issue_token(user_id: Uuid, username: &str, dept: &str, roles: &[&str]) -> Str
 }
 
 fn zhangming_token() -> String {
-    issue_token(Uuid::from_u128(2), "zhangming", "产品部", &[])
+    issue_token(Uuid::from_u128(2), "zhangming", "产品部", &["user"])
 }
 fn wangfang_token() -> String {
-    issue_token(Uuid::from_u128(3), "wangfang", "人事部", &[])
+    issue_token(Uuid::from_u128(3), "wangfang", "人事部", &["hr"])
 }
 fn admin_token() -> String {
     issue_token(Uuid::from_u128(1), "admin", "IT", &["admin"])
@@ -102,8 +102,8 @@ async fn app(dir: &TempDir) -> axum::Router {
 
 const BOUNDARY: &str = "----aimekbboundary77";
 
-/// multipart：file + 可选 visible_depts
-fn ingest_body(file_name: &str, content: &[u8], visible_depts: Option<&str>) -> Vec<u8> {
+/// multipart：file + 可选 visible_roles
+fn ingest_body(file_name: &str, content: &[u8], visible_roles: Option<&str>) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(
         format!(
@@ -113,10 +113,10 @@ fn ingest_body(file_name: &str, content: &[u8], visible_depts: Option<&str>) -> 
     );
     body.extend_from_slice(content);
     body.extend_from_slice(b"\r\n");
-    if let Some(depts) = visible_depts {
+    if let Some(roles) = visible_roles {
         body.extend_from_slice(
             format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"visible_depts\"\r\n\r\n{depts}\r\n"
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"visible_roles\"\r\n\r\n{roles}\r\n"
             )
             .as_bytes(),
         );
@@ -125,7 +125,7 @@ fn ingest_body(file_name: &str, content: &[u8], visible_depts: Option<&str>) -> 
     body
 }
 
-fn ingest_req(token: &str, file_name: &str, content: &[u8], depts: Option<&str>) -> Request<Body> {
+fn ingest_req(token: &str, file_name: &str, content: &[u8], roles: Option<&str>) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri("/api/v1/ai/kb/documents")
@@ -134,7 +134,7 @@ fn ingest_req(token: &str, file_name: &str, content: &[u8], depts: Option<&str>)
             "content-type",
             format!("multipart/form-data; boundary={BOUNDARY}"),
         )
-        .body(Body::from(ingest_body(file_name, content, depts)))
+        .body(Body::from(ingest_body(file_name, content, roles)))
         .unwrap()
 }
 
@@ -244,18 +244,18 @@ async fn ingest_list_and_chat_with_citations() {
 }
 
 #[tokio::test]
-async fn dept_isolation_and_admin_override() {
-    let dir = TempDir::new("dept");
+async fn role_isolation_and_admin_override() {
+    let dir = TempDir::new("role");
     let router = app(&dir).await;
 
-    // 仅产品部可见
+    // 仅 user 角色可见
     let resp = router
         .clone()
         .oneshot(ingest_req(
             &admin_token(),
             "薪酬保密.md",
             SALARY_DOC.as_bytes(),
-            Some("产品部"),
+            Some("user"),
         ))
         .await
         .unwrap();
@@ -273,7 +273,7 @@ async fn dept_isolation_and_admin_override() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // 产品部（zhangming）：可见 → 有引用
+    // user 角色（zhangming）：可见 → 有引用
     let sse = body_string(
         router
             .clone()
@@ -282,11 +282,11 @@ async fn dept_isolation_and_admin_override() {
             .unwrap(),
     )
     .await;
-    assert!(sse.contains("event: citations"), "产品部应可见: {sse}");
+    assert!(sse.contains("event: citations"), "user 角色应可见: {sse}");
     assert!(sse.contains("薪酬保密.md"));
     assert!(sse.contains("\"mode\":\"extractive\""));
 
-    // 人事部（wangfang）：不可见 → 降级 no_basis，且不泄露文档内容
+    // hr 角色（wangfang）：不可见 → 降级 no_basis，且不泄露文档内容
     // （查询词与全员可见的考勤文档无词面重叠，不得因向量碰撞误命中）
     let sse = body_string(
         router
@@ -296,10 +296,38 @@ async fn dept_isolation_and_admin_override() {
             .unwrap(),
     )
     .await;
-    assert!(sse.contains("\"mode\":\"no_basis\""), "跨部门应降级: {sse}");
+    assert!(sse.contains("\"mode\":\"no_basis\""), "跨角色应降级: {sse}");
     assert!(!sse.contains("20k-30k"), "越权内容泄露！");
     assert!(!sse.contains("薪酬保密"), "越权文档名泄露！");
     assert!(!sse.contains("考勤.md"), "无关文档误命中！");
+
+    // 列表同样按角色过滤：hr 仅能看到全员可见文档，不能枚举受限文档元数据
+    let list_names = |token: String, router: axum::Router| async move {
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/ai/kb/documents")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value =
+            serde_json::from_slice(&body_string(resp).await.into_bytes()).unwrap();
+        v["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let user_docs = list_names(zhangming_token(), router.clone()).await;
+    assert!(user_docs.contains(&"薪酬保密.md".to_string()));
+    let hr_docs = list_names(wangfang_token(), router.clone()).await;
+    assert!(!hr_docs.contains(&"薪酬保密.md".to_string()), "受限文档不应出现在列表中");
+    assert!(hr_docs.contains(&"考勤.md".to_string()));
 
     // admin：可见全部
     let sse = body_string(
@@ -503,9 +531,9 @@ async fn two_indexes_follow_publication_and_deletion() {
         .await
         .unwrap();
     assert!(b.get_doc(doc.doc_id).await.is_some());
-    assert!(!b.search("考勤", "", &[], 5).await.is_empty());
+    assert!(!b.search("考勤", &[], 5).await.is_empty());
     assert!(a.delete(doc.doc_id).await.unwrap());
-    assert!(b.search("考勤", "", &[], 5).await.is_empty());
+    assert!(b.search("考勤", &[], 5).await.is_empty());
     assert!(b.list().await.is_empty());
     assert!(open().await.unwrap().get_doc(doc.doc_id).await.is_none());
 }

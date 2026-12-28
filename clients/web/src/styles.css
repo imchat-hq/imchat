@@ -576,11 +576,13 @@ html.tauri-shell body { background: transparent !important; }
 .login .login-pane .field input { font-size: 13px; color: var(--lk-text); }
 .login .login-pane .field input::placeholder { color: #9aa4b8; }
 .login .login-pane .field .field-eye {
-  flex: none; border: none; background: none; cursor: pointer;
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  border: none; background: none; cursor: pointer;
   padding: 4px 2px 4px 6px;
-  font-size: 11px; color: var(--lk-muted);
+  color: var(--lk-muted);
   transition: color .18s ease;
 }
+.login .login-pane .field .field-eye .si { width: 16px; height: 16px; }
 .login .login-pane .field .field-eye:hover { color: var(--lk-accent); }
 .login .login-pane .bigbtn {
   height: 46px; border-radius: 11px; margin-top: 10px;

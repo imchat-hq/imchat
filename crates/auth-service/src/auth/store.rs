@@ -169,7 +169,8 @@ impl StoredUser {
 }
 
 /// 用户自助资料部分更新（None = 不修改；Some("") = 清空该字段）。
-/// 与 `AdminUserPatch`（管理员视角）分离：这些字段只属于用户本人。
+/// 与 `AdminUserPatch`（管理员视角）分离：这些字段只属于用户本人；
+/// `department` 仅供部门管理内部同步主部门展示文本，个人资料 HTTP 接口不再接受该字段。
 #[derive(Debug, Clone, Default)]
 pub struct ProfilePatch {
     pub display_name: Option<String>,
@@ -182,7 +183,7 @@ pub struct ProfilePatch {
     pub bio: Option<String>,
     pub avatar: Option<String>,
     pub avatar_color: Option<String>,
-    /// 部门：用户可在个人中心自行维护（登录同步不再覆盖）
+    /// 部门展示文本缓存：仅由部门管理（管理员调整主部门/改名/合并）内部同步，不接受个人资料接口修改
     pub department: Option<String>,
 }
 
@@ -203,12 +204,39 @@ impl ProfilePatch {
     }
 }
 
+pub(super) fn removes_admin_access(patch: &AdminUserPatch) -> bool {
+    patch
+        .status
+        .is_some_and(|status| status != UserStatus::Active)
+        || patch
+            .roles
+            .as_ref()
+            .is_some_and(|roles| !roles.iter().any(|role| role == "admin"))
+}
+
+fn is_active_administrator(user: &StoredUser) -> bool {
+    user.effective_status() == UserStatus::Active && user.roles.iter().any(|role| role == "admin")
+}
+
+fn is_local_administrator(user: &StoredUser) -> bool {
+    is_active_administrator(user)
+        && user.source == UserSource::Local
+        && user
+            .password_hash
+            .as_deref()
+            .is_some_and(|hash| !hash.is_empty())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum UserStoreError {
     #[error("user not found: {0}")]
     NotFound(Uuid),
     #[error("username already taken: {0}")]
     UsernameTaken(String),
+    #[error("cannot disable or demote the last active administrator")]
+    LastAdministrator,
+    #[error("cannot disable or demote the last active local administrator")]
+    LastLocalAdministrator,
     #[error("store backend error: {0}")]
     Backend(String),
     /// 种子密文无法解密（密钥轮换/丢失/篡改）：调用方应视为“未绑定”并允许重新绑定，
@@ -227,6 +255,8 @@ pub struct LdapSyncReport {
     pub disabled: usize,
     #[serde(default)]
     pub absence_paused: bool,
+    #[serde(default)]
+    pub local_admin_available: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -388,12 +418,15 @@ pub trait UserStore: Send + Sync {
     /// 创建本地注册账号（用户名冲突返回 UsernameTaken）
     async fn create_local(&self, user: &StoredUser) -> Result<(), UserStoreError>;
 
-    /// 是否存在启用中的管理员账号（首启管理员引导判断）
-    async fn has_active_admin(&self) -> Result<bool, UserStoreError>;
+    /// 首次管理员初始化是否已完成。
+    async fn admin_bootstrap_complete(&self) -> Result<bool, UserStoreError>;
 
-    /// 原子创建首个管理员：仅当不存在启用中的管理员时写入。
+    /// 原子创建首个管理员：仅当尚未初始化且没有管理员记录时写入。
     /// 返回 `true` = 创建成功；`false` = 已存在管理员，未写入。
     async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError>;
+
+    /// Create a separate local recovery identity when the initialized store has no active local admin.
+    async fn create_recovery_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError>;
 
     /// 管理员部分更新（status/roles/display_name）；返回更新后的条目，不存在返回 None
     async fn apply_admin_patch(
@@ -618,6 +651,13 @@ impl UserStore for MemoryUserStore {
             }
             Err(error) => report.error = Some(error),
         }
+        report.local_admin_available = Some(
+            self.users
+                .lock()
+                .unwrap()
+                .values()
+                .any(is_local_administrator),
+        );
         *self.ldap_report.lock().unwrap() = report;
         Ok(true)
     }
@@ -667,18 +707,14 @@ impl UserStore for MemoryUserStore {
         Ok(())
     }
 
-    async fn has_active_admin(&self) -> Result<bool, UserStoreError> {
+    async fn admin_bootstrap_complete(&self) -> Result<bool, UserStoreError> {
         let users = self.users.lock().unwrap();
-        Ok(users.values().any(|u| {
-            u.roles.iter().any(|r| r == "admin") && u.effective_status() == UserStatus::Active
-        }))
+        Ok(users.values().any(|u| u.roles.iter().any(|r| r == "admin")))
     }
 
     async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
         let mut users = self.users.lock().unwrap();
-        if users.values().any(|u| {
-            u.roles.iter().any(|r| r == "admin") && u.effective_status() == UserStatus::Active
-        }) {
+        if users.values().any(|u| u.roles.iter().any(|r| r == "admin")) {
             return Ok(false);
         }
         if users.values().any(|u| {
@@ -695,12 +731,48 @@ impl UserStore for MemoryUserStore {
         Ok(true)
     }
 
+    async fn create_recovery_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
+        let mut users = self.users.lock().unwrap();
+        if !users
+            .values()
+            .any(|user| user.roles.iter().any(|role| role == "admin"))
+            || users.values().any(is_local_administrator)
+        {
+            return Ok(false);
+        }
+        if users
+            .values()
+            .any(|existing| existing.username.eq_ignore_ascii_case(&user.username))
+        {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
+        users.insert(user.id, user.clone());
+        Ok(true)
+    }
+
     async fn apply_admin_patch(
         &self,
         id: Uuid,
         patch: &AdminUserPatch,
     ) -> Result<Option<StoredUser>, UserStoreError> {
         let mut users = self.users.lock().unwrap();
+        if removes_admin_access(patch) {
+            if let Some(target) = users.get(&id).filter(|user| is_active_administrator(user)) {
+                if !users
+                    .values()
+                    .any(|user| user.id != id && is_active_administrator(user))
+                {
+                    return Err(UserStoreError::LastAdministrator);
+                }
+                if is_local_administrator(target)
+                    && !users
+                        .values()
+                        .any(|user| user.id != id && is_local_administrator(user))
+                {
+                    return Err(UserStoreError::LastLocalAdministrator);
+                }
+            }
+        }
         let Some(e) = users.get_mut(&id) else {
             return Ok(None);
         };
@@ -990,6 +1062,129 @@ pub(crate) mod ldap_tests {
         let bob = store.get_by_id(bob_user.id).await.unwrap().unwrap();
         assert_eq!(bob.effective_status(), UserStatus::Active);
         assert!(bob.ldap_revoked_at > 0);
+    }
+
+    pub async fn check_ldap_admin_recovery(store: &dyn UserStore) {
+        let directory = "admin-recovery-directory";
+        let mut directory_admin = person(directory, "directory-admin");
+        let inactive_admin = person(directory, "directory-employee");
+        let recovery = |name: &str| {
+            let mut user =
+                StoredUser::new_local(Uuid::new_v4(), name, name, "", "test-credential".into());
+            user.status = UserStatus::Active;
+            user.roles = vec!["admin".into()];
+            user
+        };
+        let local = recovery("local-recovery");
+        let other = recovery("other-recovery");
+        assert!(!store.create_recovery_admin(&local).await.unwrap());
+        let provider = Directory {
+            profiles: Mutex::new(Some(vec![directory_admin.clone(), inactive_admin.clone()])),
+        };
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        let stored = store
+            .get_by_username(&directory_admin.username)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .apply_admin_patch(
+                stored.id,
+                &AdminUserPatch {
+                    roles: Some(vec!["admin".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .ldap_sync_report()
+                .await
+                .unwrap()
+                .local_admin_available,
+            Some(false)
+        );
+
+        // Recovery never replaces an existing directory identity.
+        assert!(matches!(
+            store
+                .create_recovery_admin(&recovery("DIRECTORY-ADMIN"))
+                .await,
+            Err(UserStoreError::UsernameTaken(_))
+        ));
+
+        // A real directory revocation is applied even if it temporarily leaves no usable admin.
+        directory_admin.ldap.as_mut().unwrap().disabled = true;
+        *provider.profiles.lock().unwrap() =
+            Some(vec![directory_admin.clone(), inactive_admin.clone()]);
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        let disabled = store.get_by_id(stored.id).await.unwrap().unwrap();
+        assert_eq!(disabled.effective_status(), UserStatus::Disabled);
+        assert!(disabled.ldap_revoke_pending);
+
+        let (a, b) = tokio::join!(
+            store.create_recovery_admin(&local),
+            store.create_recovery_admin(&other)
+        );
+        let local = if a.unwrap() {
+            assert!(!b.unwrap());
+            local
+        } else {
+            assert!(b.unwrap());
+            other
+        };
+        assert!(store.admin_bootstrap_complete().await.unwrap());
+        assert_eq!(
+            store
+                .get_by_id(local.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash,
+            local.password_hash
+        );
+
+        store.flush_ldap_revocations().await.unwrap();
+        directory_admin.ldap.as_mut().unwrap().disabled = false;
+        *provider.profiles.lock().unwrap() = Some(vec![directory_admin, inactive_admin]);
+        store.run_ldap_sync(&provider, 900, true).await.unwrap();
+        assert_eq!(
+            store
+                .ldap_sync_report()
+                .await
+                .unwrap()
+                .local_admin_available,
+            Some(true)
+        );
+        assert!(matches!(
+            store
+                .apply_admin_patch(
+                    local.id,
+                    &AdminUserPatch {
+                        roles: Some(vec!["employee".into()]),
+                        ..Default::default()
+                    }
+                )
+                .await,
+            Err(UserStoreError::LastLocalAdministrator)
+        ));
+        assert!(store
+            .apply_admin_patch(
+                stored.id,
+                &AdminUserPatch {
+                    status: Some(UserStatus::Disabled),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn ldap_admin_recovery_memory() {
+        check_ldap_admin_recovery(&MemoryUserStore::new(SeedCipher::random())).await;
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { Alert, Button, Card, Col, Form, Input, InputNumber, Row, Space, Switch, Tag } from 'antd';
 import {
   getMeet,
   setMeet,
@@ -9,6 +8,7 @@ import {
   type MeetTestResult,
 } from '../api';
 import { useI18n } from '../i18n';
+import './MeetPage.css';
 
 /**
  * 会议服务配置（LiveKit 接入）
@@ -79,142 +79,153 @@ export default function MeetPage() {
   if (!cfg) return <div className="page-center">{t('meet.loading')}</div>;
 
   return (
-    <div>
-      <h2 className="page-title">{t('meet.title')}</h2>
-      <p className="page-desc">{t('meet.desc.lead')}</p>
-
-      {notice && (
-        <Alert type="success" showIcon title={notice} style={{ marginBottom: 12 }} />
-      )}
-      {error && (
-        <Alert type="error" showIcon title={error} style={{ marginBottom: 12 }} />
-      )}
-
-      <Card
-        title={
-          <Space size={8}>
-            <span>{t('meet.livekit.title')}</span>
-            <Tag color={cfg.configured ? 'green' : 'default'}>
-              {cfg.configured ? t('meet.configured') : t('meet.notConfigured')}
-            </Tag>
-          </Space>
-        }
-        style={{ marginBottom: 16 }}
-      >
-        <div className="section-desc">
-          {t('meet.desc.signalLead')}
-          <span className="mono">keys</span>
-          {t('meet.desc.signalTail')}
+    <div className="meet-page">
+      <div className="page-head">
+        <div>
+          <h1>{t('meet.title')}</h1>
+          <p>{t('meet.desc.lead')}</p>
         </div>
+        <div className="actions">
+          <span className={`tag ${cfg.configured ? 'ok' : ''}`}>
+            <span className="dot" />
+            {cfg.configured ? t('meet.configured') : t('meet.notConfigured')}
+          </span>
+          <button
+            type="button"
+            className="btn"
+            disabled={testing}
+            onClick={() => void runTest()}
+          >
+            {testing ? t('meet.testing') : t('meet.testConnectivity')}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => void save()}
+          >
+            {busy ? t('meet.saving') : t('meet.save')}
+          </button>
+        </div>
+      </div>
+      {notice && <div className="form-notice">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {testResult && (
+        <div className={`alert ${testResult.reachable ? 'ok' : 'bad'} meet-test-alert`}>
+          {testResult.detail}
+        </div>
+      )}
 
-        <Form layout="vertical">
-          <Form.Item label={t('meet.url.label')} extra={t('meet.url.extra')}>
-            <Input
-              className="mono"
+      {/* ---------- LiveKit 接入 ---------- */}
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h3>{t('meet.livekit.title')}</h3>
+            <div className="sub">{t('meet.desc.sub')}</div>
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>{t('meet.url.label')}</label>
+            <input
+              className="input mono"
               value={cfg.url}
               placeholder={t('meet.url.placeholder')}
               onChange={(e) => patch({ url: e.target.value })}
             />
-          </Form.Item>
-
-          <Row gutter={16}>
-            <Col xs={24} md={12}>
-              <Form.Item label="API Key">
-                <Input
-                  className="mono"
-                  value={cfg.api_key}
-                  placeholder="devkey"
-                  onChange={(e) => patch({ api_key: e.target.value })}
-                />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={12}>
-              <Form.Item
-                label={
-                  <Space size={6}>
-                    <span>API Secret</span>
-                    {cfg.api_secret_set && <Tag color="green">{t('meet.secretSet')}</Tag>}
-                  </Space>
-                }
-                extra={t('meet.secret.extra')}
-              >
-                <Input.Password
-                  value={secret}
-                  placeholder={
-                    cfg.api_secret_set
-                      ? t('meet.secret.placeholderSet')
-                      : t('meet.secret.placeholderEmpty')
-                  }
-                  autoComplete="new-password"
-                  onChange={(e) => setSecret(e.target.value)}
-                />
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Row gutter={16}>
-            <Col xs={24} md={12}>
-              <Form.Item label={t('meet.tokenTtl.label')} extra={t('meet.tokenTtl.extra')}>
-                <InputNumber
-                  min={60}
-                  max={86400}
-                  value={cfg.token_ttl_secs}
-                  onChange={(v) => patch({ token_ttl_secs: v ?? 0 })}
-                  style={{ width: '100%' }}
-                />
-              </Form.Item>
-            </Col>
-            <Col xs={24} md={12}>
-              <Form.Item label={t('meet.screenShare.label')} extra={t('meet.screenShare.extra')}>
-                <Space size={8}>
-                  <Switch
-                    checked={cfg.allow_screen_share}
-                    onChange={(checked) => patch({ allow_screen_share: checked })}
-                  />
-                  <span>{t('meet.screenShare.toggle')}</span>
-                </Space>
-              </Form.Item>
-            </Col>
-          </Row>
-
-          <Space size={10}>
-            <Button type="primary" loading={busy} onClick={() => void save()}>
-              {busy ? t('meet.saving') : t('meet.save')}
-            </Button>
-            <Button loading={testing} onClick={() => void runTest()}>
-              {testing ? t('meet.testing') : t('meet.testConnectivity')}
-            </Button>
-          </Space>
-
-          {testResult && (
-            <Alert
-              type={testResult.reachable ? 'success' : 'error'}
-              showIcon
-              title={testResult.detail}
-              style={{ marginTop: 14 }}
+            <span className="hint">{t('meet.url.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('meet.apiKey.label')}</label>
+            <input
+              className="input mono"
+              value={cfg.api_key}
+              placeholder="devkey"
+              onChange={(e) => patch({ api_key: e.target.value })}
             />
-          )}
-        </Form>
-      </Card>
-
-      <Card title={t('meet.notes.title')}>
-        <div className="section-desc">
-          <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.9 }}>
-            <li>
-              {t('meet.notes.item1Lead')}
-              <span className="mono">data/meet-config.json</span>
-              {t('meet.notes.item1Tail')}
-            </li>
-            <li>{t('meet.notes.item2')}</li>
-            <li>
-              {t('meet.notes.item3Lead')}
-              <span className="mono">wss://</span>
-              {t('meet.notes.item3Tail')}
-            </li>
-            <li>{t('meet.notes.item4')}</li>
-          </ul>
+          </div>
+          <div className="field">
+            <label>{t('meet.apiSecret.label')}</label>
+            <input
+              className="input"
+              type="password"
+              value={secret}
+              placeholder={
+                cfg.api_secret_set
+                  ? t('meet.secret.placeholderSet')
+                  : t('meet.secret.placeholderEmpty')
+              }
+              autoComplete="new-password"
+              onChange={(e) => setSecret(e.target.value)}
+            />
+            <span className="hint">{t('meet.secret.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('meet.tokenTtl.label')}</label>
+            <input
+              className="input mono"
+              type="number"
+              min={60}
+              max={86400}
+              value={cfg.token_ttl_secs}
+              onChange={(e) => {
+                const raw = e.target.value;
+                const n = Number(raw);
+                patch({ token_ttl_secs: raw === '' || !Number.isFinite(n) ? 0 : n });
+              }}
+            />
+            <span className="hint">{t('meet.tokenTtl.extra')}</span>
+          </div>
+          <div className="field full">
+            <label>{t('meet.screenShare.label')}</label>
+            <div className="field-row">
+              <button
+                type="button"
+                className={`switch${cfg.allow_screen_share ? ' on' : ''}`}
+                role="switch"
+                aria-checked={cfg.allow_screen_share}
+                aria-label={t('meet.screenShare.label')}
+                onClick={() => patch({ allow_screen_share: !cfg.allow_screen_share })}
+              />
+              <span className="hint">{t('meet.screenShare.toggle')}</span>
+            </div>
+          </div>
         </div>
-      </Card>
+        <div className="cfg-foot">
+          <span className="hint">{t('meet.footHint')}</span>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => void save()}
+          >
+            {busy ? t('meet.saving') : t('meet.save')}
+          </button>
+        </div>
+      </div>
+
+      {/* ---------- 说明 ---------- */}
+      <div className="card mt16">
+        <div className="card-head">
+          <div>
+            <h3>{t('meet.notes.title')}</h3>
+          </div>
+        </div>
+        <ul className="notes-list">
+          <li>
+            {t('meet.notes.item1Lead')}
+            <code>data/meet-config.json</code>
+            {t('meet.notes.item1Tail')}
+          </li>
+          <li>{t('meet.notes.item2')}</li>
+          <li>
+            {t('meet.notes.item3Lead')}
+            <code>wss://</code>
+            {t('meet.notes.item3Tail')}
+          </li>
+          <li>{t('meet.notes.item4')}</li>
+        </ul>
+      </div>
     </div>
   );
 }

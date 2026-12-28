@@ -20,16 +20,6 @@
     "roles": []
   },
   {
-    "id": "ai",
-    "label": "AI 助手",
-    "icon": "ai",
-    "route": "/ai",
-    "enabled": true,
-    "ready": true,
-    "description": "企业知识库 RAG 问答（引用溯源 + 部门权限）",
-    "roles": []
-  },
-  {
     "id": "files",
     "label": "文件",
     "icon": "folder",
@@ -67,6 +57,16 @@
     "enabled": true,
     "ready": true,
     "description": "LiveKit 音视频会议（M3）",
+    "roles": []
+  },
+  {
+    "id": "ai",
+    "label": "AI 助手",
+    "icon": "ai",
+    "route": "/ai",
+    "enabled": true,
+    "ready": true,
+    "description": "企业知识库 RAG 问答（引用溯源 + 部门权限）",
     "roles": []
   },
   {

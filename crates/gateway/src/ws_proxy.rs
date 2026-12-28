@@ -13,17 +13,18 @@
 use crate::GatewayState;
 use axum::extract::ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::{HeaderMap, Uri};
+use axum::http::Uri;
 use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message as UpstreamMessage;
 
-/// `GET /ws?token=<jwt>` → 代理到 im-service 的同一个 /ws
+/// 将一次性票据转发给 IM 服务，日志仅记录网关生成的连接标识。
 pub async fn ws_proxy(
     State(state): State<GatewayState>,
     ws: WebSocketUpgrade,
     uri: Uri,
-    _headers: HeaderMap,
+    request: Option<Extension<common::http::RequestId>>,
 ) -> Response {
     let Some(upstream) = state
         .registry
@@ -43,13 +44,21 @@ pub async fn ws_proxy(
         .to_string();
     let url = format!("{}{}", ws_base.trim_end_matches('/'), path);
 
+    let connection_id = uuid::Uuid::new_v4();
+    let request_id = request.map(|Extension(id)| id.0);
     ws.on_upgrade(move |client| async move {
-        bridge(client, url).await;
+        bridge(client, url, connection_id, request_id).await;
     })
 }
 
 /// 双向透传：客户端 ↔ 网关 ↔ im-service
-async fn bridge(client: WebSocket, url: String) {
+#[tracing::instrument(skip_all, fields(%connection_id, request_id = request_id.as_deref().unwrap_or("-")))]
+async fn bridge(
+    client: WebSocket,
+    url: String,
+    connection_id: uuid::Uuid,
+    request_id: Option<String>,
+) {
     // 审计 S7：限制单帧/单消息大小，并给上游握手加超时，避免异常连接占满网关内存
     const MAX_WS_BYTES: usize = 2 * 1024 * 1024;
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
@@ -58,16 +67,24 @@ async fn bridge(client: WebSocket, url: String) {
     let connect = tokio_tungstenite::connect_async_with_config(&url, Some(config), false);
     let upstream = match tokio::time::timeout(std::time::Duration::from_secs(5), connect).await {
         Err(_) => {
-            tracing::warn!(url = %url, "WS 代理：连接 im-service 超时（5s）");
+            tracing::warn!("WS 代理：连接 im-service 超时（5s）");
             return;
         }
-        Ok(Err(e)) => {
-            tracing::warn!(url = %url, error = %e, "WS 代理：连接 im-service 失败");
+        Ok(Err(error)) => {
+            use tokio_tungstenite::tungstenite::Error;
+            let category = match error {
+                Error::Http(_) => "http",
+                Error::Io(_) => "io",
+                Error::Tls(_) => "tls",
+                Error::Protocol(_) => "protocol",
+                _ => "other",
+            };
+            tracing::warn!(category, "WS 代理：连接 im-service 失败");
             return;
         }
         Ok(Ok((stream, _))) => stream,
     };
-    tracing::debug!(url = %url, "WS 代理已建立");
+    tracing::debug!("WS 代理已建立");
 
     let (mut client_tx, mut client_rx) = client.split();
     let (mut upstream_tx, mut upstream_rx) = upstream.split();
@@ -124,5 +141,5 @@ async fn bridge(client: WebSocket, url: String) {
         _ = client_to_upstream => {},
         _ = upstream_to_client => {},
     }
-    tracing::debug!(url = %url, "WS 代理已关闭");
+    tracing::debug!("WS 代理已关闭");
 }

@@ -24,6 +24,9 @@ anyhow = { workspace = true }
 uuid = { workspace = true }
 base64 = "0.22"
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification = "0.8"
 winreg = "0.55"

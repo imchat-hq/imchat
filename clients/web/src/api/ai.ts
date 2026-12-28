@@ -8,7 +8,7 @@ import type { AiAnswer, AiCitation, KbDoc } from '../types';
 import { ApiError, getToken, UNAUTHORIZED_EVENT } from './client';
 import { msg } from '../i18n/core';
 
-// ==================== 知识库管理 ====================
+// ==================== 知识库（只读） ====================
 
 export async function listKbDocs(): Promise<KbDoc[]> {
   const resp = await fetch('/api/v1/ai/kb/documents', {
@@ -17,63 +17,6 @@ export async function listKbDocs(): Promise<KbDoc[]> {
   if (!resp.ok) throw authError(resp);
   const body = (await resp.json()) as { documents: KbDoc[] };
   return body.documents;
-}
-
-export async function deleteKbDoc(docId: string): Promise<void> {
-  const resp = await fetch(`/api/v1/ai/kb/documents/${docId}`, {
-    method: 'DELETE',
-    headers: { authorization: `Bearer ${getToken() ?? ''}` },
-  });
-  if (!resp.ok) throw authError(resp);
-}
-
-/**
- * 上传知识库文档（XHR 以获取进度）。
- * @param visibleDepts 可见部门（逗号分隔；空 = 全员可见）
- */
-export function uploadKbDoc(
-  file: File,
-  visibleDepts: string,
-  onProgress?: (pct: number) => void,
-): Promise<KbDoc> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    const fd = new FormData();
-    fd.append('file', file, file.name);
-    if (visibleDepts.trim()) fd.append('visible_depts', visibleDepts.trim());
-    xhr.open('POST', '/api/v1/ai/kb/documents');
-    const token = getToken();
-    if (token) xhr.setRequestHeader('authorization', `Bearer ${token}`);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && onProgress) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          const body = JSON.parse(xhr.responseText) as { document: KbDoc };
-          resolve(body.document);
-        } catch {
-          reject(new ApiError(msg('ai.uploadResponseParseFailed'), xhr.status, xhr.status));
-        }
-        return;
-      }
-      let code = xhr.status;
-      let message = `HTTP ${xhr.status}`;
-      try {
-        const b = JSON.parse(xhr.responseText) as { code?: number; message?: string };
-        if (typeof b.code === 'number') code = b.code;
-        if (b.message) message = b.message;
-      } catch {
-        /* 非 JSON 错误体 */
-      }
-      reject(new ApiError(message, code, xhr.status));
-    };
-    xhr.onerror = () => reject(new ApiError(msg('ai.uploadNetworkError'), 0, 0));
-    xhr.onabort = () => reject(new ApiError(msg('ai.uploadCancelled'), 0, 0));
-    xhr.send(fd);
-  });
 }
 
 // ==================== RAG 问答（SSE） ====================

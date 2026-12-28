@@ -1,0 +1,58 @@
+/* 会议服务页（LiveKit 表单 + 说明区，颜色全部走设计令牌） */
+
+.meet-page .card > .form-grid {
+  padding: 16px 18px 18px;
+  border-bottom: none;
+}
+
+.meet-page .field-row {
+  height: auto;
+  min-height: 36px;
+}
+
+.meet-page .meet-test-alert { margin-bottom: 16px; }
+
+.meet-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.meet-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.meet-page .cfg-foot .hint .mono { color: var(--accent); }
+
+.meet-page .notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 20px 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.meet-page .notes-list code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel-3);
+  color: var(--accent);
+}
+
+.meet-page .notes-list li {
+  list-style: disc;
+  margin-left: 16px;
+  line-height: 1.7;
+}
+
+.meet-page .notes-list .mono { color: var(--accent); }

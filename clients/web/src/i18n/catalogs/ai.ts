@@ -3,7 +3,7 @@
  */
 export const aiZh = {
   // 页面
-  'ai.subtitle': '基于企业知识库 · 回答均附引用来源 · 按部门权限隔离',
+  'ai.subtitle': '基于企业知识库 · 回答均附引用来源 · 按角色权限隔离',
 
   // 对话区
   'ai.emptyTitle': '向 AI 助手提问企业制度、流程、规范等问题',
@@ -12,7 +12,7 @@ export const aiZh = {
   'ai.suggestionLeave': '年假如何申请？',
   'ai.suggestionConfidential': '公司的保密制度有哪些？',
   'ai.thinking': '思考中…',
-  'ai.noBasis': '知识库中未找到相关依据（可能是文档未摄取，或超出了你的部门可见范围）',
+  'ai.noBasis': '知识库中未找到相关依据（可能是文档未摄取，或超出了你的角色可见范围）',
   'ai.citations': '引用来源',
   'ai.confidence': '置信度 {confidence}%',
   'ai.citationSegment': '第 {index} 段',
@@ -27,13 +27,13 @@ export const aiZh = {
   // 知识库
   'ai.kbTitle': '知识库',
   'ai.docCount': '{count} 篇',
-  'ai.noDocs': '暂无文档，上传后即可问答',
+  'ai.noDocs': '暂无可见文档',
   'ai.chunkCount': '{count} 块',
   'ai.deleteDoc': '删除文档',
   'ai.deleteConfirm': '删除知识库文档「{name}」？已摄取的内容将不可再被检索。',
   'ai.visibleAll': '全员可见',
-  'ai.visibleLimited': '限定：{depts}',
-  'ai.deptListSeparator': '、',
+  'ai.visibleLimited': '限定：{roles}',
+  'ai.roleListSeparator': '、',
   'ai.uploadDoc': '上传文档',
   'ai.fileSizeSuffix': '（{size}）',
   'ai.deptsPlaceholder': '可见部门，逗号分隔（空 = 全员）',
@@ -55,7 +55,7 @@ export const aiZh = {
 
 export const aiEn: Record<keyof typeof aiZh, string> = {
   // Page
-  'ai.subtitle': 'Based on the enterprise knowledge base · Answers include citations · Isolated by department permissions',
+  'ai.subtitle': 'Based on the enterprise knowledge base · Answers include citations · Isolated by role permissions',
 
   // Chat
   'ai.emptyTitle': 'Ask the AI assistant about company policies, processes, guidelines and more',
@@ -64,7 +64,7 @@ export const aiEn: Record<keyof typeof aiZh, string> = {
   'ai.suggestionLeave': 'How do I apply for annual leave?',
   'ai.suggestionConfidential': 'What are the company confidentiality rules?',
   'ai.thinking': 'Thinking…',
-  'ai.noBasis': 'No relevant evidence found in the knowledge base (documents may not be ingested yet, or they are outside your department\'s visibility)',
+  'ai.noBasis': 'No relevant evidence found in the knowledge base (documents may not be ingested yet, or they are outside your role\'s visibility)',
   'ai.citations': 'Citations',
   'ai.confidence': 'Confidence {confidence}%',
   'ai.citationSegment': 'Segment {index}',
@@ -79,13 +79,13 @@ export const aiEn: Record<keyof typeof aiZh, string> = {
   // Knowledge base
   'ai.kbTitle': 'Knowledge base',
   'ai.docCount': '{count} docs',
-  'ai.noDocs': 'No documents yet. Upload one to start asking questions.',
+  'ai.noDocs': 'No visible documents yet.',
   'ai.chunkCount': '{count} chunks',
   'ai.deleteDoc': 'Delete document',
   'ai.deleteConfirm': 'Delete knowledge base document "{name}"? Ingested content will no longer be searchable.',
   'ai.visibleAll': 'Visible to all',
-  'ai.visibleLimited': 'Limited to: {depts}',
-  'ai.deptListSeparator': ', ',
+  'ai.visibleLimited': 'Limited to: {roles}',
+  'ai.roleListSeparator': ', ',
   'ai.uploadDoc': 'Upload document',
   'ai.fileSizeSuffix': ' ({size})',
   'ai.deptsPlaceholder': 'Visible departments, comma-separated (empty = everyone)',

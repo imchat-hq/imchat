@@ -799,7 +799,6 @@ async fn profile_extended_fields_flow() {
             "bio": "热爱产品设计 ☕",
             "avatar": "/avatars/anime-01.png",
             "avatar_color": "#4f8cff",
-            "department": "技术中心",
         })),
     )
     .await;
@@ -810,7 +809,7 @@ async fn profile_extended_fields_flow() {
     assert_eq!(v["avatar"], "/avatars/anime-01.png");
     assert_eq!(v["avatar_color"], "#4f8cff");
     assert_eq!(v["landline"], "010-8888-6666");
-    assert_eq!(v["department"], "技术中心");
+    assert_eq!(v["department"], "产品部");
 
     // 本人 GET profile → 200，隐私字段齐全
     let (status, v) = api_req(
@@ -845,7 +844,7 @@ async fn profile_extended_fields_flow() {
         .clone();
     assert_eq!(u["title"], "产品经理");
     assert_eq!(u["avatar"], "/avatars/anime-01.png");
-    assert_eq!(u["department"], "技术中心"); // 部门属公开目录字段
+    assert_eq!(u["department"], "产品部"); // 部门属公开目录字段
     assert!(u.get("phone").is_none());
     assert!(u.get("landline").is_none());
     assert!(u.get("email").is_none());
@@ -871,6 +870,8 @@ async fn profile_extended_fields_flow() {
         serde_json::json!({"landline": "abc!!"}),
         serde_json::json!({"department": "x".repeat(33)}),
         serde_json::json!({"department": "a\nb"}),
+        serde_json::json!({"department": "越权部门"}),
+        serde_json::json!({"title": "产品经理", "department": "越权部门"}),
         serde_json::json!({"email": "abc"}),
         serde_json::json!({"email": "a@b"}),
         serde_json::json!({"avatar": "data:text/html,<script>"}),
@@ -892,7 +893,7 @@ async fn profile_extended_fields_flow() {
         assert_eq!(status, 400, "应拒绝: {bad}");
     }
 
-    // 清空语义：Some("") 恢复默认
+    // 清空语义：Some("") 恢复默认（部门字段不可由个人资料接口修改）
     let (status, v) = api_req(
         &app,
         axum::http::Method::PUT,
@@ -900,7 +901,7 @@ async fn profile_extended_fields_flow() {
         Some(&zhang),
         Some(serde_json::json!({
             "gender": "", "avatar": "", "title": "",
-            "landline": "", "department": "",
+            "landline": "",
         })),
     )
     .await;
@@ -909,7 +910,7 @@ async fn profile_extended_fields_flow() {
     assert_eq!(v["avatar"], "");
     assert_eq!(v["title"], "");
     assert_eq!(v["landline"], "");
-    assert_eq!(v["department"], "");
+    assert_eq!(v["department"], "产品部");
 
     // 重新登录（目录同步 upsert）不覆盖用户资料字段；部门同步亦不覆盖。
     // 同设备类别后踢前：重新登录后旧 token 已失效，后续请求改用新 token。
@@ -921,7 +922,7 @@ async fn profile_extended_fields_flow() {
         Some(&zhang),
         Some(serde_json::json!({
             "title": "高级产品经理", "bio": "继续加油",
-            "landline": "021-6666-8888", "department": "产品技术中心",
+            "landline": "021-6666-8888",
         })),
     )
     .await;
@@ -938,7 +939,7 @@ async fn profile_extended_fields_flow() {
     assert_eq!(v["title"], "高级产品经理");
     assert_eq!(v["bio"], "继续加油");
     assert_eq!(v["landline"], "021-6666-8888");
-    assert_eq!(v["department"], "产品技术中心");
+    assert_eq!(v["department"], "产品部");
 }
 
 // ==================== 企业部门树 ====================

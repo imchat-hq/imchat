@@ -969,6 +969,7 @@ export interface LdapSyncStatus {
     conflicts: number;
     disabled: number;
     absence_paused: boolean;
+    local_admin_available?: boolean | null;
     error: string | null;
   };
 }
@@ -1162,4 +1163,156 @@ export function ccAudit(app: string, env: string): Promise<CcAudit[]> {
 
 export function ccInstances(app: string, env: string): Promise<CcInstance[]> {
   return api(`${CC}/instances?app=${encodeURIComponent(app)}&env=${env}`);
+}
+
+// ==================== 日志中心 / 应用日志 ====================
+
+export interface AdminLogOperation {
+  id: string;
+  at: string;
+  at_ms: number;
+  actor: string;
+  category: 'create' | 'update' | 'delete' | 'publish' | 'move' | 'other' | string;
+  action: string;
+  target: string;
+  detail: string;
+  ip: string;
+  result: 'success' | 'failed' | string;
+  status: number;
+  method: string;
+  path: string;
+  trace_id: string;
+  duration_ms: number;
+  request?: unknown;
+}
+
+export interface AdminLogLogin {
+  id: string;
+  at: string;
+  at_ms: number;
+  username: string;
+  result: 'success' | 'failed' | string;
+  reason: string;
+  ip: string;
+  client: string;
+  session: 'active' | 'none' | string;
+  trace_id: string;
+}
+
+export interface AdminLogOverview {
+  operations_total: number;
+  operations_ok: number;
+  operations_failed: number;
+  logins_failed: number;
+  config_publishes: number;
+  retention_days: number;
+}
+
+export interface AdminLogOperationPage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: AdminLogOperation[];
+}
+
+export interface AdminLogLoginPage {
+  total: number;
+  page: number;
+  page_size: number;
+  items: AdminLogLogin[];
+}
+
+export interface AppLogLine {
+  ts?: string;
+  at_ms?: number;
+  level: string;
+  target: string;
+  message: string;
+  raw: string;
+}
+
+export interface AppLogResponse {
+  service: string;
+  available: boolean;
+  size_bytes: number;
+  updated_at: string | null;
+  total_matched: number;
+  items: AppLogLine[];
+}
+
+export interface AppLogService {
+  name: string;
+  available: boolean;
+  size_bytes: number;
+  updated_at: string | null;
+}
+
+export interface RelatedLog {
+  service: string;
+  ts?: string;
+  level: string;
+  message: string;
+  raw: string;
+}
+
+export function adminLogOverview(range: string): Promise<AdminLogOverview> {
+  return api<AdminLogOverview>(`/api/v1/admin/logs/overview?range=${encodeURIComponent(range)}`);
+}
+
+export function adminLogOperations(params: {
+  range: string;
+  category?: string;
+  result?: string;
+  q?: string;
+  actor?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<AdminLogOperationPage> {
+  const q = new URLSearchParams({ range: params.range });
+  if (params.category) q.set('category', params.category);
+  if (params.result) q.set('result', params.result);
+  if (params.q) q.set('q', params.q);
+  if (params.actor) q.set('actor', params.actor);
+  if (params.page) q.set('page', String(params.page));
+  if (params.page_size) q.set('page_size', String(params.page_size));
+  return api<AdminLogOperationPage>(`/api/v1/admin/logs/operations?${q}`);
+}
+
+export function adminLogLogins(params: {
+  range: string;
+  result?: string;
+  q?: string;
+  page?: number;
+  page_size?: number;
+}): Promise<AdminLogLoginPage> {
+  const q = new URLSearchParams({ range: params.range });
+  if (params.result) q.set('result', params.result);
+  if (params.q) q.set('q', params.q);
+  if (params.page) q.set('page', String(params.page));
+  if (params.page_size) q.set('page_size', String(params.page_size));
+  return api<AdminLogLoginPage>(`/api/v1/admin/logs/logins?${q}`);
+}
+
+export function adminAppLogServices(): Promise<AppLogService[]> {
+  return api<AppLogService[]>('/api/v1/admin/logs/app/services');
+}
+
+export function adminAppLogs(params: {
+  service: string;
+  range: string;
+  level?: string;
+  q?: string;
+  lines?: number;
+}): Promise<AppLogResponse> {
+  const q = new URLSearchParams({ service: params.service, range: params.range });
+  if (params.level) q.set('level', params.level);
+  if (params.q) q.set('q', params.q);
+  if (params.lines) q.set('lines', String(params.lines));
+  return api<AppLogResponse>(`/api/v1/admin/logs/app?${q}`);
+}
+
+export function adminRelatedLogs(traceId: string): Promise<RelatedLog[]> {
+  return api<RelatedLog[]>(
+    `/api/v1/admin/logs/related?trace_id=${encodeURIComponent(traceId)}`,
+  );
 }

@@ -2,9 +2,9 @@
 //!
 //! 降级保证：
 //! - 启动：中心不可达 → 本地 last-known-good 缓存→ TOML 基线，绝不阻断启动；
-//!   无缓存回落基线时打 WARN 告警（监控应据此报警）
+//!   启动阶段回落属于正常降级，以 INFO 提示（避免服务启动顺序造成的误报）
 //! - 运行：值常驻内存（ConfigCenter.get 无 IO）；轮询失败指数退避（5s→60s），
-//!   生产期间失败按 warn 持续可见
+//!   连续失败达到阈值后才升级为 WARN，恢复时输出 INFO
 //! - 校验失败：保留旧值并上报 applied_ok=false
 //! - restart 类 key：只进 pending_restart，重启后才生效
 //!
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -167,6 +168,7 @@ pub struct ConfigCenter {
     backup: Mutex<Option<cache::CacheFile>>,
     etag: Mutex<Option<String>>,
     status: Mutex<RuntimeStatus>,
+    report_failed: AtomicBool,
     validate: Validator,
 }
 
@@ -204,6 +206,7 @@ impl ConfigCenter {
             backup: Mutex::new(None),
             etag: Mutex::new(None),
             status: Mutex::new(RuntimeStatus::default()),
+            report_failed: AtomicBool::new(false),
             validate,
         });
         // 只有冷启动允许从磁盘恢复。404 表示尚未发布，不能复活已撤销的配置。
@@ -211,7 +214,7 @@ impl ConfigCenter {
             Ok(Some(snap)) => !center.apply(snap, true, false),
             Ok(None) => false,
             Err(e) => {
-                tracing::warn!(app=%center.opts.app_id,error=%e,"启动时配置中心不可用");
+                tracing::info!(app=%center.opts.app_id,error=%e,"启动时配置中心暂不可用，先使用本地备份/默认配置");
                 true
             }
         };
@@ -230,7 +233,7 @@ impl ConfigCenter {
                 if !center.apply(snap, true, true) {
                     continue;
                 }
-                tracing::warn!(app=%center.opts.app_id,revision=c.revision,"已加载本地配置备份");
+                tracing::info!(app=%center.opts.app_id,revision=c.revision,"已加载本地配置备份");
             }
             let mut st = center.status.lock().unwrap();
             st.backup_at = c.saved_at;
@@ -240,7 +243,7 @@ impl ConfigCenter {
         }
         if recover {
             if center.revision() == 0 {
-                tracing::warn!(app=%center.opts.app_id,"无有效备份，使用本地默认配置");
+                tracing::info!(app=%center.opts.app_id,"无有效备份，使用本地默认配置");
             }
             *center.etag.lock().unwrap() = None;
         }
@@ -375,20 +378,39 @@ impl ConfigCenter {
         let center = Arc::clone(self);
         tokio::spawn(async move {
             let mut interval = center.opts.poll_secs;
+            let mut failures = 0u32;
             loop {
                 tokio::time::sleep(Duration::from_secs(interval)).await;
                 match center.fetch_snapshot().await {
                     Ok(Some(snap)) => {
+                        if failures >= 3 {
+                            tracing::info!("配置中心连接已恢复");
+                        }
+                        failures = 0;
                         center.apply(snap, false, false);
                         interval = center.opts.poll_secs;
                     }
-                    Ok(None) => interval = center.opts.poll_secs,
+                    Ok(None) => {
+                        if failures >= 3 {
+                            tracing::info!("配置中心连接已恢复");
+                        }
+                        failures = 0;
+                        interval = center.opts.poll_secs;
+                    }
                     Err(e) => {
                         interval = (interval * 2).min(60);
+                        failures = failures.saturating_add(1);
                         if center.opts.env == "prod" {
-                            tracing::warn!(
-                                "配置中心轮询失败（{e}），退避 {interval}s（当前使用内存/缓存值）"
-                            );
+                            // 启动/重启瞬间配置中心可能尚未就绪，连续失败达到阈值才升级为 WARN
+                            if failures == 3 || failures % 10 == 0 {
+                                tracing::warn!(
+                                    "配置中心轮询连续失败 {failures} 次（{e}），退避 {interval}s（当前使用内存/缓存值）"
+                                );
+                            } else {
+                                tracing::debug!(
+                                    "配置中心轮询暂时失败（{e}），退避 {interval}s"
+                                );
+                            }
                         } else {
                             tracing::debug!("配置轮询失败（{e}），退避 {interval}s");
                         }
@@ -566,8 +588,19 @@ impl ConfigCenter {
             .send()
             .await
             .and_then(|r| r.error_for_status());
-        if let Err(e) = r {
-            tracing::warn!("实例应用状态上报失败: {e}");
+        match r {
+            Ok(_) => {
+                if self.report_failed.swap(false, Ordering::Relaxed) {
+                    tracing::info!("实例应用状态上报已恢复");
+                }
+            }
+            Err(e) => {
+                if !self.report_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("实例应用状态上报失败: {e}（将在后续重试）");
+                } else {
+                    tracing::debug!("实例应用状态上报仍失败: {e}");
+                }
+            }
         }
     }
 }

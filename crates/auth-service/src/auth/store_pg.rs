@@ -86,6 +86,21 @@ CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
 "#;
 
 /// SELECT 列清单（UserRow 字段顺序与之对应）
+const MIGRATION_V4_ADMIN_BOOTSTRAP: &str = r#"
+CREATE TABLE IF NOT EXISTS auth_admin_bootstrap (
+    singleton BOOLEAN PRIMARY KEY CHECK (singleton)
+);
+INSERT INTO auth_admin_bootstrap (singleton)
+SELECT TRUE WHERE EXISTS (SELECT 1 FROM users WHERE roles @> '["admin"]'::jsonb)
+ON CONFLICT DO NOTHING;
+"#;
+
+const ADMIN_BOOTSTRAP_COMPLETE_SQL: &str = r#"
+    SELECT EXISTS(SELECT 1 FROM auth_admin_bootstrap) OR EXISTS(
+        SELECT 1 FROM users WHERE roles @> '["admin"]'::jsonb
+    )
+"#;
+
 const USER_COLS: &str = "id, username, display_name, department, roles, source, status, mfa_required, mfa_bind_prompts, password_hash, gender, birthday, phone, landline, email, title, bio, avatar, avatar_color, created_at, updated_at, ldap_directory, ldap_object_id, ldap_disabled, ldap_missing_runs, ldap_revoked_at, ldap_revoke_pending, password_changed_at";
 
 #[derive(sqlx::FromRow)]
@@ -200,6 +215,10 @@ impl PgUserStore {
         cipher: SeedCipher,
     ) -> anyhow::Result<Self> {
         let pool = common::pg::pg_pool(url, max_connections).await?;
+        Self::initialize(pool, cipher).await
+    }
+
+    async fn initialize(pool: PgPool, cipher: SeedCipher) -> anyhow::Result<Self> {
         common::pg::apply_migrations(
             &pool,
             "auth-service/auth",
@@ -219,6 +238,11 @@ impl PgUserStore {
                     name: "ldap_directory",
                     sql: MIGRATION_V3_LDAP_DIRECTORY,
                 },
+                common::pg::Migration {
+                    version: 4,
+                    name: "admin_bootstrap",
+                    sql: MIGRATION_V4_ADMIN_BOOTSTRAP,
+                },
             ],
         )
         .await?;
@@ -233,6 +257,71 @@ impl PgUserStore {
             .await
             .map_err(backend_err)?;
         Ok(())
+    }
+
+    async fn create_control_admin(
+        &self,
+        user: &StoredUser,
+        recovery: bool,
+    ) -> Result<bool, UserStoreError> {
+        let roles = serde_json::to_value(&user.roles)
+            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
+        let source = source_str(user.source);
+        let status = status_str(user.status);
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        // 串行化首启引导：多副本并发只会有一个成功
+        sqlx::query("SELECT pg_advisory_xact_lock(191615, 5)")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+        lock_ldap_users(&mut tx).await?;
+        let initialized = sqlx::query_scalar::<_, bool>(ADMIN_BOOTSTRAP_COMPLETE_SQL)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+        if recovery {
+            if !initialized || local_admin_available(&mut tx).await? {
+                return Ok(false);
+            }
+        } else if initialized {
+            return Ok(false);
+        }
+        let taken = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower($1))",
+        )
+        .bind(&user.username)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        if taken {
+            return Err(UserStoreError::UsernameTaken(user.username.clone()));
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO users (id, username, display_name, department, roles, source, status, password_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(user.id)
+        .bind(&user.username)
+        .bind(&user.display_name)
+        .bind(&user.department)
+        .bind(&roles)
+        .bind(source)
+        .bind(status)
+        .bind(&user.password_hash)
+        .bind(user.created_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        sqlx::query(
+            "INSERT INTO auth_admin_bootstrap (singleton) VALUES (TRUE) ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(backend_err)?;
+        tx.commit().await.map_err(backend_err)?;
+        Ok(true)
     }
 
     async fn fetch_one(&self, sql: &str, id: Uuid) -> Result<Option<StoredUser>, UserStoreError> {
@@ -253,6 +342,20 @@ async fn lock_ldap_users(
         .await
         .map_err(backend_err)?;
     Ok(())
+}
+
+async fn local_admin_available(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<bool, UserStoreError> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM users
+            WHERE status = 'active' AND roles @> '["admin"]'::jsonb
+              AND NOT ldap_disabled AND NOT ldap_revoke_pending
+              AND source = 'local' AND password_hash <> '')"#,
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(backend_err)
 }
 
 async fn apply_ldap_profile(
@@ -536,6 +639,7 @@ impl UserStore for PgUserStore {
             }
             Err(error) => report.error = Some(error),
         }
+        report.local_admin_available = Some(local_admin_available(&mut tx).await?);
         sqlx::query(
             "INSERT INTO auth_ldap_sync_status (id, report) VALUES (1, $1)
             ON CONFLICT (id) DO UPDATE SET report = EXCLUDED.report",
@@ -623,69 +727,19 @@ impl UserStore for PgUserStore {
         Ok(())
     }
 
-    async fn has_active_admin(&self) -> Result<bool, UserStoreError> {
-        sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM users \
-             WHERE roles @> '[\"admin\"]'::jsonb AND status = 'active' \
-               AND NOT ldap_revoke_pending AND NOT ldap_disabled)",
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(backend_err)
+    async fn admin_bootstrap_complete(&self) -> Result<bool, UserStoreError> {
+        sqlx::query_scalar(ADMIN_BOOTSTRAP_COMPLETE_SQL)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(backend_err)
     }
 
     async fn create_first_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
-        let roles = serde_json::to_value(&user.roles)
-            .map_err(|e| backend_err(format!("roles 序列化失败: {e}")))?;
-        let source = source_str(user.source);
-        let status = status_str(user.status);
-        let mut tx = self.pool.begin().await.map_err(backend_err)?;
-        // 串行化首启引导：多副本并发只会有一个成功
-        sqlx::query("SELECT pg_advisory_xact_lock(191615, 5)")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(backend_err)?;
-        let has_admin = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users \
-             WHERE roles @> '[\"admin\"]'::jsonb AND status = 'active' \
-               AND NOT ldap_revoke_pending AND NOT ldap_disabled)",
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend_err)?;
-        if has_admin {
-            return Ok(false);
-        }
-        let taken = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE lower(username) = lower($1))",
-        )
-        .bind(&user.username)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(backend_err)?;
-        if taken {
-            return Err(UserStoreError::UsernameTaken(user.username.clone()));
-        }
-        let now = chrono::Utc::now().timestamp_millis();
-        sqlx::query(
-            "INSERT INTO users (id, username, display_name, department, roles, source, status, password_hash, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
-        .bind(user.id)
-        .bind(&user.username)
-        .bind(&user.display_name)
-        .bind(&user.department)
-        .bind(&roles)
-        .bind(source)
-        .bind(status)
-        .bind(&user.password_hash)
-        .bind(user.created_at)
-        .bind(now)
-        .execute(&mut *tx)
-        .await
-        .map_err(backend_err)?;
-        tx.commit().await.map_err(backend_err)?;
-        Ok(true)
+        self.create_control_admin(user, false).await
+    }
+
+    async fn create_recovery_admin(&self, user: &StoredUser) -> Result<bool, UserStoreError> {
+        self.create_control_admin(user, true).await
     }
 
     async fn apply_admin_patch(
@@ -693,6 +747,32 @@ impl UserStore for PgUserStore {
         id: Uuid,
         patch: &AdminUserPatch,
     ) -> Result<Option<StoredUser>, UserStoreError> {
+        let mut tx = self.pool.begin().await.map_err(backend_err)?;
+        common::pg::schema_read_guard(&mut tx)
+            .await
+            .map_err(backend_err)?;
+        if super::store::removes_admin_access(patch) {
+            lock_ldap_users(&mut tx).await?;
+            let remaining = sqlx::query_as::<_, (bool, bool)>(
+                r#"WITH active_admins AS (
+                    SELECT id, (source = 'local' AND COALESCE(password_hash <> '', FALSE)) AS local
+                    FROM users WHERE roles @> '["admin"]'::jsonb AND status = 'active'
+                      AND NOT ldap_disabled AND NOT ldap_revoke_pending
+                )
+                SELECT EXISTS (SELECT 1 FROM active_admins WHERE id <> $1),
+                       NOT target.local OR EXISTS (SELECT 1 FROM active_admins WHERE id <> $1 AND local)
+                FROM active_admins target WHERE target.id = $1"#,
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(backend_err)?;
+            match remaining {
+                Some((false, _)) => return Err(UserStoreError::LastAdministrator),
+                Some((true, false)) => return Err(UserStoreError::LastLocalAdministrator),
+                _ => {}
+            }
+        }
         let status = patch
             .status
             .map(serde_json::to_value)
@@ -724,7 +804,7 @@ impl UserStore for PgUserStore {
             .bind(&patch.display_name)
             .bind(now)
             .bind(mfa)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(backend_err)?
             .rows_affected()
@@ -742,11 +822,12 @@ impl UserStore for PgUserStore {
             .bind(roles)
             .bind(&patch.display_name)
             .bind(now)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(backend_err)?
             .rows_affected()
         };
+        tx.commit().await.map_err(backend_err)?;
         if affected == 0 {
             return Ok(None);
         }
@@ -911,6 +992,39 @@ impl UserStore for PgUserStore {
 mod tests {
     use super::*;
     use base64::Engine as _;
+    use sqlx::postgres::PgConnectOptions;
+
+    // Each test needs a clean bootstrap marker and must leave other integration tests' users alone.
+    async fn isolated_admin_store() -> (PgPool, String, PgUserStore) {
+        let url = std::env::var("EIM_TEST_DATABASE_URL").expect("isolated database required");
+        let database = common::pg::pg_pool(&url, 1).await.unwrap();
+        let schema = format!("test_admin_{}", Uuid::new_v4().simple());
+        // The schema identifier consists of a fixed prefix and generated hex digits.
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&database)
+            .await
+            .unwrap();
+        let options = url
+            .parse::<PgConnectOptions>()
+            .unwrap()
+            .options([("search_path", schema.as_str())]);
+        let pool = common::pg::pool_options(4)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let store = PgUserStore::initialize(pool, SeedCipher::random())
+            .await
+            .unwrap();
+        (database, schema, store)
+    }
+
+    async fn drop_admin_test_schema(database: PgPool, schema: String, store: PgUserStore) {
+        store.pool.close().await;
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&database)
+            .await
+            .unwrap();
+    }
 
     async fn pg_or_skip() -> Option<PgUserStore> {
         let url = std::env::var("EIM_TEST_DATABASE_URL").ok()?;
@@ -981,6 +1095,53 @@ mod tests {
         assert!(!store.run_ldap_sync(&provider, 900, true).await.unwrap());
         lock.rollback().await.unwrap();
         assert!(store.run_ldap_sync(&provider, 900, true).await.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated EIM_TEST_DATABASE_URL"]
+    async fn pg_ldap_admin_recovery() {
+        let (database, schema, store) = isolated_admin_store().await;
+        crate::auth::store::ldap_tests::check_ldap_admin_recovery(&store).await;
+        drop_admin_test_schema(database, schema, store).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated EIM_TEST_DATABASE_URL"]
+    async fn pg_bootstrap_once_and_protect_last_admin() {
+        let (database, schema, store) = isolated_admin_store().await;
+        let mut first = demo_profile(Uuid::new_v4());
+        first.source = UserSource::Local;
+        let mut second = demo_profile(Uuid::new_v4());
+        second.source = UserSource::Local;
+        let (a, b) = tokio::join!(
+            store.create_first_admin(&first),
+            store.create_first_admin(&second),
+        );
+        let first_created = a.unwrap();
+        assert_ne!(first_created, b.unwrap());
+        let admin = if first_created { &first } else { &second };
+        for patch in [
+            AdminUserPatch {
+                status: Some(UserStatus::Disabled),
+                roles: None,
+                display_name: None,
+                mfa_required: None,
+            },
+            AdminUserPatch {
+                status: None,
+                roles: Some(vec![]),
+                display_name: None,
+                mfa_required: None,
+            },
+        ] {
+            let result = store.apply_admin_patch(admin.id, &patch).await;
+            assert!(matches!(result, Err(UserStoreError::LastAdministrator)));
+        }
+        // 模拟恢复后没有账号的历史库，初始化完成标记仍保留。
+        store.reset().await.unwrap();
+        assert!(store.admin_bootstrap_complete().await.unwrap());
+        assert!(!store.create_first_admin(&first).await.unwrap());
+        drop_admin_test_schema(database, schema, store).await;
     }
 
     #[tokio::test]

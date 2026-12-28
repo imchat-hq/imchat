@@ -31,6 +31,12 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     common::observe::init_tracing();
+    let admin_command = match std::env::args().nth(1).as_deref() {
+        Some("bootstrap-admin") => Some((false, read_admin_request("EIM_BOOTSTRAP_ADMIN_TOKEN")?)),
+        Some("recover-admin") => Some((true, read_admin_request("EIM_ADMIN_RECOVERY_TOKEN")?)),
+        Some(_) => anyhow::bail!("未知命令，仅支持 bootstrap-admin 和 recover-admin"),
+        None => None,
+    };
 
     let config_path =
         std::env::var("EIM_AUTH_CONFIG").unwrap_or_else(|_| "config/auth.toml".into());
@@ -206,6 +212,16 @@ async fn main() -> anyhow::Result<()> {
         security.clone(),
     ));
 
+    if let Some((recovery, request)) = admin_command {
+        anyhow::ensure!(!using_memory, "管理员控制台命令需要持久化 PostgreSQL");
+        if recovery {
+            service.recover_local_admin(&request).await?;
+        } else {
+            service.bootstrap_admin_with_ip(&request, None).await?;
+        }
+        return Ok(());
+    }
+
     if !service.supports_ldap_sync() {
         let seeded = seed_directory(&user_store, provider.as_ref()).await;
         tracing::info!(count = seeded, "用户目录预填充完成");
@@ -361,4 +377,35 @@ fn dev_seed_cipher() -> anyhow::Result<SeedCipher> {
         }
         Err(e) => Err(anyhow::anyhow!("读取开发种子密钥文件失败（{path}）: {e}")),
     }
+}
+
+/// Read credentials from bounded stdin. Never accept them in command arguments.
+fn read_admin_request(token_name: &str) -> anyhow::Result<protocol::api::BootstrapAdminRequest> {
+    use std::io::Read;
+
+    #[derive(serde::Deserialize)]
+    struct Input {
+        token: String,
+        #[serde(flatten)]
+        request: protocol::api::BootstrapAdminRequest,
+    }
+
+    const MAX_INPUT_BYTES: u64 = 4096;
+    let token = common::security::env_nonempty(token_name)
+        .filter(|value| value.len() >= 32 && !common::security::is_weak_secret(value))
+        .ok_or_else(|| anyhow::anyhow!("需要通过 {token_name} 提供强随机令牌"))?;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(MAX_INPUT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_INPUT_BYTES, "管理员命令输入过长");
+    let input: Input = serde_json::from_slice(&bytes).map_err(|_| {
+        anyhow::anyhow!("管理员命令输入必须是包含 token、username 和 password 的 JSON")
+    })?;
+    anyhow::ensure!(
+        common::security::constant_time_eq(input.token.as_bytes(), token.as_bytes()),
+        "管理员命令令牌无效"
+    );
+    Ok(input.request)
 }

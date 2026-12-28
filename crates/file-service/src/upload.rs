@@ -67,6 +67,9 @@ pub struct UploadSession {
     /// 直传会话：客户端持预签名 URL 直连对象存储，complete 只做校验与登记
     #[serde(default)]
     pub direct: bool,
+    /// Older sessions targeted the public content key. Require a fresh upload.
+    #[serde(default)]
+    pub staged: bool,
     /// 分片直传会话：对象存储分配的 Multipart uploadId（为 Some 表示走分片直传）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_upload_id: Option<String>,
@@ -194,6 +197,7 @@ pub async fn create_session(
         file_id: None,
         error: None,
         direct: false,
+        staged: false,
         s3_upload_id: None,
     };
     write_session(store, &session).await?;
@@ -249,6 +253,7 @@ pub async fn create_direct_session(
         file_id: None,
         error: None,
         direct: true,
+        staged: true,
         s3_upload_id: None,
     };
     write_session(store, &session).await?;
@@ -294,12 +299,13 @@ pub async fn create_multipart_session(
         return Err(ErrorCode::FileTooLarge);
     }
 
-    let s3_upload_id = s3.create_multipart(sha).await?;
     let upload_id = Uuid::new_v4();
     tokio::fs::create_dir_all(upload_dir(store, upload_id))
         .await
         .map_err(|_| ErrorCode::Internal)?;
 
+    let key = crate::s3::staging_key(upload_id);
+    let s3_upload_id = s3.create_multipart(&key).await?;
     let session = UploadSession {
         upload_id,
         name,
@@ -315,6 +321,7 @@ pub async fn create_multipart_session(
         file_id: None,
         error: None,
         direct: true,
+        staged: true,
         s3_upload_id: Some(s3_upload_id),
     };
     write_session(store, &session).await?;
@@ -387,10 +394,11 @@ pub async fn received_parts(store: &DiskStore, session: &UploadSession) -> Vec<u
     let Some(s3_upload_id) = &session.s3_upload_id else {
         return received_chunks(store, session.upload_id).await;
     };
-    let (Some(s3), Some(sha)) = (store.s3(), session.expected_sha256.as_ref()) else {
+    let (Some(s3), true) = (store.s3(), session.staged) else {
         return Vec::new();
     };
-    match s3.list_parts(sha, s3_upload_id).await {
+    let key = crate::s3::staging_key(session.upload_id);
+    match s3.list_parts(&key, s3_upload_id).await {
         // S3 分片序号从 1 开始，对外统一 0 基
         Ok(parts) => parts
             .iter()
@@ -440,49 +448,91 @@ pub async fn cancel(store: &DiskStore, id: Uuid, uploader: Uuid) -> Result<(), E
 
 /// 放弃存储侧未合并的分片（尽力而为：失败只告警，TTL 到期仍会整体清理）
 async fn abort_multipart_if_any(store: &DiskStore, session: &UploadSession) {
-    let (Some(upload_id), Some(sha), Some(s3)) = (
-        session.s3_upload_id.as_ref(),
-        session.expected_sha256.as_ref(),
-        store.s3(),
-    ) else {
-        return;
-    };
-    if let Err(code) = s3.abort_multipart(sha, upload_id).await {
-        tracing::warn!(
-            upload_id = %session.upload_id,
-            code = code.code(),
-            "放弃分片上传失败"
-        );
+    let Some(s3) = store.s3() else { return };
+    if let Some(upload_id) = session.s3_upload_id.as_ref() {
+        let key = if session.staged {
+            crate::s3::staging_key(session.upload_id)
+        } else if let Some(sha) = session.expected_sha256.as_ref() {
+            crate::store::object_key(sha)
+        } else {
+            return;
+        };
+        if let Err(code) = s3.abort_multipart(&key, upload_id).await {
+            tracing::warn!(upload_id = %session.upload_id, code = code.code(), "放弃分片上传失败");
+        }
+    }
+    if session.staged {
+        remove_staged(s3, session.upload_id).await;
+    }
+}
+
+async fn remove_staged(s3: &crate::s3::S3Store, id: Uuid) {
+    if let Err(code) = s3.remove_staged(id).await {
+        tracing::warn!(upload_id = %id, code = code.code(), "暂存对象待后台清理");
     }
 }
 
 // ==================== 完成上传（M2） ====================
 
-/// 直传收尾：对象已在存储中，校验大小后登记元数据（不搬运字节）
-async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, String)> {
+/// Validate the staged snapshot and publish exactly the bytes the scanner approved.
+async fn complete_direct(
+    store: &DiskStore,
+    scanner: &dyn VirusScanner,
+    id: Uuid,
+) -> Result<(), (ErrorCode, String)> {
     let session = load_session(store, id)
         .await
-        .map_err(|c| (c, "会话不存在".to_string()))?;
+        .map_err(|code| (code, "会话不存在".to_string()))?;
     if session.status == UploadStatus::Done {
         return Ok(());
     }
-    let Some(sha) = session.expected_sha256.clone() else {
-        return Err((ErrorCode::BadRequest, "会话缺少内容哈希".to_string()));
-    };
-    if let Some(s3_upload_id) = session.s3_upload_id.clone() {
-        complete_multipart_object(store, &session, &sha, &s3_upload_id).await?;
+    if !session.staged {
+        return Err((ErrorCode::BadRequest, "直传会话已升级，请重新上传".into()));
     }
-    let meta = store
-        .register_existing(
+    let sha = session
+        .expected_sha256
+        .as_deref()
+        .ok_or((ErrorCode::BadRequest, "会话缺少内容哈希".into()))?;
+    let s3 = store
+        .s3()
+        .ok_or((ErrorCode::Internal, "对象存储未启用".into()))?;
+    let key = crate::s3::staging_key(id);
+    if let Some(s3_upload_id) = session.s3_upload_id.as_deref() {
+        if s3.head_key(&key).await != Some(session.size) {
+            complete_multipart_object(store, &session, &key, s3_upload_id).await?;
+        }
+    }
+    let tmp = upload_dir(store, id).join("assembled.tmp");
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let (actual_sha, head) = s3
+        .download_snapshot(&key, &tmp, session.size)
+        .await
+        .map_err(|code| (code, "无法读取完整的暂存对象".into()))?;
+    if actual_sha != sha {
+        remove_staged(s3, id).await;
+        return Err((ErrorCode::BadRequest, "整文件哈希不一致".into()));
+    }
+    let result = store
+        .finalize_upload(
+            &tmp,
+            scanner,
             &session.name,
-            session.size,
-            &sha,
             session.uploader,
+            &head,
+            sha,
+            session.size,
             session.conversation_id,
             session.meeting_id,
         )
-        .await
-        .map_err(|c| (c, "对象不存在或大小不符".to_string()))?;
+        .await;
+    let meta = match result {
+        Ok(meta) => meta,
+        Err(ErrorCode::FileQuarantined) => {
+            remove_staged(s3, id).await;
+            return Err((ErrorCode::FileQuarantined, "文件未通过安全扫描".into()));
+        }
+        Err(code) => return Err((code, "文件校验或发布失败".into())),
+    };
 
     let mut done = load_session(store, id)
         .await
@@ -493,6 +543,7 @@ async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, 
     write_session(store, &done)
         .await
         .map_err(|c| (c, "会话状态写入失败".to_string()))?;
+    remove_staged(s3, id).await;
     tracing::info!(upload_id = %id, file_id = %meta.file_id, size = meta.size, "直传文件登记完成");
     Ok(())
 }
@@ -504,14 +555,14 @@ async fn complete_direct(store: &DiskStore, id: Uuid) -> Result<(), (ErrorCode, 
 async fn complete_multipart_object(
     store: &DiskStore,
     session: &UploadSession,
-    sha: &str,
+    key: &str,
     s3_upload_id: &str,
 ) -> Result<(), (ErrorCode, String)> {
     let Some(s3) = store.s3() else {
         return Err((ErrorCode::Internal, "对象存储未启用".to_string()));
     };
     let parts = s3
-        .list_parts(sha, s3_upload_id)
+        .list_parts(key, s3_upload_id)
         .await
         .map_err(|_| (ErrorCode::Internal, "分片列表读取失败".to_string()))?;
     if parts.len() != session.chunk_count as usize {
@@ -527,12 +578,12 @@ async fn complete_multipart_object(
             return Err((ErrorCode::BadRequest, "分片序号或大小不符".to_string()));
         }
     }
-    s3.complete_multipart(sha, s3_upload_id, &parts)
+    s3.complete_multipart(key, s3_upload_id, &parts)
         .await
         .map_err(|_| (ErrorCode::Internal, "分片合并失败".to_string()))
 }
 
-/// 合并锁：持有期间独占组装；进程崩溃后由「超 10 分钟」接管
+/// 合并锁：持有期间独占组装，超过任务期限后允许接管。
 pub struct CompleteLock {
     path: PathBuf,
 }
@@ -561,7 +612,7 @@ pub fn acquire_complete_lock(store: &DiskStore, id: Uuid) -> Option<CompleteLock
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|d| d.as_secs() > 600);
+        .is_some_and(|d| d.as_secs() > COMPLETE_LOCK_TTL_SECS);
     if stale && std::fs::remove_file(&path).is_ok() && try_create_lock(&path) {
         return Some(CompleteLock { path });
     }
@@ -667,6 +718,7 @@ async fn complete_inner(
     let meta = store
         .finalize_upload(
             &assembled,
+            scanner,
             &session.name,
             session.uploader,
             &head,
@@ -676,15 +728,14 @@ async fn complete_inner(
             session.meeting_id,
         )
         .await
-        .map_err(|c| (c, "文件入库失败".to_string()))?;
-
-    // 病毒扫描钩子（当前空实现；生产检出后隔离 blob）
-    if let Some(blob) = store.blob_path(&meta) {
-        if let Err(code) = scanner.scan(&blob).await {
-            let _ = tokio::fs::remove_file(&blob).await;
-            return Err((code, "病毒扫描未通过".to_string()));
-        }
-    }
+        .map_err(|code| {
+            let message = match code {
+                ErrorCode::FileQuarantined => "文件未通过安全扫描",
+                ErrorCode::ServiceUnavailable => "文件扫描暂不可用",
+                _ => "文件入库失败",
+            };
+            (code, message.to_string())
+        })?;
 
     let mut done = load_session(store, id)
         .await
@@ -707,7 +758,7 @@ async fn complete_inner(
 /// 清理周期：1 小时
 pub const CLEANUP_INTERVAL_SECS: u64 = 60 * 60;
 /// 合并锁的陈旧阈值（与 acquire_complete_lock 保持一致）
-const COMPLETE_LOCK_TTL_SECS: u64 = 600;
+const COMPLETE_LOCK_TTL_SECS: u64 = 30 * 60;
 
 /// 启动清理任务：启动即执行一次，之后每小时一次（TTL 每轮从策略读取）
 pub fn spawn_cleanup_task(store: Arc<DiskStore>, policy: Arc<dyn FilePolicyProvider>) {
@@ -815,7 +866,7 @@ pub async fn run_complete(store: Arc<DiskStore>, scanner: Arc<dyn VirusScanner>,
         .map(|s| s.direct)
         .unwrap_or(false);
     let result = if direct {
-        complete_direct(&store, id).await
+        complete_direct(&store, scanner.as_ref(), id).await
     } else {
         complete_inner(&store, scanner.as_ref(), id).await
     };
@@ -827,6 +878,9 @@ pub async fn run_complete(store: Arc<DiskStore>, scanner: Arc<dyn VirusScanner>,
             let _ = write_session(&store, &session).await;
         }
         let _ = tokio::fs::remove_file(upload_dir(&store, id).join("assembled.tmp")).await;
+        if code == ErrorCode::FileQuarantined {
+            let _ = tokio::fs::remove_dir_all(chunks_dir(&store, id)).await;
+        }
     }
 }
 
@@ -989,6 +1043,50 @@ mod tests {
         assert_eq!(meta.size, size);
         let blob = s.blob_path(&meta).unwrap();
         assert_eq!(std::fs::metadata(blob).unwrap().len(), size);
+    }
+
+    #[tokio::test]
+    async fn rejected_assembly_cleans_staged_data_without_publishing() {
+        struct Reject;
+        #[async_trait::async_trait]
+        impl VirusScanner for Reject {
+            async fn scan(&self, _: &Path) -> Result<(), ErrorCode> {
+                Err(ErrorCode::FileQuarantined)
+            }
+        }
+
+        let tmp = TempDir::new();
+        let store = Arc::new(store(&tmp.0));
+        let uploader = Uuid::new_v4();
+        let data = b"test attachment";
+        let session = create_session(
+            &store,
+            &policy(),
+            "a.txt",
+            data.len() as u64,
+            uploader,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let id = session.upload_id;
+        write_chunk(&store, id, uploader, 0, data, Some(&sha(data)))
+            .await
+            .unwrap();
+
+        run_complete(store.clone(), Arc::new(Reject), id).await;
+
+        let state = view(&store, &policy(), id, uploader).await.unwrap();
+        assert_eq!(state.status, UploadStatus::Failed);
+        assert_eq!(state.error.as_deref(), Some("文件未通过安全扫描"));
+        assert!(state.file_id.is_none());
+        assert!(!upload_dir(&store, id).join("assembled.tmp").exists());
+        assert!(!chunks_dir(&store, id).exists());
+        for name in ["meta", "blobs"] {
+            assert_eq!(std::fs::read_dir(tmp.0.join(name)).unwrap().count(), 0);
+        }
     }
 
     #[tokio::test]

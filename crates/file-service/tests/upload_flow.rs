@@ -6,7 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::config::{FileSettings, JwtConfig, ServerConfig};
 use file_service::routes;
-use file_service::scan::NoopScanner;
+use file_service::scan::{ClamdScanner, NoopScanner, VirusScanner};
 use file_service::store::DiskStore;
 use file_service::AppState;
 use http_body_util::BodyExt;
@@ -55,6 +55,14 @@ impl Drop for TempDir {
 }
 
 fn app(dir: &TempDir, max_size_mb: u64) -> axum::Router {
+    app_with_scanner(dir, max_size_mb, Arc::new(NoopScanner))
+}
+
+fn app_with_scanner(
+    dir: &TempDir,
+    max_size_mb: u64,
+    scanner: Arc<dyn VirusScanner>,
+) -> axum::Router {
     let settings = FileSettings {
         server: ServerConfig {
             addr: "127.0.0.1:0".into(),
@@ -79,7 +87,7 @@ fn app(dir: &TempDir, max_size_mb: u64) -> axum::Router {
             )
             .unwrap(),
         ),
-        scanner: Arc::new(NoopScanner),
+        scanner,
         settings: Arc::new(settings),
         tickets: Arc::new(file_service::ticket::DownloadTickets::in_memory()),
         policy,
@@ -571,4 +579,174 @@ fn precheck_req(token: &str, name: &str, size: u64, sha: &str) -> Request<Body> 
             serde_json::json!({ "name": name, "size": size, "sha256": sha }).to_string(),
         ))
         .unwrap()
+}
+
+#[tokio::test]
+async fn rejected_upload_and_dedup_do_not_publish_or_delete_shared_blob() {
+    use protocol::error::ErrorCode;
+    use sha2::Digest;
+
+    struct Reject;
+    #[async_trait::async_trait]
+    impl VirusScanner for Reject {
+        async fn scan(&self, _: &std::path::Path) -> Result<(), ErrorCode> {
+            Err(ErrorCode::FileQuarantined)
+        }
+    }
+
+    let dir = TempDir::new("scan-gate");
+    let token = issue_token(Uuid::new_v4(), "scan-user");
+    let body = b"ordinary file contents";
+    let router = app_with_scanner(&dir, 1, Arc::new(Reject));
+    let (status, _, _) = send(router.clone(), upload_req(Some(&token), "file.txt", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read_dir(dir.path.join("meta")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(dir.path.join("blobs")).unwrap().count(),
+        0
+    );
+    assert_eq!(std::fs::read_dir(dir.path.join(".tmp")).unwrap().count(), 0);
+
+    let (status, meta, _) = send(app(&dir, 1), upload_req(Some(&token), "file.txt", body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sha = hex::encode(sha2::Sha256::digest(body));
+    let (status, _, _) = send(router.clone(), upload_req(Some(&token), "copy.txt", body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send(
+        router.clone(),
+        Request::post("/api/v1/files/precheck")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"name":"copy.txt","size":body.len(),"sha256":sha}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(std::fs::read_dir(dir.path.join("meta")).unwrap().count(), 1);
+
+    let (status, _, download) = send(
+        router,
+        Request::get(format!(
+            "/api/v1/files/{}",
+            meta["file_id"].as_str().unwrap()
+        ))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(download, body);
+}
+
+#[tokio::test]
+async fn clamd_requires_an_explicit_clean_verdict() {
+    use protocol::error::ErrorCode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = TempDir::new("clamd");
+    let path = dir.path.join("sample.txt");
+    let content = b"small test fixture";
+    tokio::fs::write(&path, content).await.unwrap();
+    for (response, expected) in [
+        (b"stream: OK\0".as_slice(), Ok(())),
+        (
+            b"stream: TestSignature FOUND\0".as_slice(),
+            Err(ErrorCode::FileQuarantined),
+        ),
+        (
+            b"INSTREAM size limit exceeded. ERROR\0".as_slice(),
+            Err(ErrorCode::ServiceUnavailable),
+        ),
+        (
+            b"stream: Heuristics.Limits.Exceeded.MaxScanTime FOUND\0".as_slice(),
+            Err(ErrorCode::ServiceUnavailable),
+        ),
+        (b"stream: OK".as_slice(), Err(ErrorCode::ServiceUnavailable)),
+    ] {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scanner = ClamdScanner::new(server.local_addr().unwrap().to_string());
+        let handler = tokio::spawn(async move {
+            let (mut socket, _) = server.accept().await.unwrap();
+            let mut command = [0; 10];
+            socket.read_exact(&mut command).await.unwrap();
+            assert_eq!(&command, b"zINSTREAM\0");
+            let len = socket.read_u32().await.unwrap() as usize;
+            let mut data = vec![0; len];
+            socket.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, content);
+            assert_eq!(socket.read_u32().await.unwrap(), 0);
+            socket.write_all(response).await.unwrap();
+        });
+        assert_eq!(scanner.scan(&path).await, expected);
+        handler.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn historical_quarantine_blocks_download_and_ticket_without_removing_original() {
+    use protocol::error::ErrorCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PolicyScanner(AtomicUsize);
+    #[async_trait::async_trait]
+    impl VirusScanner for PolicyScanner {
+        fn enforces_downloads(&self) -> bool {
+            true
+        }
+
+        async fn scan(&self, path: &std::path::Path) -> Result<(), ErrorCode> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let body = tokio::fs::read(path).await.unwrap();
+            if body == b"blocked historical fixture" {
+                Err(ErrorCode::FileQuarantined)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let dir = TempDir::new("history");
+    let token = issue_token(Uuid::new_v4(), "history-owner");
+    let legacy = app(&dir, 1);
+    let scanner = Arc::new(PolicyScanner(AtomicUsize::new(0)));
+    let enforced = app_with_scanner(&dir, 1, scanner.clone());
+    let fixtures = [
+        (
+            b"blocked historical fixture".as_slice(),
+            StatusCode::FORBIDDEN,
+        ),
+        (b"clean historical fixture".as_slice(), StatusCode::OK),
+    ];
+    for (bytes, expected) in fixtures {
+        let (_, record, _) = send(
+            legacy.clone(),
+            upload_req(Some(&token), "fixture.txt", bytes),
+        )
+        .await;
+        let id = record["file_id"].as_str().unwrap();
+        let path = format!("/api/v1/files/{id}");
+        for suffix in ["/download-ticket", "", ""] {
+            let request = Request::get(format!("{path}{suffix}"))
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, data) = send(enforced.clone(), request).await;
+            assert_eq!(status, expected);
+            if suffix.is_empty() && expected == StatusCode::OK {
+                assert_eq!(data, bytes);
+            }
+        }
+    }
+    assert_eq!(scanner.0.load(Ordering::SeqCst), 2);
+    let store = DiskStore::new(&dir.path, 1, vec![], false).unwrap();
+    let summary = store.scan_history(scanner.as_ref(), false).await.unwrap();
+    assert_eq!(
+        (summary.clean, summary.blocked, summary.unverified),
+        (1, 1, 0)
+    );
+    assert_eq!(std::fs::read_dir(dir.path.join("meta")).unwrap().count(), 2);
+    assert_eq!(scanner.0.load(Ordering::SeqCst), 2);
 }

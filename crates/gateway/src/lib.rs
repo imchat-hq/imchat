@@ -91,7 +91,7 @@ impl PresenceTracker {
     pub fn from_env() -> Self {
         let redis = RedisClient::from_env();
         if redis.is_none() {
-            tracing::warn!(
+            tracing::info!(
                 "EIM_REDIS_URL 未配置：在线状态仅在单副本内一致（多副本部署请配置 Redis）"
             );
         }

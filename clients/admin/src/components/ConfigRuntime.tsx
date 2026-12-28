@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { Button, Card, Table, Tag, Tooltip } from 'antd';
 import { api, type ServiceStatusView } from '../api';
 import { getActiveLocale, useI18n, type MessageKey } from '../i18n';
 
@@ -16,24 +15,27 @@ export function ConfigSource({ row }: { row: ServiceStatusView }) {
   const { t } = useI18n();
   const d = row.details;
   if (!row.up) {
-    return <Tag>{row.enabled === false ? t('configCenter.runtimeDisabled') : t('configCenter.runtimeUnavailable')}</Tag>;
+    return <span className="tag">{row.enabled === false ? t('configCenter.runtimeDisabled') : t('configCenter.runtimeUnavailable')}</span>;
   }
-  if (!d?.config_source) return <Tag>{t('configCenter.runtimeNotReported')}</Tag>;
-  const color = d.config_source === 'BACKUP' ? 'orange' : d.config_source === 'CENTER' ? 'green' : 'blue';
+  if (!d?.config_source) return <span className="tag">{t('configCenter.runtimeNotReported')}</span>;
+  const cls = d.config_source === 'BACKUP' ? 'warn' : d.config_source === 'CENTER' ? 'ok' : 'info';
   const sourceKey = SOURCE_KEYS[d.config_source];
   return (
-    <Tooltip title={d.config_base === 'TOML' ? t('configCenter.baselineToml') : t('configCenter.baselineDefault')}>
-      <Tag color={color}>{sourceKey ? t(sourceKey) : t('configCenter.unknownSource')}</Tag>
-    </Tooltip>
+    <span
+      className={`tag ${cls}`}
+      title={d.config_base === 'TOML' ? t('configCenter.baselineToml') : t('configCenter.baselineDefault')}
+    >
+      {sourceKey ? t(sourceKey) : t('configCenter.unknownSource')}
+    </span>
   );
 }
 
 function Connection({ row }: { row: ServiceStatusView }) {
   const { t } = useI18n();
   switch (row.details?.config_connection) {
-    case 'CONNECTED': return <Tag color="green">{t('configCenter.connConnected')}</Tag>;
-    case 'DISCONNECTED': return <Tag color="red">{t('configCenter.connFailed')}</Tag>;
-    case 'DISABLED': return <Tag>{t('configCenter.connDisabled')}</Tag>;
+    case 'CONNECTED': return <span className="tag ok">{t('configCenter.connConnected')}</span>;
+    case 'DISCONNECTED': return <span className="tag bad">{t('configCenter.connFailed')}</span>;
+    case 'DISABLED': return <span className="tag">{t('configCenter.connDisabled')}</span>;
     default: return '—';
   }
 }
@@ -45,10 +47,12 @@ function Backup({ row }: { row: ServiceStatusView }) {
   const time = Number(d.config_backup_at);
   return (
     <span>
-      {d.config_backup_failed === 'true' && <Tag color="red">{t('configCenter.backupWriteFailed')}</Tag>}
-      {time ? <Tooltip title={new Date(time * 1000).toLocaleString(locale)}>
-        {version(d.config_backup_revision)}
-      </Tooltip> : t('configCenter.noValidBackup')}
+      {d.config_backup_failed === 'true' && <span className="tag bad">{t('configCenter.backupWriteFailed')}</span>}
+      {time ? (
+        <span title={new Date(time * 1000).toLocaleString(locale)}>
+          {version(d.config_backup_revision)}
+        </span>
+      ) : t('configCenter.noValidBackup')}
     </span>
   );
 }
@@ -84,32 +88,76 @@ export default function ConfigRuntime() {
     Number(d.config_revision) > Number(d.config_backup_revision) || d.config_backup_failed === 'true' || d.config_apply_failed === 'true' || Number(d.config_pending_restart) > 0
   )).length;
   return (
-    <Card size="small" style={{ marginBottom: 16 }}
-      title={t('configCenter.runtimeTitle')}
-      extra={<Button type="link" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>
-        {expanded ? t('configCenter.collapse') : t('configCenter.viewCollection')}
-      </Button>}>
-      {error ? <Tag color="red">{updated ? t('configCenter.collectFailedWithLast') : t('configCenter.collectUnavailable')}</Tag> :
-        <Tag color={issues ? 'orange' : 'blue'}>{updated ? t('configCenter.runtimeSummary', { rows: rows.length, issues }) : t('configCenter.collecting')}</Tag>}
-      <span className="cell-sub">
-        {t('configCenter.runtimeHint')}
-        {updated && ' ' + t('configCenter.lastCollected', { time: updated })}
-      </span>
-      {expanded && <Table<ServiceStatusView>
-        size="small" pagination={false} style={{ marginTop: 12 }} scroll={{ x: 1050 }}
-        rowKey={(s) => JSON.stringify([s.name, s.url])} dataSource={rows}
-        columns={[
-          { title: t('configCenter.runtimeColAddress'), render: (_, r) => <>{r.name}<div className="cell-sub">{r.label || r.url}</div></> },
-          { title: t('configCenter.runtimeColInstance'), render: (_, r) => r.details?.config_instance_id || '—' },
-          { title: t('configCenter.colSource'), render: (_, r) => <ConfigSource row={r} /> },
-          { title: t('configCenter.runtimeColConnection'), render: (_, r) => <Connection row={r} /> },
-          { title: t('configCenter.runtimeColActiveVersion'), render: (_, r) => <>
-            {version(r.details?.config_revision)}
-            {r.details?.config_apply_failed === 'true' && <Tag color="red">{t('configCenter.newConfigApplyFailed')}</Tag>}
-            {Number(r.details?.config_pending_restart) > 0 && <Tag color="orange">{t('configCenter.partialPendingRestart')}</Tag>}
-          </> },
-          { title: t('configCenter.runtimeColBackupVersion'), render: (_, r) => <Backup row={r} /> },
-        ]} />}
-    </Card>
+    <div className="card cc-runtime-card">
+      <div className="card-head">
+        <div>
+          <h3>{t('configCenter.runtimeTitle')}</h3>
+          <div className="sub">
+            {t('configCenter.runtimeHint')}
+            {updated && ' ' + t('configCenter.lastCollected', { time: updated })}
+          </div>
+        </div>
+        <div className="more">
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() => setExpanded(!expanded)}
+            aria-expanded={expanded}
+          >
+            {expanded ? t('configCenter.collapse') : t('configCenter.viewCollection')}
+          </button>
+        </div>
+      </div>
+      <div className="card-body cc-runtime-body">
+        {error ? (
+          <span className="tag bad">
+            {updated ? t('configCenter.collectFailedWithLast') : t('configCenter.collectUnavailable')}
+          </span>
+        ) : (
+          <span className={`tag ${issues ? 'warn' : 'info'}`}>
+            {updated ? t('configCenter.runtimeSummary', { rows: rows.length, issues }) : t('configCenter.collecting')}
+          </span>
+        )}
+        {expanded && (
+          <div className="cc-table-wrap cc-runtime-wrap">
+            <table className="tbl cc-runtime-tbl">
+              <thead>
+                <tr>
+                  <th>{t('configCenter.runtimeColAddress')}</th>
+                  <th>{t('configCenter.runtimeColInstance')}</th>
+                  <th>{t('configCenter.colSource')}</th>
+                  <th>{t('configCenter.runtimeColConnection')}</th>
+                  <th>{t('configCenter.runtimeColActiveVersion')}</th>
+                  <th>{t('configCenter.runtimeColBackupVersion')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={JSON.stringify([r.name, r.url])}>
+                    <td>
+                      {r.name}
+                      <div className="cell-sub">{r.label || r.url}</div>
+                    </td>
+                    <td>{r.details?.config_instance_id || '—'}</td>
+                    <td><ConfigSource row={r} /></td>
+                    <td><Connection row={r} /></td>
+                    <td>
+                      {version(r.details?.config_revision)}
+                      {r.details?.config_apply_failed === 'true' && (
+                        <span className="tag bad">{t('configCenter.newConfigApplyFailed')}</span>
+                      )}
+                      {Number(r.details?.config_pending_restart) > 0 && (
+                        <span className="tag warn">{t('configCenter.partialPendingRestart')}</span>
+                      )}
+                    </td>
+                    <td><Backup row={r} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

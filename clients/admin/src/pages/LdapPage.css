@@ -1,0 +1,187 @@
+/* LDAP 服务页（目录类型卡片 / 连接参数表单 / 同步状态与说明，颜色全部走设计令牌） */
+
+.ldap-page .card > .form-grid {
+  padding: 16px 18px 18px;
+  border-bottom: none;
+}
+
+.ldap-page .ldap-test-alert { margin-bottom: 16px; }
+
+/* ---------- 目录服务类型卡片 ---------- */
+.ldap-page .mod-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.ldap-page .mod-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 17px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  text-align: left;
+  transition: border-color .15s, transform .15s, box-shadow .15s;
+}
+
+.ldap-page .mod-card:hover:not(:disabled) {
+  border-color: var(--line-2);
+  transform: translateY(-1px);
+}
+
+.ldap-page .mod-card.sel {
+  border-color: rgba(91, 140, 255, .45);
+  background: var(--panel);
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, .14);
+}
+
+.ldap-page .mod-card:disabled {
+  opacity: .6;
+  cursor: not-allowed;
+}
+
+.ldap-page .mod-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.ldap-page .mod-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ldap-page .mod-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 18px;
+}
+
+.ldap-page .mod-icon.g {
+  background: var(--ok-soft);
+  color: var(--accent-2);
+}
+
+.ldap-page .mod-icon.v {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.ldap-page .mod-head b {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.ldap-page .mod-head small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  font-family: var(--mono);
+}
+
+.ldap-page .ldap-provider-tag { margin-left: auto; flex: none; }
+
+/* ---------- 底部操作栏 ---------- */
+.ldap-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.ldap-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+/* ---------- 同步状态 + 说明 ---------- */
+.ldap-page .ldap-bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+  align-items: start;
+}
+
+.ldap-page .ldap-sync-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ldap-page .ldap-sync-alert { margin: 0; }
+
+.ldap-page .ldap-sync-body .kv {
+  margin-top: 4px;
+}
+
+.ldap-page .ldap-sync-body .kv > div {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  gap: 12px;
+}
+
+.ldap-page .ldap-sync-body .kv dt {
+  color: var(--muted);
+}
+
+.ldap-page .ldap-sync-body .kv dd {
+  text-align: left;
+  min-width: 0;
+  color: var(--text-2);
+}
+
+.ldap-page .ldap-sync-body .kv dd .tag {
+  height: 20px;
+  font-size: 11px;
+}
+
+.ldap-page .ldap-sync-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.ldap-page .notes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 20px 18px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ldap-page .notes-list li {
+  list-style: disc;
+  margin-left: 16px;
+  line-height: 1.7;
+}
+
+@media (max-width: 1000px) {
+  .ldap-page .ldap-bottom { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 900px) {
+  .ldap-page .mod-grid { grid-template-columns: 1fr; }
+}

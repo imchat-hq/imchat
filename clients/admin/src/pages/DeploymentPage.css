@@ -1,0 +1,210 @@
+/* 部署与总线页（原型 .mod-grid / .mod-card / .form-grid / .cfg-foot / .tbl 视觉） */
+
+.dep-page .dep-card {
+  overflow: hidden;
+}
+
+/* 表格直挂卡片时，头部与表头留出间距 */
+.dep-page .dep-card:has(> .dep-table-wrap) > .card-head {
+  padding-bottom: 10px;
+}
+
+.dep-page .dep-card .form-grid {
+  padding: 16px 18px 18px;
+  border-bottom: none;
+}
+
+.dep-page .cfg-foot {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  border-radius: 0 0 var(--radius) var(--radius);
+  flex-wrap: wrap;
+}
+
+.dep-page .cfg-foot .hint {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: auto;
+}
+
+.dep-page .cfg-foot.dep-foot-end {
+  justify-content: flex-end;
+}
+
+.dep-page .dep-modes-body {
+  padding-bottom: 4px;
+}
+
+.dep-page .mod-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.dep-page .mod-card {
+  padding: 16px 17px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color .15s, transform .15s, box-shadow .15s;
+  cursor: pointer;
+  outline: none;
+  min-width: 0;
+}
+
+.dep-page .mod-card:hover {
+  border-color: var(--line-2);
+  transform: translateY(-1px);
+}
+
+.dep-page .mod-card:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow);
+  border-color: var(--accent);
+}
+
+.dep-page .mod-card.sel {
+  border-color: rgba(91, 140, 255, .45);
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, .14), var(--shadow);
+}
+
+.dep-page .mod-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.dep-page .mod-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dep-page .mod-icon.g {
+  background: var(--ok-soft);
+  color: var(--accent-2);
+}
+
+.dep-page .mod-icon.v {
+  background: var(--violet-soft);
+  color: var(--violet);
+}
+
+.dep-page .mod-icon.y {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.dep-page .mod-head b {
+  font-size: 13.5px;
+  font-weight: 600;
+  display: block;
+}
+
+.dep-page .mod-head small {
+  display: block;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.dep-page .dep-sel-tag {
+  margin-left: auto;
+  flex: none;
+}
+
+.dep-page .mod-card p {
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 36px;
+  margin: 0;
+}
+
+.dep-page .mod-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px dashed var(--line);
+  padding-top: 10px;
+  margin-top: auto;
+}
+
+.dep-page .dep-inline-alert {
+  margin: 0 18px 14px;
+}
+
+.dep-page .dep-redis-body {
+  padding: 14px 18px;
+}
+
+.dep-page .dep-redis-form {
+  display: grid;
+  grid-template-columns: 160px minmax(200px, 1fr) minmax(160px, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.dep-page .dep-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.dep-page .dep-redis-tbl {
+  min-width: 780px;
+}
+
+.dep-page .dep-conv-tbl {
+  min-width: 560px;
+}
+
+.dep-page .dep-empty {
+  text-align: center;
+  color: var(--muted);
+  padding: 26px 16px;
+}
+
+/* ---------- 登记 Redis 节点弹窗 ---------- */
+.dep-redis-modal .dep-redis-grid {
+  padding: 0;
+  border-bottom: none;
+}
+
+.dep-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 9px;
+}
+
+@media (max-width: 1100px) {
+  .dep-page .mod-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 860px) {
+  .dep-page .dep-redis-form {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .dep-page .mod-grid {
+    grid-template-columns: 1fr;
+  }
+}

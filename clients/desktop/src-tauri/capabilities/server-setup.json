@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "server-setup",
+  "description": "内置服务器设置。",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-probe-server",
+    "allow-set-server-urls"
+  ]
+}

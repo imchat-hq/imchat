@@ -11,7 +11,7 @@ use crate::middleware;
 use crate::system::{self, SystemOverview};
 use crate::AdminState;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post, put};
@@ -196,6 +196,21 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/config-center/{*rest}",
             any(crate::proxy::proxy_to_config),
         )
+        // 日志中心（操作审计 / 登录记录）与应用日志
+        .route("/api/v1/admin/logs/overview", get(admin_logs_overview))
+        .route("/api/v1/admin/logs/operations", get(admin_logs_operations))
+        .route("/api/v1/admin/logs/logins", get(admin_logs_logins))
+        .route(
+            "/api/v1/admin/logs/app/services",
+            get(admin_logs_app_services),
+        )
+        .route("/api/v1/admin/logs/app", get(admin_logs_app))
+        .route("/api/v1/admin/logs/related", get(admin_logs_related))
+        // 操作审计：需在 require_admin 内层以读取操作人 claims
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::audit_operations,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             middleware::require_admin,
@@ -252,6 +267,51 @@ async fn system_stats(
     )))
 }
 
+// ==================== 日志中心 / 应用日志 ====================
+
+async fn admin_logs_overview(
+    State(state): State<AdminState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<crate::logs::LogOverview> {
+    let range = q.get("range").map(String::as_str).unwrap_or("24h");
+    Json(state.logs.overview(range))
+}
+
+async fn admin_logs_operations(
+    State(state): State<AdminState>,
+    Query(q): Query<crate::logs::OperationQuery>,
+) -> Json<crate::logs::OperationListResponse> {
+    Json(state.logs.query_operations(&q))
+}
+
+async fn admin_logs_logins(
+    State(state): State<AdminState>,
+    Query(q): Query<crate::logs::LoginQuery>,
+) -> Json<crate::logs::LoginListResponse> {
+    Json(state.logs.query_logins(&q))
+}
+
+async fn admin_logs_app_services(
+    State(state): State<AdminState>,
+) -> Json<Vec<crate::logs::AppLogService>> {
+    Json(state.logs.list_app_services())
+}
+
+async fn admin_logs_app(
+    State(state): State<AdminState>,
+    Query(q): Query<crate::logs::AppLogQuery>,
+) -> Json<crate::logs::AppLogResponse> {
+    Json(state.logs.query_app_logs(&q))
+}
+
+async fn admin_logs_related(
+    State(state): State<AdminState>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Json<Vec<crate::logs::RelatedLog>> {
+    let trace_id = q.get("trace_id").map(String::as_str).unwrap_or("");
+    Json(state.logs.related_logs(trace_id))
+}
+
 /// 登录代理：转发 auth-service 校验账号，并校验返回 JWT 携带 admin 角色。
 ///
 /// - 成功且 admin → 原样返回 {token, expires_at, user}
@@ -260,6 +320,18 @@ async fn system_stats(
 async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let request_headers = parts.headers;
+    let client_ip = login_client_ip(&request_headers);
+    let user_agent = request_headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let trace_id = request_headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string()[..12].to_string());
     let url = format!(
         "{}/api/v1/auth/login",
         state.settings.upstream.auth_url.trim_end_matches('/')
@@ -275,18 +347,35 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
                 .into_response()
         }
     };
+    let (login_username, login_has_otp) = parse_login_body(&bytes);
 
-    let resp = state
+    let mut login_req = state
         .http
         .post(&url)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(bytes)
-        .send()
-        .await;
+        .header("x-eim-admin-proxy", "1");
+    if let Some(token) = state
+        .internal_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        login_req = login_req.header("x-internal-token", token);
+    }
+    let resp = login_req.body(bytes).send().await;
     let resp = match resp {
         Ok(r) => r,
         Err(e) => {
             tracing::error!("登录代理转发失败 {url}: {e}");
+            record_login(
+                &state,
+                &login_username,
+                false,
+                "认证中心不可用",
+                &client_ip,
+                &user_agent,
+                &trace_id,
+            );
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(ApiErrorBody::new(
@@ -303,6 +392,15 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
         Ok(b) => b,
         Err(e) => {
             tracing::error!("登录响应读取失败: {e}");
+            record_login(
+                &state,
+                &login_username,
+                false,
+                "认证服务响应异常",
+                &client_ip,
+                &user_agent,
+                &trace_id,
+            );
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(ApiErrorBody::with_code(ErrorCode::Internal)),
@@ -329,6 +427,19 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
 
                     Ok(claims) => {
                         tracing::warn!(user = %claims.username, "非 admin 尝试登录管理后台");
+                        record_login(
+                            &state,
+                            if login_username.is_empty() {
+                                &claims.username
+                            } else {
+                                &login_username
+                            },
+                            false,
+                            "该账号没有管理权限",
+                            &client_ip,
+                            &user_agent,
+                            &trace_id,
+                        );
                         return (
                             StatusCode::FORBIDDEN,
                             Json(ApiErrorBody::new(
@@ -340,6 +451,15 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
                     }
                     Err(e) => {
                         tracing::error!("auth-service 签发的 token 校验失败: {e}");
+                        record_login(
+                            &state,
+                            &login_username,
+                            false,
+                            "登录凭据校验失败",
+                            &client_ip,
+                            &user_agent,
+                            &trace_id,
+                        );
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
                             Json(ApiErrorBody::new(ErrorCode::Internal, "登录凭据校验失败")),
@@ -366,6 +486,12 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
         }
     }
 
+    let failure_reason = if cookie_to_set.is_none() && status.as_u16() != 428 {
+        Some(login_failure_reason(status, &out_bytes))
+    } else {
+        None
+    };
+
     let mut out = Response::new(axum::body::Body::from(out_bytes));
     *out.status_mut() = status;
     out.headers_mut()
@@ -380,8 +506,107 @@ async fn login_proxy(State(state): State<AdminState>, req: Request) -> Response 
             common::http::cookie_secure(&request_headers),
         );
         common::http::append_set_cookie(&mut out, &cookie);
+        record_login(
+            &state,
+            &login_username,
+            true,
+            if login_has_otp {
+                "密码 + TOTP 验证通过"
+            } else {
+                "密码验证通过"
+            },
+            &client_ip,
+            &user_agent,
+            &trace_id,
+        );
+    } else if let Some(reason) = failure_reason {
+        record_login(
+            &state,
+            &login_username,
+            false,
+            &reason,
+            &client_ip,
+            &user_agent,
+            &trace_id,
+        );
     }
     out
+}
+
+fn login_client_ip(headers: &HeaderMap) -> String {
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    forwarded
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn parse_login_body(bytes: &[u8]) -> (String, bool) {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return (String::new(), false);
+    };
+    let username = value
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let has_otp = ["code", "otp", "totp"]
+        .iter()
+        .any(|k| value.get(*k).and_then(|v| v.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false));
+    (username, has_otp)
+}
+
+fn login_failure_reason(status: StatusCode, body: &[u8]) -> String {
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+        if let Some(msg) = value
+            .get("message")
+            .or_else(|| value.get("error"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            return msg;
+        }
+    }
+    match status.as_u16() {
+        400 => "请求参数错误".to_string(),
+        401 => "账号或密码错误".to_string(),
+        403 => "该账号没有管理权限".to_string(),
+        429 => "尝试过于频繁，请稍后再试".to_string(),
+        s if s >= 500 => "认证服务异常".to_string(),
+        _ => format!("登录失败（HTTP {}）", status.as_u16()),
+    }
+}
+
+fn record_login(
+    state: &AdminState,
+    username: &str,
+    success: bool,
+    reason: &str,
+    ip: &str,
+    user_agent: &str,
+    trace_id: &str,
+) {
+    tracing::info!(
+        trace_id = %trace_id,
+        username = %username,
+        success,
+        reason = %reason,
+        "admin login attempt"
+    );
+    let entry = crate::logs::build_login(username, success, reason, ip, user_agent, trace_id);
+    state.logs.append_login(&entry);
 }
 
 /// 管理端登出：转发吊销 access token，并清除 HttpOnly Cookie
@@ -1330,34 +1555,13 @@ fn persist_err(e: anyhow::Error) -> ApiErr {
     ApiErr(ErrorCode::Internal, None)
 }
 
-/// 解析 redis://user:pass@host:port/db → (host, port, tls)
-fn parse_redis_addr(url: &str) -> Option<(String, u16, bool)> {
-    let u = url.trim();
-    let (rest, tls) = if let Some(r) = u.strip_prefix("rediss://") {
-        (r, true)
-    } else {
-        let r = u.strip_prefix("redis://")?;
-        (r, false)
-    };
-    let rest = rest.split('/').next().unwrap_or(rest);
-    let hostport = rest.rsplit('@').next().unwrap_or(rest);
-    let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().ok()?),
-        None => (hostport, 6379),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some((host.to_string(), port, tls))
-}
-
 #[derive(Serialize)]
 struct BusTestResult {
     reachable: bool,
     detail: String,
 }
 
-/// 总线连通测试：TCP 连接 + PING（rediss 仅做 TCP 可达探测）
+/// 总线连通测试使用与消息总线相同的 Redis 连接和认证。
 async fn admin_test_bus(State(state): State<AdminState>) -> Result<Json<BusTestResult>, ApiErr> {
     let cfg = state.bus.get();
     if !cfg.enabled || cfg.params.mode == common::capability::BusMode::Memory {
@@ -1366,72 +1570,68 @@ async fn admin_test_bus(State(state): State<AdminState>) -> Result<Json<BusTestR
             detail: "当前为本地内存总线（memory），无需 Redis 连接".into(),
         }));
     }
-    let raw = cfg.params.redis_url.trim();
-    let resolved = common::capability::interpolate_env(raw);
-    let (host, port, tls) = parse_redis_addr(&resolved).ok_or_else(|| {
-        ApiErr::bad_request("Redis 地址格式不正确（示例 redis://10.0.0.20:6379/0）")
-    })?;
-    let addr = format!("{host}:{port}");
-    let dur = std::time::Duration::from_secs(3);
-    match tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr)).await {
-        Err(_) => Ok(Json(BusTestResult {
-            reachable: false,
-            detail: format!("连接 {addr} 超时（3s）"),
-        })),
-        Ok(Err(e)) => Ok(Json(BusTestResult {
-            reachable: false,
-            detail: format!("无法连接 {addr}：{e}"),
-        })),
-        Ok(Ok(mut stream)) => {
-            if tls {
-                return Ok(Json(BusTestResult {
-                    reachable: true,
-                    detail: format!(
-                        "TCP 可达 {addr}（rediss 需 TLS 握手，PING 由服务端连接时验证）"
-                    ),
-                }));
-            }
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let ping = b"PING\r\n";
-            if tokio::time::timeout(dur, stream.write_all(ping))
-                .await
-                .is_err()
-            {
-                return Ok(Json(BusTestResult {
-                    reachable: false,
-                    detail: format!("{addr} 已连接但写入超时"),
-                }));
-            }
-            let mut buf = [0u8; 64];
-            match tokio::time::timeout(dur, stream.read(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    let reply = String::from_utf8_lossy(&buf[..n]);
-                    if reply.starts_with("+PONG") {
-                        Ok(Json(BusTestResult {
-                            reachable: true,
-                            detail: format!("{addr} PING 成功（+PONG）"),
-                        }))
-                    } else {
-                        Ok(Json(BusTestResult {
-                            reachable: false,
-                            detail: format!("{addr} 返回异常：{}", reply.trim()),
-                        }))
-                    }
+    let resolved = common::capability::interpolate_env(cfg.params.redis_url.trim());
+    Ok(Json(check_redis_bus(&resolved).await))
+}
+
+async fn check_redis_bus(url: &str) -> BusTestResult {
+    use common::redis::{RedisConn, Resp};
+
+    let check = async {
+        let mut connection = RedisConn::connect(url).await?;
+        let reply = connection.command(&[b"PING"]).await?;
+        Ok::<_, anyhow::Error>(matches!(reply, Resp::Simple(value) if value == "PONG"))
+    };
+    let (reachable, detail) =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), check).await {
+            Ok(Ok(true)) => (true, "Redis PING 成功（+PONG）"),
+            Ok(Ok(false)) => (false, "Redis 未返回 PONG，请检查权限和服务配置"),
+            Ok(Err(_)) => (false, "Redis 连接或认证失败，请检查地址、TLS 与凭据"),
+            Err(_) => (false, "Redis 连接或检测超时（3s）"),
+        };
+    BusTestResult {
+        reachable,
+        detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod redis_bus_probe_tests {
+    use super::check_redis_bus;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn probe_authenticates_before_ping() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for auth_ok in [true, false] {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let expected = b"*3\r\n$4\r\nAUTH\r\n$5\r\nimapp\r\n$8\r\nfixture1\r\n";
+                let mut request = vec![0; expected.len()];
+                connection.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                if !auth_ok {
+                    connection
+                        .write_all(b"-WRONGPASS fixture1\r\n")
+                        .await
+                        .unwrap();
+                    continue;
                 }
-                Ok(Ok(_)) => Ok(Json(BusTestResult {
-                    reachable: false,
-                    detail: format!("{addr} 已连接但未返回数据"),
-                })),
-                Ok(Err(e)) => Ok(Json(BusTestResult {
-                    reachable: false,
-                    detail: format!("{addr} 读取失败：{e}"),
-                })),
-                Err(_) => Ok(Json(BusTestResult {
-                    reachable: false,
-                    detail: format!("{addr} 等待 PING 响应超时"),
-                })),
+                connection.write_all(b"+OK\r\n").await.unwrap();
+                let expected = b"*1\r\n$4\r\nPING\r\n";
+                let mut request = vec![0; expected.len()];
+                connection.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, expected);
+                connection.write_all(b"+PONG\r\n").await.unwrap();
             }
-        }
+        });
+        let url = format!("redis://imapp:fixture1@{address}/0");
+        assert!(check_redis_bus(&url).await.reachable);
+        let failure = check_redis_bus(&url).await;
+        assert!(!failure.reachable);
+        assert!(!failure.detail.contains("fixture1"));
+        server.await.unwrap();
     }
 }
 

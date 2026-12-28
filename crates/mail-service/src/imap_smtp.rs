@@ -566,7 +566,7 @@ impl ImapSmtpProvider {
             Some(r) => r,
             None => {
                 // 特殊文件夹不可用时不阻塞其他文件夹：返回空列表
-                tracing::warn!(folder = folder.as_str(), "未找到对应文件夹，列表返回空");
+                tracing::info!(folder = folder.as_str(), "未找到对应文件夹，列表返回空");
                 let _ = session.logout().await;
                 return Ok(Vec::new());
             }
@@ -1578,7 +1578,7 @@ impl ImapSmtpProvider {
         let mailbox = match self.sent_mailbox(&mut session).await {
             Ok(Some(name)) => name,
             Ok(None) => {
-                tracing::warn!("未找到已发送文件夹（\\Sent），跳过 APPEND");
+                tracing::info!("未找到已发送文件夹（\\Sent），跳过 APPEND");
                 let _ = session.logout().await;
                 return None;
             }

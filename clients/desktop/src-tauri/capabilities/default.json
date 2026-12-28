@@ -1,17 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口/设置窗口默认能力：核心 IPC + 通知；允许远程加载的员工端页面调用自定义命令（截图等）",
-  "windows": ["main", "settings", "meeting", "shot", "todo-sticky-*"],
-  "remote": {
-    "urls": ["http://127.0.0.1:*", "http://localhost:*", "https://*:*"]
-  },
+  "description": "员工主窗口能力，主窗口导航限于已配置网关和内置页面。",
+  "windows": [
+    "main"
+  ],
   "permissions": [
     "core:default",
-    "notification:default",
     "allow-get-server-state",
-    "allow-probe-server",
-    "allow-set-server-urls",
     "allow-set-session",
     "allow-clear-session",
     "allow-capture-screen",
@@ -33,16 +29,9 @@
     "allow-window-set-auth-mode",
     "core:window:allow-start-dragging",
     "allow-open-shot-overlay",
-    "allow-show-shot-window",
-    "allow-get-shot-payload",
-    "allow-get-shot-conv",
-    "allow-get-shot-token",
-    "allow-finish-shot",
-    "allow-cancel-shot",
     "allow-take-shot-result",
     "allow-show-todo-sticky",
-    "allow-get-todo-sticky",
-    "allow-close-todo-sticky",
-    "allow-open-todo-page"
+    "allow-open-server-setup",
+    "allow-show-notification"
   ]
 }

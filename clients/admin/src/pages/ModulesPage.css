@@ -1,0 +1,480 @@
+/* 菜单管理页（原型菜单卡片网格 + 拖拽排序 + 图标/emoji 编辑表单） */
+
+.modules-page .modules-info-card {
+  margin-bottom: 14px;
+  padding: 0;
+}
+
+.modules-page .modules-info {
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.modules-page .modules-count {
+  font-size: 12px;
+}
+
+.modules-page .mod-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.modules-page .mod-card {
+  padding: 16px 17px;
+  border-radius: var(--radius);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color .15s, transform .15s, box-shadow .15s, opacity .15s;
+  min-width: 0;
+}
+
+.modules-page .mod-card:hover {
+  border-color: var(--line-2);
+  transform: translateY(-1px);
+}
+
+.modules-page .mod-card.dragging {
+  opacity: .4;
+}
+
+.modules-page .mod-card.drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow);
+}
+
+.modules-page .mod-head {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.modules-page .mod-head .drag-grip {
+  flex: none;
+  color: var(--muted);
+  font-size: 15px;
+  cursor: grab;
+  user-select: none;
+  line-height: 1;
+}
+
+.modules-page .mod-head .drag-grip:active {
+  cursor: grabbing;
+}
+
+.modules-page .mod-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.modules-page .mod-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.modules-page .mod-head b {
+  font-size: 13.5px;
+  font-weight: 600;
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modules-page .mod-head small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modules-page .mod-head .switch {
+  margin-left: auto;
+}
+
+.modules-page .mod-card > p {
+  font-size: 12px;
+  color: var(--muted);
+  min-height: 36px;
+  word-break: break-word;
+}
+
+.modules-page .mod-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px dashed var(--line);
+  padding-top: 10px;
+  margin-top: auto;
+  flex-wrap: wrap;
+}
+
+.modules-page .mod-meta + .mod-meta {
+  margin-top: 0;
+}
+
+.modules-page .mod-card-ops {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.modules-page .mod-card-ops .link {
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.modules-page .mod-card-ops .link:hover {
+  text-decoration: underline;
+}
+
+.modules-page .mod-card-ops .link.danger {
+  color: var(--danger);
+}
+
+.modules-page .mod-visibility {
+  align-items: flex-start;
+}
+
+.modules-page .mod-vis-label {
+  flex: none;
+  font-size: 11px;
+}
+
+.modules-page .mod-vis-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.modules-page .mod-config-restrict {
+  font-size: 11px;
+  margin-top: -4px;
+  word-break: break-word;
+}
+
+/* 编辑弹窗 */
+.mod-modal .mod-form-grid {
+  padding: 0;
+  border-bottom: none;
+  gap: 12px 14px;
+}
+
+.mod-modal .field label .req {
+  color: var(--danger);
+  margin-left: 4px;
+}
+
+.mod-modal .mod-icon-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.mod-modal .mod-icon-picker {
+  flex: 1;
+  min-width: 0;
+}
+
+.mod-modal .mod-emoji-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.mod-modal .mod-emoji-row .input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  font-size: 12px;
+}
+
+.mod-modal .mod-emoji-row .btn {
+  flex: none;
+}
+
+.mod-modal .icon-preview {
+  width: 38px;
+  height: 38px;
+  flex: none;
+  border-radius: 10px;
+}
+
+.mod-modal .field-row .switch {
+  flex: none;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1100px) {
+  .modules-page .mod-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .modules-page .mod-grid {
+    grid-template-columns: 1fr;
+  }
+  .mod-modal .mod-icon-row {
+    flex-direction: column;
+  }
+}
+
+/* ==================== 与原型对齐：信息栏 / 卡片操作 / 整页编辑 ==================== */
+.modules-page .modules-info .tag {
+  flex: none;
+}
+
+.modules-page .modules-sync-note {
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.modules-page .mod-head .drag-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.modules-page .mod-head .drag-grip .ico {
+  color: var(--muted);
+}
+
+.modules-page .mod-edit-link {
+  margin-left: auto;
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.modules-page .mod-edit-link:hover {
+  text-decoration: underline;
+}
+
+/* 整页编辑：左表单 + 右员工端预览 */
+.modules-edit .modules-edit-head {
+  align-items: flex-start;
+}
+
+.modules-edit .modules-edit-head > .btn {
+  flex: none;
+  margin-top: 2px;
+}
+
+.modules-edit .modules-edit-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.modules-edit .mod-back-ico {
+  transform: rotate(90deg);
+}
+
+.modules-edit .modules-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.modules-edit .modules-edit-card {
+  min-width: 0;
+}
+
+.modules-edit .modules-edit-error {
+  margin: 0 16px 12px;
+}
+
+.modules-edit .modules-edit-form {
+  padding: 0 16px 16px;
+  border-bottom: none;
+}
+
+.modules-edit .modules-edit-form .field .hint {
+  display: block;
+  margin-top: 4px;
+}
+
+.modules-edit .modules-icon-picker {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  max-height: none;
+  margin-bottom: 10px;
+}
+
+.modules-edit .modules-icon-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modules-edit .modules-icon-row .modules-icon-cur {
+  font-size: 11.5px;
+}
+
+.modules-edit .modules-icon-row .input {
+  flex: 1;
+  min-width: 140px;
+}
+
+.modules-edit .modules-role-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.modules-edit .modules-role-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+
+.modules-edit .modules-role-pick input {
+  accent-color: var(--accent);
+}
+
+.modules-edit .modules-role-pick.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.modules-edit .modules-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.modules-edit .modules-preview-card {
+  align-self: start;
+  min-width: 0;
+}
+
+.modules-edit .phone-prev {
+  border: 1px solid var(--line-2);
+  border-radius: 18px;
+  padding: 14px;
+  background: var(--panel-2);
+  max-width: 250px;
+  margin: 0 auto;
+}
+
+.modules-edit .phone-prev .pv-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.modules-edit .phone-prev .pv-top .ico {
+  color: var(--accent);
+}
+
+.modules-edit .phone-prev .pv-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 8px;
+  border-radius: 9px;
+  background: var(--panel);
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.modules-edit .phone-prev .pv-item .ico {
+  color: var(--accent);
+  flex: none;
+}
+
+.modules-edit .phone-prev .pv-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modules-edit .phone-prev .pv-tag {
+  margin-left: auto;
+  flex: none;
+  height: 18px;
+  font-size: 10px;
+  padding: 0 5px;
+}
+
+.modules-edit .phone-prev .pv-route {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-family: var(--mono);
+}
+
+.modules-edit .modules-preview-note {
+  margin-top: 12px;
+  line-height: 1.7;
+  font-size: 11.5px;
+}
+
+@media (max-width: 1100px) {
+  .modules-edit .modules-edit-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .modules-edit .modules-edit-head {
+    flex-wrap: wrap;
+  }
+  .modules-edit .modules-icon-picker {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}

@@ -1,0 +1,494 @@
+/* 邮件服务页（原型邮箱账号表格 + 文件夹映射配置区 + 最近变更审计） */
+
+.mail-page .mail-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.mail-page .mail-card .card-head {
+  padding: 15px 18px 12px;
+}
+
+.mail-page .mail-card .card-head .sub {
+  max-width: 760px;
+  line-height: 1.6;
+}
+
+.mail-page .mail-alert {
+  margin: 0 18px 12px;
+}
+
+.mail-page .mail-table {
+  min-width: 1040px;
+}
+
+.mail-page .mail-role-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.mail-page .mail-role-tags .tag {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mail-page .mail-probe-empty {
+  display: inline-flex;
+}
+
+/* ---------- 文件夹映射弹窗（AntD Modal 挂载在 body 下，独立作用域） ---------- */
+.mail-modal .mail-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.mail-modal .mail-side {
+  display: grid;
+  gap: 14px;
+  align-content: start;
+  min-width: 0;
+}
+
+.mail-modal .mail-panel {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mail-modal .mail-panel-head {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mail-modal .mail-panel-head h3 {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mail-modal .mail-panel-head .sub {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-top: 2px;
+  line-height: 1.6;
+}
+
+.mail-modal .mail-panel-body {
+  padding: 12px 14px;
+}
+
+.mail-modal .mail-cap-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.mail-modal .mail-cap {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.mail-modal .mail-table-scroll {
+  overflow-x: auto;
+  margin: 0 -14px;
+}
+
+.mail-modal .mail-map-table {
+  min-width: 520px;
+}
+
+.mail-modal .mail-map-table th,
+.mail-modal .mail-map-table td {
+  padding: 9px 12px;
+}
+
+.mail-modal .mail-map-table td:first-child {
+  white-space: nowrap;
+  font-weight: 550;
+  color: var(--text);
+}
+
+.mail-modal .mail-map-table .ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.mail-modal .mail-kv {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px 10px;
+  font-size: 12px;
+}
+
+.mail-modal .mail-kv dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mail-modal .mail-kv dd {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.mail-modal .mail-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mail-modal .mail-audit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mail-modal .mail-audit-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.mail-modal .mail-audit-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  word-break: break-word;
+}
+
+.mail-modal .mail-audit-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mail-modal .mail-audit-meta time {
+  margin-left: auto;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.mail-modal .mail-audit-empty {
+  font-size: 12px;
+}
+
+.mail-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 900px) {
+  .mail-modal .mail-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .mail-page .mail-card .card-head {
+    padding: 14px 14px 10px;
+  }
+  .mail-page .mail-alert {
+    margin: 0 14px 10px;
+  }
+}
+
+/* 页面级「最近变更」卡片 */
+.mail-page .mail-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mail-page .mail-audit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mail-page .mail-audit-row:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+
+.mail-page .mail-audit-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  word-break: break-word;
+}
+
+.mail-page .mail-audit-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.mail-page .mail-audit-meta time {
+  margin-left: auto;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+
+.mail-page .mail-audit-empty {
+  font-size: 12px;
+}
+
+/* ==================== 与原型对齐：列表用户/映射摘要、整页映射编辑 ==================== */
+.mail-page .mail-user {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mail-page .mail-avatar {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-weight: 650;
+  font-size: 11.5px;
+  color: #fff;
+  background: linear-gradient(135deg, #4f8cff, #7c3aed);
+  box-shadow: 0 0 0 2px rgba(91, 140, 255, .18);
+}
+
+.mail-page .mail-user-info {
+  min-width: 0;
+}
+
+.mail-page .mail-user-info b {
+  display: block;
+  font-weight: 550;
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mail-page .mail-user-info small {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mail-page .mail-map-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.mail-page .mail-map-tags .folder-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mail-page .mail-map-count {
+  flex-basis: 100%;
+  margin-top: 2px;
+}
+
+.mail-page .mail-recent-body {
+  padding-top: 4px;
+}
+
+/* 最近变更：与原型 .audit-row 一致的单行结构 */
+.mail-page .mail-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.mail-page .mail-audit-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  border-bottom: 1px dashed var(--line);
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.5;
+}
+
+.mail-page .mail-audit-row:last-child {
+  border-bottom: none;
+}
+
+.mail-page .mail-audit-row .tag {
+  flex: none;
+}
+
+.mail-page .mail-audit-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.mail-page .mail-audit-row time {
+  margin-left: auto;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 整页映射编辑 */
+.mail-edit .mail-edit-head {
+  align-items: flex-start;
+}
+
+.mail-edit .mail-edit-head > .btn {
+  flex: none;
+  margin-top: 2px;
+}
+
+.mail-edit .mail-edit-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.mail-edit .mail-back-ico {
+  transform: rotate(90deg);
+}
+
+.mail-edit .mail-edit-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.mail-edit .mail-edit-main,
+.mail-edit .mail-edit-side {
+  min-width: 0;
+}
+
+.mail-edit .mail-edit-side {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+
+.mail-edit .mail-edit-body {
+  padding-bottom: 8px;
+}
+
+.mail-edit .mail-cap {
+  margin-bottom: 12px;
+  word-break: break-word;
+}
+
+.mail-edit .mail-table-scroll {
+  overflow-x: auto;
+}
+
+.mail-edit .mail-map-table {
+  min-width: 560px;
+}
+
+.mail-edit .mail-map-table th,
+.mail-edit .mail-map-table td {
+  padding: 9px 12px;
+}
+
+.mail-edit .mail-map-table .ops {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.mail-edit .mail-role-name {
+  font-weight: 550;
+}
+
+.mail-edit .mail-edit-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-top: 1px solid var(--line);
+}
+
+.mail-edit .mail-edit-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mail-edit .mail-kv {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr);
+  gap: 8px 10px;
+  font-size: 12px;
+}
+
+.mail-edit .mail-kv dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.mail-edit .mail-kv dd {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.mail-edit .card-head {
+  align-items: center;
+}
+
+.mail-edit .card-head .more {
+  margin-left: auto;
+}
+
+@media (max-width: 1100px) {
+  .mail-edit .mail-edit-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .mail-edit .mail-edit-head {
+    flex-wrap: wrap;
+  }
+}

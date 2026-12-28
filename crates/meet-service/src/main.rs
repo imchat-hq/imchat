@@ -74,11 +74,6 @@ async fn main() -> anyhow::Result<()> {
         std::path::Path::new(&data_dir).join("meet-config.json"),
         common::runtime_config::MeetServiceConfig::from(&settings.livekit),
     ));
-    if !livekit.get().is_configured() {
-        tracing::warn!(
-            "未配置 [livekit].api_key/api_secret，入会令牌将拒绝签发（仅会议 CRUD 可用）"
-        );
-    }
 
     // 仅兼容单机共享配置。中心首个快照生效后停止访问共享文件。
     let local_store = livekit.clone();

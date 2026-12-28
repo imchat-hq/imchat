@@ -1,0 +1,43 @@
+/* 命令面板补充样式（基础 .palette* 类来自 styles.css，此处仅补充关闭按钮/空态与顶栏用户区适配） */
+
+.palette-close {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  transition: background .15s, color .15s;
+}
+.palette-close:hover { background: var(--panel-3); color: var(--text); }
+.palette-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.palette-empty {
+  padding: 22px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.palette-item > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.palette-item .hint { white-space: nowrap; }
+
+/* 顶栏用户区：复用 .admin-user，但在顶栏不占满剩余空间 */
+.admin-topbar .admin-topbar-user {
+  flex: none;
+  min-width: 0;
+  max-width: 180px;
+}
+
+@media (max-width: 860px) {
+  /* 窄屏下搜索触发按钮被隐藏，面包屑撑开剩余空间把右侧操作推到最右 */
+  .admin-topbar .admin-crumb { margin-right: auto; }
+  .admin-topbar .admin-topbar-user .admin-user-text { display: none; }
+}

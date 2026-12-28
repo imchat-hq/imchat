@@ -1,18 +1,5 @@
 import { useEffect, useState } from 'react';
 import {
-  Alert,
-  Button,
-  Card,
-  Col,
-  Form,
-  Input,
-  InputNumber,
-  Radio,
-  Row,
-  Space,
-  Tag,
-} from 'antd';
-import {
   getLdap,
   getLdapSyncStatus,
   triggerLdapSync,
@@ -24,35 +11,41 @@ import {
   type LdapSyncStatus,
   type LdapTestResult,
 } from '../api';
+import Icon from '../components/Icons';
 import { useI18n, type MessageKey } from '../i18n';
+import './LdapPage.css';
 
 const PROVIDERS: {
   id: LdapProvider;
   icon: string;
+  tone: string;
   nameKey: MessageKey;
   descKey: MessageKey;
 }[] = [
   {
     id: 'mock',
-    icon: '🗂',
+    icon: 'folder',
+    tone: '',
     nameKey: 'ldap.provider.mock.name',
     descKey: 'ldap.provider.mock.desc',
   },
   {
     id: 'ldap',
-    icon: '🔐',
+    icon: 'lock',
+    tone: 'g',
     nameKey: 'ldap.provider.ldap.name',
     descKey: 'ldap.provider.ldap.desc',
   },
   {
     id: 'oidc',
-    icon: '🌐',
+    icon: 'globe',
+    tone: 'v',
     nameKey: 'ldap.provider.oidc.name',
     descKey: 'ldap.provider.oidc.desc',
   },
 ];
 
-/** LDAP/企业目录服务配置：目录类型 + 连接参数 + 连通测试 */
+/** LDAP/企业目录服务配置：目录类型 + 连接参数 + 连通测试 + 人员同步 */
 export default function LdapPage() {
   const { t, locale } = useI18n();
   const [cfg, setCfg] = useState<LdapConfigView | null>(null);
@@ -97,6 +90,19 @@ export default function LdapPage() {
       window.clearInterval(timer);
     };
   }, [t]);
+
+  async function refreshSyncNow() {
+    setError('');
+    setNotice('');
+    try {
+      const status = await getLdapSyncStatus();
+      setSyncStatus(status);
+      setSyncError('');
+      setNotice(t('ldap.notice.statusRefreshed'));
+    } catch (e) {
+      setSyncError(e instanceof Error ? e.message : t('ldap.error.syncStatus'));
+    }
+  }
 
   async function syncNow() {
     setSubmittingSync(true);
@@ -163,250 +169,365 @@ export default function LdapPage() {
   if (!cfg) return <div className="page-center">{t('ldap.loading')}</div>;
 
   const real = cfg.provider !== 'mock';
+  const testDisabled = testing || (real && !cfg.url);
+  const fmtTime = (seconds: number | null | undefined) =>
+    seconds ? new Date(seconds * 1000).toLocaleString(locale) : '—';
 
   return (
-    <div>
-      <h2 className="page-title">{t('ldap.title')}</h2>
-      <p className="page-desc">{t('ldap.desc.lead')}</p>
-      {notice && <Alert type="success" showIcon title={notice} style={{ marginBottom: 16 }} />}
-      {error && <Alert type="error" showIcon title={error} style={{ marginBottom: 16 }} />}
-
-      {/* ---------- 目录服务类型 ---------- */}
-      <Card title={t('ldap.provider.title')} style={{ marginBottom: 16 }}>
-        <div className="section-desc">{t('ldap.provider.desc')}</div>
-        <Radio.Group
-          value={cfg.provider}
-          onChange={(e) => patch({ provider: e.target.value as LdapProvider })}
-          style={{ display: 'block', width: '100%' }}
-        >
-          <Row gutter={[12, 12]} style={{ marginTop: 6 }}>
-            {PROVIDERS.map((p) => (
-              <Col key={p.id} xs={24} lg={8}>
-                <Radio
-                  value={p.id}
-                  disabled={p.id === 'oidc'}
-                  className={`provider-card${cfg.provider === p.id ? ' sel' : ''}`}
-                  style={{
-                    marginInlineEnd: 0,
-                    width: '100%',
-                    // AntD 的 .ant-radio-wrapper 会重置 padding/color，这里钉住卡片外观
-                    padding: '14px 16px',
-                    color: 'var(--text)',
-                    fontFamily: 'inherit',
-                  }}
-                >
-                  <div className="pc-icon">{p.icon}</div>
-                  <div className="pc-name">{t(p.nameKey)}</div>
-                  <div className="pc-desc">{t(p.descKey)}</div>
-                </Radio>
-              </Col>
-            ))}
-          </Row>
-        </Radio.Group>
-
-        {!real && (
-          <Alert
-            type="info"
-            showIcon
-            style={{ marginTop: 14 }}
-            title={t('ldap.mock.title')}
-            description={t('ldap.mock.desc')}
-          />
-        )}
-      </Card>
-
-      {/* ---------- 连接参数（真实目录） ---------- */}
-      {real && (
-        <Card title={t('ldap.conn.title')} style={{ marginBottom: 16 }}>
-          <div className="section-desc">
-            {t('ldap.conn.descLead')}
-            <span className="mono">ldaps://</span>
-            {t('ldap.conn.descTail')}
-          </div>
-
-          <Form layout="vertical">
-            <Form.Item label={t('ldap.conn.url.label')} extra={t('ldap.conn.url.extra')}>
-              <Input
-                value={cfg.url}
-                placeholder={t('ldap.conn.url.placeholder')}
-                onChange={(e) => patch({ url: e.target.value })}
-              />
-            </Form.Item>
-
-            <Row gutter={16}>
-              <Col xs={24} lg={12}>
-                <Form.Item label={t('ldap.conn.baseDn.label')} extra={t('ldap.conn.baseDn.extra')}>
-                  <Input
-                    className="mono"
-                    value={cfg.base_dn}
-                    placeholder="dc=corp,dc=example,dc=com"
-                    onChange={(e) => patch({ base_dn: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-              <Col xs={24} lg={12}>
-                <Form.Item label={t('ldap.conn.bindDn.label')} extra={t('ldap.conn.bindDn.extra')}>
-                  <Input
-                    className="mono"
-                    value={cfg.bind_dn}
-                    placeholder="cn=svc-im,ou=Service,dc=corp,dc=example,dc=com"
-                    onChange={(e) => patch({ bind_dn: e.target.value })}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-
-            <Form.Item
-              label={
-                <span>
-                  {t('ldap.conn.bindPass.label')}
-                  {cfg.bind_pass_set && (
-                    <Tag color="success" style={{ marginLeft: 8 }}>
-                      {t('ldap.conn.bindPass.set')}
-                    </Tag>
-                  )}
-                </span>
-              }
-              extra={t('ldap.conn.bindPass.extra')}
-            >
-              <Input
-                type="password"
-                value={pass}
-                placeholder={
-                  cfg.bind_pass_set
-                    ? t('ldap.conn.bindPass.placeholderSet')
-                    : t('ldap.conn.bindPass.placeholderEmpty')
-                }
-                autoComplete="new-password"
-                onChange={(e) => setPass(e.target.value)}
-              />
-            </Form.Item>
-
-            <Form.Item
-              label={t('ldap.conn.userFilter.label')}
-              extra={
-                <>
-                  {t('ldap.conn.userFilter.extraLead')}
-                  <span className="mono">(sAMAccountName={'{username}'})</span>
-                  {t('ldap.conn.userFilter.extraMid')}
-                  <span className="mono">(uid={'{username}'})</span>
-                </>
-              }
-            >
-              <Input
-                className="mono"
-                value={cfg.user_filter}
-                placeholder="(sAMAccountName={username})"
-                onChange={(e) => patch({ user_filter: e.target.value })}
-              />
-            </Form.Item>
-
-            <Form.Item
-              label={t('ldap.conn.directoryId.label')}
-              extra={t('ldap.conn.directoryId.extra')}
-            >
-              <Input value={cfg.directory_id} onChange={(e) => patch({ directory_id: e.target.value })} />
-            </Form.Item>
-            <Form.Item
-              label={t('ldap.conn.directoryFilter.label')}
-              extra={t('ldap.conn.directoryFilter.extra')}
-            >
-              <Input value={cfg.directory_filter} onChange={(e) => patch({ directory_filter: e.target.value })} />
-            </Form.Item>
-
-            <Row gutter={16}>
-              <Col xs={24} lg={12}>
-                <Form.Item label={t('ldap.conn.timeout.label')} extra={t('ldap.conn.timeout.extra')}>
-                  <InputNumber
-                    min={1}
-                    max={30}
-                    value={cfg.timeout_secs}
-                    onChange={(v) => patch({ timeout_secs: v ?? 5 })}
-                    style={{ width: '100%' }}
-                  />
-                </Form.Item>
-              </Col>
-            </Row>
-          </Form>
-        </Card>
+    <div className="ldap-page">
+      <div className="page-head">
+        <div>
+          <h1>{t('ldap.title')}</h1>
+          <p>{t('ldap.desc.lead')}</p>
+        </div>
+        <div className="actions">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void runTest()}
+            disabled={testDisabled}
+            title={real && !cfg.url ? t('ldap.test.needUrl') : undefined}
+          >
+            {testing ? t('ldap.testing') : t('ldap.test.button')}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => void save()}
+          >
+            {busy ? t('ldap.saving') : t('ldap.save')}
+          </button>
+        </div>
+      </div>
+      {notice && <div className="form-notice">{notice}</div>}
+      {error && <div className="form-error">{error}</div>}
+      {testResult && (
+        <div className={`alert ${testResult.reachable ? 'ok' : 'bad'} ldap-test-alert`}>
+          {testResult.detail}
+        </div>
       )}
 
-      {/* ---------- 操作区 ---------- */}
-      <Card>
-        <Row justify="space-between" align="middle" gutter={[12, 12]}>
-          <Col flex="auto">
-            <div className="form-label">{t('ldap.test.title')}</div>
-            <div className="form-sub">
-              {real ? t('ldap.test.desc') : t('ldap.test.descMock')}
+      {/* ---------- 目录服务类型 ---------- */}
+      <div className="card">
+        <div className="card-head">
+          <div>
+            <h3>{t('ldap.provider.title')}</h3>
+            <div className="sub">{t('ldap.provider.desc')}</div>
+          </div>
+        </div>
+        <div className="card-body">
+          <div
+            className="mod-grid"
+            role="radiogroup"
+            aria-label={t('ldap.provider.title')}
+          >
+            {PROVIDERS.map((p) => {
+              const selected = cfg.provider === p.id;
+              const disabled = p.id === 'oidc';
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={disabled}
+                  className={`mod-card${selected ? ' sel' : ''}`}
+                  onClick={() => patch({ provider: p.id })}
+                >
+                  <div className="mod-head">
+                    <span className={`mod-icon${p.tone ? ` ${p.tone}` : ''}`}>
+                      <Icon name={p.icon} />
+                    </span>
+                    <div>
+                      <b>{t(p.nameKey)}</b>
+                      <small>{p.id}</small>
+                    </div>
+                    {selected ? (
+                      <span className="tag ok ldap-provider-tag">
+                        <span className="dot" />
+                        {t('ldap.provider.current')}
+                      </span>
+                    ) : disabled ? (
+                      <span className="tag ldap-provider-tag">
+                        {t('ldap.provider.oidc.tag')}
+                      </span>
+                    ) : (
+                      <span className="tag ldap-provider-tag">
+                        {t('ldap.provider.disabled')}
+                      </span>
+                    )}
+                  </div>
+                  <p>{t(p.descKey)}</p>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* ---------- 连接参数 ---------- */}
+      <div className="card mt16">
+        <div className="card-head">
+          <div>
+            <h3>{t('ldap.conn.title')}</h3>
+            <div className="sub">
+              {t('ldap.conn.descLead')}
+              <span className="mono">ldaps://</span>
+              {t('ldap.conn.descTail')}
             </div>
-          </Col>
-          <Col>
-            <Space>
-              <Button
-                onClick={runTest}
-                loading={testing}
-                disabled={real && !cfg.url}
-                title={real && !cfg.url ? t('ldap.test.needUrl') : undefined}
-              >
-                {testing ? t('ldap.testing') : t('ldap.test.button')}
-              </Button>
-              <Button type="primary" onClick={save} loading={busy}>
-                {busy ? t('ldap.saving') : t('ldap.save')}
-              </Button>
-            </Space>
-          </Col>
-        </Row>
-        {testResult && (
-          <Alert
-            style={{ marginTop: 12 }}
-            type={testResult.reachable ? 'success' : 'error'}
-            showIcon
-            title={testResult.detail}
-          />
-        )}
-      </Card>
-      <Card title={t('ldap.sync.title')} style={{ marginTop: 16 }} extra={
-        <Button onClick={syncNow} disabled={!syncStatus?.enabled} loading={submittingSync}>
-          {t('ldap.sync.now')}
-        </Button>
-      }>
-        {syncError && <Alert type="warning" showIcon title={syncError} />}
-        {syncStatus && (
-          <Space orientation="vertical">
-            <Tag color={syncStatus.enabled ? 'success' : 'default'}>
-              {syncStatus.enabled ? t('ldap.sync.enabled') : t('ldap.sync.disabled')}
-            </Tag>
-            {syncStatus.report.error && <Alert type="error" showIcon title={syncStatus.report.error} />}
-            {syncStatus.report.absence_paused && (
-              <Alert type="warning" showIcon title={t('ldap.sync.absencePaused')} />
-            )}
-            {syncStatus.report.last_attempt_at && (
-              <div>
-                {t('ldap.sync.lastAttempt', {
-                  time: new Date(syncStatus.report.last_attempt_at * 1000).toLocaleString(locale),
-                })}
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="field">
+            <label>{t('ldap.conn.url.label')}</label>
+            <input
+              className="input mono"
+              value={cfg.url}
+              placeholder={t('ldap.conn.url.placeholder')}
+              onChange={(e) => patch({ url: e.target.value })}
+            />
+            <span className="hint">{t('ldap.conn.url.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('ldap.conn.baseDn.label')}</label>
+            <input
+              className="input mono"
+              value={cfg.base_dn}
+              placeholder="dc=example,dc=com"
+              onChange={(e) => patch({ base_dn: e.target.value })}
+            />
+            <span className="hint">{t('ldap.conn.baseDn.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('ldap.conn.bindDn.label')}</label>
+            <input
+              className="input mono"
+              value={cfg.bind_dn}
+              placeholder="cn=readonly,dc=example,dc=com"
+              onChange={(e) => patch({ bind_dn: e.target.value })}
+            />
+            <span className="hint">{t('ldap.conn.bindDn.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('ldap.conn.bindPass.label')}</label>
+            <input
+              className="input"
+              type="password"
+              value={pass}
+              placeholder={
+                cfg.bind_pass_set
+                  ? t('ldap.conn.bindPass.placeholderSet')
+                  : t('ldap.conn.bindPass.placeholderEmpty')
+              }
+              autoComplete="new-password"
+              onChange={(e) => setPass(e.target.value)}
+            />
+            <span className="hint">{t('ldap.conn.bindPass.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('ldap.conn.directoryId.label')}</label>
+            <input
+              className="input mono"
+              value={cfg.directory_id}
+              placeholder={t('ldap.conn.directoryId.placeholder')}
+              onChange={(e) => patch({ directory_id: e.target.value })}
+            />
+            <span className="hint">{t('ldap.conn.directoryId.extra')}</span>
+          </div>
+          <div className="field">
+            <label>{t('ldap.conn.timeout.label')}</label>
+            <input
+              className="input mono"
+              type="number"
+              min={1}
+              max={30}
+              value={cfg.timeout_secs}
+              onChange={(e) => {
+                const raw = e.target.value;
+                const n = Number(raw);
+                patch({ timeout_secs: raw === '' || !Number.isFinite(n) ? 5 : n });
+              }}
+            />
+            <span className="hint">{t('ldap.conn.timeout.extra')}</span>
+          </div>
+          <div className="field">
+            <label>
+              {t('ldap.conn.userFilter.label')}
+              <small>{t('ldap.conn.userFilter.small')}</small>
+            </label>
+            <input
+              className="input mono"
+              value={cfg.user_filter}
+              placeholder="(|(sAMAccountName={username})(uid={username})(userPrincipalName={username}))"
+              onChange={(e) => patch({ user_filter: e.target.value })}
+            />
+            <span className="hint">
+              {t('ldap.conn.userFilter.extraLead')}
+              <span className="mono">(sAMAccountName={'{username}'})</span>
+              {t('ldap.conn.userFilter.extraMid')}
+              <span className="mono">(uid={'{username}'})</span>
+            </span>
+          </div>
+          <div className="field">
+            <label>
+              {t('ldap.conn.directoryFilter.label')}
+              <small>{t('ldap.conn.directoryFilter.small')}</small>
+            </label>
+            <input
+              className="input mono"
+              value={cfg.directory_filter}
+              placeholder="如 (objectClass=inetOrgPerson)"
+              onChange={(e) => patch({ directory_filter: e.target.value })}
+            />
+            <span className="hint">{t('ldap.conn.directoryFilter.extra')}</span>
+          </div>
+        </div>
+        <div className="cfg-foot">
+          <span className="hint">{t('ldap.test.desc')}</span>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void runTest()}
+            disabled={testDisabled}
+            title={real && !cfg.url ? t('ldap.test.needUrl') : undefined}
+          >
+            {testing ? t('ldap.testing') : t('ldap.test.button')}
+          </button>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy}
+            onClick={() => void save()}
+          >
+            {busy ? t('ldap.saving') : t('ldap.save')}
+          </button>
+        </div>
+      </div>
+
+      {/* ---------- 人员同步 + 同步说明 ---------- */}
+      <div className="ldap-bottom">
+        <div className="card">
+          <div className="card-head">
+            <div>
+              <h3>{t('ldap.sync.title')}</h3>
+              <div className="sub">{t('ldap.sync.sub')}</div>
+            </div>
+            <div className="more">
+              {syncStatus && (
+                <span className={`tag ${syncStatus.report.error ? 'bad' : 'ok'}`}>
+                  <span className="dot" />
+                  {syncStatus.report.error ? t('ldap.sync.abnormal') : t('ldap.sync.normal')}
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="card-body">
+            {syncError && (
+              <div className="alert warn ldap-sync-alert">
+                <Icon name="zap" size="sm" />
+                <div>{syncError}</div>
               </div>
             )}
-            {syncStatus.report.last_success_at ? (
-              <>
-                <div>
-                  {t('ldap.sync.lastSuccess', {
-                    time: new Date(syncStatus.report.last_success_at * 1000).toLocaleString(locale),
-                  })}
+            {syncStatus && (
+              <div className="ldap-sync-body">
+                {syncStatus.report.absence_paused && (
+                  <div className="alert warn ldap-sync-alert">
+                    <Icon name="zap" size="sm" />
+                    <div>{t('ldap.sync.absencePaused')}</div>
+                  </div>
+                )}
+                {syncStatus.report.local_admin_available === false && (
+                  <div className="alert warn ldap-sync-alert">
+                    <Icon name="zap" size="sm" />
+                    <div>{t('ldap.sync.localAdminMissing')}</div>
+                  </div>
+                )}
+                {syncStatus.report.error && (
+                  <div className="alert warn ldap-sync-alert">
+                    <Icon name="zap" size="sm" />
+                    <div>{t('ldap.sync.lastError', { error: syncStatus.report.error })}</div>
+                  </div>
+                )}
+                <dl className="kv">
+                  <div>
+                    <dt>{t('ldap.sync.lastAttemptLabel')}</dt>
+                    <dd className="mono">{fmtTime(syncStatus.report.last_attempt_at)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t('ldap.sync.lastSuccessLabel')}</dt>
+                    <dd className="mono">
+                      {syncStatus.report.last_success_at
+                        ? fmtTime(syncStatus.report.last_success_at)
+                        : t('ldap.sync.noRecord')}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('ldap.sync.statsLabel')}</dt>
+                    <dd>
+                      {t('ldap.sync.stats', {
+                        seen: syncStatus.report.seen,
+                        applied: syncStatus.report.applied,
+                        conflicts: syncStatus.report.conflicts,
+                        disabled: syncStatus.report.disabled,
+                      })}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('ldap.sync.authService')}</dt>
+                    <dd>
+                      <span className="tag">
+                        {syncStatus.enabled
+                          ? t('ldap.sync.enabled')
+                          : cfg.provider === 'mock'
+                            ? t('ldap.sync.disabledMock')
+                            : t('ldap.sync.disabled')}
+                      </span>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>{t('ldap.sync.absencePolicy')}</dt>
+                    <dd>
+                      {syncStatus.report.absence_paused
+                        ? t('ldap.sync.absencePolicyPaused')
+                        : t('ldap.sync.absencePolicyNormal')}
+                    </dd>
+                  </div>
+                </dl>
+                <div className="ldap-sync-actions">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => void syncNow()}
+                    disabled={!syncStatus.enabled || submittingSync}
+                  >
+                    <Icon name="refresh" size="sm" />
+                    {t('ldap.sync.now')}
+                  </button>
+                  <button type="button" className="btn" onClick={() => void refreshSyncNow()}>
+                    {t('ldap.sync.refresh')}
+                  </button>
                 </div>
-                <div>
-                  {t('ldap.sync.stats', {
-                    seen: syncStatus.report.seen,
-                    applied: syncStatus.report.applied,
-                    conflicts: syncStatus.report.conflicts,
-                    disabled: syncStatus.report.disabled,
-                  })}
-                </div>
-              </>
-            ) : <div>{t('ldap.sync.noRecord')}</div>}
-          </Space>
-        )}
-      </Card>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-head">
+            <div>
+              <h3>{t('ldap.notes.title')}</h3>
+              <div className="sub">{t('ldap.notes.sub')}</div>
+            </div>
+          </div>
+          <ul className="notes-list">
+            <li>{t('ldap.notes.item1')}</li>
+            <li>{t('ldap.notes.item2')}</li>
+            <li>{t('ldap.notes.item3')}</li>
+            <li>{t('ldap.notes.item4')}</li>
+          </ul>
+        </div>
+      </div>
     </div>
   );
 }

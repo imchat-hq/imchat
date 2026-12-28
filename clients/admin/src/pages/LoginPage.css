@@ -1,0 +1,545 @@
+/* 登录页：全屏分栏布局（左侧深色品牌展示 / 右侧简洁表单） */
+
+.lp-page {
+  display: grid;
+  grid-template-columns: minmax(0, 46%) minmax(0, 54%);
+  height: 100vh;
+  min-height: 640px;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+html[data-theme="light"] .lp-page {
+  background: #f6f8fc;
+}
+
+/* ---------- 左侧品牌面板 ---------- */
+
+.lp-brand {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 30px 52px 26px;
+  background: linear-gradient(155deg, #070b14 0%, #0b1326 48%, #070b14 100%);
+  color: #e8eefc;
+}
+
+.lp-brand-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, .045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, .045) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse 85% 75% at 45% 42%, #000 25%, transparent 78%);
+  -webkit-mask-image: radial-gradient(ellipse 85% 75% at 45% 42%, #000 25%, transparent 78%);
+  pointer-events: none;
+}
+
+.lp-brand-glow {
+  position: absolute;
+  border-radius: 999px;
+  filter: blur(100px);
+  pointer-events: none;
+}
+.lp-brand-glow-a {
+  width: 380px;
+  height: 380px;
+  right: -140px;
+  top: -130px;
+  background: rgba(79, 110, 247, .42);
+}
+.lp-brand-glow-b {
+  width: 320px;
+  height: 320px;
+  left: -130px;
+  bottom: -130px;
+  background: rgba(52, 211, 153, .16);
+}
+
+.lp-brand-top {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.lp-logo {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 10px;
+  color: #fff;
+  background: linear-gradient(145deg, #6f8bff, #4f46e5 65%, #6d3fe0);
+  box-shadow: 0 8px 18px -10px rgba(79, 70, 229, .9), inset 0 1px 0 rgba(255, 255, 255, .28);
+}
+.lp-logo-sm {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+}
+.lp-brand-name {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+.lp-brand-name b {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #f1f5ff;
+  letter-spacing: .01em;
+}
+.lp-brand-name span {
+  font-size: 11px;
+  color: rgba(203, 213, 225, .5);
+}
+
+.lp-brand-main {
+  position: relative;
+  z-index: 1;
+  max-width: 460px;
+  padding: 12px 0;
+}
+
+.lp-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+  color: #93a8d6;
+}
+.lp-eyebrow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #34d399;
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, .16);
+}
+
+.lp-brand-main h1 {
+  margin-top: 16px;
+  font-size: clamp(28px, 2.6vw, 36px);
+  font-weight: 650;
+  line-height: 1.22;
+  letter-spacing: -.02em;
+  white-space: pre-line;
+  color: #f5f8ff;
+}
+
+.lp-brand-desc {
+  margin-top: 14px;
+  max-width: 380px;
+  font-size: 13.5px;
+  line-height: 1.85;
+  color: rgba(203, 213, 225, .72);
+}
+
+.lp-brand-points {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  margin-top: 24px;
+}
+.lp-brand-point {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: rgba(226, 232, 240, .8);
+}
+.lp-brand-point-icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  color: #a5bcff;
+  background: rgba(255, 255, 255, .055);
+  border: 1px solid rgba(255, 255, 255, .075);
+}
+
+/* 左侧产品示意窗口（纯装饰） */
+.lp-mockup {
+  margin-top: 28px;
+  width: min(400px, 100%);
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, .09);
+  background: linear-gradient(160deg, rgba(255, 255, 255, .065), rgba(255, 255, 255, .022));
+  box-shadow: 0 30px 60px -34px rgba(0, 0, 0, .9);
+  overflow: hidden;
+  backdrop-filter: blur(10px);
+}
+.lp-mockup-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, .07);
+}
+.lp-mockup-dots {
+  display: inline-flex;
+  gap: 5px;
+}
+.lp-mockup-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .16);
+}
+.lp-mockup-title {
+  font-size: 10px;
+  letter-spacing: .07em;
+  color: rgba(203, 213, 225, .42);
+}
+.lp-mockup-body {
+  display: flex;
+  height: 138px;
+}
+.lp-mockup-side {
+  width: 44px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 0;
+  border-right: 1px solid rgba(255, 255, 255, .06);
+}
+.lp-mockup-side i {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, .07);
+}
+.lp-mockup-side i:first-child {
+  background: rgba(91, 140, 255, .34);
+}
+.lp-mockup-list {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 9px;
+}
+.lp-mockup-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .035);
+}
+.lp-mockup-avatar {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border-radius: 999px;
+  background: linear-gradient(145deg, #5b8cff, #6d5dfc);
+}
+.lp-mockup-avatar.a2 { background: linear-gradient(145deg, #22d3ee, #3b82f6); }
+.lp-mockup-avatar.a3 { background: linear-gradient(145deg, #34d399, #10b981); }
+.lp-mockup-lines {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.lp-mockup-lines b,
+.lp-mockup-lines i {
+  display: block;
+  height: 4px;
+  border-radius: 999px;
+}
+.lp-mockup-lines b { background: rgba(255, 255, 255, .24); }
+.lp-mockup-lines i { background: rgba(255, 255, 255, .1); }
+.lp-mockup-pill {
+  width: 30px;
+  height: 12px;
+  flex: none;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .08);
+}
+.lp-mockup-pill.ok { background: rgba(52, 211, 153, .22); }
+
+.lp-brand-foot {
+  position: relative;
+  z-index: 1;
+  font-size: 10.5px;
+  letter-spacing: .08em;
+  color: rgba(203, 213, 225, .36);
+}
+
+/* ---------- 右侧表单面板 ---------- */
+
+.lp-panel {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 84px 40px 44px;
+  background:
+    radial-gradient(600px 420px at 85% 0%, rgba(91, 140, 255, .07), transparent 65%),
+    var(--bg);
+  overflow-y: auto;
+}
+html[data-theme="light"] .lp-panel {
+  background:
+    radial-gradient(600px 420px at 85% 0%, rgba(91, 140, 255, .08), transparent 65%),
+    #f6f8fc;
+}
+
+.lp-panel-actions {
+  position: absolute;
+  top: 24px;
+  right: 28px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.lp-tool-btn {
+  height: 34px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color .15s, color .15s, background .15s;
+}
+.lp-tool-btn:hover {
+  border-color: var(--line-2);
+  color: var(--text);
+  background: var(--panel);
+}
+
+.lp-form-wrap {
+  width: min(372px, 100%);
+}
+
+.lp-mobile-brand {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 26px;
+}
+.lp-mobile-brand b {
+  display: block;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+}
+.lp-mobile-brand span {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.lp-form-head h2 {
+  font-size: 27px;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -.015em;
+  color: var(--text);
+}
+.lp-form-head p {
+  margin-top: 8px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.lp-form {
+  margin-top: 28px;
+}
+
+.lp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 18px;
+}
+.lp-field:first-child { margin-top: 0; }
+.lp-field label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-2);
+}
+
+/* 输入框 */
+.lp-field .ant-input-affix-wrapper {
+  height: 46px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13.5px;
+  transition: border-color .15s, box-shadow .15s, background .15s;
+}
+.lp-field .ant-input-affix-wrapper:hover {
+  border-color: var(--line-2);
+  background: var(--panel);
+}
+.lp-field .ant-input-affix-wrapper:focus-within {
+  border-color: var(--accent);
+  background: var(--panel);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.lp-field .ant-input-affix-wrapper .ant-input {
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+}
+.lp-field .ant-input-affix-wrapper .ant-input::placeholder { color: var(--muted); }
+.lp-field .ant-input-affix-wrapper .ant-input-prefix {
+  color: var(--muted);
+  margin-inline-end: 9px;
+}
+.lp-field .ant-input-affix-wrapper-focused .ant-input-prefix { color: var(--accent-2); }
+.lp-field .ant-input-password-icon { color: var(--muted); }
+.lp-field .ant-input-password-icon:hover { color: var(--text-2); }
+
+/* 动态口令输入格 */
+.lp-field .login-otp-boxes { margin-top: 2px; gap: 7px; }
+.lp-field .login-otp-boxes span {
+  height: 50px;
+  border-radius: 10px;
+  font-family: var(--mono);
+  font-size: 19px;
+  font-weight: 600;
+  background: var(--panel);
+  transition: border-color .15s, box-shadow .15s;
+}
+.lp-field .login-otp-boxes:focus-within span.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.lp-field .login-otp-boxes input { font-size: 19px; }
+
+/* 错误提示 */
+.lp-form .ant-alert.lp-error {
+  margin-top: 14px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(248, 113, 113, .3);
+  background: var(--bad-soft);
+  color: var(--danger);
+  font-size: 12px;
+  align-items: center;
+}
+.lp-form .ant-alert.lp-error .ant-alert-icon { color: var(--danger); }
+.lp-form .ant-alert.lp-error .ant-alert-message,
+.lp-form .ant-alert.lp-error .ant-alert-title { color: var(--danger); font-size: 12px; }
+
+/* 主按钮：纯色克制风格 */
+.lp-form .ant-btn-lg {
+  width: 100%;
+  height: 46px;
+  margin-top: 24px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+.lp-form .ant-btn-primary {
+  border-color: transparent;
+  background: var(--accent);
+  box-shadow: 0 10px 20px -12px rgba(79, 124, 240, .75);
+  transition: background .15s, box-shadow .15s, transform .15s;
+}
+.lp-form .ant-btn-primary:not(:disabled):hover {
+  background: #4f7cf0;
+  transform: translateY(-1px);
+  box-shadow: 0 14px 24px -12px rgba(79, 124, 240, .85);
+}
+.lp-form .ant-btn-primary:not(:disabled):active { transform: translateY(0); }
+.lp-form .ant-btn-primary:disabled {
+  border-color: transparent;
+  background: var(--accent);
+  color: #fff;
+  opacity: .48;
+  box-shadow: none;
+}
+
+.lp-form .lp-back.ant-btn {
+  height: auto;
+  margin-top: 6px;
+  padding: 10px 0 0;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.lp-card-foot {
+  margin-top: 22px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.lp-card-foot .si {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent-2);
+}
+
+/* ---------- 响应式 ---------- */
+
+@media (max-width: 1100px) {
+  .lp-brand { padding: 28px 36px 24px; }
+  .lp-panel { padding: 80px 30px 36px; }
+}
+
+@media (max-height: 700px) and (min-width: 921px) {
+  .lp-mockup { display: none; }
+  .lp-brand-main { padding: 8px 0; }
+}
+
+@media (max-width: 920px) {
+  .lp-page {
+    grid-template-columns: 1fr;
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .lp-brand { display: none; }
+  .lp-panel {
+    min-height: 100vh;
+    align-items: flex-start;
+    padding: 86px 22px 34px;
+  }
+  .lp-form-wrap {
+    margin: auto;
+    width: min(400px, 100%);
+  }
+  .lp-mobile-brand { display: flex; }
+}
+
+@media (max-width: 480px) {
+  .lp-panel { padding: 78px 18px 28px; }
+  .lp-panel-actions { top: 18px; right: 18px; }
+  .lp-tool-lang span { display: none; }
+  .lp-tool-lang { width: 34px; padding: 0; }
+  .lp-form-head h2 { font-size: 24px; }
+}

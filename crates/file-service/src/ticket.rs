@@ -40,7 +40,7 @@ impl DownloadTickets {
     pub fn new() -> Self {
         let redis = RedisClient::from_env();
         if redis.is_none() {
-            tracing::warn!(
+            tracing::info!(
                 "EIM_REDIS_URL 未配置：下载票据仅在本副本有效（多副本部署请配置 Redis）"
             );
         }

@@ -340,6 +340,7 @@ async fn upload_file(
         .store
         .finalize_upload(
             &tmp,
+            state.scanner.as_ref(),
             &name,
             uploader,
             &head,
@@ -350,14 +351,6 @@ async fn upload_file(
         )
         .await
         .map_err(ApiError::new)?;
-
-    // 病毒扫描钩子（M2 空实现；生产接 ClamAV，检出 → FileQuarantined）
-    if let Some(blob) = state.store.blob_path(&meta) {
-        if let Err(code) = state.scanner.scan(&blob).await {
-            let _ = tokio::fs::remove_file(&blob).await;
-            return Err(ApiError::new(code));
-        }
-    }
 
     tracing::info!(
         file_id = %meta.file_id,
@@ -570,6 +563,11 @@ async fn download_ticket(
         .await
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
     ensure_access(&claims, &meta).await?;
+    state
+        .store
+        .ensure_download_scanned(state.scanner.as_ref(), &meta)
+        .await
+        .map_err(ApiError::new)?;
 
     let me = claims
         .user_id()
@@ -620,9 +618,7 @@ struct PrecheckResponse {
 
 /// 秒传预检：命中则直接登记元数据；未命中且启用对象存储直传时返回预签名 URL。
 ///
-/// 直传模式下服务端看不到文件流，只能校验「对象存在且大小一致」，
-/// 内容哈希由客户端声明，真实性依赖后续异步复核；因此这里额外要求
-/// 调用方是会话/会议成员，避免任意用户借直传探测或污染存储。
+/// 直传 URL 只写入会话暂存对象。完成时由服务端验证并发布。
 async fn precheck_upload(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -656,6 +652,7 @@ async fn precheck_upload(
         let meta = state
             .store
             .register_existing(
+                state.scanner.as_ref(),
                 &req.name,
                 req.size,
                 &sha,
@@ -724,7 +721,7 @@ async fn precheck_upload(
         exists: false,
         file_id: None,
         upload_id: Some(session.upload_id),
-        put_url: (!multipart).then(|| s3.presign_put(&sha)),
+        put_url: (!multipart).then(|| s3.presign_staged_put(session.upload_id)),
         chunk_size: multipart.then_some(session.chunk_size),
         chunk_count: multipart.then_some(session.chunk_count),
         expires_in: s3.presign_ttl().as_secs(),
@@ -771,14 +768,15 @@ async fn list_upload_parts(
     if session.uploader != uploader {
         return Err(ApiError::new(ErrorCode::NotFound));
     }
-    let (Some(s3), Some(s3_upload_id), Some(sha)) = (
+    let (Some(s3), Some(s3_upload_id), true) = (
         state.store.s3(),
         session.s3_upload_id.as_ref(),
-        session.expected_sha256.as_ref(),
+        session.staged,
     ) else {
         return Err(ApiError::msg(ErrorCode::BadRequest, "会话不是分片直传"));
     };
 
+    let key = crate::s3::staging_key(id);
     let received = crate::upload::received_parts(&state.store, &session).await;
     let wanted: Vec<u32> = match query.numbers.as_deref() {
         Some(raw) => raw
@@ -795,7 +793,7 @@ async fn list_upload_parts(
         .map(|index| PartUrl {
             index,
             // S3 分片序号从 1 开始，内部索引 0 基
-            url: s3.presign_upload_part(sha, s3_upload_id, index + 1),
+            url: s3.presign_upload_part(&key, s3_upload_id, index + 1),
         })
         .collect();
     Ok(Json(PartsResponse {
@@ -823,6 +821,11 @@ async fn download_file(
         .await
         .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
     ensure_access(&claims, &meta).await?;
+    state
+        .store
+        .ensure_download_scanned(state.scanner.as_ref(), &meta)
+        .await
+        .map_err(ApiError::new)?;
 
     // 对象存储后端：签发短时直链，让浏览器直连对象存储（Range 由存储侧处理）
     if let Some(s3) = state.store.s3() {
