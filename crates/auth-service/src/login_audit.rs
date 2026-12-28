@@ -34,7 +34,10 @@ fn audit_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from("data").join("logs").join("audit").join("logins.jsonl")
+    PathBuf::from("data")
+        .join("logs")
+        .join("audit")
+        .join("logins.jsonl")
 }
 
 fn truncate_chars(text: &str, max: usize) -> String {
@@ -163,7 +166,9 @@ mod tests {
     #[test]
     fn summarizes_common_user_agents() {
         assert_eq!(
-            summarize_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"),
+            summarize_user_agent(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36"
+            ),
             "Chrome 131 / macOS"
         );
         assert_eq!(summarize_user_agent("curl/8.4.0"), "curl");

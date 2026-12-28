@@ -154,6 +154,7 @@ fn test_state(auth_url: &str) -> AdminState {
             settings.announcements_path(),
             settings.announcements_audience_dir(),
         )),
+        logs: Arc::new(admin_service::logs::LogStore::new(&settings.data_dir)),
         internal_token: Some("test-internal-token".into()),
         http: AdminState::build_http_client(),
         version: "test".into(),
