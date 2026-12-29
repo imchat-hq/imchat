@@ -76,6 +76,10 @@ class AppController(private val app: Application) {
         departmentMembers = emptyList()
         files = emptyList()
         mails = emptyList()
+        mailFolders = emptyList()
+        mailAccount = null
+        mailMode = "demo"
+        mailUnconfigured = false
         tasks = emptyList()
         meetings = emptyList()
         kbDocs = emptyList()
@@ -340,6 +344,10 @@ class AppController(private val app: Application) {
             users = emptyList()
             files = emptyList()
             mails = emptyList()
+            mailFolders = emptyList()
+            mailAccount = null
+            mailMode = "demo"
+            mailUnconfigured = false
             tasks = emptyList()
             meetings = emptyList()
             kbDocs = emptyList()
@@ -1330,12 +1338,62 @@ class AppController(private val app: Application) {
         private set
     var mailError by mutableStateOf<String?>(null)
         private set
+    var mailMode by mutableStateOf("demo")
+        private set
+    var mailUnconfigured by mutableStateOf(false)
+        private set
+    var mailAccount by mutableStateOf<MailAccount?>(null)
+        private set
+    var mailAccountLoading by mutableStateOf(false)
+        private set
+    var mailAccountError by mutableStateOf<String?>(null)
+        private set
+
+    private fun isMailNotConfigured(e: Exception): Boolean =
+        e is ApiException && (e.code == 5005 || e.httpStatus == 409)
+
+    fun loadMailAccount() {
+        scope.launch {
+            mailAccountLoading = true
+            mailAccountError = null
+            try {
+                mailAccount = withContext(Dispatchers.IO) { repo.getMailAccount() }
+            } catch (e: Exception) {
+                mailAccountError = e.message ?: "邮箱配置加载失败"
+            } finally {
+                mailAccountLoading = false
+            }
+        }
+    }
+
+    fun applyMailAccount(account: MailAccount?) {
+        mailAccount = account
+        mailAccountError = null
+        mailUnconfigured = when {
+            account?.configured == true -> false
+            mailMode == "bridge" -> true
+            else -> false
+        }
+    }
 
     fun loadMailFolders() {
         scope.launch {
-            runCatching { withContext(Dispatchers.IO) { repo.listMailFolders() } }
-                .onSuccess { mailFolders = it }
-                .onFailure { mailError = it.message ?: "邮箱服务未配置" }
+            try {
+                val view = withContext(Dispatchers.IO) { repo.listMailFolders() }
+                mailFolders = view.folders
+                mailMode = view.mode
+                mailUnconfigured = false
+                mailError = null
+            } catch (e: Exception) {
+                if (isMailNotConfigured(e)) {
+                    mailFolders = emptyList()
+                    mailMode = "bridge"
+                    mailUnconfigured = true
+                    mailError = null
+                } else {
+                    mailError = e.message ?: "邮箱服务未配置"
+                }
+            }
         }
     }
 
@@ -1346,8 +1404,16 @@ class AppController(private val app: Application) {
             mailError = null
             try {
                 mails = withContext(Dispatchers.IO) { repo.listMailMessages(folder, query) }
+                if (mailMode == "bridge") mailUnconfigured = false
             } catch (e: Exception) {
-                mailError = e.message ?: "邮件加载失败"
+                if (isMailNotConfigured(e)) {
+                    mails = emptyList()
+                    mailMode = "bridge"
+                    mailUnconfigured = true
+                    mailError = null
+                } else {
+                    mailError = e.message ?: "邮件加载失败"
+                }
             } finally {
                 mailLoading = false
             }
@@ -1805,6 +1871,7 @@ class AppController(private val app: Application) {
         loadTasks("all")
         loadMeetings()
         loadKbDocs()
+        loadMailAccount()
         loadMailFolders()
         loadMails("inbox")
         loadFiles()

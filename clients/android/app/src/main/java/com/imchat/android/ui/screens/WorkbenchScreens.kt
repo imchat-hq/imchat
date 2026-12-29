@@ -93,6 +93,7 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Slideshow
@@ -1171,8 +1172,19 @@ fun MailListScreen(controller: AppController) {
     var showSearch by remember { mutableStateOf(false) }
     var mailFilter by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) {
+        controller.loadMailAccount()
         controller.loadMailFolders()
         controller.loadMails(controller.mailFolder)
+    }
+    if (controller.mailUnconfigured) {
+        MailLoginScreen(
+            controller = controller,
+            onBound = {
+                controller.loadMailFolders()
+                controller.loadMails(controller.mailFolder)
+            },
+        )
+        return
     }
     val folders = controller.mailFolders
     val visibleMails = controller.mails.filter { mail ->
@@ -1182,7 +1194,10 @@ fun MailListScreen(controller: AppController) {
             else -> true
         }
     }
-    val email = controller.profile?.email?.takeIf { it.isNotBlank() } ?: controller.me?.username ?: "未绑定邮箱"
+    val email = controller.mailAccount?.takeIf { it.configured }?.email?.takeIf { it.isNotBlank() }
+        ?: controller.profile?.email?.takeIf { it.isNotBlank() }
+        ?: controller.me?.username
+        ?: "未绑定邮箱"
     ScreenShell(
         title = "邮件",
         subtitle = email,
@@ -1191,6 +1206,7 @@ fun MailListScreen(controller: AppController) {
             RefreshAction { controller.loadMails(controller.mailFolder, query) }
             TopActionButton(Icons.Rounded.Search, "搜索邮件") { showSearch = !showSearch }
             TopActionButton(Icons.Rounded.Edit, "写邮件") { controller.navigate("mail-compose") }
+            TopActionButton(Icons.Rounded.Settings, "配置邮件服务") { controller.navigate("mail-account") }
         },
         scrollable = false,
     ) {

@@ -252,12 +252,8 @@ class AppRepository(val api: ApiClient) {
 
     // ==================== 邮件 ====================
 
-    fun listMailFolders(): List<MailFolder> {
-        val obj = asObject(api.getJson("/api/v1/mail/folders"))
-        return obj.arr("folders").objects().map {
-            MailFolder(it.str("id"), it.str("label"), it.int("unread"))
-        }
-    }
+    fun listMailFolders(): MailFoldersView =
+        parseMailFoldersView(asObject(api.getJson("/api/v1/mail/folders")))
 
     fun listMailMessages(folder: String = "inbox", query: String = ""): List<MailSummary> {
         val params = mutableListOf("folder=$folder")
@@ -290,6 +286,29 @@ class AppRepository(val api: ApiClient) {
 
     fun deleteMail(id: String) {
         api.deleteJson("/api/v1/mail/messages/$id")
+    }
+
+    private fun mailAccountPayload(input: MailAccountInput): JSONObject = JSONObject().apply {
+        put("email", input.email.trim())
+        put("password", input.password)
+        put("username", input.username.trim())
+        put("imap_host", input.imapHost.trim())
+        put("imap_port", input.imapPort)
+        put("smtp_host", input.smtpHost.trim())
+        put("smtp_port", input.smtpPort)
+    }
+
+    fun getMailAccount(): MailAccount =
+        parseMailAccount(asObject(api.getJson("/api/v1/mail/account")))
+
+    fun saveMailAccount(input: MailAccountInput): MailAccount =
+        parseMailAccount(asObject(api.putJson("/api/v1/mail/account", mailAccountPayload(input))))
+
+    fun testMailAccount(input: MailAccountInput): MailTestResult =
+        parseMailTestResult(asObject(api.postJson("/api/v1/mail/account/test", mailAccountPayload(input))))
+
+    fun deleteMailAccount() {
+        api.deleteJson("/api/v1/mail/account")
     }
 
     // ==================== 待办 ====================

@@ -128,6 +128,7 @@ fun MeScreen(controller: AppController) {
         if (controller.tasks.isEmpty()) controller.loadTasks()
         if (controller.meetings.isEmpty()) controller.loadMeetings()
         if (controller.files.isEmpty()) controller.loadFiles()
+        if (controller.mailAccount == null) controller.loadMailAccount()
     }
     val user = controller.profile?.user ?: controller.me
     val status = user?.status ?: "online"
@@ -244,6 +245,14 @@ fun MeScreen(controller: AppController) {
             }
             SectionLabel("偏好设置")
             SectionCard(padding = 0.dp) {
+                MeRow(
+                    icon = Icons.Rounded.Email,
+                    title = "邮箱绑定",
+                    subtitle = controller.mailAccount?.takeIf { it.configured }?.email
+                        ?: "配置 IMAP/SMTP 邮箱账号",
+                    showChevron = true,
+                    onClick = { controller.navigate("mail-account") },
+                )
                 MeRow(
                     icon = Icons.Rounded.NotificationsNone,
                     title = "通知设置",

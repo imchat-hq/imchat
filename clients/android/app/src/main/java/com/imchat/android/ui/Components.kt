@@ -37,6 +37,8 @@ import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Contacts
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -393,7 +395,12 @@ fun AppTextField(
         trailingIcon = if (password) {
             {
                 IconButton(onClick = { visible = !visible }) {
-                    Text(if (visible) "隐藏" else "显示", color = palette.primary, fontSize = 12.sp)
+                    Icon(
+                        imageVector = if (visible) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                        contentDescription = if (visible) "隐藏" else "显示",
+                        tint = palette.muted,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
         } else trailing,

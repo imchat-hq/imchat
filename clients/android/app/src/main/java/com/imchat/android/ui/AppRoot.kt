@@ -39,8 +39,10 @@ import com.imchat.android.ui.screens.GroupsScreen
 import com.imchat.android.ui.screens.KbDetailScreen
 import com.imchat.android.ui.screens.KbScreen
 import com.imchat.android.ui.screens.LoginScreen
+import com.imchat.android.ui.screens.MailAccountScreen
 import com.imchat.android.ui.screens.MailComposeScreen
 import com.imchat.android.ui.screens.MailListScreen
+import com.imchat.android.ui.screens.MailLoginScreen
 import com.imchat.android.ui.screens.MailReadScreen
 import com.imchat.android.ui.screens.MeScreen
 import com.imchat.android.ui.screens.MeetingListScreen
@@ -115,6 +117,8 @@ fun AppRoot(controller: AppController) {
             "files" -> FilesScreen(controller)
             "file-preview" -> FilePreviewScreen(controller, route.arg)
             "mail-list" -> MailListScreen(controller)
+            "mail-login" -> MailLoginScreen(controller)
+            "mail-account" -> MailAccountScreen(controller)
             "mail-read" -> MailReadScreen(controller, route.arg)
             "mail-compose" -> MailComposeScreen(controller, route.arg)
             "todo-list" -> TodoListScreen(controller)

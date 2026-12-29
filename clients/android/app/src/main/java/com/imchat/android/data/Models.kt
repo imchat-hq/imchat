@@ -546,6 +546,64 @@ fun parseMailMessage(o: JSONObject): MailMessage = MailMessage(
 
 data class MailFolder(val id: String, val label: String, val unread: Int)
 
+data class MailFoldersView(
+    val mode: String = "demo",
+    val demoDomain: String = "",
+    val folders: List<MailFolder> = emptyList(),
+)
+
+fun parseMailFoldersView(o: JSONObject): MailFoldersView = MailFoldersView(
+    mode = o.str("mode", "demo"),
+    demoDomain = o.str("demo_domain"),
+    folders = o.arr("folders").objects().map {
+        MailFolder(it.str("id"), it.str("label"), it.int("unread"))
+    },
+)
+
+data class MailAccount(
+    val configured: Boolean = false,
+    val email: String = "",
+    val imapHost: String = "",
+    val imapPort: Int = 993,
+    val smtpHost: String = "",
+    val smtpPort: Int = 465,
+    val username: String = "",
+    val passwordSet: Boolean = false,
+)
+
+fun parseMailAccount(o: JSONObject): MailAccount = MailAccount(
+    configured = o.bool("configured"),
+    email = o.str("email"),
+    imapHost = o.str("imap_host"),
+    imapPort = o.int("imap_port", 993).let { if (it <= 0) 993 else it },
+    smtpHost = o.str("smtp_host"),
+    smtpPort = o.int("smtp_port", 465).let { if (it <= 0) 465 else it },
+    username = o.str("username"),
+    passwordSet = o.bool("password_set"),
+)
+
+data class MailAccountInput(
+    val email: String,
+    val password: String = "",
+    val username: String = "",
+    val imapHost: String,
+    val imapPort: Int = 993,
+    val smtpHost: String,
+    val smtpPort: Int = 465,
+)
+
+data class MailTestResult(
+    val ok: Boolean = false,
+    val error: String = "",
+    val kind: String = "other",
+)
+
+fun parseMailTestResult(o: JSONObject): MailTestResult = MailTestResult(
+    ok = o.bool("ok"),
+    error = o.str("error"),
+    kind = o.str("kind", "other").ifBlank { "other" },
+)
+
 data class NotificationItem(
     val id: String,
     val seq: Long = 0L,
