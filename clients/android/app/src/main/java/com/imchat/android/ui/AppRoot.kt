@@ -26,6 +26,8 @@ import androidx.compose.ui.unit.sp
 import com.imchat.android.data.AppController
 import com.imchat.android.ui.screens.AddContactScreen
 import com.imchat.android.ui.screens.AiChatScreen
+import com.imchat.android.ui.screens.AnnouncementDetailScreen
+import com.imchat.android.ui.screens.AnnouncementsScreen
 import com.imchat.android.ui.screens.BindTotpScreen
 import com.imchat.android.ui.screens.ChatScreen
 import com.imchat.android.ui.screens.ChatSettingsScreen
@@ -132,6 +134,8 @@ fun AppRoot(controller: AppController) {
             "kb" -> KbScreen(controller)
             "kb-detail" -> KbDetailScreen(controller, route.arg)
             "notifications" -> NotificationsScreen(controller)
+            "announcements" -> AnnouncementsScreen(controller)
+            "announcement-detail" -> AnnouncementDetailScreen(controller, route.arg.orEmpty())
             "me" -> MeScreen(controller)
             "profile-edit" -> ProfileEditScreen(controller)
             "security" -> SecurityScreen(controller)

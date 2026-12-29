@@ -628,6 +628,35 @@ fun parseNotification(o: JSONObject): NotificationItem = NotificationItem(
     readAt = if (o.isNull("read_at")) null else o.long("read_at"),
 )
 
+data class AnnouncementItem(
+    val announcementId: String,
+    val version: Int = 1,
+    val title: String = "",
+    val body: String = "",
+    val priority: Int = 1,
+    val createdAt: Long = 0L,
+    val readAt: Long? = null,
+    val notificationId: String = "",
+    val seq: Long = 0L,
+    val deepLink: String = "",
+) {
+    val read: Boolean get() = readAt != null
+    val urgent: Boolean get() = priority >= 2
+}
+
+fun parseAnnouncement(o: JSONObject): AnnouncementItem = AnnouncementItem(
+    announcementId = o.str("announcement_id"),
+    version = o.int("version", 1),
+    title = o.str("title"),
+    body = o.str("body"),
+    priority = o.int("priority", 1),
+    createdAt = o.long("created_at"),
+    readAt = if (o.isNull("read_at")) null else o.long("read_at"),
+    notificationId = o.str("notification_id"),
+    seq = o.long("seq"),
+    deepLink = o.obj("payload")?.str("deep_link") ?: "",
+)
+
 data class KbDoc(
     val docId: String,
     val name: String,

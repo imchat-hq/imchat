@@ -149,10 +149,6 @@ export function FileCard({
               {thumbFailed ?? t('common.loading')}
             </div>
           )}
-          <div className="file-meta">
-            <span className="file-name" title={file.name}>{file.name}</span>
-            <span className="file-size">{fmtSize(file.size)}</span>
-          </div>
         </div>
         {viewerOpen && thumbUrl && (
           <ImageViewerModal

@@ -430,7 +430,7 @@ private fun ConversationRow(controller: AppController, conv: Conversation) {
         last.payload.location != null -> "[位置] ${last.payload.location?.name?.ifBlank { last.payload.location?.address }.orEmpty()}"
         last.payload.voice != null -> "[语音] ${maxOf(1, last.payload.voice?.duration ?: 0)}\""
         last.payload.file != null -> when {
-            last.payload.file?.mime?.startsWith("image/") == true -> "[图片] ${last.payload.file?.name}"
+            last.payload.file?.mime?.startsWith("image/") == true -> "[图片]"
             last.payload.file?.mime?.startsWith("video/") == true -> "[视频]"
             else -> "[文件] ${last.payload.file?.name}"
         }
@@ -4410,7 +4410,11 @@ private fun summarizeMessage(message: ChatMessage): String {
         payload.recallMsgId.isNotBlank() -> "消息已撤回"
         payload.location != null -> "[位置] ${payload.location?.name?.ifBlank { payload.location?.address }.orEmpty()}"
         payload.voice != null -> "[语音] ${maxOf(1, payload.voice?.duration ?: 0)}\""
-        payload.file != null -> if (payload.file?.mime?.startsWith("video/") == true) "[视频]" else "[文件] ${payload.file?.name ?: "文件"}"
+        payload.file != null -> when {
+            payload.file?.mime?.startsWith("image/") == true -> "[图片]"
+            payload.file?.mime?.startsWith("video/") == true -> "[视频]"
+            else -> "[文件] ${payload.file?.name ?: "文件"}"
+        }
         payload.meetingInvite != null -> "[会议邀请] ${payload.meetingInvite?.title ?: "会议"}"
         payload.text.isNotBlank() -> payload.text
         else -> "消息"

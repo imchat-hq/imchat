@@ -594,6 +594,7 @@ fun WorkbenchScreen(controller: AppController) {
         if (controller.meetings.isEmpty()) controller.loadMeetings()
         if (controller.kbDocs.isEmpty()) controller.loadKbDocs()
         if (controller.notifications.isEmpty()) controller.loadNotifications()
+        if (controller.announcements.isEmpty()) controller.loadAnnouncements()
         if (controller.mailFolders.isEmpty()) controller.loadMailFolders()
         if (controller.files.isEmpty()) controller.loadFiles()
     }
@@ -665,7 +666,7 @@ fun WorkbenchScreen(controller: AppController) {
                     WorkEntry("会议", Icons.Rounded.Videocam, palette.purple, null, "meeting-list"),
                     WorkEntry("AI 助手", Icons.Rounded.SmartToy, palette.primary, null, "ai-chat"),
                     WorkEntry("知识库", Icons.Rounded.MenuBook, palette.green, null, "kb"),
-                    WorkEntry("公告", Icons.Rounded.NotificationsNone, palette.amber, controller.unreadNotifications.takeIf { it > 0 }?.toString(), "notifications"),
+                    WorkEntry("公告", Icons.Rounded.NotificationsNone, palette.amber, controller.announcements.count { !it.read }.takeIf { it > 0 }?.toString(), "announcements"),
                     WorkEntry("工具箱", Icons.Rounded.Handyman, palette.sub, null, "__toolbox__"),
                 )
                 val rows = entries.chunked(4)

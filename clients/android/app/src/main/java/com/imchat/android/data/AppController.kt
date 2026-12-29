@@ -84,6 +84,8 @@ class AppController(private val app: Application) {
         meetings = emptyList()
         kbDocs = emptyList()
         notifications = emptyList()
+        announcements = emptyList()
+        announcementsError = null
         backStack.clear()
         route = ScreenRoute("login")
         showNotice("会话已过期，请重新登录")
@@ -352,6 +354,8 @@ class AppController(private val app: Application) {
             meetings = emptyList()
             kbDocs = emptyList()
             notifications = emptyList()
+            announcements = emptyList()
+            announcementsError = null
             backStack.clear()
             route = ScreenRoute("login")
         }
@@ -492,7 +496,10 @@ class AppController(private val app: Application) {
                     appendMessage(msg)
                 }
             }
-            "notification", "notification_read" -> loadNotifications()
+            "notification", "notification_read" -> {
+                loadNotifications()
+                loadAnnouncements()
+            }
             "conversation_event" -> loadConversations()
             "presence" -> {
                 val uid = frame.payload.str("user_id")
@@ -1790,6 +1797,59 @@ class AppController(private val app: Application) {
         private set
     var notifyPrefs by mutableStateOf(JSONObject())
         private set
+    var announcements by mutableStateOf<List<AnnouncementItem>>(emptyList())
+        private set
+    var announcementsLoading by mutableStateOf(false)
+        private set
+    var announcementsError by mutableStateOf<String?>(null)
+        private set
+
+    fun loadAnnouncements() {
+        scope.launch {
+            announcementsLoading = true
+            announcementsError = null
+            try {
+                announcements = withContext(Dispatchers.IO) { repo.listAnnouncements(50) }
+            } catch (e: Exception) {
+                announcementsError = e.message ?: "公告加载失败"
+            } finally {
+                announcementsLoading = false
+            }
+        }
+    }
+
+    fun openAnnouncement(id: String) {
+        scope.launch {
+            val local = announcements.firstOrNull { it.announcementId == id }
+            if (local != null && !local.read) {
+                val now = System.currentTimeMillis()
+                announcements = announcements.map {
+                    if (it.announcementId == id) it.copy(readAt = now) else it
+                }
+                if (local.notificationId.isNotBlank()) {
+                    notifications = notifications.map {
+                        if (it.id == local.notificationId) it.copy(readAt = now) else it
+                    }
+                    unreadNotifications = (unreadNotifications - 1).coerceAtLeast(0)
+                    runCatching {
+                        withContext(Dispatchers.IO) { repo.markNotificationRead(local.notificationId) }
+                    }
+                }
+            }
+            runCatching { withContext(Dispatchers.IO) { repo.getAnnouncement(id) } }
+                .onSuccess { fresh ->
+                    val current = announcements.firstOrNull { it.announcementId == id }
+                    val merged = fresh.copy(
+                        readAt = fresh.readAt ?: current?.readAt ?: local?.readAt,
+                    )
+                    announcements = if (current != null) {
+                        announcements.map { if (it.announcementId == id) merged else it }
+                    } else {
+                        listOf(merged) + announcements
+                    }
+                }
+        }
+    }
 
     fun loadNotifications() {
         scope.launch {
@@ -1868,6 +1928,7 @@ class AppController(private val app: Application) {
         loadConversations()
         loadContacts()
         loadNotifications()
+        loadAnnouncements()
         loadTasks("all")
         loadMeetings()
         loadKbDocs()

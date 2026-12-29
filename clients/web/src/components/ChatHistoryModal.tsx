@@ -36,6 +36,7 @@ function historyText(m: ChatMessage): string {
   }
   if (m.payload.text) return m.payload.text;
   if (m.payload.file) {
+    if (m.payload.file.mime.startsWith('image/')) return msg('chat.msg.image');
     if (m.payload.file.mime.startsWith('video/')) return msg('chat.msg.video');
     return msg('chat.msg.file', { name: m.payload.file.name });
   }

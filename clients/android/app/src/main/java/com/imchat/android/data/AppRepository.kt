@@ -456,6 +456,14 @@ class AppRepository(val api: ApiClient) {
         api.deleteJson("/api/v1/notifications/$id")
     }
 
+    fun listAnnouncements(limit: Int = 50): List<AnnouncementItem> {
+        val obj = asObject(api.getJson("/api/v1/announcements?limit=$limit"))
+        return obj.arr("items").objects().map { parseAnnouncement(it) }
+    }
+
+    fun getAnnouncement(id: String): AnnouncementItem =
+        parseAnnouncement(asObject(api.getJson("/api/v1/announcements/$id")))
+
     fun getPreferences(keys: List<String>): JSONObject {
         val q = java.net.URLEncoder.encode(keys.joinToString(","), "UTF-8")
         val obj = asObject(api.getJson("/api/v1/me/preferences?keys=$q"))

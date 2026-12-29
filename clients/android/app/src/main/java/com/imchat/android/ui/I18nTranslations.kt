@@ -966,6 +966,16 @@ internal val zhEnMap: Map<String, String> = mapOf(
     "首次绑定请填写邮箱密码或授权码" to "Enter your mailbox password or authorization code for first-time binding",
     "请填写邮箱地址与 IMAP / SMTP 服务器地址" to "Enter the email address and IMAP / SMTP server addresses",
     "已绑定：" to "Bound: ",
+    "企业公告与制度通知" to "Company announcements and policy notices",
+    "公告加载失败" to "Failed to load announcements",
+    "暂无公告" to "No announcements",
+    "紧急" to "Urgent",
+    "紧急公告" to "Urgent announcement",
+    "公告详情" to "Announcement details",
+    "公告不存在或已过期" to "Announcement does not exist or has expired",
+    "暂无正文" to "No content",
+    "相关链接" to "Related link",
+    "无法打开链接" to "Unable to open link",
 )
 
 internal data class TrPattern(val regex: Regex, val template: String)
@@ -1076,4 +1086,5 @@ internal val zhEnPatterns: List<TrPattern> = listOf(
     TrPattern(Regex("^无法连接：(.+?)\$"), "Unable to connect: {0}"),
     TrPattern(Regex("^已绑定：(.+?)\$"), "Bound: {0}"),
     TrPattern(Regex("^解绑邮箱\\ (.+?)？解绑后邮件页将无法收发，直到重新登录。\$"), "Unbind mailbox {0}? The Mail page will not be able to send or receive until you sign in again."),
+    TrPattern(Regex("^系统公告 · (.+?)\$"), "System announcement · {0}"),
 )

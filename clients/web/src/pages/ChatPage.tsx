@@ -266,6 +266,7 @@ function previewOf(payload: MsgPayload): string {
     return msg('chat.msg.voice', { duration: Math.max(1, Math.round(payload.voice.duration || 0)) });
   }
   if (payload.file) {
+    if (payload.file.mime.startsWith('image/')) return msg('chat.msg.image');
     if (payload.file.mime.startsWith('video/')) return msg('chat.msg.video');
     return msg('chat.msg.file', { name: payload.file.name });
   }
@@ -278,7 +279,11 @@ function messageText(m: ChatMessage): string {
   if (m.payload.voice) {
     return msg('chat.msg.voice', { duration: Math.max(1, Math.round(m.payload.voice.duration || 0)) });
   }
-  if (m.payload.file) return m.payload.file.name;
+  if (m.payload.file) {
+    if (m.payload.file.mime.startsWith('image/')) return msg('chat.msg.image');
+    if (m.payload.file.mime.startsWith('video/')) return msg('chat.msg.video');
+    return m.payload.file.name;
+  }
   if (m.payload.meeting_invite) {
     return msg('chat.msg.meetingInvite', { title: m.payload.meeting_invite.title });
   }
