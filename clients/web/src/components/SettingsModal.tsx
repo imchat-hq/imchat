@@ -32,6 +32,7 @@ import {
   useTodoPrefs,
 } from '../config/todoPrefs';
 import { getTheme, setTheme, type Theme } from '../theme';
+import { syncEmojiEffectFromServer, useEmojiEffectEnabled } from '../config/emojiEffectPref';
 import { LANGUAGE_PREF_KEY, LOCALES, useI18n, type Locale, type MessageKey } from '../i18n';
 import Icon from './Icons';
 import { Dialog } from '../ui';
@@ -271,6 +272,10 @@ function ChatTab() {
   const [convs, setConvs] = useState<Conversation[] | null>(null);
   const [users, setUsers] = useState<UserSummary[]>([]);
   const [pinned, setPinned] = useState<string[]>(loadPinnedIds);
+  const [emojiEffect, setEmojiEffect] = useEmojiEffectEnabled();
+  useEffect(() => {
+    void syncEmojiEffectFromServer();
+  }, []);
 
   useEffect(() => {
     Promise.all([listConversations(), listUsers()])
@@ -297,6 +302,22 @@ function ChatTab() {
   const pinnedConvs = (convs ?? []).filter((c) => pinned.includes(c.id));
 
   return (
+    <>
+    <div className="pcard" style={{ marginBottom: 12 }}>
+      <div className="h">{t('settings.chat.emojiEffectTitle')}</div>
+      <p className="psub" style={{ marginBottom: 12 }}>
+        {t('settings.chat.emojiEffectDesc')}
+      </p>
+      <label className="todo-pref-row">
+        <span className="todo-pref-k">{t('settings.chat.emojiEffectLabel')}</span>
+        <input
+          type="checkbox"
+          className="todo-pref-switch"
+          checked={emojiEffect}
+          onChange={(e) => setEmojiEffect(e.target.checked)}
+        />
+      </label>
+    </div>
     <div className="pcard">
       <div className="h">{t('settings.chat.pinTitle')}</div>
       <p className="psub" style={{ marginBottom: 12 }}>
@@ -325,6 +346,7 @@ function ChatTab() {
         ))
       )}
     </div>
+    </>
   );
 }
 

@@ -63,6 +63,9 @@ class AppController(private val app: Application) {
         wsClient?.stop()
         wsClient = null
         api.clearSession()
+        TaskReminderScheduler.clear(app)
+        clearSharedFiles()
+        clearPendingAuth()
         loggedIn = false
         me = null
         meInfo = null
@@ -137,6 +140,44 @@ class AppController(private val app: Application) {
     var fontScale by mutableStateOf(prefs.getFloat("font_scale", 1.0f))
         private set
 
+    var emojiEffectEnabled by mutableStateOf(prefs.getBoolean("emoji_effect_enabled", true))
+        private set
+
+    private var emojiPrefVersion = 0
+    private var emojiPrefSaving = 0
+
+    fun updateEmojiEffectEnabled(enabled: Boolean) {
+        emojiEffectEnabled = enabled
+        prefs.edit().putBoolean("emoji_effect_enabled", enabled).apply()
+        emojiPrefVersion += 1
+        emojiPrefSaving += 1
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { repo.savePreference(EMOJI_EFFECT_PREF_KEY, enabled) }
+            } catch (_: Exception) {
+                // 离线时保留本地设置，联网后再次切换会重新写入
+            } finally {
+                emojiPrefSaving = (emojiPrefSaving - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
+    fun loadEmojiEffectPref() {
+        val version = emojiPrefVersion
+        scope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { repo.getPreferences(listOf(EMOJI_EFFECT_PREF_KEY)) }
+            }.onSuccess { values ->
+                if (version != emojiPrefVersion || emojiPrefSaving > 0) return@onSuccess
+                if (values.has(EMOJI_EFFECT_PREF_KEY)) {
+                    val enabled = values.optBoolean(EMOJI_EFFECT_PREF_KEY, true)
+                    emojiEffectEnabled = enabled
+                    prefs.edit().putBoolean("emoji_effect_enabled", enabled).apply()
+                }
+            }
+        }
+    }
+
     fun updateFontScale(scale: Float) {
         val clamped = scale.coerceIn(0.75f, 1.25f)
         fontScale = clamped
@@ -159,7 +200,13 @@ class AppController(private val app: Application) {
     val serverUrl: String get() = api.baseUrl
 
     fun saveServerUrl(url: String): String {
+        val previous = api.baseUrl
         val normalized = api.setServerUrl(url)
+        if (normalized != previous) {
+            TaskReminderScheduler.clear(app)
+            clearSharedFiles()
+            if (loggedIn) handleSessionExpired()
+        }
         showNotice("服务器地址已保存：$normalized")
         return normalized
     }
@@ -211,6 +258,9 @@ class AppController(private val app: Application) {
         scope.launch {
             booting = true
             if (api.token.isNullOrBlank()) {
+                TaskReminderScheduler.clear(app)
+                clearSharedFiles()
+                clearPendingAuth()
                 loadPublicConfigBlocking()
                 booting = false
                 route = ScreenRoute("login")
@@ -228,6 +278,9 @@ class AppController(private val app: Application) {
                 route = ScreenRoute("chats")
             } catch (_: Exception) {
                 api.clearSession()
+                TaskReminderScheduler.clear(app)
+                clearSharedFiles()
+                clearPendingAuth()
                 loadPublicConfigBlocking()
                 route = ScreenRoute("login")
             } finally {
@@ -289,13 +342,30 @@ class AppController(private val app: Application) {
         login(pendingUsername, pendingPassword, code)
     }
 
+    fun cancelTotpLogin() {
+        clearPendingAuth()
+        navigate("login", replace = true)
+    }
+
+    fun clearPendingAuth() {
+        pendingUsername = ""
+        pendingPassword = ""
+        totpSetup = null
+        totpError = null
+    }
+
+    fun clearTotpSetup() {
+        totpSetup = null
+    }
+
     private suspend fun handleLoginResult(result: LoginResult) {
+        clearPendingAuth()
+        TaskReminderScheduler.clear(app)
+        clearSharedFiles()
         me = result.user
         roles = result.roles
         meInfo = MeInfo(result.user.id, result.user.username, result.user.department, result.roles, result.expiresAt)
         profile = ProfileView(result.user)
-        pendingUsername = ""
-        pendingPassword = ""
         loggedIn = true
         lastUserSyncAt = System.currentTimeMillis()
         startRealtime()
@@ -337,6 +407,9 @@ class AppController(private val app: Application) {
             wsClient = null
             withContext(Dispatchers.IO) { repo.logout() }
             loggedIn = false
+            TaskReminderScheduler.clear(app)
+            clearSharedFiles()
+            clearPendingAuth()
             lastUserSyncAt = 0L
             me = null
             meInfo = null
@@ -440,7 +513,8 @@ class AppController(private val app: Application) {
     fun loadTotpSetup() {
         scope.launch {
             try {
-                totpSetup = withContext(Dispatchers.IO) { repo.totpBind() }
+                val setup = withContext(Dispatchers.IO) { repo.totpBind() }
+                if (route.id == "bind-totp") totpSetup = setup
             } catch (e: Exception) {
                 showNotice(e.message ?: "获取动码令失败")
             }
@@ -635,12 +709,19 @@ class AppController(private val app: Application) {
             current + msg
         }
         messages = messages + (msg.convId to next.distinctBy { it.msgId }.sortedBy { it.seq })
+        val isCurrent = route.arg == msg.convId
+        val isOwn = msg.senderId == me?.id
         conversations = conversations.map { conv ->
             if (conv.id == msg.convId) conv.copy(
                 lastMsgTs = maxOf(conv.lastMsgTs, msg.ts),
                 lastSeq = maxOf(conv.lastSeq, msg.seq),
-                unread = if (route.arg == msg.convId) conv.unread else conv.unread + 1,
+                unread = if (isCurrent || isOwn) 0 else conv.unread + 1,
             ) else conv
+        }
+        if (isCurrent || isOwn) {
+            scope.launch {
+                runCatching { withContext(Dispatchers.IO) { repo.markRead(msg.convId, msg.seq) } }
+            }
         }
     }
 
@@ -1321,15 +1402,68 @@ class AppController(private val app: Application) {
 
     suspend fun resolveDownloadUrl(fileId: String): String? {
         val url = runCatching { withContext(Dispatchers.IO) { repo.getDownloadTicket(fileId) } }.getOrNull()
-        return url?.let { if (it.startsWith("http")) it else api.baseUrl + it }
+        val resolved = url?.let { if (it.startsWith("http")) it else api.baseUrl + it } ?: return null
+        if (!api.isValidGatewayUrl(resolved, "/api/v1/files/")) return null
+        return resolved
     }
 
     fun downloadFileUrl(fileId: String, onResult: (String?) -> Unit) {
         scope.launch {
-            val url = resolveDownloadUrl(fileId)
-            if (url == null) showNotice("获取下载地址失败")
-            onResult(url)
+            onResult(resolveDownloadUrl(fileId))
         }
+    }
+
+    fun downloadFile(fileId: String, fileName: String, onResult: (File?) -> Unit) {
+        scope.launch {
+            val url = resolveDownloadUrl(fileId)
+            if (url == null) {
+                showNotice("获取下载地址失败")
+                onResult(null)
+                return@launch
+            }
+            val saved = withContext(Dispatchers.IO) {
+                val dest = prepareSharedFile("files", fileName)
+                runCatching {
+                    cleanupSharedFiles()
+                    api.downloadUrlToFile(url, dest, MAX_DOWNLOAD_BYTES)
+                    dest
+                }.getOrNull()
+            }
+            if (saved == null) showNotice("下载失败")
+            onResult(saved)
+        }
+    }
+
+    private fun mailAccountKey(): String {
+        val email = mailAccount?.email?.trim()?.lowercase().orEmpty()
+        return if (email.isBlank()) "default" else Integer.toHexString(email.hashCode())
+    }
+
+    fun prepareSharedFile(category: String, fileName: String): File {
+        val safe = sanitizeFileName(fileName, "file_${System.currentTimeMillis()}")
+        val dir = File(app.cacheDir, "shared/$category/${mailAccountKey()}/${UUID.randomUUID()}")
+        dir.mkdirs()
+        return File(dir, "${System.currentTimeMillis()}_$safe")
+    }
+
+    fun cleanupSharedFiles(maxAgeMs: Long = SHARED_FILE_RETENTION_MS) {
+        val root = File(app.cacheDir, "shared")
+        if (!root.exists()) return
+        val now = System.currentTimeMillis()
+        runCatching {
+            root.walkBottomUp().forEach { file ->
+                if (file.isFile) {
+                    val category = file.relativeTo(root).invariantSeparatorsPath.substringBefore('/')
+                    val retention = if (category == "camera") CAMERA_TEMP_RETENTION_MS else maxAgeMs
+                    if (file.lastModified() < now - retention) file.delete()
+                }
+                if (file.isDirectory && file != root && file.list()?.isEmpty() == true) file.delete()
+            }
+        }
+    }
+
+    fun clearSharedFiles() {
+        runCatching { File(app.cacheDir, "shared").deleteRecursively() }
     }
 
     // ==================== 邮件 ====================
@@ -1490,13 +1624,15 @@ class AppController(private val app: Application) {
     var currentTask by mutableStateOf<TaskItem?>(null)
         private set
 
+    private fun reminderOwner(): String = "${api.baseUrl}|${me?.id ?: meInfo?.userId.orEmpty()}"
+
     fun loadTasks(scopeFilter: String = taskScope, status: String? = null) {
         taskScope = scopeFilter
         scope.launch {
             tasksLoading = true
             try {
                 tasks = withContext(Dispatchers.IO) { repo.listTasks(scopeFilter, status) }
-                TaskReminderScheduler.sync(app, tasks)
+                TaskReminderScheduler.sync(app, tasks, reminderOwner())
             } catch (e: Exception) {
                 showNotice(e.message ?: "待办加载失败")
             } finally {
@@ -1570,7 +1706,7 @@ class AppController(private val app: Application) {
                 }
                 tasks = tasks.map { if (it.id == updated.id) updated else it }
                 if (currentTask?.id == updated.id) currentTask = updated
-                TaskReminderScheduler.sync(app, tasks)
+                TaskReminderScheduler.sync(app, tasks, reminderOwner())
             } catch (e: Exception) {
                 showNotice(e.message ?: "更新失败")
             }
@@ -1582,7 +1718,7 @@ class AppController(private val app: Application) {
             try {
                 withContext(Dispatchers.IO) { repo.deleteTask(id) }
                 tasks = tasks.filterNot { it.id == id }
-                TaskReminderScheduler.sync(app, tasks)
+                TaskReminderScheduler.sync(app, tasks, reminderOwner())
                 back()
                 showNotice("待办已删除")
             } catch (e: Exception) {
@@ -1936,10 +2072,25 @@ class AppController(private val app: Application) {
         loadMailFolders()
         loadMails("inbox")
         loadFiles()
+        loadEmojiEffectPref()
     }
 
     fun refreshAll() {
         loadInitialData()
         refreshProfile()
     }
+}
+
+private const val MAX_DOWNLOAD_BYTES = 200L * 1024 * 1024
+private const val SHARED_FILE_RETENTION_MS = 24L * 60 * 60 * 1000
+private const val CAMERA_TEMP_RETENTION_MS = 60L * 60 * 1000
+private const val EMOJI_EFFECT_PREF_KEY = "chat.emoji_effect"
+
+internal fun sanitizeFileName(raw: String, fallback: String): String {
+    val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        .replace(Regex("[\\x00-\\x1F<>:\"|?*]"), "_")
+        .trim()
+        .trimEnd('.')
+        .take(120)
+    return base.ifBlank { fallback }
 }

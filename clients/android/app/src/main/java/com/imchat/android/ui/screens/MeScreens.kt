@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AlternateEmail
 import androidx.compose.material.icons.rounded.Assignment
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bedtime
 import androidx.compose.material.icons.rounded.Business
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -1132,6 +1133,7 @@ fun SettingsScreen(controller: AppController) {
         else -> tr("浅色")
     }
 
+    LaunchedEffect(Unit) { controller.loadEmojiEffectPref() }
     ScreenShell(title = "通用设置", onBack = { controller.back() }) {
         Column(modifier = Modifier.padding(horizontal = 14.dp).padding(bottom = 20.dp)) {
             SectionLabel("外观", top = 6.dp)
@@ -1177,6 +1179,22 @@ fun SettingsScreen(controller: AppController) {
                         .background(palette.line),
                 )
                 FontSizeSection(controller)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 12.dp)
+                        .height(1.dp)
+                        .background(palette.line),
+                )
+                MeRow(
+                    icon = Icons.Rounded.AutoAwesome,
+                    title = "表情特效",
+                    subtitle = "发送或接收动态表情时播放动画特效",
+                    showDivider = false,
+                    trailing = {
+                        MeSwitch(controller.emojiEffectEnabled) { controller.updateEmojiEffectEnabled(it) }
+                    },
+                )
             }
             SectionLabel("语言与地区")
             SectionCard(padding = 0.dp) {

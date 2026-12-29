@@ -315,10 +315,18 @@ impl ImStore for MemoryStore {
                     .map(|m| m.ts)
                     .unwrap_or(0);
                 let read = reads.get(&(c.id, user)).copied().unwrap_or(0);
+                let unread = messages
+                    .get(&c.id)
+                    .map(|v| {
+                        v.iter()
+                            .filter(|m| m.seq > read && m.sender_id != user)
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
                 Conversation {
                     last_seq,
                     last_msg_ts,
-                    unread: last_seq.saturating_sub(read),
+                    unread,
                     ..c.clone()
                 }
             })
@@ -1069,8 +1077,16 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // b 未读 → 补发 3 条
+        // b 未读 → 补发 3 条；发送者自己的消息不计未读
         assert_eq!(s.catch_up(conv.id, b).await.unwrap().len(), 3);
+        let list_a = s.list_for_user(a).await.unwrap();
+        assert_eq!(
+            list_a.iter().find(|c| c.id == conv.id).unwrap().unread,
+            0,
+            "发送者自己的消息不应计为未读"
+        );
+        let list_b = s.list_for_user(b).await.unwrap();
+        assert_eq!(list_b.iter().find(|c| c.id == conv.id).unwrap().unread, 3);
         // b 读到 seq=2
         s.mark_read(conv.id, b, 2).await.unwrap();
         let pending = s.catch_up(conv.id, b).await.unwrap();

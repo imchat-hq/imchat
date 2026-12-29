@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.imchat.android.BuildConfig
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
@@ -20,8 +21,11 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.security.KeyStore
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -196,16 +200,25 @@ class ApiClient(context: Context) {
     private val cookieJar = PersistentCookieJar(secretPrefs)
     private val http: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(cookieJar)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    var baseUrl: String = normalizeServer(prefs.getString("server_url", null) ?: DEFAULT_SERVER)
+    var baseUrl: String = normalizeServer(prefs.getString("server_url", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER)
         private set
     var token: String? = secretPrefs.getString("token")
         private set
     var onUnauthorized: (() -> Unit)? = null
+    private val sessionGeneration = AtomicLong(0L)
+    private val refreshLock = Any()
+    @Volatile
+    private var refreshFuture: CompletableFuture<RefreshOutcome>? = null
+    private var refreshGeneration = -1L
+
+    private enum class RefreshOutcome { SUCCESS, AUTH_FAILED, TRANSIENT }
 
     init {
         secretPrefs.migrate(listOf("token", "cookies", "user_json"))
@@ -218,6 +231,8 @@ class ApiClient(context: Context) {
 
     fun setServerUrl(raw: String): String {
         val normalized = normalizeServer(raw)
+        val changed = normalized != baseUrl
+        if (changed) clearSession()
         baseUrl = normalized
         ServerEndpoint.baseUrl = normalized
         prefs.edit().putString("server_url", normalized).apply()
@@ -230,10 +245,28 @@ class ApiClient(context: Context) {
     }
 
     fun clearSession() {
+        sessionGeneration.incrementAndGet()
         setToken(null)
         cookieJar.clear()
         secretPrefs.remove("user_json")
     }
+
+    private fun requireBaseUrl(): String {
+        if (baseUrl.isBlank()) throw ApiException(0, 0, "请先配置服务器地址")
+        return baseUrl
+    }
+
+    fun isValidGatewayUrl(rawUrl: String, pathPrefix: String? = null): Boolean {
+        val base = requireBaseUrlOrNull()?.toHttpUrlOrNull() ?: return false
+        val target = rawUrl.toHttpUrlOrNull() ?: return false
+        val secure = target.isHttps || (BuildConfig.DEBUG && target.scheme == "http" && target.host in LOCAL_HTTP_HOSTS)
+        if (!secure) return false
+        if (target.host != base.host || target.port != base.port) return false
+        if (pathPrefix != null && !target.encodedPath.startsWith(pathPrefix)) return false
+        return true
+    }
+
+    private fun requireBaseUrlOrNull(): String? = baseUrl.takeIf { it.isNotBlank() }
 
     fun saveUserJson(json: JSONObject) {
         secretPrefs.putString("user_json", json.toString())
@@ -259,16 +292,29 @@ class ApiClient(context: Context) {
         arrayBody: JSONArray?,
         retried: Boolean,
     ): String {
+        val generation = sessionGeneration.get()
         val (code, text) = requestOnce(method, path, body, arrayBody)
+        if (generation != sessionGeneration.get()) {
+            throw ApiException(401, 401, "会话已变更，请重新登录")
+        }
         if (code == 401 && !retried && !path.startsWith("/api/v1/auth/login") && !path.startsWith("/api/v1/auth/refresh")) {
-            if (tryRefresh()) {
-                return requestInternal(method, path, body, arrayBody, retried = true)
+            when (tryRefresh(generation)) {
+                RefreshOutcome.SUCCESS -> {
+                    if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
+                    return requestInternal(method, path, body, arrayBody, retried = true)
+                }
+                RefreshOutcome.AUTH_FAILED -> {
+                    if (generation == sessionGeneration.get()) onUnauthorized?.invoke()
+                    throw parseError(code, text)
+                }
+                RefreshOutcome.TRANSIENT -> {
+                    throw ApiException(0, 0, "网络异常，请稍后重试")
+                }
             }
-            onUnauthorized?.invoke()
         }
         if (code !in 200..299) {
             val parsed = parseError(code, text)
-            if (code == 401) onUnauthorized?.invoke()
+            if (code == 401 && generation == sessionGeneration.get()) onUnauthorized?.invoke()
             throw parsed
         }
         return text
@@ -280,7 +326,7 @@ class ApiClient(context: Context) {
         body: JSONObject?,
         arrayBody: JSONArray?,
     ): Pair<Int, String> {
-        val url = baseUrl + path
+        val url = requireBaseUrl() + path
         val builder = Request.Builder().url(url)
         token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
         val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
@@ -301,18 +347,62 @@ class ApiClient(context: Context) {
         }
     }
 
-    private fun tryRefresh(): Boolean {
-        return try {
-            val (code, text) = requestOnce("POST", "/api/v1/auth/refresh", JSONObject(), null)
-            if (code !in 200..299) return false
-            val o = JSONObject(text)
-            val newToken = o.str("token")
-            if (newToken.isBlank()) return false
-            setToken(newToken)
-            true
-        } catch (_: Exception) {
-            false
+    private fun tryRefresh(generation: Long): RefreshOutcome {
+        if (generation != sessionGeneration.get()) return RefreshOutcome.AUTH_FAILED
+        var owner = false
+        var myFuture: CompletableFuture<RefreshOutcome>? = null
+        val future = synchronized(refreshLock) {
+            if (generation != sessionGeneration.get()) return RefreshOutcome.AUTH_FAILED
+            val existing = refreshFuture
+            if (existing != null && refreshGeneration == generation) {
+                existing
+            } else {
+                owner = true
+                CompletableFuture<RefreshOutcome>().also {
+                    refreshFuture = it
+                    refreshGeneration = generation
+                    myFuture = it
+                }
+            }
         }
+        if (!owner) {
+            val outcome = runCatching { future.get(15, TimeUnit.SECONDS) }.getOrNull()
+                ?: RefreshOutcome.TRANSIENT
+            return if (generation != sessionGeneration.get()) RefreshOutcome.AUTH_FAILED else outcome
+        }
+        var outcome = RefreshOutcome.TRANSIENT
+        try {
+            val (code, text) = requestOnce("POST", "/api/v1/auth/refresh", JSONObject(), null)
+            outcome = when {
+                code in 200..299 -> {
+                    val newToken = JSONObject(text).str("token")
+                    if (newToken.isBlank()) {
+                        RefreshOutcome.AUTH_FAILED
+                    } else if (generation != sessionGeneration.get()) {
+                        RefreshOutcome.AUTH_FAILED
+                    } else {
+                        setToken(newToken)
+                        RefreshOutcome.SUCCESS
+                    }
+                }
+                code == 401 || code == 403 -> RefreshOutcome.AUTH_FAILED
+                else -> RefreshOutcome.TRANSIENT
+            }
+        } catch (_: IOException) {
+            outcome = RefreshOutcome.TRANSIENT
+        } catch (_: Exception) {
+            outcome = RefreshOutcome.AUTH_FAILED
+        } finally {
+            synchronized(refreshLock) {
+                if (refreshFuture === myFuture) {
+                    refreshFuture = null
+                    refreshGeneration = -1L
+                }
+            }
+            future.complete(outcome)
+        }
+        if (generation != sessionGeneration.get() && outcome == RefreshOutcome.SUCCESS) return RefreshOutcome.AUTH_FAILED
+        return outcome
     }
 
     private fun parseError(httpStatus: Int, text: String): ApiException {
@@ -357,7 +447,7 @@ class ApiClient(context: Context) {
             multipart.addFormDataPart("conversation_id", conversationId)
         }
         val body = multipart.build()
-        val builder = Request.Builder().url(baseUrl + path)
+        val builder = Request.Builder().url(requireBaseUrl() + path)
         token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
         http.newCall(builder.post(body).build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
@@ -366,14 +456,83 @@ class ApiClient(context: Context) {
         }
     }
 
-    fun downloadBytes(path: String): ByteArray {
-        val builder = Request.Builder().url(baseUrl + path)
+    fun downloadBytes(path: String, maxBytes: Long = 50L * 1024 * 1024): ByteArray {
+        val generation = sessionGeneration.get()
+        val builder = Request.Builder().url(requireBaseUrl() + path)
         token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
         http.newCall(builder.get().build()).execute().use { resp ->
-            val bytes = resp.body?.bytes() ?: ByteArray(0)
-            if (!resp.isSuccessful) throw parseError(resp.code, String(bytes))
-            return bytes
+            if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
+            if (!resp.isSuccessful) {
+                throw parseError(resp.code, resp.body?.string().orEmpty())
+            }
+            val body = resp.body ?: return ByteArray(0)
+            val length = body.contentLength()
+            if (length > maxBytes) throw ApiException(413, 413, "文件过大，无法下载")
+            val out = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var total = 0L
+            body.byteStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) throw ApiException(413, 413, "文件过大，无法下载")
+                    out.write(buffer, 0, read)
+                }
+            }
+            return out.toByteArray()
         }
+    }
+
+    fun downloadPathToFile(path: String, dest: File, maxBytes: Long = 50L * 1024 * 1024): Long {
+        val generation = sessionGeneration.get()
+        val builder = Request.Builder().url(requireBaseUrl() + path)
+        token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
+        val request = builder.get().build()
+        return try {
+            http.newCall(request).execute().use { resp ->
+                if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
+                if (!resp.isSuccessful) throw parseError(resp.code, resp.body?.string().orEmpty())
+                streamBodyToFile(resp, dest, maxBytes)
+            }
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
+    }
+
+    fun downloadUrlToFile(url: String, dest: File, maxBytes: Long = 200L * 1024 * 1024): Long {
+        val request = Request.Builder().url(url).get().build()
+        return try {
+            http.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) throw ApiException(resp.code, resp.code, "下载失败 (HTTP ${resp.code})")
+                streamBodyToFile(resp, dest, maxBytes)
+            }
+        } catch (e: Exception) {
+            dest.delete()
+            throw e
+        }
+    }
+
+    private fun streamBodyToFile(resp: okhttp3.Response, dest: File, maxBytes: Long): Long {
+        val body = resp.body ?: throw ApiException(500, 500, "下载内容为空")
+        val length = body.contentLength()
+        if (length > maxBytes) throw ApiException(413, 413, "文件过大，无法下载")
+        dest.parentFile?.mkdirs()
+        var total = 0L
+        val buffer = ByteArray(8192)
+        body.byteStream().use { input ->
+            dest.outputStream().use { output ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) throw ApiException(413, 413, "文件过大，无法下载")
+                    output.write(buffer, 0, read)
+                }
+            }
+        }
+        return total
     }
 
     fun streamSse(
@@ -386,7 +545,7 @@ class ApiClient(context: Context) {
         try {
             val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
             val builder = Request.Builder()
-                .url(baseUrl + path)
+                .url(requireBaseUrl() + path)
                 .post(body.toString().toRequestBody(mediaType))
             token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
             http.newCall(builder.build()).execute().use { resp ->
@@ -455,15 +614,25 @@ class ApiClient(context: Context) {
     }
 
     fun wsUrl(): String {
-        val httpUrl = (baseUrl + "/api/v1/ws-ticket").toHttpUrlOrNull() ?: error("服务器地址无效")
+        val httpUrl = (requireBaseUrl() + "/api/v1/ws-ticket").toHttpUrlOrNull() ?: error("服务器地址无效")
         val scheme = if (httpUrl.isHttps) "wss" else "ws"
+        if (!BuildConfig.DEBUG && scheme != "wss") error("WebSocket 必须使用 WSS")
         val portPart = if (httpUrl.port == HttpUrl.defaultPort(httpUrl.scheme)) "" else ":${httpUrl.port}"
         return "$scheme://${httpUrl.host}$portPart"
     }
 
     companion object {
-        const val DEFAULT_SERVER = "http://10.0.2.2:8080"
-        private val LOCAL_HTTP_HOSTS = setOf("10.0.2.2", "localhost", "127.0.0.1")
+        val DEFAULT_SERVER: String = BuildConfig.DEFAULT_SERVER
+        private val LOCAL_HTTP_HOSTS: Set<String> =
+            BuildConfig.LOCAL_HTTP_HOSTS.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+
+        fun isValidServerUrl(raw: String): Boolean {
+            val normalized = normalizeServer(raw)
+            if (normalized.isBlank()) return false
+            val parsed = normalized.toHttpUrlOrNull() ?: return false
+            return parsed.scheme == "https" ||
+                (BuildConfig.DEBUG && parsed.scheme == "http" && parsed.host in LOCAL_HTTP_HOSTS)
+        }
 
         fun normalizeServer(raw: String): String {
             var s = raw.trim().trimEnd('/')
@@ -471,7 +640,7 @@ class ApiClient(context: Context) {
             if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://$s"
             if (s.startsWith("http://")) {
                 val host = s.removePrefix("http://").substringBefore('/').substringBefore(':')
-                if (host !in LOCAL_HTTP_HOSTS) s = "https://" + s.removePrefix("http://")
+                if (!BuildConfig.DEBUG || host !in LOCAL_HTTP_HOSTS) s = "https://" + s.removePrefix("http://")
             }
             return s
         }

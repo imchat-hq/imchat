@@ -17,7 +17,13 @@ android {
     }
 
     buildTypes {
+        debug {
+            buildConfigField("String", "DEFAULT_SERVER", "\"http://10.0.2.2:8080\"")
+            buildConfigField("String", "LOCAL_HTTP_HOSTS", "\"10.0.2.2,localhost,127.0.0.1\"")
+        }
         release {
+            buildConfigField("String", "DEFAULT_SERVER", "\"\"")
+            buildConfigField("String", "LOCAL_HTTP_HOSTS", "\"\"")
             isMinifyEnabled = false
         }
     }

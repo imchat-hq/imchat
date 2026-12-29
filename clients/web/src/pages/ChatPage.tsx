@@ -40,6 +40,7 @@ import {
   getActiveLocale,
   formatDateTime as formatDateTimeCore,
 } from '../i18n';
+import { syncEmojiEffectFromServer, useEmojiEffectEnabled } from '../config/emojiEffectPref';
 import { uuid } from '../utils/uuid';
 import {
   imSocketStatus,
@@ -492,12 +493,22 @@ export default function ChatPage() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<number[]>([]);
   /** 动态表情大特效（聊天区中心播放一次） */
+  const [emojiEffectEnabled] = useEmojiEffectEnabled();
   const [emojiBurst, setEmojiBurst] = useState<{ id: number; char: string; anim: string } | null>(
     null,
   );
+  const emojiEffectEnabledRef = useRef(emojiEffectEnabled);
+  useEffect(() => {
+    emojiEffectEnabledRef.current = emojiEffectEnabled;
+    if (!emojiEffectEnabled) setEmojiBurst(null);
+  }, [emojiEffectEnabled]);
+  useEffect(() => {
+    void syncEmojiEffectFromServer();
+  }, []);
   const burstSeq = useRef(0);
   const burstTimer = useRef<number | null>(null);
   const triggerEmojiBurst = useCallback((char: string, anim: string) => {
+    if (!emojiEffectEnabledRef.current) return;
     burstSeq.current += 1;
     const id = burstSeq.current;
     setEmojiBurst({ id, char, anim });
@@ -2816,9 +2827,9 @@ export default function ChatPage() {
             </div>
 
             {/* 消息区 + 发送框容器：群信息抽屉覆盖顶栏下方的整个区域（含发送框）直达窗口底部 */}
-            <div className="chat-main">
+            <div className={`chat-main${emojiEffectEnabled ? '' : ' no-emoji-effect'}`}>
             <div className="chat-body">
-              {emojiBurst && (
+              {emojiEffectEnabled && emojiBurst && (
                 <EmojiBurst key={emojiBurst.id} char={emojiBurst.char} anim={emojiBurst.anim} />
               )}
             {/* 群聊信息抽屉：群名 / 公告 / 成员 / 身份管理 */}

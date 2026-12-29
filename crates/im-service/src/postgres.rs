@@ -582,7 +582,9 @@ impl ImStore for PgStore {
     async fn list_for_user(&self, user: Uuid) -> Result<Vec<Conversation>, StoreError> {
         let rows = sqlx::query_as::<_, ConvListRow>(
             "SELECT c.id, c.kind, c.title, c.created_at, c.last_seq, c.last_msg_ts, \
-                    GREATEST(c.last_seq - COALESCE(rp.last_read_seq, 0), 0) AS unread, \
+                    (SELECT COUNT(*) FROM messages m2 \
+                     WHERE m2.conv_id = c.id AND m2.seq > COALESCE(rp.last_read_seq, 0) \
+                       AND m2.sender_id <> $1) AS unread, \
                     c.owner, c.announcement, c.admins, \
                     COALESCE(array_agg(cm2.user_id ORDER BY cm2.user_id) \
                              FILTER (WHERE cm2.user_id IS NOT NULL), '{}'::uuid[]) AS members \

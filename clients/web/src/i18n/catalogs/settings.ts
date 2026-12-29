@@ -2,7 +2,11 @@
  * settings 领域文案
  */
 export const settingsZh = {
-  // 个人中心：聊天（置顶管理）
+  // 个人中心：聊天（表情特效与置顶管理）
+  'settings.chat.emojiEffectTitle': '表情特效',
+  'settings.chat.emojiEffectDesc':
+    '发送或接收动态表情时，在聊天区中心播放放大、放射光线等全屏特效。关闭后仍可正常发送和显示动态表情。',
+  'settings.chat.emojiEffectLabel': '显示表情特效',
   'settings.chat.pinTitle': '聊天置顶',
   'settings.chat.pinDesc':
     '在消息列表中将会话图钉置顶（悬停会话行显示图钉按钮），置顶会话恒排在列表最前。此处可一键取消置顶。',
@@ -128,7 +132,11 @@ export const settingsZh = {
 } as const;
 
 export const settingsEn: Record<keyof typeof settingsZh, string> = {
-  // Settings: Chat (pinned chats)
+  // Settings: Chat (emoji effects and pinned chats)
+  'settings.chat.emojiEffectTitle': 'Emoji effects',
+  'settings.chat.emojiEffectDesc':
+    'Play a full-screen zoom and ray burst effect in the center of the chat when sending or receiving animated emojis. Animated emojis still work normally when disabled.',
+  'settings.chat.emojiEffectLabel': 'Show emoji effects',
   'settings.chat.pinTitle': 'Pinned chats',
   'settings.chat.pinDesc':
     'Pin conversations in the message list (hover a conversation row to show the pin button); pinned conversations always stay at the top. You can unpin them here with one click.',

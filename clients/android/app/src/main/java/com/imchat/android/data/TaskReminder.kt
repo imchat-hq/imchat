@@ -22,15 +22,37 @@ object TaskReminderScheduler {
     private const val ACTION_REMIND = "com.imchat.android.action.TASK_REMIND"
     private const val PREFS = "imchat_task_reminders"
 
-    fun sync(context: Context, tasks: List<TaskItem>) {
+    fun sync(context: Context, tasks: List<TaskItem>, ownerKey: String = "") {
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val owner = ownerKey.ifBlank { "default" }
+        val oldOwner = prefs.getString("owner", "").orEmpty()
+        if (oldOwner != owner && (oldOwner.isNotBlank() || prefs.contains("ids"))) {
+            clear(app)
+        }
         val oldIds = prefs.getStringSet("ids", emptySet())?.toSet() ?: emptySet()
         val active = tasks.filter { it.status != "done" && it.dueAt != null && it.remindBeforeMin > 0 }
         val activeIds = active.map { it.id }.toSet()
         (oldIds - activeIds).forEach { cancel(app, it) }
         active.forEach { schedule(app, it) }
-        prefs.edit().putStringSet("ids", activeIds).apply()
+        prefs.edit().putStringSet("ids", activeIds).putString("owner", owner).apply()
+    }
+
+    fun clear(context: Context) {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val ids = prefs.getStringSet("ids", emptySet())?.toSet() ?: emptySet()
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        ids.forEach { id ->
+            cancelAlarm(app, id)
+            runCatching { manager?.cancel(id.hashCode()) }
+        }
+        runCatching { manager?.cancelAll() }
+        val editor = prefs.edit()
+        prefs.all.keys
+            .filter { it.startsWith("task_") || it.startsWith("notified_") }
+            .forEach { editor.remove(it) }
+        editor.remove("ids").remove("owner").apply()
     }
 
     fun schedule(context: Context, task: TaskItem) {
@@ -68,6 +90,8 @@ object TaskReminderScheduler {
     fun cancel(context: Context, taskId: String) {
         val app = context.applicationContext
         cancelAlarm(app, taskId)
+        val manager = app.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+        runCatching { manager?.cancel(taskId.hashCode()) }
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         prefs.edit().remove("task_$taskId").remove(notifiedKey(taskId)).apply()
     }
@@ -131,6 +155,14 @@ object TaskReminderScheduler {
         } else {
             Notification.Builder(app)
         }
+        val publicVersion = builder
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(tr("待办提醒"))
+            .setContentText(tr("你有待办事项需要处理"))
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .setCategory(Notification.CATEGORY_REMINDER)
+            .build()
         val notification = builder
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(tr("待办提醒"))
@@ -139,6 +171,8 @@ object TaskReminderScheduler {
             .setAutoCancel(true)
             .setContentIntent(pendingIntent)
             .setCategory(Notification.CATEGORY_REMINDER)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicVersion)
             .build()
         runCatching { manager.notify(taskId.hashCode(), notification) }
     }

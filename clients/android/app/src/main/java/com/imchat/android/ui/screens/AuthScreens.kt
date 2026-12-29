@@ -1,7 +1,15 @@
 package com.imchat.android.ui.screens
 
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
+import android.os.Build
+import android.os.PersistableBundle
+import android.view.WindowManager
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -48,6 +56,7 @@ import androidx.compose.material3.Icon
 import com.imchat.android.ui.Text
 import com.imchat.android.ui.tr
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,7 +77,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -85,6 +94,7 @@ import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import com.imchat.android.BuildConfig
+import com.imchat.android.data.ApiClient
 import com.imchat.android.data.AppController
 import com.imchat.android.data.ServerTestResult
 import com.imchat.android.ui.AppTextField
@@ -807,8 +817,15 @@ fun ServerScreen(controller: AppController) {
             PrimaryButton(
                 text = "保存并返回登录",
                 onClick = {
-                    controller.saveServerUrl(url)
-                    controller.back()
+                    val normalized = ApiClient.normalizeServer(url)
+                    when {
+                        normalized.isBlank() -> controller.showNotice("请输入服务地址")
+                        !ApiClient.isValidServerUrl(normalized) -> controller.showNotice("服务器地址格式不正确")
+                        else -> {
+                            controller.saveServerUrl(normalized)
+                            controller.back()
+                        }
+                    }
                 },
             )
         }
@@ -953,9 +970,12 @@ fun TotpScreen(controller: AppController) {
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose { controller.clearPendingAuth() }
+    }
     ScreenShell(
         title = "动码令验证",
-        onBack = { controller.navigate("login", replace = true) },
+        onBack = { controller.cancelTotpLogin() },
     ) {
         Column(
             modifier = Modifier
@@ -1028,7 +1048,7 @@ fun TotpScreen(controller: AppController) {
             Spacer(Modifier.height(12.dp))
             SecondaryButton(
                 text = "返回账号登录",
-                onClick = { controller.navigate("login", replace = true) },
+                onClick = { controller.cancelTotpLogin() },
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(16.dp))
@@ -1046,13 +1066,24 @@ fun TotpScreen(controller: AppController) {
 @Composable
 fun BindTotpScreen(controller: AppController) {
     val palette = LocalPalette.current
+    val context = LocalContext.current
     var code by remember { mutableStateOf("") }
-    val clipboard = LocalClipboardManager.current
     LaunchedEffect(Unit) { controller.loadTotpSetup() }
+    DisposableEffect(Unit) {
+        val window = (context as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            controller.clearTotpSetup()
+        }
+    }
 
     ScreenShell(
         title = "绑定动码令",
-        onBack = { controller.switchTab("chats") },
+        onBack = {
+            controller.clearTotpSetup()
+            controller.switchTab("chats")
+        },
         actions = {
             Text(
                 "暂不绑定",
@@ -1060,7 +1091,10 @@ fun BindTotpScreen(controller: AppController) {
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier
-                    .clickable { controller.switchTab("chats") }
+                    .clickable {
+                        controller.clearTotpSetup()
+                        controller.switchTab("chats")
+                    }
                     .padding(horizontal = 10.dp, vertical = 8.dp),
             )
         },
@@ -1152,7 +1186,7 @@ fun BindTotpScreen(controller: AppController) {
                                 .size(28.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable {
-                                    clipboard.setText(AnnotatedString(setup.secret))
+                                    copySensitiveText(context, "动码令手动密钥", setup.secret)
                                     controller.showNotice("已复制手动密钥")
                                 },
                             contentAlignment = Alignment.Center,
@@ -1192,7 +1226,10 @@ fun BindTotpScreen(controller: AppController) {
             Spacer(Modifier.height(12.dp))
             SecondaryButton(
                 text = "稍后绑定",
-                onClick = { controller.switchTab("chats") },
+                onClick = {
+                    controller.clearTotpSetup()
+                    controller.switchTab("chats")
+                },
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(16.dp))
@@ -1214,6 +1251,18 @@ fun BindTotpScreen(controller: AppController) {
             )
         }
     }
+}
+
+private fun copySensitiveText(context: Context, label: String, text: String) {
+    val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    val clip = ClipData.newPlainText(label, text)
+    val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ClipDescription.EXTRA_IS_SENSITIVE
+    } else {
+        "android.content.extra.IS_SENSITIVE"
+    }
+    clip.description.extras = PersistableBundle().apply { putBoolean(key, true) }
+    manager.setPrimaryClip(clip)
 }
 
 private fun makeAuthQrBitmap(content: String, size: Int = 720): Bitmap? {

@@ -28,8 +28,11 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -522,11 +525,14 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
         if (last.msgId == lastBurstMsgId) return@LaunchedEffect
         lastBurstMsgId = last.msgId
         val spec = findAnimatedEmoji(last.payload.text)
-        if (spec != null) {
+        if (spec != null && controller.emojiEffectEnabled) {
             emojiBurst = spec
             delay(1300)
             if (emojiBurst === spec) emojiBurst = null
         }
+    }
+    LaunchedEffect(controller.emojiEffectEnabled) {
+        if (!controller.emojiEffectEnabled) emojiBurst = null
     }
     val imeVisible = WindowInsets.isImeVisible
     val context = LocalContext.current
@@ -554,7 +560,7 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
         }
     }
     fun launchCamera() {
-        val file = File(context.cacheDir, "photo_${System.currentTimeMillis()}.jpg")
+        val file = controller.prepareSharedFile("camera", "photo_${System.currentTimeMillis()}.jpg")
         try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             pendingCameraFile = file
@@ -579,7 +585,7 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
         }
     }
     fun launchVideoCapture() {
-        val file = File(context.cacheDir, "video_${System.currentTimeMillis()}.mp4")
+        val file = controller.prepareSharedFile("camera", "video_${System.currentTimeMillis()}.mp4")
         try {
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             pendingVideoFile = file
@@ -818,6 +824,7 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
                 },
                 onCancelVoice = { finishRecording(false) },
                 onSendVoice = { finishRecording(true) },
+                emojiEffectEnabled = controller.emojiEffectEnabled,
                 )
             }
         },
@@ -896,12 +903,14 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
             )
         }
     }
-    emojiBurst?.let { spec ->
-        Popup(
-            alignment = Alignment.Center,
-            properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false),
-        ) {
-            EmojiBurstOverlay(spec)
+    if (controller.emojiEffectEnabled) {
+        emojiBurst?.let { spec ->
+            Popup(
+                alignment = Alignment.Center,
+                properties = PopupProperties(focusable = false, dismissOnBackPress = false, dismissOnClickOutside = false),
+            ) {
+                EmojiBurstOverlay(spec)
+            }
         }
     }
     actionMessage?.let { msg ->
@@ -1218,6 +1227,7 @@ private fun ChatInputBar(
     onStartVoice: () -> Unit,
     onCancelVoice: () -> Unit,
     onSendVoice: () -> Unit,
+    emojiEffectEnabled: Boolean,
 ) {
     val palette = LocalPalette.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -1403,6 +1413,7 @@ private fun ChatInputBar(
             EmojiPanel(
                 onPick = { onValueChange(value + it) },
                 onClose = { emojiOpen = false },
+                emojiEffectEnabled = emojiEffectEnabled,
             )
         }
         if (!recording && plusOpen) {
@@ -1460,6 +1471,7 @@ private fun ChatTextField(
 private fun EmojiPanel(
     onPick: (String) -> Unit,
     onClose: () -> Unit,
+    emojiEffectEnabled: Boolean,
 ) {
     val palette = LocalPalette.current
     var animatedTab by remember { mutableStateOf(false) }
@@ -1519,7 +1531,7 @@ private fun EmojiPanel(
                             .clickable { onPick(item.char) },
                         contentAlignment = Alignment.Center,
                     ) {
-                        AnimatedEmojiView(spec = item, fontSize = 24f)
+                        AnimatedEmojiView(spec = item, fontSize = 24f, animated = emojiEffectEnabled)
                     }
                 }
             }
@@ -1702,7 +1714,16 @@ private fun emojiTransform(anim: String, phase: Float): EmojiTransform {
 }
 
 @Composable
-private fun AnimatedEmojiView(spec: AnimatedEmojiSpec, fontSize: Float, modifier: Modifier = Modifier) {
+private fun AnimatedEmojiView(
+    spec: AnimatedEmojiSpec,
+    fontSize: Float,
+    modifier: Modifier = Modifier,
+    animated: Boolean = true,
+) {
+    if (!animated) {
+        Text(text = spec.char, fontSize = fontSize.sp, modifier = modifier)
+        return
+    }
     val density = LocalDensity.current.density
     val duration = if (spec.anim == "spin") 2200 else 1000
     val transition = rememberInfiniteTransition(label = "emoji-${spec.anim}")
@@ -1728,13 +1749,13 @@ private fun AnimatedEmojiView(spec: AnimatedEmojiSpec, fontSize: Float, modifier
 }
 
 @Composable
-private fun AnimatedEmojiMessage(tokens: List<AnimatedEmojiSpec>) {
+private fun AnimatedEmojiMessage(tokens: List<AnimatedEmojiSpec>, animated: Boolean) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         tokens.forEach { spec ->
-            AnimatedEmojiView(spec = spec, fontSize = 28f)
+            AnimatedEmojiView(spec = spec, fontSize = 28f, animated = animated)
         }
     }
 }
@@ -2035,7 +2056,7 @@ private fun MessageBubble(
                         LocationMessageCard(location, mine)
                     } else if (msg.payload.text.isNotBlank()) {
                         if (animatedEmojiTokens.isNotEmpty()) {
-                            AnimatedEmojiMessage(animatedEmojiTokens)
+                            AnimatedEmojiMessage(animatedEmojiTokens, animated = controller.emojiEffectEnabled)
                         } else if (isPureEmojiText(msg.payload.text)) {
                             Text(
                                 msg.payload.text.trim(),
@@ -2579,11 +2600,23 @@ private fun LocationPickerDialog(
         val dialog = android.app.Dialog(context, android.R.style.Theme_Translucent_NoTitleBar)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val webView = WebView(context)
+        fun confirmSend(option: LocationOption) {
+            Handler(Looper.getMainLooper()).post {
+                android.app.AlertDialog.Builder(context)
+                    .setTitle("发送位置")
+                    .setMessage("确认发送“${option.name}”？\n${option.address}")
+                    .setPositiveButton("发送") { _, _ -> onSend(option) }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
+        }
+
         val bridge = object {
             @JavascriptInterface
             fun onCenterChanged(lat: String, lng: String) {
                 val la = lat.toDoubleOrNull() ?: return
                 val ln = lng.toDoubleOrNull() ?: return
+                if (!isValidCoordinate(la, ln)) return
                 Handler(Looper.getMainLooper()).post {
                     // 地图回调为 GCJ-02，反向解析与消息载荷统一使用 WGS-84
                     val wgs = gcj02ToWgs84(la, ln)
@@ -2615,15 +2648,17 @@ private fun LocationPickerDialog(
 
             @JavascriptInterface
             fun onSend(lat: String, lng: String) {
-                val la = lat.toDoubleOrNull()
-                val ln = lng.toDoubleOrNull()
+                val la = lat.toDoubleOrNull() ?: return
+                val ln = lng.toDoubleOrNull() ?: return
+                if (!isValidCoordinate(la, ln)) return
                 Handler(Looper.getMainLooper()).post {
-                    val wgs = if (la != null && ln != null) gcj02ToWgs84(la, ln) else currentLat to currentLng
+                    val wgs = gcj02ToWgs84(la, ln)
                     val wLat = wgs.first
                     val wLng = wgs.second
+                    if (!isValidCoordinate(wLat, wLng)) return@post
                     val coord = String.format(Locale.CHINA, "%.6f, %.6f", wLat, wLng)
                     if (currentName != "选定位置" && currentName.isNotBlank()) {
-                        onSend(LocationOption(currentName, currentAddress, wLat, wLng))
+                        confirmSend(LocationOption(currentName, currentAddress, wLat, wLng))
                         return@post
                     }
                     // 发送前确保按最终坐标完成一次反向解析，避免使用占位名称
@@ -2634,7 +2669,7 @@ private fun LocationPickerDialog(
                         }
                         val name = option?.name ?: "选定位置"
                         val address = option?.address ?: coord
-                        onSend(LocationOption(name, address, wLat, wLng))
+                        confirmSend(LocationOption(name, address, wLat, wLng))
                     }
                 }
             }
@@ -2651,8 +2686,33 @@ private fun LocationPickerDialog(
             settings.setSupportZoom(false)
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(false)
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            @Suppress("DEPRECATION")
+            settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            settings.allowUniversalAccessFromFileURLs = false
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                @Suppress("DEPRECATION")
+                override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                    val uri = request?.url ?: return blockedResponse()
+                    if (request.isForMainFrame && uri.scheme == "data" && uri.schemeSpecificPart.startsWith("text/html")) {
+                        return null
+                    }
+                    val host = uri.host.orEmpty()
+                    val allowed = uri.scheme == "https" && (
+                        host == "www.amap.com" ||
+                            host.matches(Regex("webrd0[1-4]\\.is\\.autonavi\\.com"))
+                        )
+                    return if (allowed) null else blockedResponse()
+                }
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    if (url?.startsWith("https://www.amap.com/") != true) return
                     view?.evaluateJavascript(
                         "window.setAddress && window.setAddress(${JSONObject.quote(initial.name)}, ${JSONObject.quote(initial.address)})",
                         null,
@@ -2695,6 +2755,12 @@ private fun LocationPickerDialog(
 }
 
 private fun colorHex(color: Color): String = String.format("#%06X", 0xFFFFFF and color.toArgb())
+
+private fun isValidCoordinate(lat: Double, lng: Double): Boolean =
+    lat.isFinite() && lng.isFinite() && lat in -90.0..90.0 && lng in -180.0..180.0
+
+private fun blockedResponse(): WebResourceResponse =
+    WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
 
 @Composable
 private fun LocationMessageCard(location: LocationPayload, mine: Boolean) {
@@ -2776,8 +2842,10 @@ private fun ImageMessageContent(controller: AppController, file: FileRef) {
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 val conn = URL(url).openConnection() as java.net.HttpURLConnection
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 8000
                 conn.readTimeout = 8000
+                if (conn.responseCode !in 200..299) return@runCatching null
                 conn.inputStream.use { BitmapFactory.decodeStream(it) }
             }.getOrNull()
         }

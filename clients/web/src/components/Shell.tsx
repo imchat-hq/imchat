@@ -59,6 +59,7 @@ import { PRESENCE_LABELS } from '../api/presence';
 import { usePresence, type ManualPresence } from './PresenceProvider';
 import { LANGUAGE_PREF_KEY, NAV_LABEL_KEYS, getStoredLocale, normalizeLocale, useI18n, type MessageKey } from '../i18n';
 import { getPreferences } from '../api/preferences';
+import { syncEmojiEffectFromServer } from '../config/emojiEffectPref';
 
 const PRESENCE_KEYS: Record<keyof typeof PRESENCE_LABELS, MessageKey> = {
   online: 'presence.online',
@@ -151,6 +152,12 @@ export default function Shell() {
       alive = false;
     };
   }, [me?.user_id, setLocale]);
+
+  // 表情特效偏好：登录后从服务端读取（同一账号跨设备同步）
+  useEffect(() => {
+    if (!me?.user_id) return;
+    void syncEmojiEffectFromServer();
+  }, [me?.user_id]);
 
   // 通知中心：登录后启动单例同步（游标持久化 + WS 新帧 + 断线重连补拉）
   useEffect(() => {

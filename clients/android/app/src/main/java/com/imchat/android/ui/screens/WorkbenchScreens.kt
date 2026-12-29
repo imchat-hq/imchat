@@ -269,6 +269,8 @@ private fun formatDurationMinutes(minutes: Long): String {
 private fun meetingDurationMinutes(meeting: Meeting): Long =
     ((meeting.endAt - meeting.startAt) / 60_000L).coerceAtLeast(0)
 
+private const val MAX_MAIL_ATTACHMENT_BYTES = 50L * 1024 * 1024
+
 private enum class FileCategory(val label: String) {
     DOC("文档"),
     IMAGE("图片"),
@@ -1018,8 +1020,10 @@ fun FilePreviewScreen(controller: AppController, fileId: String?) {
         val loaded = withContext(Dispatchers.IO) {
             runCatching {
                 val conn = URL(url).openConnection() as java.net.HttpURLConnection
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 8000
                 conn.readTimeout = 8000
+                if (conn.responseCode !in 200..299) return@runCatching null
                 conn.inputStream.use { BitmapFactory.decodeStream(it) }
             }.getOrNull()
         }
@@ -1117,11 +1121,22 @@ fun FilePreviewScreen(controller: AppController, fileId: String?) {
                         text = "下载",
                         modifier = Modifier.weight(1f),
                         onClick = {
-                            controller.downloadFileUrl(file.fileId) { url ->
-                                if (url != null) {
+                            controller.downloadFile(file.fileId, file.name) { saved ->
+                                if (saved != null) {
                                     runCatching {
-                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                                    }.onFailure { controller.showNotice("无法打开下载地址") }
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            saved,
+                                        )
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(uri, file.mime.ifBlank { "*/*" })
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "打开文件"))
+                                    }.onFailure {
+                                        controller.showNotice("文件已下载到缓存：${saved.name}")
+                                    }
                                 }
                             }
                         },
@@ -1436,14 +1451,18 @@ fun MailReadScreen(controller: AppController, mailId: String?) {
                                         downloadingIndex = att.index
                                         controller.scope.launch {
                                             val saved = withContext(Dispatchers.IO) {
+                                                val dest = controller.prepareSharedFile(
+                                                    "mail",
+                                                    att.name.ifBlank { "attachment_${att.index}" },
+                                                )
                                                 runCatching {
-                                                    val bytes = controller.api.downloadBytes(
+                                                    controller.cleanupSharedFiles()
+                                                    controller.api.downloadPathToFile(
                                                         "/api/v1/mail/messages/${mail.summary.id}/attachments/${att.index}",
+                                                        dest,
+                                                        MAX_MAIL_ATTACHMENT_BYTES,
                                                     )
-                                                    val safeName = att.name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "attachment_${att.index}" }
-                                                    val file = File(context.cacheDir, safeName)
-                                                    file.writeBytes(bytes)
-                                                    file
+                                                    dest
                                                 }.getOrNull()
                                             }
                                             downloadingIndex = null

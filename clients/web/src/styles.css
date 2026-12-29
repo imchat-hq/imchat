@@ -4145,6 +4145,7 @@ html.tauri-shell body { background: transparent !important; }
 
 /* ---- 动态表情动画（气泡与面板共用） ---- */
 .emoji-anim { display: inline-block; transform-origin: 50% 60%; will-change: transform; }
+.chat-main.no-emoji-effect .emoji-anim { animation: none !important; }
 .anim-party { animation: anim-party 1.1s ease-in-out infinite; }
 @keyframes anim-party {
   0%, 100% { transform: rotate(-12deg) scale(1); }
