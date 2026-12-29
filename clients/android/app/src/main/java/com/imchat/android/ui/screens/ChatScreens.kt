@@ -219,6 +219,7 @@ import com.imchat.android.R
 import com.imchat.android.ui.AddAction
 import com.imchat.android.ui.AppTextField
 import com.imchat.android.ui.Avatar
+import com.imchat.android.ui.GroupAvatar
 import com.imchat.android.ui.BottomNav
 import com.imchat.android.ui.EmptyState
 import com.imchat.android.ui.LoadingView
@@ -430,7 +431,7 @@ private fun ConversationRow(controller: AppController, conv: Conversation) {
         last.payload.voice != null -> "[语音] ${maxOf(1, last.payload.voice?.duration ?: 0)}\""
         last.payload.file != null -> when {
             last.payload.file?.mime?.startsWith("image/") == true -> "[图片] ${last.payload.file?.name}"
-            last.payload.file?.mime?.startsWith("video/") == true -> "[视频] ${last.payload.file?.name}"
+            last.payload.file?.mime?.startsWith("video/") == true -> "[视频]"
             else -> "[文件] ${last.payload.file?.name}"
         }
         last.payload.text.isNotBlank() -> last.payload.text
@@ -445,7 +446,11 @@ private fun ConversationRow(controller: AppController, conv: Conversation) {
             .padding(horizontal = 16.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Avatar(title, peer?.avatarColor ?: "", 48.dp, presence = presence, avatar = peer?.avatar ?: "")
+        if (conv.isGroup) {
+            GroupAvatar(controller.groupMembers(conv), 48.dp)
+        } else {
+            Avatar(title, peer?.avatarColor ?: "", 48.dp, presence = presence, avatar = peer?.avatar ?: "")
+        }
         Spacer(Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3215,7 +3220,11 @@ fun ForwardSheetScreen(controller: AppController, arg: String?) {
                                     .padding(horizontal = 2.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Avatar(title, peer?.avatarColor ?: "", 34.dp, avatar = peer?.avatar ?: "")
+                                if (conv.isGroup) {
+                                    GroupAvatar(controller.groupMembers(conv), 34.dp)
+                                } else {
+                                    Avatar(title, peer?.avatarColor ?: "", 34.dp, avatar = peer?.avatar ?: "")
+                                }
                                 Spacer(Modifier.width(11.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -4296,7 +4305,7 @@ private fun SearchMessageRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (conv.isGroup) {
-            PrototypeIconTile(Icons.Rounded.Group, palette.purple, palette.purpleSoft, 34.dp)
+            GroupAvatar(controller.groupMembers(conv), 34.dp)
         } else {
             Avatar(title, peer?.avatarColor ?: "", 34.dp, avatar = peer?.avatar ?: "")
         }
@@ -4344,7 +4353,7 @@ private fun SearchConversationRow(controller: AppController, conv: Conversation,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (conv.isGroup) {
-            PrototypeIconTile(Icons.Rounded.Group, palette.purple, palette.purpleSoft, 34.dp)
+            GroupAvatar(controller.groupMembers(conv), 34.dp)
         } else {
             Avatar(title, peer?.avatarColor ?: "", 34.dp, avatar = peer?.avatar ?: "")
         }
@@ -4401,7 +4410,7 @@ private fun summarizeMessage(message: ChatMessage): String {
         payload.recallMsgId.isNotBlank() -> "消息已撤回"
         payload.location != null -> "[位置] ${payload.location?.name?.ifBlank { payload.location?.address }.orEmpty()}"
         payload.voice != null -> "[语音] ${maxOf(1, payload.voice?.duration ?: 0)}\""
-        payload.file != null -> "[文件] ${payload.file?.name ?: "文件"}"
+        payload.file != null -> if (payload.file?.mime?.startsWith("video/") == true) "[视频]" else "[文件] ${payload.file?.name ?: "文件"}"
         payload.meetingInvite != null -> "[会议邀请] ${payload.meetingInvite?.title ?: "会议"}"
         payload.text.isNotBlank() -> payload.text
         else -> "消息"

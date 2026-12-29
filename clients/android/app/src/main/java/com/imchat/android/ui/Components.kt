@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -231,6 +232,90 @@ fun Avatar(
                     .clip(CircleShape)
                     .background(presenceColor(presence)),
             )
+        }
+    }
+}
+
+@Composable
+fun GroupAvatar(
+    members: List<UserSummary>,
+    size: Dp = 44.dp,
+    modifier: Modifier = Modifier,
+) {
+    val shown = members.take(4)
+    if (shown.isEmpty()) {
+        Avatar("群", "", size, modifier = modifier)
+        return
+    }
+    val gap = 1.dp
+    val cellSize = if (shown.size == 1) size else size / 2
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(size * 0.32f)),
+    ) {
+        when {
+            shown.size == 1 -> GroupAvatarCell(shown[0], cellSize, Modifier.fillMaxSize())
+            shown.size == 2 -> Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                GroupAvatarCell(shown[0], cellSize, Modifier.weight(1f).fillMaxHeight())
+                GroupAvatarCell(shown[1], cellSize, Modifier.weight(1f).fillMaxHeight())
+            }
+            else -> Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    GroupAvatarCell(shown[0], cellSize, Modifier.weight(1f).fillMaxHeight())
+                    GroupAvatarCell(shown[1], cellSize, Modifier.weight(1f).fillMaxHeight())
+                }
+                Row(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    GroupAvatarCell(shown[2], cellSize, Modifier.weight(1f).fillMaxHeight())
+                    if (shown.size >= 4) {
+                        GroupAvatarCell(shown[3], cellSize, Modifier.weight(1f).fillMaxHeight())
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupAvatarCell(user: UserSummary, cellSize: Dp, modifier: Modifier = Modifier) {
+    val bg = parseHexColor(user.avatarColor) ?: colorForName(user.name)
+    val bitmap = rememberAvatarBitmap(user.avatar)
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = user.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(bg),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = user.name.trim().take(1).ifBlank { "?" },
+                    color = Color.White,
+                    fontSize = (cellSize.value * 0.42f).sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
     }
 }

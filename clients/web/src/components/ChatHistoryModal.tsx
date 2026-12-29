@@ -35,7 +35,10 @@ function historyText(m: ChatMessage): string {
     return msg('chat.msg.meetingInvite', { title: m.payload.meeting_invite.title });
   }
   if (m.payload.text) return m.payload.text;
-  if (m.payload.file) return msg('chat.msg.file', { name: m.payload.file.name });
+  if (m.payload.file) {
+    if (m.payload.file.mime.startsWith('video/')) return msg('chat.msg.video');
+    return msg('chat.msg.file', { name: m.payload.file.name });
+  }
   return msg('chat.msg.generic');
 }
 

@@ -58,6 +58,7 @@ import com.imchat.android.data.UserSummary
 import com.imchat.android.ui.AddAction
 import com.imchat.android.ui.AppTextField
 import com.imchat.android.ui.Avatar
+import com.imchat.android.ui.GroupAvatar
 import com.imchat.android.ui.BottomNav
 import com.imchat.android.ui.EmptyState
 import com.imchat.android.ui.LoadingView
@@ -738,7 +739,6 @@ private fun GroupRow(
     showDivider: Boolean,
 ) {
     val palette = LocalPalette.current
-    val gradient = BrandGradients[colorIndex % BrandGradients.size]
     val last = controller.messages[conv.id]?.lastOrNull()
     val preview = messagePreview(controller, conv)
     val desc = buildString {
@@ -754,15 +754,7 @@ private fun GroupRow(
                 .padding(horizontal = 14.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(Brush.linearGradient(gradient)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(Icons.Rounded.Group, contentDescription = null, tint = Color.White, modifier = Modifier.size(17.dp))
-            }
+            GroupAvatar(controller.groupMembers(conv), 34.dp)
             Spacer(Modifier.width(11.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(

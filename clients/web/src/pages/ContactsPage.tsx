@@ -52,6 +52,7 @@ import { avColor } from '../components/Shell';
 import { usePresence } from '../components/PresenceProvider';
 import { presenceLabel } from '../api/presence';
 import Avatar from '../components/Avatar';
+import GroupAvatar from '../components/GroupAvatar';
 import { Button, ContextMenu, copyText, Dialog, useContextMenu } from '../ui';
 import type { ContextMenuItem } from '../ui';
 import { useI18n, type MessageKey, type TranslateParams } from '../i18n';
@@ -595,6 +596,18 @@ export default function ContactsPage() {
   );
 
   const userMap = useMemo(() => new Map(users.map((u) => [u.id, u])), [users]);
+  const groupAvatarMembers = (members: string[]) =>
+    members.map((id) => {
+      const u = userMap.get(id);
+      return u
+        ? {
+            id,
+            name: u.display_name,
+            avatar: u.avatar,
+            color: u.avatar_color || avColor(u.username),
+          }
+        : { id, name: '?', avatar: '', color: avColor(id) };
+    });
   // 群成员：按 UUID 映射到用户，未知用户跳过
   const chatMembers = useMemo(() => {
     if (!selectedChat) return [] as UserSummary[];
@@ -1211,7 +1224,7 @@ export default function ContactsPage() {
                       })}
                       onClick={() => selectChat(c)}
                     >
-                      <Icon name="users" size="sm" className="ct-group-icon" />
+                      <GroupAvatar members={groupAvatarMembers(c.members)} size={20} />
                       <span className="ct-group-name">{convTitle(c, t)}</span>
                       <span className="ct-group-count">{c.members.length}</span>
                     </div>
@@ -1390,9 +1403,13 @@ export default function ContactsPage() {
         {selectedChat ? (
           <div className="ct-card ct-group-card">
             <div className="ct-card-head ct-group-card-head">
-              <Avatar
-                name={convTitle(selectedChat, t)}
-                color={avColor(selectedChat.id)}
+              <GroupAvatar
+                members={chatMembers.map((u) => ({
+                  id: u.id,
+                  name: u.display_name,
+                  avatar: u.avatar,
+                  color: u.avatar_color || avColor(u.username),
+                }))}
                 size={72}
                 className="ct-card-av"
               />

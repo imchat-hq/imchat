@@ -125,6 +125,7 @@ import { usePresence } from '../components/PresenceProvider';
 import { presenceLabel } from '../api/presence';
 import { useMyProfile } from '../config/myProfile';
 import Avatar from '../components/Avatar';
+import GroupAvatar from '../components/GroupAvatar';
 import EmojiPicker from '../components/EmojiPicker';
 import { ANIMATED_EMOJIS } from '../components/emojiData';
 import MentionPicker from '../components/MentionPicker';
@@ -250,7 +251,7 @@ function formatVoiceClock(seconds: number): string {
   return `${String(Math.floor(safe / 60)).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
 }
 
-/** 会话列表预览文本：文字消息 → 文本；语音 → [语音] 时长；文件消息 → [文件] 文件名 */
+/** 会话列表预览文本：文字消息 → 文本；语音 → [语音] 时长；视频 → [视频]；文件消息 → [文件] 文件名 */
 function previewOf(payload: MsgPayload): string {
   if (payload.recall) return msg('chat.msg.recalled');
   if (payload.meeting_invite) {
@@ -264,7 +265,10 @@ function previewOf(payload: MsgPayload): string {
   if (payload.voice) {
     return msg('chat.msg.voice', { duration: Math.max(1, Math.round(payload.voice.duration || 0)) });
   }
-  if (payload.file) return msg('chat.msg.file', { name: payload.file.name });
+  if (payload.file) {
+    if (payload.file.mime.startsWith('video/')) return msg('chat.msg.video');
+    return msg('chat.msg.file', { name: payload.file.name });
+  }
   return msg('chat.msg.generic');
 }
 
@@ -327,6 +331,27 @@ export default function ChatPage() {
   const store = chatStore(meId);
   const [convs, setConvs] = useState<Conversation[]>(() => store.convs);
   const [contacts, setContacts] = useState<UserSummary[]>(() => store.contacts);
+  const groupContactMap = useMemo(() => new Map(contacts.map((u) => [u.id, u])), [contacts]);
+  const groupAvatarMembers = (conv: Conversation) =>
+    conv.members.map((id) => {
+      if (id === meId) {
+        return {
+          id,
+          name: myProfile?.display_name || me?.username || t('chat.sender.me'),
+          avatar: myProfile?.avatar || '',
+          color: myProfile?.avatar_color || avColor(me?.username ?? 'me'),
+        };
+      }
+      const u = groupContactMap.get(id);
+      return u
+        ? {
+            id,
+            name: u.display_name,
+            avatar: u.avatar,
+            color: u.avatar_color || avColor(u.username),
+          }
+        : { id, name: '?', avatar: '', color: avColor(id) };
+    });
   const [activeId, setActiveId] = useState<string | null>(() => store.activeId);
   /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
   const uploads = useUploads(activeId);
@@ -2420,7 +2445,7 @@ export default function ChatPage() {
         <div
           key={m.msg_id}
           data-seq={m.seq || undefined}
-          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}${m.payload.file?.mime?.startsWith('video/') && !m.payload.voice && !m.payload.text ? ' media-plain' : ''}${highlightSeq === m.seq ? ' jump-highlight' : ''}`}
+          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}${(m.payload.file?.mime?.startsWith('video/') || m.payload.file?.mime?.startsWith('image/')) && !m.payload.voice && !m.payload.text ? ' media-plain' : ''}${highlightSeq === m.seq ? ' jump-highlight' : ''}`}
           onContextMenu={(e) => {
             e.preventDefault();
             setMsgMenu({
@@ -2593,12 +2618,7 @@ export default function ChatPage() {
                 }}
               >
                 {isGroup ? (
-                  <div
-                    className="av group-av"
-                    style={{ background: avColor(conv.title ?? conv.id) }}
-                  >
-                    <Icon name="users" size="xs" />
-                  </div>
+                  <GroupAvatar members={groupAvatarMembers(conv)} size={36} />
                 ) : (
                   <Avatar
                     name={name}
@@ -2813,12 +2833,7 @@ export default function ChatPage() {
                 >
                 <div className="ci-body">
                   <div className="ci-hero">
-                    <div
-                      className="ci-av group"
-                      style={{ background: avColor(activeConv.title ?? activeConv.id) }}
-                    >
-                      <Icon name="users" size="sm" />
-                    </div>
+                    <GroupAvatar members={groupAvatarMembers(activeConv)} size={56} />
                     {editingTitle ? (
                       <form
                         onSubmit={async (e) => {
@@ -4312,12 +4327,7 @@ export default function ChatPage() {
                     onClick={() => void doForward(c)}
                   >
                     {c.kind === 'group' ? (
-                      <div
-                        className="av group-av"
-                        style={{ background: avColor(c.title ?? c.id) }}
-                      >
-                        <Icon name="users" size="xs" />
-                      </div>
+                      <GroupAvatar members={groupAvatarMembers(c)} />
                     ) : (
                       <Avatar
                         name={convName(c)}

@@ -542,6 +542,11 @@ class AppController(private val app: Application) {
 
     fun userById(id: String?): UserSummary? = users.firstOrNull { it.id == id }
 
+    fun groupMembers(conv: Conversation): List<UserSummary> {
+        val map = users.associateBy { it.id }
+        return conv.members.mapNotNull { id -> map[id] ?: me?.takeIf { it.id == id } }
+    }
+
     fun globalSearchMessages(keyword: String, onResult: (List<Triple<Conversation, ChatMessage, String>>) -> Unit) {
         val q = keyword.trim()
         if (q.isEmpty()) {
