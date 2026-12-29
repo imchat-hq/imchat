@@ -1,7 +1,18 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// 发布签名：优先读取项目根目录 keystore.properties，其次用户目录 ~/.android/imchat-release.properties
+val releaseKeystoreProps: Properties? = listOf(
+    rootProject.file("keystore.properties"),
+    File(System.getProperty("user.home"), ".android/imchat-release.properties"),
+).firstOrNull { it.isFile }?.let { file ->
+    Properties().apply { file.inputStream().use { load(it) } }
 }
 
 android {
@@ -16,6 +27,17 @@ android {
         versionName = "0.1.0"
     }
 
+    signingConfigs {
+        if (releaseKeystoreProps != null) {
+            create("release") {
+                storeFile = file(releaseKeystoreProps.getProperty("storeFile"))
+                storePassword = releaseKeystoreProps.getProperty("storePassword")
+                keyAlias = releaseKeystoreProps.getProperty("keyAlias")
+                keyPassword = releaseKeystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             buildConfigField("String", "DEFAULT_SERVER", "\"http://10.0.2.2:8080\"")
@@ -25,6 +47,9 @@ android {
             buildConfigField("String", "DEFAULT_SERVER", "\"\"")
             buildConfigField("String", "LOCAL_HTTP_HOSTS", "\"\"")
             isMinifyEnabled = false
+            if (releaseKeystoreProps != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

@@ -313,6 +313,11 @@ async fn main() -> anyhow::Result<()> {
         departments,
         contact_groups,
         preferences,
+        qr_login_enabled: std::env::var("EIM_QR_LOGIN_ENABLED").as_deref() == Ok("1")
+            && common::session::strict_issuance()
+            && std::env::var("EIM_QR_WEB_ORIGIN")
+                .is_ok_and(|origin| origin.starts_with("https://")),
+        qr_logins: Arc::new(auth_service::qr_login::QrLoginStore::new()),
         version: env!("CARGO_PKG_VERSION").to_string(),
         listen: settings.server.addr.clone(),
         details,

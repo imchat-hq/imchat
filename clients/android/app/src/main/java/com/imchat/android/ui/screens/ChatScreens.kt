@@ -217,6 +217,7 @@ import com.imchat.android.data.Conversation
 import com.imchat.android.data.FileRef
 import com.imchat.android.data.LocationPayload
 import com.imchat.android.data.MsgPayload
+import com.imchat.android.data.QrLoginPrompt
 import com.imchat.android.data.UserSummary
 import com.imchat.android.R
 import com.imchat.android.ui.AddAction
@@ -719,10 +720,11 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
 
     LaunchedEffect(Unit) {
         if (controller.conversations.isEmpty()) controller.loadConversations()
-        if (controller.messages[convId] == null) controller.loadMessages(convId)
+        controller.loadMessages(convId)
     }
     LaunchedEffect(list.size, imeVisible) {
-        if (list.isNotEmpty()) listState.animateScrollToItem(list.lastIndex)
+        // reverseLayout 下列表索引 0 即最新消息，首次进入直接定位底部，避免先显示顶部再滚动
+        if (list.isNotEmpty()) listState.scrollToItem(0)
     }
 
     ScreenShell(
@@ -830,20 +832,21 @@ fun ChatScreen(controller: AppController, convId: String, isGroup: Boolean) {
         },
         scrollable = false,
     ) {
-        if (list.isEmpty() && controller.messagesLoading) {
+        if (!controller.isHistoryLoaded(convId) && controller.isHistoryLoading(convId)) {
             LoadingView()
         } else if (list.isEmpty()) {
             EmptyState("暂无消息，发送第一条消息开始对话")
         } else {
             LazyColumn(
                 state = listState,
+                reverseLayout = true,
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(horizontal = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 item { Spacer(Modifier.height(6.dp)) }
-                items(list, key = { it.msgId }) { msg ->
+                items(list.asReversed(), key = { it.msgId }) { msg ->
                     MessageBubble(
                         controller = controller,
                         msg = msg,
@@ -3640,7 +3643,10 @@ fun ScanScreen(controller: AppController) {
         }, ContextCompat.getMainExecutor(context))
     }
     DisposableEffect(Unit) {
-        onDispose { cameraProvider?.unbindAll() }
+        onDispose {
+            cameraProvider?.unbindAll()
+            controller.clearQrLoginPrompt()
+        }
     }
 
     val transition = rememberInfiniteTransition(label = "scan-line")
@@ -3871,6 +3877,208 @@ fun ScanScreen(controller: AppController) {
                 }
             }
         }
+        controller.qrLoginPrompt?.let { prompt ->
+            QrLoginConfirmOverlay(
+                prompt = prompt,
+                onConfirm = controller::confirmQrLogin,
+                onCancel = { controller.cancelQrLogin() },
+                onClose = {
+                    controller.clearQrLoginPrompt()
+                    result = null
+                },
+                onDone = {
+                    controller.clearQrLoginPrompt()
+                    controller.back()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun QrLoginConfirmOverlay(
+    prompt: QrLoginPrompt,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+    onClose: () -> Unit,
+    onDone: () -> Unit,
+) {
+    val palette = LocalPalette.current
+    val accent = when {
+        prompt.confirmed -> palette.green
+        prompt.cancelled || prompt.error != null -> palette.red
+        else -> palette.primary
+    }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(palette.card)
+                .padding(horizontal = 22.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(accent.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = when {
+                        prompt.confirmed -> Icons.Rounded.CheckCircle
+                        prompt.cancelled || prompt.error != null -> Icons.Rounded.Close
+                        else -> Icons.Rounded.QrCodeScanner
+                    },
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(28.dp),
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = when {
+                    prompt.confirmed -> "已确认登录"
+                    prompt.cancelled -> "已取消登录"
+                    else -> "登录确认"
+                },
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = palette.text,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = when {
+                    prompt.confirmed -> "网页端将自动登录，请返回浏览器查看"
+                    prompt.cancelled -> "已取消本次网页端登录"
+                    prompt.error != null -> prompt.error.orEmpty()
+                    prompt.loading -> "正在读取登录请求…"
+                    else -> "电脑端请求登录您的 IM-Chat 账号，请确认是本人操作"
+                },
+                fontSize = 13.sp,
+                color = if (prompt.error != null && !prompt.confirmed) palette.red else palette.sub,
+                textAlign = TextAlign.Center,
+                lineHeight = 20.sp,
+            )
+            if (!prompt.loading && prompt.info != null && !prompt.confirmed && !prompt.cancelled && prompt.error == null) {
+                Spacer(Modifier.height(16.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(palette.cardAlt)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                ) {
+                    QrLoginInfoRow("登录设备", prompt.info.clientName)
+                    QrLoginInfoRow("浏览器核对码", prompt.info.matchingCode)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "请核对浏览器上的核对码，仅批准本人发起的请求。",
+                        fontSize = 11.5.sp,
+                        color = palette.muted,
+                        lineHeight = 17.sp,
+                    )
+                }
+            }
+            if (prompt.info?.totpRequired == true && !prompt.confirmed && !prompt.cancelled && prompt.error == null) {
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    "确认后请在电脑端输入动态口令完成登录",
+                    fontSize = 12.sp,
+                    color = palette.sub,
+                    textAlign = TextAlign.Center,
+                )
+            }
+            if (prompt.loading) {
+                Spacer(Modifier.height(18.dp))
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    color = palette.primary,
+                    strokeWidth = 2.5.dp,
+                )
+            }
+            Spacer(Modifier.height(20.dp))
+            when {
+                prompt.confirmed -> {
+                    PrimaryButton(
+                        text = "完成",
+                        onClick = onDone,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                prompt.cancelled || prompt.error != null -> {
+                    SecondaryButton(
+                        text = "重新扫描",
+                        onClick = onClose,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                prompt.loading -> {
+                    SecondaryButton(
+                        text = "关闭",
+                        onClick = onClose,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                else -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SecondaryButton(
+                            text = "取消",
+                            onClick = onCancel,
+                            modifier = Modifier.weight(1f),
+                        )
+                        PrimaryButton(
+                            text = "确认登录",
+                            onClick = onConfirm,
+                            enabled = !prompt.confirming,
+                            modifier = Modifier.weight(1f),
+                            loading = prompt.confirming,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QrLoginInfoRow(label: String, value: String) {
+    val palette = LocalPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            fontSize = 12.sp,
+            color = palette.sub,
+            maxLines = 1,
+            modifier = Modifier.width(88.dp),
+        )
+        Text(
+            value.ifBlank { "—" },
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.text,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
     }
 }
 
@@ -3895,6 +4103,11 @@ private fun analyzeBarcode(
 
 private fun handleScanned(controller: AppController, raw: String) {
     when {
+        raw.startsWith("imchat://login-confirm?token=") -> {
+            val token = raw.removePrefix("imchat://login-confirm?token=")
+            if (token.matches(Regex("[A-Za-z0-9_-]{43}"))) controller.beginQrLogin(token)
+            else controller.showNotice("登录二维码无效")
+        }
         raw.startsWith("imchat://user/") -> {
             val uid = raw.removePrefix("imchat://user/")
             controller.navigate("contact-profile", uid)
@@ -4466,6 +4679,7 @@ private fun ScanBottomEntry(icon: ImageVector, label: String, onClick: () -> Uni
 }
 
 private fun scanResultTypeLabel(raw: String): String = when {
+    raw.startsWith("imchat://login-confirm") -> "登录确认二维码"
     raw.startsWith("imchat://user/") -> "同事名片"
     raw.startsWith("imchat://group/") -> "群聊二维码"
     raw.startsWith("imchat://meeting/") -> "会议邀请二维码"

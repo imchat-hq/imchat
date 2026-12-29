@@ -13,5 +13,6 @@ pub mod auth;
 pub mod contact_groups;
 pub mod departments;
 pub mod login_audit;
+pub mod qr_login;
 pub mod routes;
 pub mod user_preferences;

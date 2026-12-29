@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS users (
     mfa_required    BOOLEAN,
     password_hash   TEXT,
     totp_secret_enc TEXT,
+    totp_confirmed  BOOLEAN NOT NULL DEFAULT FALSE,
     created_at      BIGINT NOT NULL,
     updated_at      BIGINT NOT NULL
 );
@@ -83,6 +84,12 @@ CREATE TABLE IF NOT EXISTS auth_ldap_sync_status (
     id INT PRIMARY KEY,
     report JSONB NOT NULL
 );
+"#;
+
+/// 迁移 v5：动码令种子确认标记（未确认种子不得视为已绑定）
+const MIGRATION_V5_TOTP_CONFIRMED: &str = r#"
+ALTER TABLE users ADD COLUMN IF NOT EXISTS totp_confirmed BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE users SET totp_confirmed = TRUE WHERE totp_secret_enc IS NOT NULL AND totp_secret_enc <> '';
 "#;
 
 /// SELECT 列清单（UserRow 字段顺序与之对应）
@@ -242,6 +249,11 @@ impl PgUserStore {
                     version: 4,
                     name: "admin_bootstrap",
                     sql: MIGRATION_V4_ADMIN_BOOTSTRAP,
+                },
+                common::pg::Migration {
+                    version: 5,
+                    name: "totp_confirmed",
+                    sql: MIGRATION_V5_TOTP_CONFIRMED,
                 },
             ],
         )
@@ -923,25 +935,54 @@ impl UserStore for PgUserStore {
             .encrypt(id, secret)
             .map_err(|e| UserStoreError::Backend(e.to_string()))?;
         let now = chrono::Utc::now().timestamp_millis();
-        let affected =
-            sqlx::query("UPDATE users SET totp_secret_enc = $2, updated_at = $3 WHERE id = $1")
-                .bind(id)
-                .bind(&enc)
-                .bind(now)
-                .execute(&self.pool)
-                .await
-                .map_err(backend_err)?
-                .rows_affected();
+        let affected = sqlx::query(
+            "UPDATE users SET totp_secret_enc = $2, totp_confirmed = FALSE, updated_at = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(&enc)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(backend_err)?
+        .rows_affected();
         if affected == 0 {
             return Err(UserStoreError::NotFound(id));
         }
         Ok(())
     }
 
+    async fn confirm_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let affected = sqlx::query(
+            "UPDATE users SET totp_confirmed = TRUE, updated_at = $2 WHERE id = $1 \
+             AND totp_secret_enc IS NOT NULL",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(&self.pool)
+        .await
+        .map_err(backend_err)?
+        .rows_affected();
+        if affected == 0 {
+            return Err(UserStoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
+    async fn totp_secret_confirmed(&self, id: Uuid) -> Result<bool, UserStoreError> {
+        let confirmed: Option<bool> =
+            sqlx::query_scalar("SELECT totp_confirmed FROM users WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(backend_err)?;
+        confirmed.ok_or(UserStoreError::NotFound(id))
+    }
+
     async fn delete_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError> {
         let now = chrono::Utc::now().timestamp_millis();
         let affected = sqlx::query(
-            "UPDATE users SET totp_secret_enc = NULL, updated_at = $2 WHERE id = $1 \
+            "UPDATE users SET totp_secret_enc = NULL, totp_confirmed = FALSE, updated_at = $2 WHERE id = $1 \
              AND totp_secret_enc IS NOT NULL",
         )
         .bind(id)

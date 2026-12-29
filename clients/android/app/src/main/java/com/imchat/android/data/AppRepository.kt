@@ -28,14 +28,34 @@ class AppRepository(val api: ApiClient) {
             put("device", "mobile")
             if (!totpCode.isNullOrBlank()) put("totp_code", totpCode)
         }
-        val obj = asObject(api.postJson("/api/v1/auth/login", body))
-        val result = parseLogin(obj)
-        api.setToken(result.token)
-        api.saveUserJson(obj.optJSONObject("user") ?: JSONObject())
-        return result
+        return parseLogin(api.login(body))
     }
 
     fun fetchMe(): MeInfo = parseMe(asObject(api.getJson("/api/v1/me")))
+
+    fun scanQrLogin(token: String): QrLoginScanInfo {
+        val obj = asObject(api.postJson("/api/v1/auth/qr/scan", JSONObject().put("token", token)))
+        return QrLoginScanInfo(
+            status = obj.str("status", "scanned"),
+            expiresIn = obj.int("expires_in"),
+            clientIp = obj.str("client_ip", "—"),
+            clientName = obj.str("client_name", "网页浏览器"),
+            matchingCode = obj.str("matching_code"),
+            challenge = obj.str("challenge"),
+            totpRequired = obj.bool("totp_required", false),
+        )
+    }
+
+    fun confirmQrLogin(token: String, challenge: String) {
+        val (key, proof) = QrDeviceProof.sign(api.baseUrl, token, challenge)
+        api.postJson("/api/v1/auth/qr/confirm", JSONObject()
+            .put("token", token)
+            .put("public_key", key).put("proof", proof))
+    }
+
+    fun cancelQrLogin(token: String) {
+        api.postJson("/api/v1/auth/qr/cancel", JSONObject().put("token", token))
+    }
 
     fun register(username: String, password: String, displayName: String, department: String): Pair<String, String> {
         val body = JSONObject().apply {
@@ -64,16 +84,6 @@ class AppRepository(val api: ApiClient) {
                 put("new_password", newPassword)
             },
         )
-    }
-
-    fun logout() {
-        try {
-            api.postJson("/api/v1/auth/logout", JSONObject())
-        } catch (_: Exception) {
-            // 即使网络失败也清理本地会话
-        } finally {
-            api.clearSession()
-        }
     }
 
     // ==================== 用户资料 ====================

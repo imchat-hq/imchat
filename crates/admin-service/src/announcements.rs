@@ -227,6 +227,33 @@ fn validate_content(title: &str, body: &str, payload: &Value, priority: i32) -> 
     if !payload.is_null() && !payload.is_object() {
         return Err("payload 必须为 JSON 对象".into());
     }
+    if let Some(link) = payload.get("deep_link") {
+        let raw = link.as_str().ok_or("公告链接须为字符串")?;
+        if !raw.is_empty() {
+            let invalid = "公告外链须使用 HTTPS";
+            let authority = raw
+                .split_once("://")
+                .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""));
+            if raw
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                || authority.is_some_and(|part| part.contains('@'))
+            {
+                return Err(invalid.into());
+            }
+            let internal = raw.starts_with('/') && !raw.starts_with("//");
+            if !internal {
+                let url = reqwest::Url::parse(raw).map_err(|_| invalid)?;
+                if url.scheme() != "https"
+                    || !url.has_host()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                {
+                    return Err(invalid.into());
+                }
+            }
+        }
+    }
     if serde_json::to_string(payload)
         .map(|s| s.len())
         .unwrap_or(usize::MAX)
@@ -991,6 +1018,8 @@ async fn publish_now(
     state: &AdminState,
     ann: Announcement,
 ) -> Result<Announcement, AnnouncementApiError> {
+    validate_content(&ann.title, &ann.body, &ann.payload, ann.priority)
+        .map_err(AnnouncementApiError::bad_request)?;
     let audience = parse_audience(&ann.audience)
         .map_err(|e| AnnouncementApiError::bad_request(format!("受众规则非法：{e}")))?;
     let user_ids = resolve_all_audience(state, &audience).await?;
@@ -1418,6 +1447,21 @@ mod tests {
             Uuid::new_v4()
         ));
         AnnouncementStore::load(dir.join("announcements.json"), dir.join("audience"))
+    }
+
+    #[test]
+    fn announcement_external_links_require_https_without_credentials() {
+        for link in [
+            "http://intranet.example/",
+            "//example.test/",
+            "https://alice@example.test/",
+            "/\\example.test/",
+        ] {
+            assert!(validate_content("Title", "Message", &json!({"deep_link": link}), 0).is_err());
+        }
+        for link in ["https://example.test/notice", "/announcements/123"] {
+            assert!(validate_content("Title", "Message", &json!({"deep_link": link}), 0).is_ok());
+        }
     }
 
     #[test]

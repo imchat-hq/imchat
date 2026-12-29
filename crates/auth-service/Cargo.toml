@@ -25,6 +25,7 @@ argon2.workspace = true
 base32 = "0.5"
 aes-gcm = "0.10"
 base64 = "0.22"
+ring = "0.17"
 sqlx.workspace = true
 async-trait.workspace = true
 tokio-native-tls.workspace = true

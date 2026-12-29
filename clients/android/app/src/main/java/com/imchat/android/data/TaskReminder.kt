@@ -96,7 +96,14 @@ object TaskReminderScheduler {
         prefs.edit().remove("task_$taskId").remove(notifiedKey(taskId)).apply()
     }
 
+    private fun hasActiveSession(context: Context): Boolean =
+        context.getSharedPreferences("imchat_session", Context.MODE_PRIVATE).contains("session_v2")
+
     fun rescheduleAll(context: Context) {
+        if (!hasActiveSession(context)) {
+            clear(context)
+            return
+        }
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val ids = prefs.getStringSet("ids", emptySet())?.toSet() ?: emptySet()
@@ -119,6 +126,7 @@ object TaskReminderScheduler {
     }
 
     fun showNotification(context: Context, taskId: String) {
+        if (!hasActiveSession(context)) return
         val app = context.applicationContext
         val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val raw = prefs.getString("task_$taskId", null) ?: return

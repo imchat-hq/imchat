@@ -9,11 +9,19 @@
  * 说明：动码令绑定不再在登录页完成——管理员要求但用户未绑定时，登录会先放行并
  * 在登录后提示绑定（绑定提醒次数用尽后登录被拒，需管理员下发绑定信息）。
  */
-import { useEffect, useState, type ChangeEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type MouseEvent as ReactMouseEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
+import { QRCodeSVG } from '@rc-component/qrcode';
 import { useAuth } from '../auth/AuthContext';
 import { ApiError } from '../api/client';
-import { bootstrapAdmin, fetchAuthPublicConfig, register } from '../api/auth';
+import {
+  bootstrapAdmin,
+  deviceClass,
+  fetchAuthPublicConfig,
+  pollQrLogin,
+  register,
+  startQrLogin,
+} from '../api/auth';
 import Icon from '../components/Icons';
 import { MacTrafficLights, isMacDesktopShell } from '../components/TitleBar';
 import {
@@ -31,9 +39,10 @@ import {
 import { useBrand } from '../config/brand';
 import { savePreference } from '../api/preferences';
 import { LANGUAGE_PREF_KEY, useI18n } from '../i18n';
-import { ErrCode } from '../types';
+import { ErrCode, type QrLoginStartResponse } from '../types';
 
-type Mode = 'password' | 'verify' | 'register' | 'bootstrap';
+type Mode = 'password' | 'verify' | 'register' | 'bootstrap' | 'qr';
+type QrStatus = 'idle' | 'loading' | 'pending' | 'scanned' | 'totp_required' | 'expired' | 'cancelled' | 'error';
 
 /** 6 格动态口令显示（同原型 .otp；透明输入框覆盖捕获按键） */
 function OtpBoxes({ value, onChange, autoFocus }: {
@@ -69,7 +78,7 @@ function OtpBoxes({ value, onChange, autoFocus }: {
 
 export default function LoginPage() {
   const brand = useBrand();
-  const { me, login } = useAuth();
+  const { me, login, loginWithResponse } = useAuth();
   const { t, locale, toggleLocale } = useI18n();
   const navigate = useNavigate();
   const desktop = isDesktopShell();
@@ -94,6 +103,21 @@ export default function LoginPage() {
   const [busy, setBusy] = useState(false);
   // 本次登录页是否手动切换过语言：是则在登录后写入服务端个人偏好
   const [pickedLanguage, setPickedLanguage] = useState(false);
+  const pickedLanguageRef = useRef(false);
+  // 扫码登录状态
+  const [qrEnabled, setQrEnabled] = useState(false);
+  useEffect(() => {
+    if (!qrEnabled && mode === 'qr') setMode('password');
+  }, [qrEnabled, mode]);
+  const [qrData, setQrData] = useState<QrLoginStartResponse | null>(null);
+  const [qrStatus, setQrStatus] = useState<QrStatus>('idle');
+  const [qrError, setQrError] = useState<string | null>(null);
+  const [qrDisplayName, setQrDisplayName] = useState<string | null>(null);
+  const [qrRemaining, setQrRemaining] = useState(0);
+  const [qrRefreshKey, setQrRefreshKey] = useState(0);
+  const [qrTotp, setQrTotp] = useState('');
+  const [qrTotpError, setQrTotpError] = useState<string | null>(null);
+  const [qrTotpBusy, setQrTotpBusy] = useState(false);
   // 注册表单
   const [regName, setRegName] = useState('');
   const [regDept, setRegDept] = useState('');
@@ -132,9 +156,13 @@ export default function LoginPage() {
           if (!alive) return;
           setRegistrationEnabled(cfg.registration_enabled === true);
           setNeedsAdmin(cfg.needs_admin === true);
+          setQrEnabled(cfg.qr_login_enabled === true);
         })
         .catch(() => {
-          if (alive) setRegistrationEnabled(false);
+          if (alive) {
+            setRegistrationEnabled(false);
+            setQrEnabled(false);
+          }
         });
     };
     const onFocus = () => load();
@@ -160,6 +188,156 @@ export default function LoginPage() {
       setError(null);
     }
   }, [registrationEnabled, mode]);
+
+  useEffect(() => {
+    pickedLanguageRef.current = pickedLanguage;
+  }, [pickedLanguage]);
+  const localeRef = useRef(locale);
+  useEffect(() => {
+    localeRef.current = locale;
+  }, [locale]);
+
+  // 扫码登录：进入扫码模式时创建二维码并按服务端建议间隔轮询
+  useEffect(() => {
+    if (!qrEnabled || mode !== 'qr' || pane !== 'auth') return;
+    let alive = true;
+    let pollTimer: number | undefined;
+    let tickTimer: number | undefined;
+    setQrData(null);
+    setQrStatus('loading');
+    setQrError(null);
+    setQrDisplayName(null);
+    setQrRemaining(0);
+    setQrTotp('');
+    setQrTotpError(null);
+    setQrTotpBusy(false);
+
+    const run = async () => {
+      try {
+        const data = await startQrLogin(deviceClass());
+        if (!alive) return;
+        setQrData(data);
+        setQrStatus('pending');
+        let expiresAt = data.expires_at;
+        const initial = Math.max(0, expiresAt - Math.floor(Date.now() / 1000));
+        setQrRemaining(initial);
+        tickTimer = window.setInterval(() => {
+          if (!alive) return;
+          const remaining = Math.max(0, expiresAt - Math.floor(Date.now() / 1000));
+          setQrRemaining(remaining);
+          if (remaining <= 0) {
+            window.clearTimeout(pollTimer);
+            window.clearInterval(tickTimer);
+            setQrStatus('expired');
+          }
+        }, 1000);
+
+        const interval = Math.max(2000, data.interval_ms || 2000);
+        const delay = () => interval + Math.floor(Math.random() * 250);
+        const poll = async () => {
+          if (!alive || expiresAt <= Math.floor(Date.now() / 1000)) return;
+          try {
+            const resp = await pollQrLogin(data.poll_token);
+            if (!alive) return;
+            if (resp.status === 'pending') {
+              pollTimer = window.setTimeout(poll, delay());
+              return;
+            }
+            if (resp.status === 'scanned') {
+              setQrStatus('scanned');
+              setQrDisplayName(resp.display_name ?? null);
+              pollTimer = window.setTimeout(poll, delay());
+              return;
+            }
+            if (resp.status === 'totp_required') {
+              if (resp.expires_in > 0) {
+                expiresAt = Math.floor(Date.now() / 1000) + resp.expires_in;
+                setQrRemaining(resp.expires_in);
+              }
+              setQrStatus('totp_required');
+              return;
+            }
+            if (resp.status === 'confirmed' && resp.login) {
+              window.clearInterval(tickTimer);
+              await loginWithResponse(resp.login);
+              if (pickedLanguageRef.current) {
+                try {
+                  await savePreference(LANGUAGE_PREF_KEY, localeRef.current);
+                } catch {
+                  /* 服务端保存失败不影响登录 */
+                }
+              }
+              navigate('/chat', { replace: true });
+              return;
+            }
+            if (resp.status === 'cancelled') {
+              setQrStatus('cancelled');
+              return;
+            }
+            setQrStatus('expired');
+          } catch (err) {
+            if (!alive) return;
+            if (err instanceof ApiError && err.status === 429) {
+              pollTimer = window.setTimeout(poll, Math.max(interval, (err.retryAfter ?? 2) * 1000) + 250);
+              return;
+            }
+            setQrStatus('error');
+            setQrError(err instanceof Error ? err.message : t('login.qrPollError'));
+          }
+        };
+        pollTimer = window.setTimeout(poll, delay());
+      } catch (err) {
+        if (!alive) return;
+        setQrStatus('error');
+        setQrError(err instanceof Error ? err.message : t('login.qrError'));
+      }
+    };
+    void run();
+    return () => {
+      alive = false;
+      window.clearTimeout(pollTimer);
+      window.clearInterval(tickTimer);
+    };
+  }, [mode, pane, qrEnabled, qrRefreshKey, loginWithResponse, navigate]);
+
+  const submitQrTotp = async () => {
+    if (!qrData || qrTotp.length !== 6 || qrTotpBusy) return;
+    setQrTotpBusy(true);
+    setQrTotpError(null);
+    try {
+      const resp = await pollQrLogin(qrData.poll_token, qrTotp);
+      if (resp.status === 'confirmed' && resp.login) {
+        await loginWithResponse(resp.login);
+        if (pickedLanguageRef.current) {
+          try {
+            await savePreference(LANGUAGE_PREF_KEY, localeRef.current);
+          } catch {
+            /* 服务端保存失败不影响登录 */
+          }
+        }
+        navigate('/chat', { replace: true });
+        return;
+      }
+      if (resp.status === 'expired' || resp.status === 'cancelled') {
+        setQrStatus(resp.status);
+        return;
+      }
+      if (resp.status === 'totp_required') {
+        setQrTotpError(t('login.qrTotpError'));
+        return;
+      }
+      setQrStatus('error');
+      setQrError(t('login.qrPollError'));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) {
+        setQrTotpError(err.message || t('login.qrTotpError'));
+      } else {
+        setQrTotpError(err instanceof Error ? err.message : t('login.qrPollError'));
+      }
+    } finally {
+      setQrTotpBusy(false);
+    }
+  };
 
   // 检测到尚无管理员时，自动进入首启初始化界面（只主动切换一次）
   useEffect(() => {
@@ -432,7 +610,7 @@ export default function LoginPage() {
             <div className="lb-foot">{t('login.brandFoot')}</div>
           </aside>
 
-          <section className={`login-pane${registrationEnabled || needsAdmin ? '' : ' login-pane-solo'}`}>
+          <section className="login-pane">
             {pane === 'server' ? (
               <>
                 <div className="login-form">
@@ -495,53 +673,70 @@ export default function LoginPage() {
               </>
             ) : (
               <>
-            {(registrationEnabled || needsAdmin) && (
-              <div className="login-pane-head">
-                <div className="lp-tabs" role="tablist" aria-label={t('login.tabsAria')}>
+            <div className="login-pane-head">
+              <div className="lp-tabs" role="tablist" aria-label={t('login.tabsAria')}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode !== 'register' && mode !== 'bootstrap' && mode !== 'qr'}
+                  className={mode !== 'register' && mode !== 'bootstrap' && mode !== 'qr' ? 'act' : ''}
+                  onClick={() => {
+                    setMode('password');
+                    setError(null);
+                  }}
+                >
+                  {t('login.tabLogin')}
+                </button>
+                {qrEnabled && (
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === 'qr'}
+                  className={mode === 'qr' ? 'act' : ''}
+                  onClick={() => {
+                    setQrStatus('loading');
+                    setQrData(null);
+                    setQrError(null);
+                    setQrDisplayName(null);
+                    setQrRemaining(0);
+                    setMode('qr');
+                    setError(null);
+                  }}
+                >
+                  {t('login.tabQr')}
+                </button>
+                )}
+                {registrationEnabled && (
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={mode !== 'register' && mode !== 'bootstrap'}
-                    className={mode !== 'register' && mode !== 'bootstrap' ? 'act' : ''}
+                    aria-selected={mode === 'register'}
+                    className={mode === 'register' ? 'act' : ''}
                     onClick={() => {
-                      setMode('password');
+                      setMode('register');
                       setError(null);
                     }}
                   >
-                    {t('login.tabLogin')}
+                    {t('login.tabRegister')}
                   </button>
-                  {registrationEnabled && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mode === 'register'}
-                      className={mode === 'register' ? 'act' : ''}
-                      onClick={() => {
-                        setMode('register');
-                        setError(null);
-                      }}
-                    >
-                      {t('login.tabRegister')}
-                    </button>
-                  )}
-                  {needsAdmin && (
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={mode === 'bootstrap'}
-                      className={mode === 'bootstrap' ? 'act' : ''}
-                      onClick={() => {
-                        setMode('bootstrap');
-                        setError(null);
-                        setBootDone(false);
-                      }}
-                    >
-                      {t('login.tabBootstrap')}
-                    </button>
-                  )}
-                </div>
+                )}
+                {needsAdmin && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'bootstrap'}
+                    className={mode === 'bootstrap' ? 'act' : ''}
+                    onClick={() => {
+                      setMode('bootstrap');
+                      setError(null);
+                      setBootDone(false);
+                    }}
+                  >
+                    {t('login.tabBootstrap')}
+                  </button>
+                )}
               </div>
-            )}
+            </div>
             <h3>
               {mode === 'register'
                 ? t('login.titleRegister')
@@ -549,7 +744,11 @@ export default function LoginPage() {
                   ? t('login.titleVerify')
                   : mode === 'bootstrap'
                     ? t('login.titleBootstrap')
-                    : t('login.titleLogin')}
+                    : mode === 'qr'
+                      ? qrStatus === 'totp_required'
+                        ? t('login.titleVerify')
+                        : t('login.titleQr')
+                      : t('login.titleLogin')}
             </h3>
             <div className="d">
               {mode === 'register'
@@ -558,7 +757,11 @@ export default function LoginPage() {
                   ? t('login.subtitleVerify')
                   : mode === 'bootstrap'
                     ? t('login.subtitleBootstrap')
-                    : t('login.subtitleLogin')}
+                    : mode === 'qr'
+                      ? qrStatus === 'totp_required'
+                        ? t('login.qrTotpRequired')
+                        : t('login.subtitleQr')
+                      : t('login.subtitleLogin')}
             </div>
 
             {notice && <div className="form-notice">{notice}</div>}
@@ -815,6 +1018,103 @@ export default function LoginPage() {
               </button>
             </div>
           </form>
+        )}
+
+        {qrEnabled && mode === 'qr' && (
+          qrStatus === 'totp_required' && qrData ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitQrTotp();
+              }}
+            >
+              <div className="totp-field">
+                <span className="totp-field-label">{t('login.totpLabel')}</span>
+                <OtpBoxes
+                  value={qrTotp}
+                  onChange={(e) => setQrTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  autoFocus
+                />
+              </div>
+              {qrTotpError && <div className="login-error">{qrTotpError}</div>}
+              <button
+                type="submit"
+                className="bigbtn"
+                disabled={qrTotp.length !== 6 || qrTotpBusy}
+              >
+                {qrTotpBusy ? t('login.qrTotpSubmitting') : t('login.qrTotpSubmit')}
+              </button>
+              <div className="bind-back">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQrTotp('');
+                    setQrTotpError(null);
+                    setQrRefreshKey((k) => k + 1);
+                  }}
+                >
+                  {t('login.qrBackToQr')}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="login-qr">
+              <div className="login-qr-box">
+                {qrData && qrStatus !== 'expired' && qrStatus !== 'cancelled' && qrStatus !== 'error' ? (
+                  <QRCodeSVG
+                    value={qrData.qr_content}
+                    size={208}
+                    marginSize={4}
+                    level="M"
+                    title={t('login.qrTitle')}
+                    style={{ maxWidth: '100%', height: 'auto' }}
+                  />
+                ) : (
+                  <div className={`login-qr-placeholder${qrStatus === 'error' ? ' error' : ''}`}>
+                    {qrStatus === 'loading' || qrStatus === 'idle'
+                      ? t('login.qrLoading')
+                      : qrStatus === 'error'
+                        ? qrError || t('login.qrError')
+                        : qrStatus === 'cancelled'
+                          ? t('login.qrCancelled')
+                          : t('login.qrExpired')}
+                  </div>
+                )}
+              </div>
+              {qrData && (qrStatus === 'pending' || qrStatus === 'scanned') && (
+                <div className="login-qr-expire">{t('login.qrMatchingCode')} {qrData.matching_code}</div>
+              )}
+              <div className={`login-qr-status${qrStatus === 'scanned' ? ' scanned' : ''}`}>
+                {qrStatus === 'loading' || qrStatus === 'idle'
+                  ? t('login.qrLoading')
+                  : qrStatus === 'scanned'
+                    ? qrDisplayName
+                      ? t('login.qrScannedBy', { name: qrDisplayName })
+                      : t('login.qrScanned')
+                    : qrStatus === 'expired'
+                      ? t('login.qrExpired')
+                      : qrStatus === 'cancelled'
+                        ? t('login.qrCancelled')
+                        : qrStatus === 'error'
+                          ? qrError || t('login.qrError')
+                          : t('login.qrPending')}
+              </div>
+              {qrData && qrStatus !== 'expired' && qrStatus !== 'cancelled' && qrStatus !== 'error' && (
+                <div className="login-qr-expire">
+                  {t('login.qrExpiresIn', { seconds: qrRemaining })}
+                </div>
+              )}
+              {(qrStatus === 'expired' || qrStatus === 'cancelled' || qrStatus === 'error') && (
+                <button
+                  type="button"
+                  className="login-qr-refresh"
+                  onClick={() => setQrRefreshKey((k) => k + 1)}
+                >
+                  {t('login.qrRefresh')}
+                </button>
+              )}
+            </div>
+          )
         )}
                 <div className="lp-foot">
                   <span>{t('login.help')}</span>

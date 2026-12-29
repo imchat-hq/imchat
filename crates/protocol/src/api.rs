@@ -137,6 +137,71 @@ pub struct RegisterResponse {
     pub message: String,
 }
 
+// ==================== 扫码登录 ====================
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QrLoginStartRequest {
+    /// 请求端设备类别（扫码登录固定按 pc 签发，避免挤掉手机端会话）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub device: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginStartResponse {
+    /// 二维码内容（imchat://login-confirm?token=...）
+    pub qr_content: String,
+    /// 浏览器轮询凭证，不写入二维码
+    pub poll_token: String,
+    /// 过期时间（unix 秒）
+    pub expires_at: i64,
+    /// 建议轮询间隔（毫秒）
+    pub interval_ms: u64,
+    pub matching_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginPollRequest {
+    pub poll_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub totp_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginPollResponse {
+    /// pending | scanned | totp_required | confirmed | expired | cancelled
+    pub status: String,
+    /// 剩余有效秒数
+    pub expires_in: i64,
+    /// 已扫码用户昵称（status = scanned）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// 登录结果（status = confirmed；refresh token 走 HttpOnly Cookie）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<LoginResponse>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginActionRequest {
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginScanResponse {
+    pub status: String,
+    pub expires_in: i64,
+    pub client_ip: String,
+    pub client_name: String,
+    pub challenge: String,
+    pub matching_code: String,
+    pub totp_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QrLoginActionResult {
+    pub status: String,
+    pub expires_in: i64,
+}
+
 /// GET /api/v1/auth/bootstrap-status —— 是否需要首启管理员引导
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapStatusResponse {

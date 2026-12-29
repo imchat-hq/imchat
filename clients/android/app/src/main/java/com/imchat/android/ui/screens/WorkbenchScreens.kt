@@ -1450,21 +1450,11 @@ fun MailReadScreen(controller: AppController, mailId: String?) {
                                     if (downloadingIndex == null) {
                                         downloadingIndex = att.index
                                         controller.scope.launch {
-                                            val saved = withContext(Dispatchers.IO) {
-                                                val dest = controller.prepareSharedFile(
-                                                    "mail",
-                                                    att.name.ifBlank { "attachment_${att.index}" },
-                                                )
-                                                runCatching {
-                                                    controller.cleanupSharedFiles()
-                                                    controller.api.downloadPathToFile(
-                                                        "/api/v1/mail/messages/${mail.summary.id}/attachments/${att.index}",
-                                                        dest,
-                                                        MAX_MAIL_ATTACHMENT_BYTES,
-                                                    )
-                                                    dest
-                                                }.getOrNull()
-                                            }
+                                            val saved = controller.downloadMailAttachment(
+                                                "/api/v1/mail/messages/${mail.summary.id}/attachments/${att.index}",
+                                                att.name.ifBlank { "attachment_${att.index}" },
+                                                MAX_MAIL_ATTACHMENT_BYTES,
+                                            )
                                             downloadingIndex = null
                                             if (saved == null) {
                                                 controller.showNotice("附件下载失败")

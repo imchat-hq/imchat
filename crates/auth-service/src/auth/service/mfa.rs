@@ -44,12 +44,13 @@ impl AuthService {
 
     /// 确认绑定：校验一次验证码（证明手机 App 已正确录入），成功后清零提醒计数
     pub async fn totp_confirm(&self, user_id: &uuid::Uuid, code: &str) -> Result<(), AuthError> {
-        if !self.totp.has_seed(user_id).await? {
+        if !self.totp.has_bindable_seed(user_id).await? {
             return Err(AuthError::MfaRequired);
         }
         if !self.totp.verify(user_id, code).await? {
             return Err(AuthError::InvalidMfaCode);
         }
+        self.totp.confirm_binding(user_id).await?;
         self.users
             .reset_bind_prompts(*user_id)
             .await
@@ -101,6 +102,7 @@ impl AuthService {
             .totp
             .generate_setup(profile.id, &profile.username)
             .await?;
+        self.totp.confirm_binding(&profile.id).await?;
         tracing::info!(user = %profile.username, "动码令绑定成功");
         Ok(TotpSetupResponse {
             secret,

@@ -2,6 +2,7 @@ package com.imchat.android.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -223,7 +224,11 @@ fun AnnouncementDetailScreen(controller: AppController, announcementId: String) 
                         color = palette.text,
                         lineHeight = 23.sp,
                     )
-                    if (item.deepLink.isNotBlank()) {
+                    val link = item.deepLink.takeUnless { raw ->
+                        raw.any { it.isWhitespace() || it.isISOControl() || it == '\\' } ||
+                            '@' in raw.substringAfter("://", "").substringBefore('/').substringBefore('?').substringBefore('#')
+                    }?.toHttpUrlOrNull()?.takeIf { it.isHttps && it.username.isEmpty() && it.password.isEmpty() }
+                    if (link != null) {
                         Spacer(Modifier.height(16.dp))
                         Box(
                             modifier = Modifier
@@ -231,15 +236,15 @@ fun AnnouncementDetailScreen(controller: AppController, announcementId: String) 
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(palette.primarySoft)
                                 .clickable {
-                                    if (item.deepLink.startsWith("http://") || item.deepLink.startsWith("https://")) {
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(item.deepLink)))
-                                        }.onFailure {
-                                            controller.showNotice("无法打开链接")
-                                        }
-                                    } else {
-                                        controller.showNotice(item.deepLink)
-                                    }
+                                    android.app.AlertDialog.Builder(context)
+                                        .setTitle("打开外部链接")
+                                        .setMessage(link.host)
+                                        .setNegativeButton("取消", null)
+                                        .setPositiveButton("打开") { _, _ ->
+                                            runCatching {
+                                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link.toString())))
+                                            }.onFailure { controller.showNotice("无法打开链接") }
+                                        }.show()
                                 }
                                 .padding(horizontal = 12.dp, vertical = 10.dp),
                         ) {

@@ -5,6 +5,8 @@ import type {
   BootstrapAdminRequest,
   LoginResponse,
   MeInfo,
+  QrLoginPollResponse,
+  QrLoginStartResponse,
   RegisterRequest,
   RegisterResponse,
   TotpSetupResponse,
@@ -41,6 +43,22 @@ export function login(
       device: deviceClass(),
       ...(totpCode ? { totp_code: totpCode } : {}),
     }),
+  });
+}
+
+/** 扫码登录：创建一次性登录二维码 */
+export function startQrLogin(device = deviceClass()): Promise<QrLoginStartResponse> {
+  return api<QrLoginStartResponse>('/api/v1/auth/qr/start', {
+    method: 'POST',
+    body: JSON.stringify({ device }),
+  });
+}
+
+/** 扫码登录：轮询二维码状态；确认态返回登录结果；需要动码令时携带 totpCode */
+export function pollQrLogin(pollToken: string, totpCode?: string): Promise<QrLoginPollResponse> {
+  return api<QrLoginPollResponse>('/api/v1/auth/qr/poll', {
+    method: 'POST',
+    body: JSON.stringify({ poll_token: pollToken, ...(totpCode ? { totp_code: totpCode } : {}) }),
   });
 }
 

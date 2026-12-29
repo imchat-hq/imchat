@@ -7,7 +7,6 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.imchat.android.BuildConfig
 import okhttp3.Cookie
-import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -25,7 +24,6 @@ import java.io.IOException
 import java.security.KeyStore
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -43,11 +41,12 @@ private class SecretPrefs(private val prefs: SharedPreferences) {
         return decrypt(raw) ?: def
     }
 
-    fun putString(key: String, value: String?) {
+    fun putString(key: String, value: String?, durable: Boolean = false) {
         if (value == null) {
             prefs.edit().remove(key).apply()
         } else {
-            prefs.edit().putString(key, encrypt(value)).apply()
+            val edit = prefs.edit().putString(key, encrypt(value))
+            if (durable) check(edit.commit()) else edit.apply()
         }
     }
 
@@ -55,11 +54,9 @@ private class SecretPrefs(private val prefs: SharedPreferences) {
         prefs.edit().remove(key).apply()
     }
 
-    /** 将旧版本明文存储的会话字段迁移为密文 */
-    fun migrate(keys: List<String>) {
-        keys.forEach { key ->
-            val raw = prefs.getString(key, null) ?: return@forEach
-            if (!raw.startsWith(PREFIX)) putString(key, raw)
+    fun clearSession() {
+        if (!prefs.edit().remove("session_v2").commit()) {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS)
         }
     }
 
@@ -114,92 +111,16 @@ private class SecretPrefs(private val prefs: SharedPreferences) {
     }
 }
 
-private class PersistentCookieJar(private val prefs: SecretPrefs) : CookieJar {
-    private val cookies: MutableList<Cookie> = load()
-
-    private fun load(): MutableList<Cookie> {
-        val raw = prefs.getString(KEY_COOKIES) ?: return mutableListOf()
-        return try {
-            val arr = JSONArray(raw)
-            arr.objects().mapNotNull { o ->
-                val name = o.str("name")
-                val value = o.str("value")
-                val domain = o.str("domain")
-                if (name.isBlank() || domain.isBlank()) return@mapNotNull null
-                val builder = Cookie.Builder().name(name).value(value)
-                if (o.bool("host_only")) builder.hostOnlyDomain(domain) else builder.domain(domain)
-                builder.path(o.str("path", "/"))
-                if (o.bool("secure")) builder.secure()
-                if (o.bool("http_only")) builder.httpOnly()
-                if (o.bool("persistent")) builder.expiresAt(o.long("expires_at"))
-                builder.build()
-            }.toMutableList()
-        } catch (_: Exception) {
-            mutableListOf()
-        }
-    }
-
-    private fun persist() {
-        val arr = JSONArray()
-        cookies.forEach { c ->
-            arr.put(JSONObject().apply {
-                put("name", c.name)
-                put("value", c.value)
-                put("domain", c.domain)
-                put("path", c.path)
-                put("secure", c.secure)
-                put("http_only", c.httpOnly)
-                put("persistent", c.persistent)
-                put("expires_at", c.expiresAt)
-                put("host_only", c.hostOnly)
-            })
-        }
-        prefs.putString(KEY_COOKIES, arr.toString())
-    }
-
-    override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-        val now = System.currentTimeMillis()
-        this.cookies.removeAll { it.expiresAt < now }
-        cookies.forEach { incoming ->
-            val idx = this.cookies.indexOfFirst {
-                it.name == incoming.name && it.domain == incoming.domain && it.path == incoming.path
-            }
-            if (idx >= 0) this.cookies[idx] = incoming else this.cookies.add(incoming)
-        }
-        persist()
-    }
-
-    override fun loadForRequest(url: HttpUrl): List<Cookie> {
-        val now = System.currentTimeMillis()
-        val valid = cookies.filter { it.expiresAt >= now && it.matches(url) }
-        if (valid.size != cookies.size) {
-            cookies.removeAll { it.expiresAt < now }
-            persist()
-        }
-        return valid
-    }
-
-    fun clear() {
-        cookies.clear()
-        prefs.remove(KEY_COOKIES)
-    }
-
-    companion object {
-        private const val KEY_COOKIES = "cookies"
-    }
-}
-
 object ServerEndpoint {
     @Volatile
     var baseUrl: String = ""
 }
 
 class ApiClient(context: Context) {
-    val prefs: SharedPreferences = context.getSharedPreferences("imchat_session", Context.MODE_PRIVATE)
+    private val prefs = context.getSharedPreferences("imchat_session", Context.MODE_PRIVATE)
     private val secretPrefs = SecretPrefs(prefs)
-    private val cookieJar = PersistentCookieJar(secretPrefs)
-    private val http: OkHttpClient = OkHttpClient.Builder()
-        .cookieJar(cookieJar)
+    private val sessionLock = Any()
+    private val http = OkHttpClient.Builder()
         .followRedirects(false)
         .followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -207,48 +128,91 @@ class ApiClient(context: Context) {
         .writeTimeout(90, TimeUnit.SECONDS)
         .build()
 
-    var baseUrl: String = normalizeServer(prefs.getString("server_url", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER)
-        private set
-    var token: String? = secretPrefs.getString("token")
-        private set
-    var onUnauthorized: (() -> Unit)? = null
-    private val sessionGeneration = AtomicLong(0L)
-    private val refreshLock = Any()
-    @Volatile
-    private var refreshFuture: CompletableFuture<RefreshOutcome>? = null
-    private var refreshGeneration = -1L
+    private val logoutHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher()).build()
 
+    @Volatile
+    var baseUrl: String = normalizeServer(prefs.getString("server_url", null)?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER)
+        .takeIf(::isValidServerUrl).orEmpty()
+        private set
+    private var credentials: Credentials? = null
+    val token: String? get() = synchronized(sessionLock) { credentials?.access }
+    var onUnauthorized: ((Long) -> Unit)? = null
+    private var generation = 0L
+    private var refresh: CompletableFuture<RefreshOutcome>? = null
+
+    private data class Credentials(val access: String, val refreshCookie: Cookie?)
+    private data class Session(val generation: Long, val base: String, val credentials: Credentials?)
+    private data class Reply(val code: Int, val body: String, val refreshCookie: Cookie?)
     private enum class RefreshOutcome { SUCCESS, AUTH_FAILED, TRANSIENT }
 
     init {
-        secretPrefs.migrate(listOf("token", "cookies", "user_json"))
-        token = secretPrefs.getString("token")
-        if (prefs.getString("server_url", null) != baseUrl) {
-            prefs.edit().putString("server_url", baseUrl).apply()
+        val savedBase = prefs.getString("server_url", null)
+        val stored = runCatching {
+            secretPrefs.getString("session_v2")?.let(::JSONObject)
+                ?.takeIf { it.str("server") == baseUrl && baseUrl.isNotBlank() }
+        }.getOrNull()
+        credentials = stored?.str("access")?.takeIf { it.isNotBlank() }?.let { access ->
+            val url = (baseUrl + REFRESH_PATH).toHttpUrlOrNull()
+            Credentials(access, url?.let { Cookie.parse(it, stored.str("refresh")) }?.let {
+                acceptRefreshCookie(url, it)
+            })
         }
+        // Legacy credentials have no reliable origin binding. Keep all non-session preferences.
+        prefs.edit().remove("token").remove("cookies").remove("user_json")
+            .putString("server_url", baseUrl).apply()
+        if (credentials == null || savedBase != baseUrl) secretPrefs.remove("session_v2")
         ServerEndpoint.baseUrl = baseUrl
     }
 
-    fun setServerUrl(raw: String): String {
+    fun setServerUrl(raw: String): String = synchronized(sessionLock) {
         val normalized = normalizeServer(raw)
-        val changed = normalized != baseUrl
-        if (changed) clearSession()
-        baseUrl = normalized
-        ServerEndpoint.baseUrl = normalized
-        prefs.edit().putString("server_url", normalized).apply()
-        return normalized
+        require(isValidServerUrl(normalized)) { "服务器地址格式不正确" }
+        if (normalized != baseUrl) {
+            clearSession()
+            baseUrl = normalized
+            ServerEndpoint.baseUrl = normalized
+            prefs.edit().putString("server_url", normalized).apply()
+        }
+        normalized
     }
 
-    fun setToken(value: String?) {
-        token = value
-        if (value.isNullOrBlank()) secretPrefs.remove("token") else secretPrefs.putString("token", value)
+    fun sessionId(): Long = synchronized(sessionLock) { generation }
+    fun isSessionCurrent(id: Long): Boolean = synchronized(sessionLock) { generation == id }
+    private fun captureSession(): Session = synchronized(sessionLock) { Session(generation, baseUrl, credentials) }
+
+    fun clearSession() = synchronized(sessionLock) {
+        generation++
+        credentials = null
+        refresh = null
+        secretPrefs.clearSession()
+        http.dispatcher.cancelAll()
     }
 
-    fun clearSession() {
-        sessionGeneration.incrementAndGet()
-        setToken(null)
-        cookieJar.clear()
-        secretPrefs.remove("user_json")
+    fun detachSessionForLogout(): () -> Unit = synchronized(sessionLock) {
+        val previous = captureSession()
+        clearSession()
+        val revoke: () -> Unit = {
+            if (previous.credentials != null && previous.base.isNotBlank()) {
+                requestOnce(previous, "POST", LOGOUT_PATH, JSONObject(), null)
+            }
+        }
+        revoke
+    }
+
+    private fun commitSession(session: Session, next: Credentials): Boolean = synchronized(sessionLock) {
+        if (session.generation != generation || session.base != baseUrl) return false
+        try {
+            secretPrefs.putString("session_v2", JSONObject().apply {
+                put("server", session.base)
+                put("access", next.access)
+                put("refresh", next.refreshCookie?.toString().orEmpty())
+            }.toString(), durable = true)
+            credentials = next
+            true
+        } catch (_: Exception) {
+            clearSession()
+            false
+        }
     }
 
     private fun requireBaseUrl(): String {
@@ -268,124 +232,119 @@ class ApiClient(context: Context) {
 
     private fun requireBaseUrlOrNull(): String? = baseUrl.takeIf { it.isNotBlank() }
 
-    fun saveUserJson(json: JSONObject) {
-        secretPrefs.putString("user_json", json.toString())
-    }
-
-    fun loadUserJson(): JSONObject? {
-        val raw = secretPrefs.getString("user_json") ?: return null
-        return try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            null
+    fun login(body: JSONObject): JSONObject {
+        val attempt = synchronized(sessionLock) {
+            clearSession()
+            captureSession()
         }
+        val response = requestOnce(attempt, "POST", LOGIN_PATH, body, null)
+        ensureCurrent(attempt)
+        if (response.code !in 200..299) throw parseError(response.code, response.body)
+        val result = JSONObject(response.body)
+        val access = result.str("token").takeIf { it.isNotBlank() } ?: throw staleSession()
+        if (!commitSession(attempt, Credentials(access, response.refreshCookie))) throw staleSession()
+        return result
     }
 
     fun request(method: String, path: String, body: JSONObject? = null, arrayBody: JSONArray? = null): String {
-        return requestInternal(method, path, body, arrayBody, retried = false)
-    }
-
-    private fun requestInternal(
-        method: String,
-        path: String,
-        body: JSONObject?,
-        arrayBody: JSONArray?,
-        retried: Boolean,
-    ): String {
-        val generation = sessionGeneration.get()
-        val (code, text) = requestOnce(method, path, body, arrayBody)
-        if (generation != sessionGeneration.get()) {
-            throw ApiException(401, 401, "会话已变更，请重新登录")
-        }
-        if (code == 401 && !retried && !path.startsWith("/api/v1/auth/login") && !path.startsWith("/api/v1/auth/refresh")) {
-            when (tryRefresh(generation)) {
+        val session = captureSession()
+        var response = requestOnce(session, method, path, body, arrayBody)
+        ensureCurrent(session)
+        if (response.code == 401 && session.credentials != null) {
+            when (tryRefresh(session)) {
                 RefreshOutcome.SUCCESS -> {
-                    if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
-                    return requestInternal(method, path, body, arrayBody, retried = true)
+                    val renewed = captureSession()
+                    ensureCurrent(session)
+                    response = requestOnce(renewed, method, path, body, arrayBody)
+                    ensureCurrent(session)
                 }
-                RefreshOutcome.AUTH_FAILED -> {
-                    if (generation == sessionGeneration.get()) onUnauthorized?.invoke()
-                    throw parseError(code, text)
-                }
-                RefreshOutcome.TRANSIENT -> {
-                    throw ApiException(0, 0, "网络异常，请稍后重试")
-                }
+                RefreshOutcome.AUTH_FAILED -> onUnauthorized?.invoke(session.generation)
+                RefreshOutcome.TRANSIENT -> throw ApiException(0, 0, "网络异常，请稍后重试")
             }
         }
-        if (code !in 200..299) {
-            val parsed = parseError(code, text)
-            if (code == 401 && generation == sessionGeneration.get()) onUnauthorized?.invoke()
-            throw parsed
+        if (response.code !in 200..299) {
+            if (response.code == 401 && session.credentials != null) onUnauthorized?.invoke(session.generation)
+            throw parseError(response.code, response.body)
         }
-        return text
+        return response.body
+    }
+
+    private fun staleSession() = ApiException(401, 401, "会话已变更，请重新登录")
+
+    private fun ensureCurrent(session: Session) {
+        if (!isSessionCurrent(session.generation)) throw staleSession()
+    }
+
+    private fun authenticatedRequest(session: Session, path: String): Request.Builder {
+        if (session.base.isBlank()) throw ApiException(0, 0, "请先配置服务器地址")
+        return Request.Builder().url(session.base + path).apply {
+            session.credentials?.access?.let { header("Authorization", "Bearer $it") }
+        }
     }
 
     private fun requestOnce(
+        session: Session,
         method: String,
         path: String,
         body: JSONObject?,
         arrayBody: JSONArray?,
-    ): Pair<Int, String> {
-        val url = requireBaseUrl() + path
-        val builder = Request.Builder().url(url)
-        token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
+    ): Reply {
+        val builder = authenticatedRequest(session, path)
         val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
-        val payload = when {
-            arrayBody != null -> arrayBody.toString()
-            body != null -> body.toString()
-            method == "POST" || method == "PUT" || method == "PATCH" -> "{}"
-            else -> null
-        }
+        val payload = arrayBody?.toString() ?: body?.toString()
+            ?: if (method in listOf("POST", "PUT", "PATCH")) "{}" else null
         if (payload != null && method != "GET" && method != "HEAD") {
             builder.method(method, payload.toRequestBody(mediaType))
         } else {
             builder.method(method, null)
         }
-        http.newCall(builder.build()).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            return resp.code to text
+        if (path == REFRESH_PATH || path == LOGOUT_PATH) {
+            session.credentials?.refreshCookie?.takeIf { it.expiresAt > System.currentTimeMillis() }
+                ?.let { builder.header("Cookie", "${it.name}=${it.value}") }
+        }
+        val request = builder.build()
+        val call = (if (path == LOGOUT_PATH) logoutHttp else http).newCall(request)
+        if (path != LOGOUT_PATH) ensureCurrent(session)
+        return call.execute().use { response ->
+            val cookie = if (path == LOGIN_PATH || path == REFRESH_PATH) {
+                Cookie.parseAll(request.url, response.headers).singleOrNull { it.name == REFRESH_COOKIE }
+                    ?.let { acceptRefreshCookie(request.url, it) }
+            } else null
+            Reply(response.code, response.body?.string().orEmpty(), cookie)
         }
     }
 
-    private fun tryRefresh(generation: Long): RefreshOutcome {
-        if (generation != sessionGeneration.get()) return RefreshOutcome.AUTH_FAILED
-        var owner = false
-        var myFuture: CompletableFuture<RefreshOutcome>? = null
-        val future = synchronized(refreshLock) {
-            if (generation != sessionGeneration.get()) return RefreshOutcome.AUTH_FAILED
-            val existing = refreshFuture
-            if (existing != null && refreshGeneration == generation) {
-                existing
-            } else {
-                owner = true
-                CompletableFuture<RefreshOutcome>().also {
-                    refreshFuture = it
-                    refreshGeneration = generation
-                    myFuture = it
-                }
+    private fun acceptRefreshCookie(url: HttpUrl, cookie: Cookie): Cookie? =
+        cookie.takeIf {
+            it.name == REFRESH_COOKIE && it.hostOnly && it.domain == url.host && it.httpOnly &&
+                it.path == "/api/v1/auth" && it.expiresAt > System.currentTimeMillis() &&
+                (it.secure || (BuildConfig.DEBUG && !url.isHttps && url.host in LOCAL_HTTP_HOSTS))
+        }
+
+    private fun tryRefresh(session: Session): RefreshOutcome {
+        var ownsRefresh = false
+        val future = synchronized(sessionLock) {
+            if (generation != session.generation) return RefreshOutcome.AUTH_FAILED
+            if (credentials != session.credentials) return RefreshOutcome.SUCCESS
+            refresh ?: CompletableFuture<RefreshOutcome>().also {
+                refresh = it
+                ownsRefresh = true
             }
         }
-        if (!owner) {
-            val outcome = runCatching { future.get(15, TimeUnit.SECONDS) }.getOrNull()
-                ?: RefreshOutcome.TRANSIENT
-            return if (generation != sessionGeneration.get()) RefreshOutcome.AUTH_FAILED else outcome
+        if (!ownsRefresh) {
+            return runCatching { future.get(15, TimeUnit.SECONDS) }.getOrNull() ?: RefreshOutcome.TRANSIENT
         }
         var outcome = RefreshOutcome.TRANSIENT
         try {
-            val (code, text) = requestOnce("POST", "/api/v1/auth/refresh", JSONObject(), null)
-            outcome = when {
-                code in 200..299 -> {
-                    val newToken = JSONObject(text).str("token")
-                    if (newToken.isBlank()) {
-                        RefreshOutcome.AUTH_FAILED
-                    } else if (generation != sessionGeneration.get()) {
-                        RefreshOutcome.AUTH_FAILED
-                    } else {
-                        setToken(newToken)
-                        RefreshOutcome.SUCCESS
-                    }
+            val response = requestOnce(session, "POST", REFRESH_PATH, JSONObject(), null)
+            outcome = when (response.code) {
+                in 200..299 -> {
+                    val access = JSONObject(response.body).str("token")
+                    if (access.isNotBlank() && response.refreshCookie != null &&
+                        commitSession(session, Credentials(access, response.refreshCookie))
+                    ) RefreshOutcome.SUCCESS else RefreshOutcome.AUTH_FAILED
                 }
-                code == 401 || code == 403 -> RefreshOutcome.AUTH_FAILED
+                401, 403 -> RefreshOutcome.AUTH_FAILED
                 else -> RefreshOutcome.TRANSIENT
             }
         } catch (_: IOException) {
@@ -393,15 +352,11 @@ class ApiClient(context: Context) {
         } catch (_: Exception) {
             outcome = RefreshOutcome.AUTH_FAILED
         } finally {
-            synchronized(refreshLock) {
-                if (refreshFuture === myFuture) {
-                    refreshFuture = null
-                    refreshGeneration = -1L
-                }
+            synchronized(sessionLock) {
+                future.complete(outcome)
+                if (refresh === future) refresh = null
             }
-            future.complete(outcome)
         }
-        if (generation != sessionGeneration.get() && outcome == RefreshOutcome.SUCCESS) return RefreshOutcome.AUTH_FAILED
         return outcome
     }
 
@@ -447,9 +402,10 @@ class ApiClient(context: Context) {
             multipart.addFormDataPart("conversation_id", conversationId)
         }
         val body = multipart.build()
-        val builder = Request.Builder().url(requireBaseUrl() + path)
-        token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
+        val session = captureSession()
+        val builder = authenticatedRequest(session, path)
         http.newCall(builder.post(body).build()).execute().use { resp ->
+            ensureCurrent(session)
             val text = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw parseError(resp.code, text)
             return if (text.trim().startsWith("{")) JSONObject(text) else null
@@ -457,11 +413,10 @@ class ApiClient(context: Context) {
     }
 
     fun downloadBytes(path: String, maxBytes: Long = 50L * 1024 * 1024): ByteArray {
-        val generation = sessionGeneration.get()
-        val builder = Request.Builder().url(requireBaseUrl() + path)
-        token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
+        val session = captureSession()
+        val builder = authenticatedRequest(session, path)
         http.newCall(builder.get().build()).execute().use { resp ->
-            if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
+            ensureCurrent(session)
             if (!resp.isSuccessful) {
                 throw parseError(resp.code, resp.body?.string().orEmpty())
             }
@@ -485,15 +440,14 @@ class ApiClient(context: Context) {
     }
 
     fun downloadPathToFile(path: String, dest: File, maxBytes: Long = 50L * 1024 * 1024): Long {
-        val generation = sessionGeneration.get()
-        val builder = Request.Builder().url(requireBaseUrl() + path)
-        token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
+        val session = captureSession()
+        val builder = authenticatedRequest(session, path)
         val request = builder.get().build()
         return try {
             http.newCall(request).execute().use { resp ->
-                if (generation != sessionGeneration.get()) throw ApiException(401, 401, "会话已变更，请重新登录")
+                ensureCurrent(session)
                 if (!resp.isSuccessful) throw parseError(resp.code, resp.body?.string().orEmpty())
-                streamBodyToFile(resp, dest, maxBytes)
+                streamBodyToFile(resp, dest, maxBytes).also { ensureCurrent(session) }
             }
         } catch (e: Exception) {
             dest.delete()
@@ -502,11 +456,12 @@ class ApiClient(context: Context) {
     }
 
     fun downloadUrlToFile(url: String, dest: File, maxBytes: Long = 200L * 1024 * 1024): Long {
+        val session = captureSession()
         val request = Request.Builder().url(url).get().build()
         return try {
             http.newCall(request).execute().use { resp ->
                 if (!resp.isSuccessful) throw ApiException(resp.code, resp.code, "下载失败 (HTTP ${resp.code})")
-                streamBodyToFile(resp, dest, maxBytes)
+                streamBodyToFile(resp, dest, maxBytes).also { ensureCurrent(session) }
             }
         } catch (e: Exception) {
             dest.delete()
@@ -542,17 +497,17 @@ class ApiClient(context: Context) {
         onError: (String) -> Unit,
         onDone: () -> Unit,
     ) {
+        val session = captureSession()
         try {
             val mediaType = "application/json; charset=utf-8".toMediaTypeOrNull()
-            val builder = Request.Builder()
-                .url(requireBaseUrl() + path)
+            val builder = authenticatedRequest(session, path)
                 .post(body.toString().toRequestBody(mediaType))
-            token?.takeIf { it.isNotBlank() }?.let { builder.header("Authorization", "Bearer $it") }
             http.newCall(builder.build()).execute().use { resp ->
+                ensureCurrent(session)
                 if (!resp.isSuccessful) {
                     val text = resp.body?.string().orEmpty()
                     val err = parseError(resp.code, text)
-                    if (resp.code == 401) onUnauthorized?.invoke()
+                    if (resp.code == 401) onUnauthorized?.invoke(session.generation)
                     onError(err.message)
                     return
                 }
@@ -565,6 +520,7 @@ class ApiClient(context: Context) {
                 val dataLines = StringBuilder()
                 while (true) {
                     val line = source.readUtf8Line() ?: break
+                    ensureCurrent(session)
                     if (line.isEmpty()) {
                         if (dataLines.isNotEmpty()) {
                             try {
@@ -592,7 +548,7 @@ class ApiClient(context: Context) {
                 onDone()
             }
         } catch (e: Exception) {
-            onError(e.message ?: "AI 服务连接失败")
+            if (isSessionCurrent(session.generation)) onError(e.message ?: "AI 服务连接失败")
         }
     }
 
@@ -622,6 +578,10 @@ class ApiClient(context: Context) {
     }
 
     companion object {
+        private const val LOGIN_PATH = "/api/v1/auth/login"
+        private const val REFRESH_PATH = "/api/v1/auth/refresh"
+        private const val LOGOUT_PATH = "/api/v1/auth/logout"
+        private const val REFRESH_COOKIE = "eim_refresh"
         val DEFAULT_SERVER: String = BuildConfig.DEFAULT_SERVER
         private val LOCAL_HTTP_HOSTS: Set<String> =
             BuildConfig.LOCAL_HTTP_HOSTS.split(',').map { it.trim() }.filter { it.isNotEmpty() }.toSet()
@@ -630,8 +590,9 @@ class ApiClient(context: Context) {
             val normalized = normalizeServer(raw)
             if (normalized.isBlank()) return false
             val parsed = normalized.toHttpUrlOrNull() ?: return false
-            return parsed.scheme == "https" ||
-                (BuildConfig.DEBUG && parsed.scheme == "http" && parsed.host in LOCAL_HTTP_HOSTS)
+            if (parsed.encodedPath != "/" || parsed.query != null || parsed.fragment != null ||
+                parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return false
+            return parsed.isHttps || (BuildConfig.DEBUG && parsed.host in LOCAL_HTTP_HOSTS)
         }
 
         fun normalizeServer(raw: String): String {
@@ -642,7 +603,10 @@ class ApiClient(context: Context) {
                 val host = s.removePrefix("http://").substringBefore('/').substringBefore(':')
                 if (!BuildConfig.DEBUG || host !in LOCAL_HTTP_HOSTS) s = "https://" + s.removePrefix("http://")
             }
-            return s
+            val parsed = s.toHttpUrlOrNull() ?: return s
+            if (parsed.encodedPath != "/" || parsed.query != null || parsed.fragment != null ||
+                parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return s
+            return parsed.toString().removeSuffix("/")
         }
     }
 }

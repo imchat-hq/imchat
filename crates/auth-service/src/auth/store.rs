@@ -18,7 +18,7 @@ use crate::auth::crypto::SeedCipher;
 use crate::auth::{AuthProvider, LdapIdentity, LdapSnapshot, UserProfile};
 use async_trait::async_trait;
 use protocol::api::{AdminUserPatch, UserSource, UserStatus};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -449,8 +449,14 @@ pub trait UserStore: Send + Sync {
     /// 读取 TOTP 种子（明文；实现内部负责加解密）
     async fn get_totp_secret(&self, id: Uuid) -> Result<Option<String>, UserStoreError>;
 
-    /// 存储 TOTP 种子（加密落库；用户必须已存在）
+    /// 存储 TOTP 种子（加密落库；用户必须已存在）；新种子默认未确认
     async fn put_totp_secret(&self, id: Uuid, secret: &str) -> Result<(), UserStoreError>;
+
+    /// 确认 TOTP 绑定（用户提交首个有效验证码后置为已确认）
+    async fn confirm_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError>;
+
+    /// 查询 TOTP 种子是否已确认绑定
+    async fn totp_secret_confirmed(&self, id: Uuid) -> Result<bool, UserStoreError>;
 
     /// 清除 TOTP 绑定（重置流程用）
     async fn delete_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError>;
@@ -469,6 +475,8 @@ pub struct MemoryUserStore {
     users: Mutex<HashMap<Uuid, StoredUser>>,
     /// user_id → 加密种子（base64）—— 内存中也保持密文形态
     secrets: Mutex<HashMap<Uuid, String>>,
+    /// 已确认绑定的用户集合
+    confirmed: Mutex<HashSet<Uuid>>,
     ldap_sync: tokio::sync::Mutex<()>,
     ldap_revocations: tokio::sync::Mutex<()>,
     ldap_report: Mutex<LdapSyncReport>,
@@ -480,6 +488,7 @@ impl MemoryUserStore {
             cipher,
             users: Mutex::new(HashMap::new()),
             secrets: Mutex::new(HashMap::new()),
+            confirmed: Mutex::new(HashSet::new()),
             ldap_sync: tokio::sync::Mutex::new(()),
             ldap_revocations: tokio::sync::Mutex::new(()),
             ldap_report: Mutex::default(),
@@ -874,13 +883,27 @@ impl UserStore for MemoryUserStore {
             .encrypt(id, secret)
             .map_err(|e| UserStoreError::Backend(e.to_string()))?;
         self.secrets.lock().unwrap().insert(id, enc);
+        self.confirmed.lock().unwrap().remove(&id);
         Ok(())
+    }
+
+    async fn confirm_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError> {
+        if !self.secrets.lock().unwrap().contains_key(&id) {
+            return Err(UserStoreError::NotFound(id));
+        }
+        self.confirmed.lock().unwrap().insert(id);
+        Ok(())
+    }
+
+    async fn totp_secret_confirmed(&self, id: Uuid) -> Result<bool, UserStoreError> {
+        Ok(self.confirmed.lock().unwrap().contains(&id))
     }
 
     async fn delete_totp_secret(&self, id: Uuid) -> Result<(), UserStoreError> {
         if self.secrets.lock().unwrap().remove(&id).is_none() {
             return Err(UserStoreError::NotFound(id));
         }
+        self.confirmed.lock().unwrap().remove(&id);
         Ok(())
     }
 

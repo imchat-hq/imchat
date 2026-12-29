@@ -45,13 +45,25 @@ class AppController(private val app: Application) {
     private val prefs = app.getSharedPreferences("imchat_session", Context.MODE_PRIVATE)
     private val hiddenMessageKeys: MutableSet<String> =
         (prefs.getStringSet("hidden_message_keys", emptySet()) ?: emptySet()).toMutableSet()
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var sessionJob = SupervisorJob(controllerScope.coroutineContext[Job])
+    val scope: CoroutineScope get() = CoroutineScope(sessionJob + Dispatchers.Main.immediate)
+
+    private fun resetSessionWork() {
+        sessionJob.cancel()
+        sessionJob = SupervisorJob(controllerScope.coroutineContext[Job])
+        authBusy = false
+        tasksLoading = false
+        currentTask = null
+        currentMail = null
+        lastUserSyncAt = 0L
+    }
 
     init {
         AppLocale.set(prefs.getString("language", "zh-CN") ?: "zh-CN")
-        api.onUnauthorized = {
-            scope.launch {
-                if (loggedIn || route.id != "login") {
+        api.onUnauthorized = { session ->
+            controllerScope.launch {
+                if (api.isSessionCurrent(session) && (loggedIn || route.id != "login")) {
                     handleSessionExpired()
                 }
             }
@@ -63,6 +75,7 @@ class AppController(private val app: Application) {
         wsClient?.stop()
         wsClient = null
         api.clearSession()
+        resetSessionWork()
         TaskReminderScheduler.clear(app)
         clearSharedFiles()
         clearPendingAuth()
@@ -73,6 +86,9 @@ class AppController(private val app: Application) {
         roles = emptyList()
         conversations = emptyList()
         messages = emptyMap()
+        historyLoaded = emptySet()
+        historyLoading = emptySet()
+        messagesLoading = false
         users = emptyList()
         departments = emptyList()
         contactGroups = emptyList()
@@ -205,7 +221,14 @@ class AppController(private val app: Application) {
         if (normalized != previous) {
             TaskReminderScheduler.clear(app)
             clearSharedFiles()
-            if (loggedIn) handleSessionExpired()
+            if (loggedIn) {
+                handleSessionExpired()
+            } else {
+                resetSessionWork()
+                clearPendingAuth()
+            }
+            publicConfig = AuthPublicConfig()
+            refreshPublicConfig()
         }
         showNotice("服务器地址已保存：$normalized")
         return normalized
@@ -275,6 +298,7 @@ class AppController(private val app: Application) {
                 lastUserSyncAt = System.currentTimeMillis()
                 startRealtime()
                 loadInitialData()
+                refreshPublicConfig()
                 route = ScreenRoute("chats")
             } catch (_: Exception) {
                 api.clearSession()
@@ -316,13 +340,21 @@ class AppController(private val app: Application) {
             } catch (e: ApiException) {
                 when (e.code) {
                     1003 -> {
-                        pendingUsername = username
-                        pendingPassword = password
-                        totpError = null
-                        navigate("totp", replace = true)
+                        // 账号已被要求绑定动码令但尚未绑定（或绑定提醒已用完）
+                        val msg = e.message ?: "需先绑定动码令"
+                        if (route.id == "totp") totpError = msg else loginError = msg
                     }
                     1004 -> {
-                        totpError = e.message
+                        if (totpCode.isNullOrBlank()) {
+                            // 密码已通过，服务端要求输入动态口令：进入动码令验证页
+                            pendingUsername = username
+                            pendingPassword = password
+                            totpError = null
+                            navigate("totp", replace = true)
+                        } else {
+                            // 已提交动态口令但校验失败：留在当前页提示错误
+                            totpError = e.message
+                        }
                     }
                     1011 -> loginError = "账号待管理员审核，请稍后再试"
                     else -> {
@@ -352,6 +384,80 @@ class AppController(private val app: Application) {
         pendingPassword = ""
         totpSetup = null
         totpError = null
+        qrLoginPrompt = null
+    }
+
+    // ==================== 扫码登录确认 ====================
+
+    var qrLoginPrompt by mutableStateOf<QrLoginPrompt?>(null)
+        private set
+
+    fun beginQrLogin(token: String) {
+        if (!publicConfig.qrLoginEnabled || !loggedIn) {
+            showNotice("扫码登录暂未开放")
+            return
+        }
+        val trimmed = token.trim()
+        if (trimmed.isBlank()) {
+            showNotice("登录二维码无效")
+            return
+        }
+        qrLoginPrompt = QrLoginPrompt(token = trimmed, loading = true)
+        scope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { repo.scanQrLogin(trimmed) }
+                val current = qrLoginPrompt
+                if (current != null && current.token == trimmed) {
+                    qrLoginPrompt = current.copy(
+                        loading = false,
+                        info = info,
+                        error = null,
+                        confirmed = info.status == "confirmed",
+                    )
+                }
+            } catch (e: Exception) {
+                val current = qrLoginPrompt
+                if (current != null && current.token == trimmed) {
+                    qrLoginPrompt = current.copy(loading = false, error = e.message ?: "读取登录请求失败")
+                }
+            }
+        }
+    }
+
+    fun confirmQrLogin() {
+        val current = qrLoginPrompt ?: return
+        val challenge = current.info?.challenge?.takeIf { it.isNotBlank() } ?: return
+        if (current.loading || current.confirming || current.confirmed || current.cancelled) return
+        qrLoginPrompt = current.copy(confirming = true, error = null)
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { repo.confirmQrLogin(current.token, challenge) }
+                val latest = qrLoginPrompt
+                if (latest != null && latest.token == current.token) {
+                    qrLoginPrompt = latest.copy(confirming = false, confirmed = true, error = null)
+                }
+            } catch (e: Exception) {
+                val latest = qrLoginPrompt
+                if (latest != null && latest.token == current.token) {
+                    qrLoginPrompt = latest.copy(confirming = false, error = e.message ?: "确认登录失败")
+                }
+            }
+        }
+    }
+
+    fun cancelQrLogin() {
+        val current = qrLoginPrompt ?: return
+        if (current.confirming || current.confirmed) return
+        qrLoginPrompt = current.copy(cancelled = true, error = null)
+        if (!current.loading && current.info != null) {
+            scope.launch {
+                runCatching { withContext(Dispatchers.IO) { repo.cancelQrLogin(current.token) } }
+            }
+        }
+    }
+
+    fun clearQrLoginPrompt() {
+        qrLoginPrompt = null
     }
 
     fun clearTotpSetup() {
@@ -376,6 +482,7 @@ class AppController(private val app: Application) {
             route = ScreenRoute("chats")
         }
         loadInitialData()
+        refreshPublicConfig()
         refreshTotpStatus()
     }
 
@@ -401,36 +508,11 @@ class AppController(private val app: Application) {
     }
 
     fun logout() {
-        scope.launch {
-            stopVoicePlayback()
-            wsClient?.stop()
-            wsClient = null
-            withContext(Dispatchers.IO) { repo.logout() }
-            loggedIn = false
-            TaskReminderScheduler.clear(app)
-            clearSharedFiles()
-            clearPendingAuth()
-            lastUserSyncAt = 0L
-            me = null
-            meInfo = null
-            profile = null
-            conversations = emptyList()
-            messages = emptyMap()
-            users = emptyList()
-            files = emptyList()
-            mails = emptyList()
-            mailFolders = emptyList()
-            mailAccount = null
-            mailMode = "demo"
-            mailUnconfigured = false
-            tasks = emptyList()
-            meetings = emptyList()
-            kbDocs = emptyList()
-            notifications = emptyList()
-            announcements = emptyList()
-            announcementsError = null
-            backStack.clear()
-            route = ScreenRoute("login")
+        val revoke = api.detachSessionForLogout()
+        handleSessionExpired()
+        notice = null
+        controllerScope.launch(Dispatchers.IO) {
+            runCatching(revoke)
         }
     }
 
@@ -543,11 +625,13 @@ class AppController(private val app: Application) {
 
     private fun startRealtime() {
         if (wsClient != null) return
+        val sessionScope = scope
+        val session = api.sessionId()
         val client = WsClient(
             api = api,
-            scope = scope,
-            onFrame = { frame -> scope.launch(Dispatchers.Main) { handleWsFrame(frame) } },
-            onStatus = { status -> scope.launch(Dispatchers.Main) { wsStatus = status } },
+            scope = sessionScope,
+            onFrame = { frame -> sessionScope.launch { if (api.isSessionCurrent(session)) handleWsFrame(frame) } },
+            onStatus = { status -> sessionScope.launch { if (api.isSessionCurrent(session)) wsStatus = status } },
         )
         wsClient = client
         client.start()
@@ -592,6 +676,11 @@ class AppController(private val app: Application) {
         private set
     var messagesLoading by mutableStateOf(false)
         private set
+    private var historyLoaded by mutableStateOf<Set<String>>(emptySet())
+    private var historyLoading by mutableStateOf<Set<String>>(emptySet())
+
+    fun isHistoryLoaded(convId: String): Boolean = convId in historyLoaded
+    fun isHistoryLoading(convId: String): Boolean = convId in historyLoading
     var chatSending by mutableStateOf(false)
         private set
 
@@ -610,7 +699,7 @@ class AppController(private val app: Application) {
     }
 
     private fun preloadConversationPreviews() {
-        val targets = conversations.filter { messages[it.id].isNullOrEmpty() }.take(20)
+        val targets = conversations.filter { !historyLoaded.contains(it.id) && messages[it.id].isNullOrEmpty() }.take(20)
         if (targets.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             val loaded = mutableMapOf<String, List<ChatMessage>>()
@@ -621,7 +710,8 @@ class AppController(private val app: Application) {
             }
             if (loaded.isNotEmpty()) {
                 scope.launch(Dispatchers.Main) {
-                    messages = messages + loaded
+                    val fresh = loaded.filterKeys { !historyLoaded.contains(it) && messages[it].isNullOrEmpty() }
+                    if (fresh.isNotEmpty()) messages = messages + fresh
                 }
             }
         }
@@ -681,9 +771,16 @@ class AppController(private val app: Application) {
         }
     }
 
-    fun loadMessages(convId: String) {
+    fun loadMessages(convId: String, force: Boolean = false) {
+        if (convId in historyLoading) return
+        if (!force && convId in historyLoaded) {
+            val cachedMax = messages[convId]?.maxOfOrNull { it.seq } ?: 0L
+            val latestSeq = conversationById(convId)?.lastSeq ?: 0L
+            if (latestSeq <= cachedMax) return
+        }
+        historyLoading = historyLoading + convId
+        if (route.arg == convId) messagesLoading = true
         scope.launch {
-            messagesLoading = true
             try {
                 val list = withContext(Dispatchers.IO) { repo.getHistory(convId) }
                 val recalledIds = list.mapNotNull { it.payload.recallMsgId.takeIf(String::isNotBlank) }.toSet()
@@ -691,10 +788,12 @@ class AppController(private val app: Application) {
                     .filterNot { hiddenMessageKeys.contains("$convId|${it.msgId}") || it.msgId in recalledIds }
                     .distinctBy { it.msgId }
                 messages = messages + (convId to visible.sortedBy { it.seq })
+                historyLoaded = historyLoaded + convId
             } catch (e: Exception) {
                 showNotice(e.message ?: "消息加载失败")
             } finally {
-                messagesLoading = false
+                historyLoading = historyLoading - convId
+                if (route.arg == convId) messagesLoading = false
             }
         }
     }
@@ -1415,22 +1514,46 @@ class AppController(private val app: Application) {
 
     fun downloadFile(fileId: String, fileName: String, onResult: (File?) -> Unit) {
         scope.launch {
+            val session = api.sessionId()
             val url = resolveDownloadUrl(fileId)
+            if (!api.isSessionCurrent(session) || !loggedIn) return@launch
             if (url == null) {
                 showNotice("获取下载地址失败")
                 onResult(null)
                 return@launch
             }
-            val saved = withContext(Dispatchers.IO) {
-                val dest = prepareSharedFile("files", fileName)
-                runCatching {
-                    cleanupSharedFiles()
-                    api.downloadUrlToFile(url, dest, MAX_DOWNLOAD_BYTES)
-                    dest
-                }.getOrNull()
+            val saved = downloadForSharing(session, "files", fileName) { target ->
+                api.downloadUrlToFile(url, target, MAX_DOWNLOAD_BYTES)
             }
+            if (!api.isSessionCurrent(session) || !loggedIn) return@launch
             if (saved == null) showNotice("下载失败")
             onResult(saved)
+        }
+    }
+
+    suspend fun downloadMailAttachment(path: String, name: String, limit: Long): File? {
+        val session = api.sessionId()
+        return downloadForSharing(session, "mail", name) { target ->
+            api.downloadPathToFile(path, target, limit)
+        }
+    }
+
+    private suspend fun downloadForSharing(
+        session: Long, category: String, name: String, download: (File) -> Long,
+    ): File? {
+        if (!loggedIn || !api.isSessionCurrent(session)) return null
+        val staging = runCatching { File.createTempFile("attachment_", ".tmp", app.cacheDir) }.getOrNull() ?: return null
+        try {
+            withContext(Dispatchers.IO) { download(staging) }
+            if (!loggedIn || !api.isSessionCurrent(session)) return null
+            val target = prepareSharedFile(category, name)
+            return if (staging.renameTo(target)) target else null
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return null
+        } finally {
+            staging.delete()
         }
     }
 
@@ -1463,7 +1586,14 @@ class AppController(private val app: Application) {
     }
 
     fun clearSharedFiles() {
-        runCatching { File(app.cacheDir, "shared").deleteRecursively() }
+        val root = File(app.cacheDir, "shared")
+        runCatching {
+            root.walkTopDown().filter { it.isFile }.forEach {
+                val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", it)
+                app.revokeUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        runCatching { root.deleteRecursively() }
     }
 
     // ==================== 邮件 ====================
@@ -1631,8 +1761,12 @@ class AppController(private val app: Application) {
         scope.launch {
             tasksLoading = true
             try {
-                tasks = withContext(Dispatchers.IO) { repo.listTasks(scopeFilter, status) }
-                TaskReminderScheduler.sync(app, tasks, reminderOwner())
+                val session = api.sessionId()
+                val owner = reminderOwner()
+                val results = withContext(Dispatchers.IO) { repo.listTasks(scopeFilter, status) }
+                if (!loggedIn || !api.isSessionCurrent(session)) return@launch
+                tasks = results
+                TaskReminderScheduler.sync(app, tasks, owner)
             } catch (e: Exception) {
                 showNotice(e.message ?: "待办加载失败")
             } finally {

@@ -46,7 +46,7 @@ export function clearToken(): void {
 export class ApiError extends Error {
   code: number;
   status: number;
-  constructor(message: string, code: number, status: number) {
+  constructor(message: string, code: number, status: number, readonly retryAfter?: number) {
     super(message);
     this.code = code;
     this.status = status;
@@ -159,7 +159,8 @@ export async function api<T>(path: string, init?: RequestInit, retried = false):
       clearToken();
       window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     }
-    throw new ApiError(message, code, resp.status);
+    const retryAfter = Number(resp.headers.get("retry-after"));
+    throw new ApiError(message, code, resp.status, retryAfter > 0 ? retryAfter : undefined);
   }
 
   if (resp.status === 204) return undefined as T;

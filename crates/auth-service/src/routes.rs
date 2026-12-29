@@ -20,11 +20,16 @@ use crate::departments::{
     DepartmentNode, DepartmentStore, MergeDepartmentRequest, MoveDepartmentRequest,
     SetUserDepartmentsRequest, UpdateDepartmentRequest, UserDepartmentAssignment,
 };
+use crate::qr_login::{
+    self, MobileApproval, QrLoginError, QrLoginStore, Stage, BROWSER_COOKIE,
+    QR_LOGIN_POLL_INTERVAL_MS,
+};
 use crate::user_preferences::{
     validate_key, validate_value, PreferenceError, PreferencesResponse, SetPreferenceRequest,
     UserPreferenceStore,
 };
 use axum::extract::{Path, Query, Request, State};
+use axum::http::HeaderValue;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -33,9 +38,11 @@ use axum::{Extension, Json, Router};
 use common::metrics::{self, SystemStatsResponse};
 use protocol::api::{
     AdminUserPatch, AdminUserView, BootstrapAdminRequest, ChangePasswordRequest,
-    CreateAdminUserRequest, HealthResponse, LoginRequest, LogoutRequest, RefreshRequest,
-    RegisterRequest, RegisterResponse, ResetPasswordRequest, TotpConfirmRequest, TotpSetupResponse,
-    TotpStatusResponse, UserSource, UserStatus,
+    CreateAdminUserRequest, HealthResponse, LoginRequest, LogoutRequest, QrLoginActionRequest,
+    QrLoginActionResult, QrLoginPollRequest, QrLoginPollResponse, QrLoginScanResponse,
+    QrLoginStartRequest, QrLoginStartResponse, RefreshRequest, RegisterRequest, RegisterResponse,
+    ResetPasswordRequest, TotpConfirmRequest, TotpSetupResponse, TotpStatusResponse, UserSource,
+    UserStatus,
 };
 use protocol::claims::SessionClaims;
 use protocol::error::{ApiErrorBody, ErrorCode};
@@ -62,6 +69,9 @@ pub struct AppState {
     pub contact_groups: Arc<dyn ContactGroupStore>,
     /// 用户偏好存储（PG / 内存；仅本人可读写）
     pub preferences: Arc<dyn UserPreferenceStore>,
+    /// 扫码登录二维码会话（内存状态机，有效期短）
+    pub qr_login_enabled: bool,
+    pub qr_logins: Arc<QrLoginStore>,
     pub version: String,
     /// 监听地址（/api/v1/system/stats 展示用）
     pub listen: String,
@@ -75,6 +85,20 @@ pub fn router(state: AppState) -> Router {
         router
     } else {
         router.route("/api/v1/auth/bootstrap-admin", post(bootstrap_admin))
+    };
+    let router = if state.qr_login_enabled {
+        router.merge(
+            Router::new()
+                .route("/api/v1/auth/qr/start", post(qr_start))
+                .route("/api/v1/auth/qr/poll", post(qr_poll))
+                .route("/api/v1/auth/qr/scan", post(qr_scan))
+                .route("/api/v1/auth/qr/confirm", post(qr_confirm))
+                .route("/api/v1/auth/qr/cancel", post(qr_cancel))
+                .layer(axum::extract::DefaultBodyLimit::max(8 * 1024))
+                .route_layer(axum::middleware::from_fn(qr_no_store)),
+        )
+    } else {
+        router
     };
     router
         .route("/healthz", get(health))
@@ -457,8 +481,10 @@ async fn logout(
         .map(str::to_string);
     let cookie_refresh = common::http::cookie_value(&headers, REFRESH_COOKIE);
     let refresh = body_refresh.or(cookie_refresh);
-    state.service.logout(access, refresh.as_deref()).await;
-    let mut out = StatusCode::NO_CONTENT.into_response();
+    let mut out = match state.service.logout(access, refresh.as_deref()).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => ApiError(error).into_response(),
+    };
     let clear = common::http::clear_cookie_header(
         REFRESH_COOKIE,
         REFRESH_COOKIE_PATH,
@@ -473,6 +499,7 @@ async fn logout(
 struct PublicConfigResponse {
     registration_enabled: bool,
     needs_admin: bool,
+    qr_login_enabled: bool,
 }
 
 async fn public_config(State(state): State<AppState>) -> Json<PublicConfigResponse> {
@@ -482,7 +509,387 @@ async fn public_config(State(state): State<AppState>) -> Json<PublicConfigRespon
     Json(PublicConfigResponse {
         registration_enabled: policy.registration_enabled,
         needs_admin,
+        qr_login_enabled: state.qr_login_enabled,
     })
+}
+
+// ==================== 扫码登录 ====================
+
+async fn qr_no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+impl IntoResponse for QrLoginError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Invalid => (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody::new(
+                    ErrorCode::BadRequest,
+                    "扫码登录请求无效或已过期",
+                )),
+            )
+                .into_response(),
+            Self::Unavailable => ApiError(AuthError::SessionUnavailable).into_response(),
+            Self::RateLimited(seconds) => {
+                let mut response = ApiError(AuthError::RateLimited {
+                    retry_after_secs: seconds,
+                })
+                .into_response();
+                if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
+                    response.headers_mut().insert(header::RETRY_AFTER, value);
+                }
+                response
+            }
+        }
+    }
+}
+
+fn qr_browser_origin(headers: &HeaderMap) -> Result<(), QrLoginError> {
+    let expected = std::env::var("EIM_QR_WEB_ORIGIN").map_err(|_| QrLoginError::Unavailable)?;
+    if !expected.starts_with("https://")
+        || headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(expected.as_str())
+    {
+        return Err(QrLoginError::Invalid);
+    }
+    Ok(())
+}
+
+async fn qr_mobile(state: &AppState, headers: &HeaderMap) -> Result<(Uuid, Uuid), Response> {
+    let claims = claims_from_headers(state, headers)
+        .await
+        .map_err(|e| e.into_response())?;
+    let user = claims
+        .user_id()
+        .map_err(|_| ApiError(AuthError::InvalidCredentials).into_response())?;
+    if claims.device != "mobile" {
+        return Err(ApiError(AuthError::InvalidCredentials).into_response());
+    }
+    Ok((user, claims.jti))
+}
+
+async fn qr_start(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(_req): Json<QrLoginStartRequest>,
+) -> Result<Response, QrLoginError> {
+    qr_browser_origin(&headers)?;
+    let ip = ip
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let browser = match common::http::cookie_value(&headers, BROWSER_COOKIE) {
+        Some(id) if qr_login::valid_secret(&id) => id,
+        _ => qr_login::secret()?,
+    };
+    let (qr, poll, entry) = state.qr_logins.start(&ip, agent, &browser).await?;
+    let mut response = Json(QrLoginStartResponse {
+        qr_content: format!("imchat://login-confirm?token={qr}"),
+        poll_token: poll,
+        expires_at: entry.expires_at,
+        interval_ms: QR_LOGIN_POLL_INTERVAL_MS,
+        matching_code: entry.matching_code,
+    })
+    .into_response();
+    let cookie = format!("{BROWSER_COOKIE}={browser}; Path=/api/v1/auth/qr; Max-Age=600; Secure; HttpOnly; SameSite=Strict");
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&cookie).map_err(|_| QrLoginError::Unavailable)?,
+    );
+    Ok(response)
+}
+
+async fn qr_poll(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<QrLoginPollRequest>,
+) -> Result<Response, Response> {
+    qr_browser_origin(&headers).map_err(IntoResponse::into_response)?;
+    let browser = common::http::cookie_value(&headers, BROWSER_COOKIE)
+        .ok_or_else(|| QrLoginError::Invalid.into_response())?;
+    let ip_key = ip
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    state
+        .qr_logins
+        .limit("poll-ip", &ip_key, 60, 600)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let (qr, raw, mut entry) = match state.qr_logins.poll(req.poll_token.trim(), &browser).await {
+        Ok(result) => result,
+        Err(QrLoginError::Invalid) => {
+            return Ok(Json(QrLoginPollResponse {
+                status: "expired".into(),
+                expires_in: 0,
+                display_name: None,
+                login: None,
+            })
+            .into_response())
+        }
+        Err(err) => return Err(err.into_response()),
+    };
+    let status = match &entry.stage {
+        Stage::Pending => "pending",
+        Stage::Scanned(_) => "scanned",
+        Stage::Cancelled => "cancelled",
+        Stage::Consumed => "expired",
+        Stage::Approved(approval) => {
+            let approval = approval.clone();
+            let account = state
+                .service
+                .qr_account(approval.user)
+                .await
+                .map_err(|e| ApiError(e).into_response())?;
+            let totp_required = state
+                .service
+                .qr_totp_required(&account)
+                .await
+                .map_err(|e| ApiError(e).into_response())?;
+            if totp_required && req.totp_code.trim().is_empty() {
+                return Ok(Json(QrLoginPollResponse {
+                    status: "totp_required".into(),
+                    expires_in: (entry.expires_at - qr_login::now()).max(0),
+                    display_name: None,
+                    login: None,
+                })
+                .into_response());
+            }
+            if totp_required {
+                state
+                    .service
+                    .verify_qr_totp(approval.user, req.totp_code.trim())
+                    .await
+                    .map_err(|e| match e {
+                        AuthError::InvalidCredentials | AuthError::InvalidMfaCode => (
+                            StatusCode::FORBIDDEN,
+                            Json(ApiErrorBody::new(ErrorCode::Forbidden, "动态口令不正确")),
+                        )
+                            .into_response(),
+                        _ => ApiError(e).into_response(),
+                    })?;
+            }
+            entry.stage = Stage::Consumed;
+            state
+                .qr_logins
+                .set(&qr, Some(&raw), &entry)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            let mut login = state
+                .service
+                .qr_login(&approval)
+                .await
+                .map_err(|e| ApiError(e).into_response())?;
+            let audit = LoginAuditContext::from_request(&headers, ip);
+            if !audit.skip {
+                crate::login_audit::record_login(
+                    &login.user.username,
+                    true,
+                    "扫码登录确认",
+                    &audit.ip,
+                    &audit.user_agent,
+                    &audit.trace_id,
+                );
+            }
+            let refresh = login.refresh_token.take();
+            let expiry = login.refresh_expires_at;
+            let mut response = Json(QrLoginPollResponse {
+                status: "confirmed".into(),
+                expires_in: 0,
+                display_name: None,
+                login: Some(login),
+            })
+            .into_response();
+            if let Some(token) = refresh {
+                let cookie = common::http::session_cookie_header(
+                    REFRESH_COOKIE,
+                    &token,
+                    REFRESH_COOKIE_PATH,
+                    (expiry - qr_login::now()).max(0),
+                    true,
+                );
+                common::http::append_set_cookie(&mut response, &cookie);
+            }
+            return Ok(response);
+        }
+    };
+    Ok(Json(QrLoginPollResponse {
+        status: status.into(),
+        expires_in: (entry.expires_at - qr_login::now()).max(0),
+        display_name: None,
+        login: None,
+    })
+    .into_response())
+}
+
+async fn qr_scan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<QrLoginActionRequest>,
+) -> Result<Json<QrLoginScanResponse>, Response> {
+    let (user, access) = qr_mobile(&state, &headers).await?;
+    let account = state
+        .service
+        .qr_account(user)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    let totp_required = state
+        .service
+        .qr_totp_required(&account)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    state
+        .qr_logins
+        .limit("scan", &user.to_string(), 60, 10)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let (raw, mut entry) = state
+        .qr_logins
+        .get(&req.token)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let challenge = match &entry.stage {
+        Stage::Pending => {
+            let challenge = qr_login::secret().map_err(IntoResponse::into_response)?;
+            entry.stage = Stage::Scanned(MobileApproval {
+                user,
+                access,
+                challenge: challenge.clone(),
+                password_changed_at: 0,
+            });
+            state
+                .qr_logins
+                .set(&req.token, Some(&raw), &entry)
+                .await
+                .map_err(IntoResponse::into_response)?;
+            challenge
+        }
+        Stage::Scanned(owner) if owner.user == user && owner.access == access => {
+            owner.challenge.clone()
+        }
+        _ => return Err(QrLoginError::Invalid.into_response()),
+    };
+    Ok(Json(QrLoginScanResponse {
+        status: "scanned".into(),
+        expires_in: (entry.expires_at - qr_login::now()).max(0),
+        client_ip: entry.client_ip,
+        client_name: entry.client_name,
+        challenge,
+        matching_code: entry.matching_code,
+        totp_required,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+struct QrConfirmRequest {
+    token: String,
+    public_key: String,
+    proof: String,
+}
+
+async fn qr_confirm(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(req): Json<QrConfirmRequest>,
+) -> Result<Json<QrLoginActionResult>, Response> {
+    let (user, access) = qr_mobile(&state, &headers).await?;
+    let ip = ip
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    state
+        .qr_logins
+        .limit("confirm-ip", &ip, 60, 25)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    state
+        .qr_logins
+        .limit("confirm-user", &user.to_string(), 60, 5)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let (raw, mut entry) = state
+        .qr_logins
+        .get(&req.token)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let Stage::Scanned(mut approval) = entry.stage else {
+        return Err(QrLoginError::Invalid.into_response());
+    };
+    if approval.user != user
+        || approval.access != access
+        || !qr_login::verify_proof(&req.public_key, &req.token, &approval.challenge, &req.proof)
+    {
+        return Err(QrLoginError::Invalid.into_response());
+    }
+    let account = state
+        .service
+        .qr_account(user)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    state
+        .service
+        .qr_totp_required(&account)
+        .await
+        .map_err(|e| ApiError(e).into_response())?;
+    approval.password_changed_at = account.password_changed_at;
+    state
+        .qr_logins
+        .bind_device(access, &req.public_key)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    entry.expires_at = entry
+        .expires_at
+        .max(qr_login::now() + qr_login::APPROVAL_TTL);
+    entry.stage = Stage::Approved(approval);
+    state
+        .qr_logins
+        .set(&req.token, Some(&raw), &entry)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    Ok(Json(QrLoginActionResult {
+        status: "confirmed".into(),
+        expires_in: (entry.expires_at - qr_login::now()).max(0),
+    }))
+}
+
+async fn qr_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<QrLoginActionRequest>,
+) -> Result<Json<QrLoginActionResult>, Response> {
+    let (user, access) = qr_mobile(&state, &headers).await?;
+    state
+        .qr_logins
+        .limit("cancel", &user.to_string(), 60, 15)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let (raw, mut entry) = state
+        .qr_logins
+        .get(&req.token)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    if !matches!(&entry.stage, Stage::Scanned(owner) if owner.user == user && owner.access == access)
+    {
+        return Err(QrLoginError::Invalid.into_response());
+    }
+    entry.stage = Stage::Cancelled;
+    state
+        .qr_logins
+        .set(&req.token, Some(&raw), &entry)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    Ok(Json(QrLoginActionResult {
+        status: "cancelled".into(),
+        expires_in: 0,
+    }))
 }
 
 /// 开发环境的首启管理员初始化。严格模式只允许本机控制面命令。
@@ -2257,6 +2664,8 @@ mod internal_tests {
             departments,
             contact_groups,
             preferences,
+            qr_login_enabled: false,
+            qr_logins: Arc::new(QrLoginStore::new()),
             version: "test".into(),
             listen: "127.0.0.1:0".into(),
             details: BTreeMap::new(),

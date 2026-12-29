@@ -59,6 +59,7 @@ export interface AuthPublicConfig {
   registration_enabled: boolean;
   /** 尚未存在启用中的管理员：登录页展示首启管理员初始化入口 */
   needs_admin?: boolean;
+  qr_login_enabled?: boolean;
 }
 
 export interface LoginResponse {
@@ -99,6 +100,23 @@ export interface RegisterRequest {
 export interface RegisterResponse {
   status: string;
   message: string;
+}
+
+/** 扫码登录：浏览器创建二维码 */
+export interface QrLoginStartResponse {
+  qr_content: string;
+  poll_token: string;
+  expires_at: number;
+  interval_ms: number;
+  matching_code: string;
+}
+
+/** 扫码登录：浏览器轮询结果 */
+export interface QrLoginPollResponse {
+  status: 'pending' | 'scanned' | 'totp_required' | 'confirmed' | 'expired' | 'cancelled';
+  expires_in: number;
+  display_name?: string;
+  login?: LoginResponse;
 }
 
 /** 首启管理员初始化请求（仅在尚无启用中管理员时允许） */

@@ -279,6 +279,10 @@ config-service :8088 ──→ PostgreSQL / data/config-center.json
 
 运行 `nginx -t` 后再重载。检查每个入口的初始化路径均返回 404，并用含虚构票据的请求确认访问日志保留路径、状态和耗时，且未记录票据。错误日志和集中采集另行核对。
 
+### 扫码登录
+
+扫码登录缺省关闭。获准灰度的环境须同时设置 `EIM_QR_LOGIN_ENABLED=1`、`EIM_SESSION_STRICT=1`、`EIM_QR_WEB_ORIGIN`（唯一的 HTTPS 员工入口 origin，含非默认端口），并接入与会话签发一致的 Redis 主库。关闭时服务端不注册扫码路由，Web 登录页隐藏入口。Android 账号需已绑定动码令，确认时重新核验密码、动码令和设备密钥。管理员账号继续走原登录流程。发布及验收见 [Android 扫码登录与会话安全整改方案](docs/architecture-review/Android-扫码登录与会话安全整改方案.md)。
+
 ### 前置要求
 
 | 依赖 | 版本 | 说明 |

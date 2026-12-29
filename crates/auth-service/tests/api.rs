@@ -36,6 +36,14 @@ async fn app(mfa: bool) -> axum::Router {
 }
 
 async fn build_app(mfa: bool, registration_enabled: bool) -> axum::Router {
+    build_app_with_qr(mfa, registration_enabled, false).await
+}
+
+async fn build_app_with_qr(
+    mfa: bool,
+    registration_enabled: bool,
+    qr_login_enabled: bool,
+) -> axum::Router {
     let mut settings = AuthSettings::default();
     settings.auth.mfa.enabled = mfa;
     settings.auth.mfa.totp.issuer = "TestIM".into();
@@ -70,6 +78,8 @@ async fn build_app(mfa: bool, registration_enabled: bool) -> axum::Router {
         departments,
         contact_groups,
         preferences,
+        qr_login_enabled,
+        qr_logins: Arc::new(auth_service::qr_login::QrLoginStore::new()),
         version: "test".into(),
         listen: "127.0.0.1:0".into(),
         details,
@@ -265,6 +275,234 @@ async fn login_endpoint_bad_password_401() {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["code"], 1001);
+}
+
+#[tokio::test]
+async fn qr_login_routes_are_closed_by_default() {
+    let app = app(false).await;
+    let (status, config) = api_req(
+        &app,
+        axum::http::Method::GET,
+        "/api/v1/auth/public-config",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(config["qr_login_enabled"], false);
+    for operation in ["start", "poll", "scan", "confirm", "cancel"] {
+        let status = app
+            .clone()
+            .oneshot(
+                axum::http::Request::post(format!("/api/v1/auth/qr/{operation}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, 404, "{operation}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires disposable Redis, strict sessions, and EIM_QR_WEB_ORIGIN=https://qr.example.test"]
+async fn qr_login_strict_mobile_approval() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ring::{
+        rand::SystemRandom,
+        signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING},
+    };
+    use serde_json::{json, Value};
+    assert!(common::session::strict_issuance());
+    assert_eq!(
+        std::env::var("EIM_REDIS_URL").unwrap(),
+        std::env::var("EIM_TEST_REDIS_URL").unwrap()
+    );
+    let app = build_app_with_qr(true, true, true).await;
+    let call = |path: &'static str, data: Value, headers: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        async move {
+            let mut request =
+                axum::http::Request::post(path).header("content-type", "application/json");
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            let response = app
+                .oneshot(
+                    request
+                        .body(axum::body::Body::from(data.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let headers = response.headers().clone();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null),
+                headers,
+            )
+        }
+    };
+    let login = |device| json!({"username":"zhangming","password":"pass123","device":device});
+    let (code, login_mobile, mobile_cookie) =
+        call("/api/v1/auth/login", login("mobile"), vec![]).await;
+    assert_eq!(code, 200);
+    let mobile = vec![(
+        "authorization",
+        format!("Bearer {}", login_mobile["token"].as_str().unwrap()),
+    )];
+    let (status, setup, _) = call("/api/v1/auth/totp/bind", json!({}), mobile.clone()).await;
+    assert_eq!(status, 200);
+    let totp = otpauth::TOTP::from_base32(setup["secret"].as_str().unwrap()).unwrap();
+    let otp = format!(
+        "{:06}",
+        totp.generate(30, chrono::Utc::now().timestamp() as u64)
+    );
+    assert_eq!(
+        call(
+            "/api/v1/auth/totp/confirm",
+            json!({"code":otp}),
+            mobile.clone()
+        )
+        .await
+        .0,
+        204
+    );
+
+    let origin = vec![("origin", "https://qr.example.test".to_string())];
+    let (status, started, headers) = call("/api/v1/auth/qr/start", json!({}), origin.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-store");
+    let binding = headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let browser = vec![origin[0].clone(), ("cookie", binding.clone())];
+    let qr = started["qr_content"]
+        .as_str()
+        .unwrap()
+        .split_once("token=")
+        .unwrap()
+        .1;
+    let poll = json!({"poll_token":started["poll_token"]});
+    assert_eq!(
+        call("/api/v1/auth/qr/poll", poll.clone(), origin.clone())
+            .await
+            .0,
+        400
+    );
+    let (_, pc_login, _) = call("/api/v1/auth/login", login("pc"), vec![]).await;
+    let pc = vec![(
+        "authorization",
+        format!("Bearer {}", pc_login["token"].as_str().unwrap()),
+    )];
+    assert_eq!(
+        call("/api/v1/auth/qr/scan", json!({"token":qr}), pc)
+            .await
+            .0,
+        401
+    );
+    let (status, scanned, _) =
+        call("/api/v1/auth/qr/scan", json!({"token":qr}), mobile.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(scanned["matching_code"], started["matching_code"]);
+    assert_eq!(scanned["totp_required"], true);
+    let random = SystemRandom::new();
+    let key_bytes = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
+    let signer =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key_bytes.as_ref(), &random)
+            .unwrap();
+    let make_confirmation = |qr: &str, scanned: &Value| {
+        let challenge = scanned["challenge"].as_str().unwrap();
+        let message = format!(
+            "IM-Chat QR approval v1
+{qr}
+{challenge}"
+        );
+        let proof = signer.sign(&random, message.as_bytes()).unwrap();
+        json!({"token":qr,
+            "public_key": URL_SAFE_NO_PAD.encode(signer.public_key().as_ref()),
+            "proof": URL_SAFE_NO_PAD.encode(proof.as_ref())})
+    };
+    let confirmation = make_confirmation(qr, &scanned);
+    assert_eq!(
+        call("/api/v1/auth/qr/confirm", confirmation, mobile.clone())
+            .await
+            .0,
+        200
+    );
+    let (status, need_totp, _) = call("/api/v1/auth/qr/poll", poll.clone(), browser.clone()).await;
+    assert_eq!(status, 200);
+    assert_eq!(need_totp["status"], "totp_required");
+    let poll_totp = json!({"poll_token":started["poll_token"],"totp_code":otp});
+    let (first, second) = tokio::join!(
+        call("/api/v1/auth/qr/poll", poll_totp.clone(), browser.clone()),
+        call("/api/v1/auth/qr/poll", poll_totp, browser.clone()),
+    );
+    assert_eq!(
+        [first, second]
+            .iter()
+            .filter(|(code, body, _)| *code == 200 && body["status"] == "confirmed")
+            .count(),
+        1
+    );
+
+    let (_, second_qr, _) = call("/api/v1/auth/qr/start", json!({}), browser.clone()).await;
+    let qr = second_qr["qr_content"]
+        .as_str()
+        .unwrap()
+        .split_once("token=")
+        .unwrap()
+        .1;
+    let (_, scanned, _) = call("/api/v1/auth/qr/scan", json!({"token":qr}), mobile.clone()).await;
+    assert_eq!(
+        call(
+            "/api/v1/auth/qr/confirm",
+            make_confirmation(qr, &scanned),
+            mobile.clone()
+        )
+        .await
+        .0,
+        200
+    );
+
+    let cookie = mobile_cookie["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (_, rotated, _) = call("/api/v1/auth/refresh", json!({}), vec![("cookie", cookie)]).await;
+    let new_access = rotated["token"].as_str().unwrap();
+    assert_eq!(call("/api/v1/auth/logout", json!({}), mobile).await.0, 204);
+    assert_eq!(
+        api_req(
+            &app,
+            axum::http::Method::GET,
+            "/api/v1/me",
+            Some(new_access),
+            None
+        )
+        .await
+        .0,
+        401
+    );
+    let (status, body, _) = call(
+        "/api/v1/auth/qr/poll",
+        json!({"poll_token":second_qr["poll_token"]}),
+        browser,
+    )
+    .await;
+    assert!(!(status == 200 && body["status"] == "confirmed"));
+    assert!(body.get("login").is_none_or(Value::is_null));
 }
 
 #[tokio::test]

@@ -95,7 +95,12 @@ impl TotpManager {
 
     pub async fn has_seed(&self, user_id: &Uuid) -> Result<bool, crate::auth::AuthError> {
         match self.store.get_totp_secret(*user_id).await {
-            Ok(secret) => Ok(secret.is_some()),
+            Ok(Some(_)) => match self.store.totp_secret_confirmed(*user_id).await {
+                Ok(confirmed) => Ok(confirmed),
+                Err(UserStoreError::NotFound(_)) => Ok(false),
+                Err(e) => Err(store_err(e)),
+            },
+            Ok(None) => Ok(false),
             // 种子密文解不开（密钥丢失/轮换未带旧钥）：按“未绑定”处理，
             // 让用户登录后重新绑定，避免整个账号被 500 卡死。
             Err(UserStoreError::SecretUnreadable(e)) => {
@@ -104,6 +109,26 @@ impl TotpManager {
             }
             Err(e) => Err(store_err(e)),
         }
+    }
+
+    /// 是否存在待确认或已确认的种子（用于提交绑定验证码）
+    pub async fn has_bindable_seed(&self, user_id: &Uuid) -> Result<bool, crate::auth::AuthError> {
+        match self.store.get_totp_secret(*user_id).await {
+            Ok(secret) => Ok(secret.is_some()),
+            Err(UserStoreError::SecretUnreadable(e)) => {
+                tracing::warn!(user = %user_id, error = %e, "动码令种子无法解密，按未绑定处理（可重新绑定）");
+                Ok(false)
+            }
+            Err(e) => Err(store_err(e)),
+        }
+    }
+
+    /// 将待确认种子标记为已确认绑定
+    pub async fn confirm_binding(&self, user_id: &Uuid) -> Result<(), crate::auth::AuthError> {
+        self.store
+            .confirm_totp_secret(*user_id)
+            .await
+            .map_err(store_err)
     }
 
     /// 清除种子（管理员重置动码令）；未绑定也视为成功，保证重置幂等
@@ -250,10 +275,14 @@ mod tests {
         let (secret, uri) = m.generate_setup(uid, "admin").await.unwrap();
         assert!(uri.starts_with("otpauth://totp/TestIM:admin"));
         assert!(uri.contains(&secret));
-        assert!(m.has_seed(&uid).await.unwrap());
+        // 新种子待确认：未提交首个有效验证码前不视为已绑定
+        assert!(!m.has_seed(&uid).await.unwrap());
+        assert!(m.has_bindable_seed(&uid).await.unwrap());
 
         let code = valid_codes(&secret).remove(1); // 当前时刻
         assert!(m.verify(&uid, &code).await.unwrap(), "当前验证码应通过");
+        m.confirm_binding(&uid).await.unwrap();
+        assert!(m.has_seed(&uid).await.unwrap());
     }
 
     #[tokio::test]
@@ -282,6 +311,7 @@ mod tests {
         let uid = Uuid::new_v4();
         register(&store, uid, "admin").await;
         m.generate_setup(uid, "admin").await.unwrap();
+        m.confirm_binding(&uid).await.unwrap();
         m.reset(&uid).await.expect("首次重置应成功");
         // 未绑定时再次重置也应成功（管理端重复点击/恢复流程）
         m.reset(&uid).await.expect("重复重置应幂等");
@@ -297,6 +327,7 @@ mod tests {
 
         let m1 = TotpManager::new(cfg(), store.clone());
         let (secret, _) = m1.generate_setup(uid, "admin").await.unwrap();
+        m1.confirm_binding(&uid).await.unwrap();
 
         let m2 = TotpManager::new(cfg(), store.clone());
         assert!(m2.has_seed(&uid).await.unwrap(), "重启后种子应存在");

@@ -91,11 +91,33 @@ fun parseMe(o: JSONObject): MeInfo = MeInfo(
 data class AuthPublicConfig(
     val registrationEnabled: Boolean = true,
     val needsAdmin: Boolean = false,
+    val qrLoginEnabled: Boolean = false,
+)
+
+data class QrLoginScanInfo(
+    val status: String,
+    val expiresIn: Int,
+    val clientIp: String,
+    val clientName: String,
+    val matchingCode: String,
+    val challenge: String,
+    val totpRequired: Boolean = false,
+)
+
+data class QrLoginPrompt(
+    val token: String,
+    val loading: Boolean = true,
+    val info: QrLoginScanInfo? = null,
+    val error: String? = null,
+    val confirming: Boolean = false,
+    val confirmed: Boolean = false,
+    val cancelled: Boolean = false,
 )
 
 fun parseAuthPublicConfig(o: JSONObject): AuthPublicConfig = AuthPublicConfig(
     registrationEnabled = o.bool("registration_enabled", true),
     needsAdmin = o.bool("needs_admin", false),
+    qrLoginEnabled = o.bool("qr_login_enabled", false),
 )
 
 data class LoginResult(

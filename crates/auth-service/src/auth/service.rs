@@ -488,6 +488,7 @@ impl AuthService {
                 i64::from(policy.session_ttl_hours) * 3600,
                 device,
                 None,
+                None,
             )
             .await?;
 
@@ -599,7 +600,11 @@ impl AuthService {
         policy_ttl_secs: i64,
         device: &str,
         rotated_refresh: Option<Uuid>,
+        mobile_source: Option<Uuid>,
     ) -> Result<(String, i64, String, i64), AuthError> {
+        if mobile_source.is_some() && !common::session::strict_issuance() {
+            return Err(AuthError::SessionUnavailable);
+        }
         let mut jwt = self.jwt.clone();
         jwt.ttl_secs = self.access_ttl_secs(policy_ttl_secs);
         let (token, claims) =
@@ -624,12 +629,17 @@ impl AuthService {
                 refresh: refresh_claims.jti,
                 refresh_ttl: refresh_ttl as u64,
             };
-            let committed = common::session::commit_grant(grant, device, rotated_refresh)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(err=%e,"共享会话提交失败");
-                    AuthError::SessionUnavailable
-                })?;
+            let committed = common::session::commit_grant_with_mobile_source(
+                grant,
+                device,
+                rotated_refresh,
+                mobile_source,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(err=%e,"共享会话提交失败");
+                AuthError::SessionUnavailable
+            })?;
             if !committed {
                 return Err(AuthError::InvalidCredentials);
             }
@@ -664,6 +674,108 @@ impl AuthService {
             }
         }
         Ok((token, claims.exp, refresh_token, refresh_claims.exp))
+    }
+
+    pub(crate) async fn qr_account(&self, id: Uuid) -> Result<StoredUser, AuthError> {
+        let user = self
+            .users
+            .get_by_id(id)
+            .await
+            .map_err(|e| AuthError::Internal(e.to_string()))?
+            .ok_or(AuthError::InvalidCredentials)?;
+        check_account_status(&user)?;
+        Ok(user)
+    }
+
+    /// 按账号 MFA 策略决定扫码确认是否需要动态口令：
+    /// 账号策略（强制 / 豁免）优先于后台全局开关，缺省跟随全局；
+    /// 未要求 MFA 时即使已绑定动码令也直接登录；
+    /// 要求 MFA 且已绑定动码令时必须提供动态口令，要求但未绑定则拒绝扫码登录。
+    pub(crate) async fn qr_totp_required(&self, user: &StoredUser) -> Result<bool, AuthError> {
+        let policy = self.policy.current();
+        if !user.mfa_required.unwrap_or(policy.mfa_force) {
+            return Ok(false);
+        }
+        if self.totp.has_seed(&user.id).await? {
+            return Ok(true);
+        }
+        Err(AuthError::MfaRequired)
+    }
+
+    /// 浏览器端完成扫码登录前的动态口令校验（按账号 MFA 策略）。
+    pub async fn verify_qr_totp(&self, id: Uuid, code: &str) -> Result<i64, AuthError> {
+        let user = self.qr_account(id).await?;
+        let totp_required = self.qr_totp_required(&user).await?;
+        if !totp_required {
+            return Ok(user.password_changed_at);
+        }
+        let key = format!("user:{}", user.username);
+        if let Err(retry_after_secs) = self.lockouts.check(&key).await {
+            return Err(AuthError::AccountLocked { retry_after_secs });
+        }
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        if !self.totp.verify(&id, code).await? {
+            self.lockouts.record_failure(&key).await;
+            return Err(AuthError::InvalidCredentials);
+        }
+        self.lockouts.clear(&key).await;
+        Ok(user.password_changed_at)
+    }
+
+    /// Issue only if Redis still holds the approving mobile access as the active slot.
+    pub async fn qr_login(
+        &self,
+        approval: &crate::qr_login::MobileApproval,
+    ) -> Result<LoginResponse, AuthError> {
+        let user = self.qr_account(approval.user).await?;
+        self.qr_totp_required(&user).await?;
+        if user.password_changed_at != approval.password_changed_at {
+            return Err(AuthError::InvalidCredentials);
+        }
+        let policy = self.policy.current();
+        let (token, expires_at, refresh_token, refresh_expires_at) = self
+            .issue_tokens(
+                user.id,
+                &user.username,
+                &user.department,
+                &user.roles,
+                i64::from(policy.session_ttl_hours) * 3600,
+                "pc",
+                None,
+                Some(approval.access),
+            )
+            .await?;
+        self.check_ldap_session_after_issue(&user, &token, &refresh_token)
+            .await?;
+        let still_allowed = match self.qr_account(approval.user).await {
+            Ok(current) => {
+                current.password_changed_at == approval.password_changed_at
+                    && current.roles == user.roles
+                    && self.qr_totp_required(&current).await.is_ok()
+            }
+            Err(_) => false,
+        };
+        if !still_allowed {
+            let _ = self.logout(Some(&token), Some(&refresh_token)).await;
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(LoginResponse {
+            token,
+            expires_at,
+            refresh_token: Some(refresh_token),
+            refresh_expires_at,
+            user: UserInfo {
+                id: user.id,
+                username: user.username,
+                display_name: user.display_name,
+                department: user.department,
+                roles: user.roles,
+            },
+            mfa_bind_required: false,
+            mfa_bind_prompts_remaining: 0,
+        })
     }
 
     /// 刷新令牌：一次性消费旧 refresh，校验用户仍启用后轮换签发新的一对令牌
@@ -715,6 +827,7 @@ impl AuthService {
                 i64::from(policy.session_ttl_hours) * 3600,
                 device,
                 Some(claims.jti),
+                None,
             )
             .await?;
         self.check_ldap_session_after_issue(&user, &token, &new_refresh)
@@ -746,7 +859,34 @@ impl AuthService {
     }
 
     /// 登出：吊销当前 access（按 Authorization）与 refresh token
-    pub async fn logout(&self, access_token: Option<&str>, refresh_token: Option<&str>) {
+    pub async fn logout(
+        &self,
+        access_token: Option<&str>,
+        refresh_token: Option<&str>,
+    ) -> Result<(), AuthError> {
+        if common::session::strict_issuance() {
+            let claims = access_token
+                .and_then(|token| common::jwt::decode(&self.jwt, token).ok())
+                .filter(|claims| !claims.is_refresh())
+                .or_else(|| {
+                    refresh_token
+                        .and_then(|token| common::jwt::decode(&self.jwt, token).ok())
+                        .filter(|claims| claims.is_refresh())
+                });
+            if let Some(claims) = claims {
+                let user = claims
+                    .user_id()
+                    .map_err(|_| AuthError::InvalidCredentials)?;
+                common::session::revoke_grant_family(
+                    user,
+                    common::session::normalize_device(&claims.device),
+                    claims.jti,
+                )
+                .await
+                .map_err(|_| AuthError::SessionUnavailable)?;
+            }
+            return Ok(());
+        }
         if let Some(token) = access_token {
             if let Ok(claims) = common::jwt::decode(&self.jwt, token) {
                 let uid = claims.user_id().ok();
@@ -770,6 +910,7 @@ impl AuthService {
                 }
             }
         }
+        Ok(())
     }
 
     /// JWT 配置（路由中间件校验 token 用）
@@ -1428,6 +1569,58 @@ mod tests {
             svc.login(&login_req("zhangming", "pass123", None)).await,
             Err(AuthError::AccountDisabled)
         ));
+    }
+
+    /// 扫码登录的动码令要求跟随后台全局管控，并支持用户级强制 / 豁免覆盖
+    #[tokio::test]
+    async fn qr_totp_follows_global_policy() {
+        let store = mem_store();
+        let svc_off = service_with_store(false, store.clone());
+        svc_off
+            .login(&login_req("admin", "admin123", None))
+            .await
+            .unwrap();
+        let uid = store.get_by_username("admin").await.unwrap().unwrap().id;
+        let setup = svc_off.totp_bind_for(uid, "admin").await.unwrap();
+        let totp = otpauth::TOTP::from_base32(&setup.secret).unwrap();
+        let now = chrono::Utc::now().timestamp().max(0) as u64;
+        let code = format!("{:06}", totp.generate(30, now));
+        svc_off.totp_confirm(&uid, &code).await.unwrap();
+
+        let user = store.get_by_id(uid).await.unwrap().unwrap();
+        // 全局关闭 + 跟随全局：即使已绑定也跳过动码令
+        assert!(!svc_off.qr_totp_required(&user).await.unwrap());
+        // 全局开启 + 跟随全局：已绑定账号需要动码令
+        let svc_on = service_with_store(true, store.clone());
+        assert!(svc_on.qr_totp_required(&user).await.unwrap());
+
+        // 用户级强制优先于全局关闭
+        store
+            .apply_admin_patch(
+                uid,
+                &protocol::api::AdminUserPatch {
+                    mfa_required: Some(protocol::api::MfaPolicy::Required),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let user = store.get_by_id(uid).await.unwrap().unwrap();
+        assert!(svc_off.qr_totp_required(&user).await.unwrap());
+
+        // 用户级豁免优先于全局开启
+        store
+            .apply_admin_patch(
+                uid,
+                &protocol::api::AdminUserPatch {
+                    mfa_required: Some(protocol::api::MfaPolicy::Exempt),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let user = store.get_by_id(uid).await.unwrap().unwrap();
+        assert!(!svc_on.qr_totp_required(&user).await.unwrap());
     }
 
     /// 按用户动码令策略：优先于全局开关（强制 / 豁免 / 恢复跟随全局）

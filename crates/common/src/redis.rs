@@ -409,6 +409,41 @@ impl RedisClient {
             == 1)
     }
 
+    pub async fn compare_set_ex(
+        &self,
+        key: &str,
+        previous: Option<&str>,
+        value: &str,
+        seconds: u64,
+    ) -> anyhow::Result<bool> {
+        const CAS: &[u8] = b"local v=redis.call('GET',KEYS[1]); if (ARGV[1]=='0' and not v) or (ARGV[1]=='1' and v==ARGV[2]) then redis.call('SET',KEYS[1],ARGV[3],'EX',ARGV[4]); return 1 end return 0";
+        Ok(self
+            .int_cmd(&[
+                b"EVAL",
+                CAS,
+                b"1",
+                key.as_bytes(),
+                if previous.is_some() { b"1" } else { b"0" },
+                previous.unwrap_or("").as_bytes(),
+                value.as_bytes(),
+                seconds.max(1).to_string().as_bytes(),
+            ])
+            .await?
+            == 1)
+    }
+
+    pub async fn increment_with_expiry(&self, key: &str, seconds: u64) -> anyhow::Result<i64> {
+        const INCREMENT: &[u8] = b"local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end return n";
+        self.int_cmd(&[
+            b"EVAL",
+            INCREMENT,
+            b"1",
+            key.as_bytes(),
+            seconds.max(1).to_string().as_bytes(),
+        ])
+        .await
+    }
+
     /// SET key value EX seconds
     pub async fn set_ex(&self, key: &str, value: &str, secs: u64) -> anyhow::Result<()> {
         let secs = secs.max(1).to_string();

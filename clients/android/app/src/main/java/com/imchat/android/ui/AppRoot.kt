@@ -13,6 +13,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,8 +105,8 @@ fun AppRoot(controller: AppController) {
             "chats", "plus-menu" -> ChatsScreen(controller)
             "scan" -> ScanScreen(controller)
             "my-qr" -> MyQrScreen(controller, route.arg)
-            "chat-single" -> ChatScreen(controller, route.arg.orEmpty(), false)
-            "chat-group" -> ChatScreen(controller, route.arg.orEmpty(), true)
+            "chat-single" -> key(route.id, route.arg) { ChatScreen(controller, route.arg.orEmpty(), false) }
+            "chat-group" -> key(route.id, route.arg) { ChatScreen(controller, route.arg.orEmpty(), true) }
             "chat-settings" -> ChatSettingsScreen(controller, route.arg.orEmpty())
             "forward-sheet" -> ForwardSheetScreen(controller, route.arg)
             "search" -> SearchScreen(controller)

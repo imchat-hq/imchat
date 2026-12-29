@@ -109,6 +109,15 @@ pub async fn commit_grant(
     device: &str,
     rotating: Option<Uuid>,
 ) -> anyhow::Result<bool> {
+    commit_grant_with_mobile_source(grant, device, rotating, None).await
+}
+
+pub async fn commit_grant_with_mobile_source(
+    grant: SessionGrant,
+    device: &str,
+    rotating: Option<Uuid>,
+    mobile_source: Option<Uuid>,
+) -> anyhow::Result<bool> {
     let client = redis().ok_or_else(|| anyhow::anyhow!("缺少会话存储"))?;
     let now = chrono::Utc::now().timestamp();
     let ttl = (grant.expires - now).max(1) as u64;
@@ -118,14 +127,17 @@ pub async fn commit_grant(
     let index = user_jti_key(&grant.user);
     let user = grant.user.to_string();
     let expected = rotating.map(|r| r.to_string()).unwrap_or_default();
+    let mobile_slot = slot_key(&grant.user, "mobile");
+    let mobile_access = mobile_source.map(|jti| jti.to_string()).unwrap_or_default();
     let result = client
         .int_cmd(&[
             b"EVAL",
             include_bytes!("session_grant.lua"),
-            b"3",
+            b"4",
             slot.as_bytes(),
             refresh.as_bytes(),
             index.as_bytes(),
+            mobile_slot.as_bytes(),
             value.as_bytes(),
             user.as_bytes(),
             expected.as_bytes(),
@@ -133,9 +145,27 @@ pub async fn commit_grant(
             ttl.to_string().as_bytes(),
             grant.refresh_ttl.to_string().as_bytes(),
             now.to_string().as_bytes(),
+            mobile_access.as_bytes(),
         ])
         .await?;
     Ok(result == 1)
+}
+
+/// Revoke the current descendant of this credential without touching a replacement login.
+pub async fn revoke_grant_family(user: Uuid, device: &str, credential: Uuid) -> anyhow::Result<()> {
+    let client = redis().ok_or_else(|| anyhow::anyhow!("缺少会话存储"))?;
+    client
+        .int_cmd(&[
+            b"EVAL",
+            include_bytes!("session_logout.lua"),
+            b"2",
+            slot_key(&user, device).as_bytes(),
+            user_jti_key(&user).as_bytes(),
+            credential.to_string().as_bytes(),
+            chrono::Utc::now().timestamp().to_string().as_bytes(),
+        ])
+        .await?;
+    Ok(())
 }
 
 /// 设备槽位表：同一进程持有一份，Redis 可用时多副本共享。

@@ -33,7 +33,7 @@ import { forgetChatStores } from '../api/chatStore';
 import { clearUploads } from '../uploadStore';
 import { startQueue, stopQueue } from '../api/outbox';
 import { setImSelfId, startImSocket, stopImSocket } from '../api/imSocket';
-import type { MeInfo } from '../types';
+import type { LoginResponse, MeInfo } from '../types';
 import { msg } from '../i18n/core';
 
 /** 绑定提醒状态：null = 无需绑定；number = 剩余提醒次数（0 表示再登录将被强制） */
@@ -53,6 +53,8 @@ interface AuthContextValue {
   /** 管理员已要求动码令但当前用户未绑定时的剩余提醒次数 */
   mfaBindRemaining: number | null;
   login: (username: string, password: string, totpCode?: string) => Promise<void>;
+  /** 使用扫码登录等服务端已签发的登录结果完成本机会话落地 */
+  loginWithResponse: (resp: LoginResponse) => Promise<void>;
   logout: () => void;
   /** 绑定完成 / 用户关闭提示后清除横幅 */
   clearMfaBindPrompt: () => void;
@@ -171,8 +173,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [clearMfaBindPrompt]);
 
-  const login = useCallback(async (username: string, password: string, totpCode?: string) => {
-    const resp = await apiLogin(username, password, totpCode);
+  const loginWithResponse = useCallback(async (resp: LoginResponse) => {
     // refresh token 已由服务端写入 HttpOnly Cookie，JS 不再保存任何 refresh 凭据
     beginLogin(resp.token);
     // 以网关 /api/v1/me 为准（roles/department 权威来源）
@@ -191,6 +192,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     pushSession(resp.token, info.user_id);
   }, []);
 
+  const login = useCallback(async (username: string, password: string, totpCode?: string) => {
+    const resp = await apiLogin(username, password, totpCode);
+    await loginWithResponse(resp);
+  }, [loginWithResponse]);
+
   const logout = useCallback(() => {
     // 先吊销服务端令牌并清除 HttpOnly refresh Cookie（失败不阻断本地登出）
     if (getToken()) void apiLogout().catch(() => {});
@@ -208,8 +214,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearMfaBindPrompt]);
 
   const value = useMemo(
-    () => ({ me, loading, login, logout, mfaBindRemaining, clearMfaBindPrompt }),
-    [me, loading, login, logout, mfaBindRemaining, clearMfaBindPrompt],
+    () => ({ me, loading, login, loginWithResponse, logout, mfaBindRemaining, clearMfaBindPrompt }),
+    [me, loading, login, loginWithResponse, logout, mfaBindRemaining, clearMfaBindPrompt],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
