@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<style>
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: transparent;
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .sheet {
+    position: absolute; left: 16px; right: 16px; top: 44px; bottom: 36px;
+    display: flex; flex-direction: column; overflow: hidden;
+    background: __CARD__; border-radius: 18px; padding: 14px;
+    box-sizing: border-box; box-shadow: 0 16px 48px rgba(0, 0, 0, .22);
+  }
+  .head {
+    flex: none; display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 10px;
+  }
+  .title { font-size: 16px; font-weight: 600; color: __TEXT__; }
+  .hint { font-size: 11px; color: __SUB__; }
+  #map {
+    position: relative; flex: 1; min-height: 0; overflow: hidden;
+    border-radius: 12px; background: #EDF3F8; touch-action: none;
+    cursor: grab; user-select: none; -webkit-user-select: none;
+  }
+  #map.dragging { cursor: grabbing; }
+  #layer { position: absolute; left: 0; top: 0; will-change: transform; }
+  .tile {
+    position: absolute; width: 256px; height: 256px; display: block;
+    pointer-events: none; -webkit-user-drag: none;
+  }
+  #pin {
+    position: absolute; left: 50%; top: 50%; width: 36px; height: 46px;
+    margin-left: -18px; margin-top: -39px; pointer-events: none; z-index: 3;
+    filter: drop-shadow(0 3px 3px rgba(0, 0, 0, .25));
+  }
+  #pin svg { width: 100%; height: 100%; display: block; }
+  .btn {
+    width: 38px; height: 38px; border: 0; border-radius: 10px; padding: 0;
+    background: #fff; color: #1f2937; font-size: 20px; line-height: 1;
+    box-shadow: 0 2px 8px rgba(15, 23, 42, .18);
+    display: grid; place-items: center; cursor: pointer;
+  }
+  .btn:active { background: #eef2f7; }
+  #zoom { position: absolute; right: 12px; top: 12px; display: flex; flex-direction: column; gap: 8px; z-index: 5; }
+  #locate {
+    position: absolute; right: 12px; bottom: 12px; z-index: 5;
+    font-size: 17px; color: #18A96B;
+  }
+  #map-hint {
+    position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%);
+    background: rgba(15, 23, 42, .72); color: #fff; font-size: 11px;
+    padding: 5px 10px; border-radius: 999px; white-space: nowrap;
+    pointer-events: none; z-index: 4;
+  }
+  .info {
+    flex: none; display: flex; align-items: flex-start; gap: 8px;
+    padding: 10px 2px 4px; min-height: 44px; box-sizing: border-box;
+  }
+  .pin-icon { width: 18px; height: 18px; flex: none; margin-top: 2px; }
+  .info-text { flex: 1; min-width: 0; }
+  #name {
+    font-size: 13px; font-weight: 600; color: __TEXT__;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #address {
+    font-size: 11px; color: __SUB__; line-height: 1.45; margin-top: 1px;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  }
+  #spinner {
+    display: none; width: 16px; height: 16px; flex: none; margin-top: 3px;
+    border: 2px solid rgba(127, 127, 127, .25); border-top-color: __PRIMARY__;
+    border-radius: 50%; animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .actions {
+    flex: none; display: flex; justify-content: flex-end; align-items: center;
+    gap: 6px; padding-top: 4px;
+  }
+  .btn-text {
+    border: 0; background: transparent; font-size: 14px; padding: 8px 12px;
+    border-radius: 8px; cursor: pointer; font-family: inherit;
+  }
+  #cancel { color: __SUB__; }
+  #send { color: __PRIMARY__; font-weight: 600; }
+  .btn-text:active { background: rgba(127, 127, 127, .1); }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="head">
+    <span class="title">选择位置</span>
+    <span class="hint">点击或拖动地图调整</span>
+  </div>
+  <div id="map">
+    <div id="layer"></div>
+    <div id="pin">
+      <svg viewBox="0 0 36 46" aria-hidden="true">
+        <ellipse cx="18" cy="42" rx="8" ry="3" fill="rgba(0,0,0,.18)" />
+        <path d="M18 3C11.4 3 6 8.4 6 15c0 8.7 12 24 12 24s12-15.3 12-24C30 8.4 24.6 3 18 3z" fill="#18A96B" />
+        <circle cx="18" cy="15" r="4.6" fill="#fff" />
+      </svg>
+    </div>
+    <div id="zoom">
+      <button class="btn" type="button" onclick="zoomBy(1)" aria-label="放大">＋</button>
+      <button class="btn" type="button" onclick="zoomBy(-1)" aria-label="缩小">－</button>
+    </div>
+    <button class="btn" id="locate" type="button" onclick="resetCenter()" aria-label="回到当前位置">◎</button>
+    <div id="map-hint">点击或拖动地图选择位置</div>
+  </div>
+  <div class="info">
+    <svg class="pin-icon" viewBox="0 0 24 24" fill="__PRIMARY__" aria-hidden="true">
+      <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z" />
+    </svg>
+    <div class="info-text">
+      <div id="name"></div>
+      <div id="address"></div>
+    </div>
+    <div id="spinner"></div>
+  </div>
+  <div class="actions">
+    <button class="btn-text" id="cancel" type="button">取消</button>
+    <button class="btn-text" id="send" type="button">发送位置</button>
+  </div>
+</div>
+<script>
+(function () {
+  var TILE = 256;
+  var MIN_ZOOM = 3;
+  var MAX_ZOOM = 19;
+  var initialLat = __LAT__;
+  var initialLng = __LNG__;
+  var center = { lat: initialLat, lng: initialLng };
+  var zoom = 16;
+
+  var mapEl = document.getElementById('map');
+  var layerEl = document.getElementById('layer');
+  var nameEl = document.getElementById('name');
+  var addressEl = document.getElementById('address');
+  var spinnerEl = document.getElementById('spinner');
+
+  function clampLat(lat) {
+    return Math.max(-85.0511, Math.min(85.0511, lat));
+  }
+
+  function normLng(lng) {
+    var v = lng;
+    while (v < -180) v += 360;
+    while (v > 180) v -= 360;
+    return v;
+  }
+
+  function project(lat, lng, z) {
+    var n = Math.pow(2, z);
+    var x = (lng + 180) / 360 * n * TILE;
+    var s = Math.sin(lat * Math.PI / 180);
+    var y = (0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)) * n * TILE;
+    return { x: x, y: y };
+  }
+
+  function unproject(x, y, z) {
+    var n = Math.pow(2, z);
+    var lng = x / (n * TILE) * 360 - 180;
+    var lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * y / (n * TILE)))) * 180 / Math.PI;
+    return { lat: lat, lng: lng };
+  }
+
+  function render() {
+    var w = mapEl.clientWidth;
+    var h = mapEl.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    var cp = project(center.lat, center.lng, zoom);
+    var left = cp.x - w / 2;
+    var top = cp.y - h / 2;
+    var n = Math.pow(2, zoom);
+    var minTx = Math.floor(left / TILE);
+    var maxTx = Math.floor((left + w) / TILE);
+    var minTy = Math.floor(top / TILE);
+    var maxTy = Math.floor((top + h) / TILE);
+    layerEl.innerHTML = '';
+    for (var ty = minTy; ty <= maxTy; ty++) {
+      if (ty < 0 || ty >= n) continue;
+      for (var tx = minTx; tx <= maxTx; tx++) {
+        var wrapped = ((tx % n) + n) % n;
+        var img = document.createElement('img');
+        img.className = 'tile';
+        img.draggable = false;
+        img.alt = '';
+        img.src = 'https://webrd0' + (1 + ((wrapped + ty) % 4)) +
+          '.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=' +
+          wrapped + '&y=' + ty + '&z=' + zoom;
+        img.style.left = (tx * TILE - left) + 'px';
+        img.style.top = (ty * TILE - top) + 'px';
+        layerEl.appendChild(img);
+      }
+    }
+    layerEl.style.transform = 'translate3d(0,0,0)';
+  }
+
+  var dragging = false;
+  var moved = false;
+  var startX = 0;
+  var startY = 0;
+  var startCenter = null;
+
+  function onDown(x, y) {
+    dragging = true;
+    moved = false;
+    startX = x;
+    startY = y;
+    startCenter = project(center.lat, center.lng, zoom);
+    mapEl.classList.add('dragging');
+  }
+
+  function onMove(x, y) {
+    if (!dragging) return;
+    var dx = x - startX;
+    var dy = y - startY;
+    if (Math.abs(dx) + Math.abs(dy) > 6) moved = true;
+    layerEl.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0)';
+  }
+
+  function onUp(x, y) {
+    if (!dragging) return;
+    dragging = false;
+    mapEl.classList.remove('dragging');
+    var dx = x - startX;
+    var dy = y - startY;
+    if (moved) {
+      var next = unproject(startCenter.x - dx, startCenter.y - dy, zoom);
+      center = { lat: clampLat(next.lat), lng: normLng(next.lng) };
+    } else {
+      var w = mapEl.clientWidth;
+      var h = mapEl.clientHeight;
+      var rect = mapEl.getBoundingClientRect();
+      var localX = x - rect.left;
+      var localY = y - rect.top;
+      var cp = project(center.lat, center.lng, zoom);
+      var tapped = unproject(cp.x + (localX - w / 2), cp.y + (localY - h / 2), zoom);
+      center = { lat: clampLat(tapped.lat), lng: normLng(tapped.lng) };
+    }
+    render();
+    notifyCenter();
+  }
+
+  function notifyCenter() {
+    if (window.AndroidBridge && window.AndroidBridge.onCenterChanged) {
+      window.AndroidBridge.onCenterChanged(center.lat.toFixed(6), center.lng.toFixed(6));
+    }
+  }
+
+  function zoomBy(delta) {
+    var next = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom + delta));
+    if (next === zoom) return;
+    zoom = next;
+    render();
+    notifyCenter();
+  }
+
+  function resetCenter() {
+    center = { lat: initialLat, lng: initialLng };
+    zoom = 16;
+    render();
+    notifyCenter();
+  }
+
+  window.setAddress = function (name, address) {
+    nameEl.textContent = name || '';
+    addressEl.textContent = address || '';
+    spinnerEl.style.display = 'none';
+  };
+
+  window.setGeocoding = function (on) {
+    spinnerEl.style.display = on ? 'block' : 'none';
+  };
+
+  window.setCenter = function (lat, lng) {
+    center = { lat: clampLat(lat), lng: normLng(lng) };
+    render();
+  };
+  window.zoomBy = zoomBy;
+  window.resetCenter = resetCenter;
+
+  document.getElementById('cancel').addEventListener('click', function () {
+    if (window.AndroidBridge && window.AndroidBridge.onCancel) {
+      window.AndroidBridge.onCancel();
+    }
+  });
+
+  document.getElementById('send').addEventListener('click', function () {
+    if (window.AndroidBridge && window.AndroidBridge.onSend) {
+      window.AndroidBridge.onSend(center.lat.toFixed(6), center.lng.toFixed(6));
+    }
+  });
+
+  mapEl.addEventListener('touchstart', function (e) {
+    if (e.touches.length !== 1) return;
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    e.preventDefault();
+    onDown(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: false });
+
+  mapEl.addEventListener('touchmove', function (e) {
+    if (!dragging) return;
+    e.preventDefault();
+    onMove(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: false });
+
+  mapEl.addEventListener('touchend', function (e) {
+    if (!dragging) return;
+    e.preventDefault();
+    var t = e.changedTouches[0];
+    onUp(t.clientX, t.clientY);
+  }, { passive: false });
+
+  mapEl.addEventListener('mousedown', function (e) {
+    if (e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest('button')) return;
+    e.preventDefault();
+    onDown(e.clientX, e.clientY);
+  });
+
+  window.addEventListener('mousemove', function (e) {
+    if (dragging) onMove(e.clientX, e.clientY);
+  });
+
+  window.addEventListener('mouseup', function (e) {
+    if (dragging) onUp(e.clientX, e.clientY);
+  });
+
+  window.addEventListener('resize', render);
+  mapEl.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+
+  render();
+})();
+</script>
+</body>
+</html>

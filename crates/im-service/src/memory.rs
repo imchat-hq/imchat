@@ -624,11 +624,6 @@ impl ImStore for MemoryStore {
         if !conv.members.contains(&requester) {
             return Err(StoreError::NotMember);
         }
-        let is_owner = conv.owner == Some(requester);
-        let is_admin = conv.admins.contains(&requester);
-        if !is_owner && !is_admin {
-            return Err(StoreError::NotGroupOwnerOrAdmin);
-        }
         let mut added = Vec::new();
         let base_seq = conv.last_seq;
         for m in new_member_ids {

@@ -268,8 +268,24 @@ export default function ContactsPage() {
       .catch((e) => {
         if (alive) setNotice(e instanceof Error ? e.message : t('contacts.loadFailed'));
       });
+    let last = 0;
+    const syncUsers = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - last < 5000) return;
+      last = now;
+      void listUsers()
+        .then((us) => {
+          if (alive) setUsers(us);
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('focus', syncUsers);
+    document.addEventListener('visibilitychange', syncUsers);
     return () => {
       alive = false;
+      window.removeEventListener('focus', syncUsers);
+      document.removeEventListener('visibilitychange', syncUsers);
     };
   }, []);
 

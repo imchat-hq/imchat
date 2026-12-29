@@ -262,8 +262,11 @@ export default function FilesPage() {
     setLoading(true);
     try {
       const res = await listFiles({ q: query || undefined, limit: 200 });
-      setFiles(res.files);
-      setTotal(res.total);
+      const visible = res.files.filter(
+        (f) => !(f.mime.startsWith('audio/') || f.name.toLowerCase().startsWith('voice_')),
+      );
+      setFiles(visible);
+      setTotal(Math.max(0, res.total - (res.files.length - visible.length)));
     } catch (e) {
       flash('err', e instanceof Error ? e.message : t('files.loadListFailed'));
     } finally {

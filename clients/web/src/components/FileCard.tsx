@@ -21,6 +21,8 @@ import { fileIcon } from './fileIcon';
 import Icon from './Icons';
 import { ProgressRing } from './ProgressRing';
 import ImageViewerModal from './ImageViewerModal';
+import VideoPlayerModal from './VideoPlayerModal';
+import { formatVideoDuration, useVideoThumb } from './useVideoThumb';
 import { useI18n } from '../i18n';
 
 export function FileCard({
@@ -36,6 +38,7 @@ export function FileCard({
 }) {
   const { t } = useI18n();
   const isImage = file.mime.startsWith('image/');
+  const isVideo = file.mime.startsWith('video/');
   const desktop = isDesktopShell();
   const dl = useDownload(file.file_id);
   const sentPath = useSentPath(file.file_id);
@@ -43,6 +46,7 @@ export function FileCard({
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [thumbFailed, setThumbFailed] = useState<string | null>(null);
   const [viewerOpen, setViewerOpen] = useState(false);
+  const videoThumb = useVideoThumb(isVideo ? file.file_id : '');
 
   useEffect(() => {
     if (!isImage) return;
@@ -96,6 +100,37 @@ export function FileCard({
       window.alert(e instanceof Error ? e.message : t('files.openLocationFailed'));
     }
   };
+
+  if (isVideo) {
+    return (
+      <>
+        <div className="file-card video">
+          <button
+            type="button"
+            className="video-thumb"
+            title={file.name}
+            aria-label={`${t('chat.video.play')} ${file.name}`}
+            onClick={() => setViewerOpen(true)}
+          >
+            {videoThumb?.poster && (
+              <img className="video-thumb-poster" src={videoThumb.poster} alt="" />
+            )}
+            <span className="video-thumb-play" aria-hidden="true">
+              <Icon name="play" size="sm" />
+            </span>
+            {videoThumb && videoThumb.duration > 0 && (
+              <span className="video-thumb-duration">
+                {formatVideoDuration(videoThumb.duration)}
+              </span>
+            )}
+          </button>
+        </div>
+        {viewerOpen && (
+          <VideoPlayerModal file={file} onClose={() => setViewerOpen(false)} />
+        )}
+      </>
+    );
+  }
 
   if (isImage) {
     return (

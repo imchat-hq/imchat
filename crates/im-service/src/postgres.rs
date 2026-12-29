@@ -1008,12 +1008,7 @@ impl ImStore for PgStore {
         new_member_ids: Vec<Uuid>,
     ) -> Result<Vec<Uuid>, StoreError> {
         let mut tx = self.pool.begin().await.map_err(PgStore::err)?;
-        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, requester).await?;
-        let is_owner = owner == Some(requester);
-        let is_admin = admins.contains(&requester);
-        if !is_owner && !is_admin {
-            return Err(StoreError::NotGroupOwnerOrAdmin);
-        }
+        self.assert_group_tx(&mut tx, conv_id, requester).await?;
         let now = chrono::Utc::now().timestamp_millis();
         let last_seq: i64 = sqlx::query_scalar("SELECT last_seq FROM conversations WHERE id = $1")
             .bind(conv_id)

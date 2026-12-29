@@ -258,12 +258,7 @@ impl NotifyUseCases for PgStore {
         targets: Vec<Uuid>,
     ) -> Result<RecordedResult, StoreError> {
         let mut tx = self.pool.begin().await.map_err(err)?;
-        let (owner, admins) = self.assert_group_tx(&mut tx, conv_id, actor).await?;
-        let is_owner = owner == Some(actor);
-        let is_admin = admins.contains(&actor);
-        if !is_owner && !is_admin {
-            return Err(StoreError::NotGroupOwnerOrAdmin);
-        }
+        self.assert_group_tx(&mut tx, conv_id, actor).await?;
         let (title, last_seq) = group_meta_tx(&mut tx, conv_id).await?;
         let now = now_ms();
         let mut added = Vec::new();

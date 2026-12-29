@@ -881,11 +881,6 @@ impl NotifyUseCases for MemoryStore {
         if !conv.members.contains(&actor) {
             return Err(StoreError::NotMember);
         }
-        let is_owner = conv.owner == Some(actor);
-        let is_admin = conv.admins.contains(&actor);
-        if !is_owner && !is_admin {
-            return Err(StoreError::NotGroupOwnerOrAdmin);
-        }
         let base_seq = conv.last_seq;
         let mut added = Vec::new();
         for m in targets {
@@ -1770,12 +1765,12 @@ mod tests {
             .notifications
             .len();
 
-        // 普通成员无权限邀请 → 失败，事件/通知/Outbox 均无残留
+        // 非群成员邀请 → 失败，事件/通知/Outbox 均无残留
         assert_eq!(
-            s.invite_members_recorded(conv_id, m1, vec![m2])
+            s.invite_members_recorded(conv_id, outsider, vec![m2])
                 .await
                 .unwrap_err(),
-            StoreError::NotGroupOwnerOrAdmin
+            StoreError::NotMember
         );
         // 非成员改名 / 移出不存在成员同样失败
         assert_eq!(
@@ -1807,9 +1802,9 @@ mod tests {
             before_notifs
         );
 
-        // 失败未消耗 event_seq：后续成功邀请应为建群事件(1)之后的 2
+        // 失败未消耗 event_seq：普通成员成功邀请应为建群事件(1)之后的 2
         let inv = s
-            .invite_members_recorded(conv_id, owner, vec![m2])
+            .invite_members_recorded(conv_id, m1, vec![m2])
             .await
             .unwrap();
         assert_eq!(inv.event.unwrap().event_seq, 2);

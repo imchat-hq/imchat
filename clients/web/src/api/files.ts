@@ -1,5 +1,5 @@
 /** 文件传输 API（经网关代理到 file-service） */
-import { api, ApiError, getToken } from './client';
+import { api, apiBlob, ApiError, getToken } from './client';
 import { downloadFileNative, isDesktopShell } from './tauriBridge';
 import { sha256File, sha256Hex } from './sha256';
 import { msg } from '../i18n/core';
@@ -615,6 +615,54 @@ export async function fetchFileUrl(
   const blob = await resp.blob();
   const url = URL.createObjectURL(blob);
   urlCache.set(fileId, url);
+  return url;
+}
+
+/** 按文件名推断音频 MIME（兼容历史语音文件被服务端存为 octet-stream 的情况） */
+function audioMimeFromName(name: string): string {
+  const ext = name.split('.').pop()?.toLowerCase() ?? '';
+  if (ext === 'm4a' || ext === 'mp4') return 'audio/mp4';
+  if (ext === 'mp3') return 'audio/mpeg';
+  if (ext === 'wav') return 'audio/wav';
+  if (ext === 'webm') return 'audio/webm';
+  if (ext === 'ogg' || ext === 'oga') return 'audio/ogg';
+  if (ext === 'opus') return 'audio/opus';
+  if (ext === 'aac') return 'audio/aac';
+  return 'audio/mp4';
+}
+
+/** 语音消息播放地址：拉取音频内容并按真实音频 MIME 生成 objectURL */
+const AUDIO_URL_CACHE_LIMIT = 12;
+const audioUrlCache = new Map<string, string>();
+
+function rememberAudioUrl(key: string, url: string): void {
+  if (audioUrlCache.has(key)) {
+    URL.revokeObjectURL(url);
+    return;
+  }
+  while (audioUrlCache.size >= AUDIO_URL_CACHE_LIMIT) {
+    const oldest = audioUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    const oldUrl = audioUrlCache.get(oldest);
+    audioUrlCache.delete(oldest);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+  }
+  audioUrlCache.set(key, url);
+}
+
+export async function fetchAudioUrl(fileId: string, name: string, mime?: string): Promise<string> {
+  const key = `${fileId}:${name}:${mime ?? ''}`;
+  const cached = audioUrlCache.get(key);
+  if (cached) return cached;
+  const blob = await apiBlob(`/api/v1/files/${fileId}`);
+  const type = blob.type.startsWith('audio/')
+    ? blob.type
+    : mime?.startsWith('audio/')
+      ? mime
+      : audioMimeFromName(name);
+  const typed = blob.type === type ? blob : new Blob([blob], { type });
+  const url = URL.createObjectURL(typed);
+  rememberAudioUrl(key, url);
   return url;
 }
 

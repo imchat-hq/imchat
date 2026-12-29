@@ -168,10 +168,26 @@ export interface ForwardRef {
   ts: number;
 }
 
+export interface VoicePayload {
+  /** 语音时长（秒） */
+  duration: number;
+}
+
+export interface LocationPayload {
+  lat: number;
+  lng: number;
+  name: string;
+  address: string;
+}
+
 export interface MsgPayload {
   text?: string;
   /** 文件消息附件（file-service 上传产物） */
   file?: FileRef;
+  /** 语音消息元数据（与 file 同时出现，兼容普通文件消息） */
+  voice?: VoicePayload;
+  /** 位置消息 */
+  location?: LocationPayload;
   /** 会议邀请卡片 */
   meeting_invite?: MeetingInvitePayload;
   /** 引用（回复）快照 */

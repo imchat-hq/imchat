@@ -19,7 +19,7 @@ const KNOWN = new Set<string>([
   ...MENU_ICON_NAMES, 'chevron-left', 'chevron-right', 'chevron-down', 'arrow-left',
   'refresh', 'reply', 'forward', 'archive', 'tag', 'restore', 'pencil',
   'check', 'check-circle', 'clock', 'calendar', 'sun', 'layers', 'record', 'sliders',
-  'grip', 'volume', 'volume-off',
+  'grip', 'volume', 'volume-off', 'play', 'stop',
 ]);
 
 /** 全局 SVG symbol 精灵图（在 App 根部渲染一次） */
@@ -90,6 +90,8 @@ export function IconSprite() {
       <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></symbol>
       <symbol id="i-grip" viewBox="0 0 24 24"><path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
       <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 4 20 12 6 20 6 4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></symbol>
     </svg>
   );
 }

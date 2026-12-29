@@ -1,5 +1,6 @@
-/** 消息文本渲染：@提及高亮 + 表情统一放大（大特效由聊天区浮层播放） */
+/** 消息文本渲染：@提及高亮 + 表情统一放大（动态表情持续播放动画，收到时另有大特效） */
 import { useMemo, type ReactNode } from 'react';
+import { ANIM_BY_CHAR } from './emojiData';
 import type { UserSummary } from '../types';
 
 function escapeRe(s: string): string {
@@ -59,9 +60,9 @@ export default function MessageText({ text, members, meId }: Props) {
           </span>,
         );
       } else {
-        // 气泡内统一静态展示；动态表情的“一次性大特效”在 ChatPage 浮层完成
+        const anim = ANIM_BY_CHAR[token];
         out.push(
-          <span key={`e-${key++}`} className="emoji-glyph">
+          <span key={`e-${key++}`} className={anim ? `emoji-anim anim-${anim}` : 'emoji-glyph'}>
             {token}
           </span>,
         );

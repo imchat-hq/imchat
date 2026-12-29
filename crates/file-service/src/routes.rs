@@ -49,7 +49,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/files", get(list_files))
         // 前端上传参数下发（M7）：分片大小/阈值/并发
         .route("/api/v1/files/config", get(file_config))
-        .route("/api/v1/files/{id}", get(download_file))
+        .route("/api/v1/files/{id}", get(download_file).delete(delete_file))
         .route("/api/v1/files/{id}/meta", get(file_meta))
         .route("/api/v1/files/{id}/download-ticket", get(download_ticket))
         // 秒传预检 + 预签名直传（后端为对象存储时下发直传 URL）
@@ -1015,6 +1015,34 @@ async fn list_files(
     Ok(Json(FileListView { files, total }))
 }
 
+async fn delete_file(
+    State(state): State<AppState>,
+    Extension(claims): Extension<SessionClaims>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let file_id = Uuid::parse_str(&id).map_err(|_| ApiError::new(ErrorCode::NotFound))?;
+    let me = claims
+        .user_id()
+        .map_err(|_| ApiError::new(ErrorCode::Unauthorized))?;
+    let meta = state
+        .store
+        .get_meta(file_id)
+        .await
+        .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+    if meta.uploader != me {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    if !state
+        .store
+        .delete_meta(file_id, me)
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::Internal))?
+    {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn file_meta(
     State(state): State<AppState>,
     Extension(claims): Extension<SessionClaims>,
@@ -1128,9 +1156,9 @@ async fn meeting_member(meeting: Uuid, user: Uuid) -> bool {
 
 // ==================== 文件名编码 ====================
 
-/// 仅位图可 inline 预览；SVG/HTML 等主动内容一律 attachment（审计 S-03）
+/// 仅位图与音频可 inline 预览/播放；SVG/HTML 等主动内容一律 attachment（审计 S-03）
 fn inline_allowed(mime: &str) -> bool {
-    mime.starts_with("image/") && mime != "image/svg+xml"
+    (mime.starts_with("image/") && mime != "image/svg+xml") || mime.starts_with("audio/")
 }
 
 /// 传统 filename 参数：仅保留安全字符（字母数字与 `-._ `），

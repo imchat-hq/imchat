@@ -106,10 +106,29 @@ export default function Shell() {
   /** 自己的有效状态：会中为 meeting，其余取手动状态 */
   const myStatus = statuses[me?.user_id ?? ''] ?? manualStatus;
 
-  // 我的资料（头像/昵称/职务）：会话就绪后加载一次；登出清空
+  // 我的资料（头像/昵称/职务）：会话就绪后加载；回到前台/聚焦时静默刷新（同步手机端修改）
   useEffect(() => {
-    if (me?.user_id) loadMyProfile(me.user_id);
-    else clearMyProfile();
+    if (!me?.user_id) {
+      clearMyProfile();
+      return;
+    }
+    void loadMyProfile(me.user_id);
+    let last = 0;
+    const sync = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - last < 5000) return;
+      last = now;
+      void loadMyProfile(me.user_id, true);
+    };
+    window.addEventListener('focus', sync);
+    document.addEventListener('visibilitychange', sync);
+    const timer = window.setInterval(sync, 20000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', sync);
+      document.removeEventListener('visibilitychange', sync);
+    };
   }, [me?.user_id]);
 
   // 语言偏好：登录后从服务端动态读取（同一账号跨设备/管理后台共享；未设置时保留当前语言）

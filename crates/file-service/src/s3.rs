@@ -210,6 +210,21 @@ impl S3Store {
         }
     }
 
+    /// 删除已落盘的对象（最后一个引用该 blob 的元数据被删除时调用）
+    pub(crate) async fn remove_object(&self, sha: &str) -> Result<(), ErrorCode> {
+        let response = self
+            .http
+            .delete(self.presign("DELETE", &object_key(sha), &[]))
+            .send()
+            .await
+            .map_err(|_| ErrorCode::ServiceUnavailable)?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(ErrorCode::ServiceUnavailable)
+        }
+    }
+
     // ==================== Multipart（大文件分片直传） ====================
 
     /// 发起分片上传，返回对象存储分配的 uploadId

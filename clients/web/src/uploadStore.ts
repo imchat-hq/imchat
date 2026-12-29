@@ -30,6 +30,8 @@ export interface UploadTask {
   createdAt: number;
   file: File;
   text?: string;
+  /** 语音消息时长（秒）；存在时发送的 payload 会附带 voice 元数据 */
+  voice?: { duration: number };
   meta?: FileMeta;
   controller: AbortController;
 }
@@ -68,6 +70,7 @@ async function run(task: UploadTask) {
 
     const payload: MsgPayload = {
       file: { file_id: meta.file_id, name: meta.name, size: meta.size, mime: meta.mime },
+      ...(task.voice ? { voice: task.voice } : {}),
       ...(task.text ? { text: task.text } : {}),
     };
     const saved = await enqueue({
@@ -95,7 +98,13 @@ export function clearUploads() {
   emit();
 }
 
-export function startUpload(file: File, convId: string, userId: string, text?: string): string {
+export function startUpload(
+  file: File,
+  convId: string,
+  userId: string,
+  text?: string,
+  voice?: { duration: number },
+): string {
   const task: UploadTask = {
     id: uuid(),
     userId, owner: sessionGeneration(),
@@ -108,6 +117,7 @@ export function startUpload(file: File, convId: string, userId: string, text?: s
     createdAt: Date.now(),
     file,
     text,
+    voice,
     controller: new AbortController(),
   };
   tasks = [...tasks, task];

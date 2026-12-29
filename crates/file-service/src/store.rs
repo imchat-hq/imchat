@@ -651,6 +651,9 @@ impl DiskStore {
             if meta.uploader != uploader {
                 continue;
             }
+            if meta.mime.starts_with("audio/") || meta.name.to_ascii_lowercase().starts_with("voice_") {
+                continue;
+            }
             if let Some(q) = &q {
                 if !meta.name.to_lowercase().contains(q) {
                     continue;
@@ -677,6 +680,59 @@ impl DiskStore {
             .await
             .ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    /// 删除文件元数据与上传者索引；仅当没有任何元数据再引用同一 blob 时回收存储对象。
+    pub async fn delete_meta(&self, file_id: Uuid, requester: Uuid) -> Result<bool, ErrorCode> {
+        let Some(meta) = self.get_meta(file_id).await else {
+            return Ok(false);
+        };
+        if meta.uploader != requester {
+            return Err(ErrorCode::Forbidden);
+        }
+        let index_path = self
+            .root
+            .join("by-uploader")
+            .join(requester.to_string())
+            .join(format!("{}_{}", meta.created_at, file_id));
+        let _ = tokio::fs::remove_file(&index_path).await;
+        match tokio::fs::remove_file(self.meta_path(file_id)).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(ErrorCode::Internal),
+        }
+        self.meta_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&file_id);
+
+        let mut still_referenced = false;
+        if let Ok(mut entries) = tokio::fs::read_dir(self.root.join("meta")).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                if entry.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(bytes) = tokio::fs::read(entry.path()).await else {
+                    continue;
+                };
+                let Ok(other) = serde_json::from_slice::<FileMeta>(&bytes) else {
+                    continue;
+                };
+                if other.sha256 == meta.sha256 {
+                    still_referenced = true;
+                    break;
+                }
+            }
+        }
+        if !still_referenced {
+            match &self.blob {
+                BlobBackend::Disk => {
+                    let _ = tokio::fs::remove_file(self.root.join(object_key(&meta.sha256))).await;
+                }
+                BlobBackend::S3(s3) => s3.remove_object(&meta.sha256).await?,
+            }
+        }
+        Ok(true)
     }
 
     /// blob 实际路径（元数据存在但 blob 丢失时返回 None）
@@ -821,6 +877,47 @@ mod tests {
         std::fs::rename(dir.path().join("by-uploader"), dir.path().join("old")).unwrap();
         let reopened = DiskStore::new(dir.path(), 1, vec![], true).unwrap();
         assert_eq!(reopened.list_metas(uploader, None, 10, 0).unwrap().1, 2);
+    }
+
+    #[tokio::test]
+    async fn delete_meta_keeps_shared_blob_until_last_reference() {
+        let dir = tempdir_helper::TempDir::new("delete");
+        let store = store(&dir);
+        let uploader = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let sha = "e".repeat(64);
+        let mut metas = Vec::new();
+        for name in ["a.png", "b.png"] {
+            let tmp = store.tmp_path();
+            tokio::fs::write(&tmp, b"fake-image-bytes").await.unwrap();
+            let meta = store
+                .finalize_upload(
+                    &tmp,
+                    &crate::scan::NoopScanner,
+                    name,
+                    uploader,
+                    &png_head(),
+                    &sha,
+                    16,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            metas.push(meta);
+        }
+        assert!(store.blob_path(&metas[0]).is_some());
+        assert_eq!(
+            store.delete_meta(metas[0].file_id, other).await.unwrap_err(),
+            ErrorCode::Forbidden
+        );
+        assert!(store.delete_meta(metas[0].file_id, uploader).await.unwrap());
+        assert!(store.get_meta(metas[0].file_id).await.is_none());
+        assert_eq!(store.list_metas(uploader, None, 10, 0).unwrap().1, 1);
+        assert!(store.blob_path(&metas[1]).is_some());
+        assert!(store.delete_meta(metas[1].file_id, uploader).await.unwrap());
+        assert!(store.blob_path(&metas[1]).is_none());
+        assert!(!store.delete_meta(metas[1].file_id, uploader).await.unwrap());
     }
 
     #[tokio::test]

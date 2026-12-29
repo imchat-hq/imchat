@@ -75,6 +75,7 @@ import {
 } from '../api/notifications';
 import { isDesktopShell, openShotOverlay } from '../api/tauriBridge';
 import MeetingInviteCard from '../components/MeetingInviteCard';
+import LocationCard from '../components/LocationCard';
 import ChatHistoryModal from '../components/ChatHistoryModal';
 
 /** 会话置顶（个人中心 → 聊天；localStorage 持久化，置顶会话恒排在列表最前） */
@@ -109,6 +110,10 @@ import Icon from '../components/Icons';
 import { fileIcon } from '../components/fileIcon';
 import { ProgressRing } from '../components/ProgressRing';
 import { FileCard } from '../components/FileCard';
+import { VoiceBubble } from '../components/VoiceBubble';
+import { useVoiceRecorder } from '../chat/useVoiceRecorder';
+import { useVideoRecorder } from '../chat/useVideoRecorder';
+import VideoRecorderDialog from '../components/VideoRecorderDialog';
 import ImageViewerModal from '../components/ImageViewerModal';
 import ScreenshotEditor from '../components/ScreenshotEditor';
 import ScreenshotCropModal from '../components/ScreenshotCropModal';
@@ -157,37 +162,24 @@ function findAnimatedEmoji(text?: string) {
   return best;
 }
 
-const BURST_PARTICLES = ['✨', '💖', '🎉', '⭐', '💫', '🌸', '💕', '🌟'];
+const BURST_RAYS = Array.from({ length: 12 }, (_, i) => i);
 
-/** 动态表情大特效：在聊天区中心播放一次，结束后消息气泡按静态表情展示 */
+/** 动态表情大特效：在聊天区中心播放一次，放射光线 + 表情放大渐隐（与 Android 一致） */
 function EmojiBurst({ char, anim }: { char: string; anim: string }) {
   return (
     <div className="emoji-burst" aria-hidden="true">
-      <span className="eb-glow" />
-      <span className="eb-ring" />
-      <span className="eb-ring eb-ring-2" />
+      <span className="eb-rays">
+        {BURST_RAYS.map((i) => (
+          <span
+            key={i}
+            className={`eb-ray${i % 2 === 1 ? ' alt' : ''}`}
+            style={{ '--angle': `${i * 30}deg` } as CSSProperties}
+          />
+        ))}
+      </span>
       <span className="eb-core">
         <span className={`eb-emoji anim-${anim}`}>{char}</span>
       </span>
-      {BURST_PARTICLES.map((p, i) => (
-        <span
-          key={i}
-          className="eb-p"
-          style={{ '--angle': `${i * 45}deg` } as CSSProperties}
-        >
-          <span
-            className="eb-particle"
-            style={
-              {
-                '--delay': `${i * 32}ms`,
-                '--dist': `${88 + (i % 3) * 26}px`,
-              } as CSSProperties
-            }
-          >
-            {p}
-          </span>
-        </span>
-      ))}
     </div>
   );
 }
@@ -253,13 +245,25 @@ function errMessage(e: unknown): string {
   return e instanceof Error ? e.message : msg('chat.error.actionFailed');
 }
 
-/** 会话列表预览文本：文字消息 → 文本；文件消息 → [文件] 文件名 */
+function formatVoiceClock(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(safe / 60)).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
+}
+
+/** 会话列表预览文本：文字消息 → 文本；语音 → [语音] 时长；文件消息 → [文件] 文件名 */
 function previewOf(payload: MsgPayload): string {
   if (payload.recall) return msg('chat.msg.recalled');
   if (payload.meeting_invite) {
     return msg('chat.msg.meetingInvite', { title: payload.meeting_invite.title });
   }
+  if (payload.location) {
+    const label = payload.location.name || payload.location.address || '';
+    return msg('chat.msg.location', { name: label });
+  }
   if (payload.text) return payload.text.replace(/[\r\n\t]+/g, ' '); // 列表单行预览：换行折叠
+  if (payload.voice) {
+    return msg('chat.msg.voice', { duration: Math.max(1, Math.round(payload.voice.duration || 0)) });
+  }
   if (payload.file) return msg('chat.msg.file', { name: payload.file.name });
   return msg('chat.msg.generic');
 }
@@ -267,6 +271,9 @@ function previewOf(payload: MsgPayload): string {
 /** 消息可复制/可引用的纯文本内容 */
 function messageText(m: ChatMessage): string {
   if (m.payload.text) return m.payload.text;
+  if (m.payload.voice) {
+    return msg('chat.msg.voice', { duration: Math.max(1, Math.round(m.payload.voice.duration || 0)) });
+  }
   if (m.payload.file) return m.payload.file.name;
   if (m.payload.meeting_invite) {
     return msg('chat.msg.meetingInvite', { title: m.payload.meeting_invite.title });
@@ -323,6 +330,25 @@ export default function ChatPage() {
   const [activeId, setActiveId] = useState<string | null>(() => store.activeId);
   /** 全局上传任务：进度以“上传中消息气泡”渲染在历史区，切页面不中断 */
   const uploads = useUploads(activeId);
+  const {
+    recording: voiceRecording,
+    seconds: voiceSeconds,
+    start: startVoiceRec,
+    cancel: cancelVoiceRec,
+    stop: stopVoiceRec,
+  } = useVoiceRecorder();
+  const {
+    recording: videoRecording,
+    seconds: videoSeconds,
+    stream: videoStream,
+    start: startVideoRec,
+    cancel: cancelVideoRec,
+    stop: stopVideoRec,
+  } = useVideoRecorder();
+  const voiceConvRef = useRef<string | null>(null);
+  const videoConvRef = useRef<string | null>(null);
+  const sendingVoiceRef = useRef(false);
+  const sendingVideoRef = useRef(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   /** 会话系统事件时间线（R-15：直接按服务端返回渲染，不做 seq 缺口补拉） */
   const [convEvents, setConvEvents] = useState<ConversationEventItem[]>([]);
@@ -698,16 +724,12 @@ export default function ChatPage() {
           if (isShake) {
             showDesktopNotification(peerName, shakeText, `shake-${convId}`);
           } else {
-            const text = typeof shakePayload.text === 'string' ? shakePayload.text : t('chat.msg.generic');
+            const text = previewOf(shakePayload);
             showDesktopNotification(peerName, text.slice(0, 80), `msg-${convId}`);
           }
         }
         if (otherConv || hidden) {
-          const preview = isShake
-            ? shakeText
-            : typeof shakePayload.text === 'string'
-              ? shakePayload.text.slice(0, 40)
-              : t('chat.msg.generic');
+          const preview = isShake ? shakeText : previewOf(shakePayload).slice(0, 40);
           pushToast({ convId, name: peerName, text: preview, shake: isShake });
         }
       }
@@ -785,6 +807,29 @@ export default function ChatPage() {
   useEffect(() => {
     if (me) void refreshConvs();
   }, [me, refreshConvs]);
+
+  // 回到前台/聚焦时刷新联系人目录，同步其它端修改的头像与昵称
+  useEffect(() => {
+    if (!me) return;
+    let last = 0;
+    const syncUsers = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - last < 5000) return;
+      last = now;
+      void listUsers()
+        .then((us) => setContacts(us))
+        .catch(() => {});
+    };
+    window.addEventListener('focus', syncUsers);
+    document.addEventListener('visibilitychange', syncUsers);
+    const timer = window.setInterval(syncUsers, 20000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', syncUsers);
+      document.removeEventListener('visibilitychange', syncUsers);
+    };
+  }, [me]);
 
   // 深链：/chat?conv=<id>（通讯录"私信"跳转）
   useEffect(() => {
@@ -879,6 +924,21 @@ export default function ChatPage() {
       window.removeEventListener('focus', reconcile);
     };
   }, [me, store]);
+
+  // 录制绑定开始时的会话：切换会话时取消录制，避免语音/视频发到新会话
+  const prevActiveIdRef = useRef(activeId);
+  useEffect(() => {
+    if (prevActiveIdRef.current === activeId) return;
+    prevActiveIdRef.current = activeId;
+    if (voiceRecording) {
+      cancelVoiceRec();
+      voiceConvRef.current = null;
+    }
+    if (videoRecording) {
+      cancelVideoRec();
+      videoConvRef.current = null;
+    }
+  }, [activeId, voiceRecording, videoRecording, cancelVoiceRec, cancelVideoRec]);
 
   /** 切换会话 → 加载历史 + 清未读 + 推进已读位点 */
   useEffect(() => {
@@ -1694,6 +1754,108 @@ export default function ChatPage() {
     [sendFile],
   );
 
+  /** 开始录制语音 */
+  const startVoice = useCallback(async () => {
+    if (!activeId || wsStatus !== 'open' || voiceRecording || videoRecording) return;
+    const convId = activeId;
+    setEmojiOpen(false);
+    setMention(null);
+    try {
+      await startVoiceRec();
+      if (activeRef.current !== convId) {
+        cancelVoiceRec();
+        return;
+      }
+      voiceConvRef.current = convId;
+    } catch (e) {
+      const name = e instanceof DOMException ? e.name : '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        setNotice(t('chat.composer.voicePermissionDenied'));
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setNotice(t('chat.composer.voiceNoDevice'));
+      } else {
+        setNotice(e instanceof Error ? e.message : t('chat.composer.voiceUnsupported'));
+      }
+    }
+  }, [activeId, wsStatus, voiceRecording, videoRecording, startVoiceRec, cancelVoiceRec, t]);
+
+  /** 结束录音并发送语音消息 */
+  const sendVoice = useCallback(async () => {
+    if (sendingVoiceRef.current) return;
+    sendingVoiceRef.current = true;
+    const convId = voiceConvRef.current ?? activeId;
+    try {
+      const result = await stopVoiceRec();
+      if (!result) {
+        setNotice(t('chat.voice.tooShort'));
+        return;
+      }
+      if (!convId || !meId) return;
+      startUpload(result.file, convId, meId, undefined, { duration: result.duration });
+    } finally {
+      voiceConvRef.current = null;
+      sendingVoiceRef.current = false;
+    }
+  }, [stopVoiceRec, activeId, meId, t]);
+
+  /** 录音达到上限自动发送 */
+  useEffect(() => {
+    if (voiceRecording && voiceSeconds >= 60) {
+      void sendVoice();
+    }
+  }, [voiceRecording, voiceSeconds, sendVoice]);
+
+  /** 开始录制视频 */
+  const startVideo = useCallback(async () => {
+    if (!activeId || wsStatus !== 'open' || videoRecording || voiceRecording) return;
+    const convId = activeId;
+    setEmojiOpen(false);
+    setMention(null);
+    try {
+      await startVideoRec();
+      if (activeRef.current !== convId) {
+        cancelVideoRec();
+        return;
+      }
+      videoConvRef.current = convId;
+    } catch (e) {
+      const name = e instanceof DOMException ? e.name : '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        setNotice(t('chat.composer.videoPermissionDenied'));
+      } else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+        setNotice(t('chat.composer.videoNoDevice'));
+      } else {
+        setNotice(e instanceof Error ? e.message : t('chat.composer.videoUnsupported'));
+      }
+    }
+  }, [activeId, wsStatus, videoRecording, voiceRecording, startVideoRec, cancelVideoRec, t]);
+
+  /** 结束录制并发送视频消息 */
+  const sendVideo = useCallback(async () => {
+    if (sendingVideoRef.current) return;
+    sendingVideoRef.current = true;
+    const convId = videoConvRef.current ?? activeId;
+    try {
+      const result = await stopVideoRec();
+      if (!result) {
+        setNotice(t('chat.video.tooShort'));
+        return;
+      }
+      if (!convId || !meId) return;
+      startUpload(result.file, convId, meId);
+    } finally {
+      videoConvRef.current = null;
+      sendingVideoRef.current = false;
+    }
+  }, [stopVideoRec, activeId, meId, t]);
+
+  /** 视频达到上限自动发送 */
+  useEffect(() => {
+    if (videoRecording && videoSeconds >= 60) {
+      void sendVideo();
+    }
+  }, [videoRecording, videoSeconds, sendVideo]);
+
   useEffect(() => {
     if (!shot) return;
     const url = shot.url;
@@ -2258,7 +2420,7 @@ export default function ChatPage() {
         <div
           key={m.msg_id}
           data-seq={m.seq || undefined}
-          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}${highlightSeq === m.seq ? ' jump-highlight' : ''}`}
+          className={`msg${mine ? ' me' : ''}${m.pending ? ' pending' : ''}${mentionsMe(m.payload.text ?? '', activeMembers, meId) ? ' mentioned' : ''}${m.payload.file?.mime?.startsWith('video/') && !m.payload.voice && !m.payload.text ? ' media-plain' : ''}${highlightSeq === m.seq ? ' jump-highlight' : ''}`}
           onContextMenu={(e) => {
             e.preventDefault();
             setMsgMenu({
@@ -2289,11 +2451,18 @@ export default function ChatPage() {
               <div className="bub">
                 <BubbleForward payload={m.payload} />
                 <div className="bub-text">
-                  {m.payload.file ? (
+                  {m.payload.voice && m.payload.file ? (
+                    <>
+                      <VoiceBubble file={m.payload.file} duration={m.payload.voice.duration} isMine={mine} onError={setNotice} />
+                      {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
+                    </>
+                  ) : m.payload.file ? (
                     <>
                       <FileCard file={m.payload.file} onSend={addPending} isMine={mine} />
                       {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                     </>
+                  ) : m.payload.location ? (
+                    <LocationCard location={m.payload.location} />
                   ) : m.payload.meeting_invite ? (
                     <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                   ) : (
@@ -2309,11 +2478,18 @@ export default function ChatPage() {
             <div className="bub">
               <BubbleForward payload={m.payload} />
               <div className="bub-text">
-                {m.payload.file ? (
+                {m.payload.voice && m.payload.file ? (
+                  <>
+                    <VoiceBubble file={m.payload.file} duration={m.payload.voice.duration} isMine={mine} onError={setNotice} />
+                    {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
+                  </>
+                ) : m.payload.file ? (
                   <>
                     <FileCard file={m.payload.file} onSend={addPending} isMine={mine} />
                     {m.payload.text ? <div className="bub-caption"><MessageText text={m.payload.text} members={activeMembers} meId={meId} /></div> : null}
                   </>
+                ) : m.payload.location ? (
+                  <LocationCard location={m.payload.location} />
                 ) : m.payload.meeting_invite ? (
                   <MeetingInviteCard invite={m.payload.meeting_invite} isOrganizer={mine} />
                 ) : (
@@ -2789,17 +2965,15 @@ export default function ChatPage() {
                         placeholder={t('chat.info.searchMembers')}
                       />
                     </div>
-                    {canEditGroup && (
-                      <button
-                        type="button"
-                        className="ci-invite-btn"
-                        title={t('chat.info.inviteTitle')}
-                        onClick={() => openInviteDialog()}
-                      >
-                        <Icon name="plus" size="xs" />
-                        {t('chat.info.inviteButton')}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="ci-invite-btn"
+                      title={t('chat.info.inviteTitle')}
+                      onClick={() => openInviteDialog()}
+                    >
+                      <Icon name="plus" size="xs" />
+                      {t('chat.info.inviteButton')}
+                    </button>
                   </div>
                   <div className="ci-section">
                     <span>{t('chat.info.members')}</span>
@@ -3160,13 +3334,13 @@ export default function ChatPage() {
                       <div className="upload-msg-head">
                         <div className="file-icon">
                           <Icon
-                            name={u.error ? 'close' : fileIcon(u.name, u.file.type)}
+                            name={u.error ? 'close' : u.voice ? 'mic' : fileIcon(u.name, u.file.type)}
                             size="lg"
                           />
                         </div>
                         <div className="upload-msg-main">
                           <div className="file-name" title={u.error ?? u.name}>
-                            {u.error ? u.error : u.name}
+                            {u.error ? u.error : u.voice ? t('chat.voice.uploading') : u.name}
                           </div>
                           <div className="file-size">{fmtSize(u.size)}</div>
                         </div>
@@ -3280,6 +3454,16 @@ export default function ChatPage() {
                   }}
                   onPick={insertEmoji}
                 />
+                <button
+                  type="button"
+                  className={`tbtn${voiceRecording ? ' on' : ''}`}
+                  title={t('chat.composer.voice')}
+                  aria-label={t('chat.composer.voice')}
+                  disabled={wsStatus !== 'open' || voiceRecording || videoRecording}
+                  onClick={() => void startVoice()}
+                >
+                  <Icon name="mic" size="sm" />
+                </button>
                 <button type="button" className="tbtn" title={t('chat.composer.sendFile')} onClick={() => fileInputRef.current?.click()}>
                   <Icon name="clip" size="sm" />
                 </button>
@@ -3299,7 +3483,14 @@ export default function ChatPage() {
                 >
                   <Icon name="scissors" size="sm" />
                 </button>
-                <button type="button" className="tbtn soon" title={t('chat.composer.videoSoon')}>
+                <button
+                  type="button"
+                  className={`tbtn${videoRecording ? ' on' : ''}`}
+                  title={t('chat.composer.video')}
+                  aria-label={t('chat.composer.video')}
+                  disabled={wsStatus !== 'open' || videoRecording || voiceRecording}
+                  onClick={() => void startVideo()}
+                >
                   <Icon name="video" size="sm" />
                 </button>
                 <button
@@ -3339,49 +3530,74 @@ export default function ChatPage() {
                   onClose={() => setMention(null)}
                 />
               )}
-              <div className="inputbox">
-                {/* 引用条：输入框顶部左侧，宽度随内容（微信式） */}
-                {quote && (
-                  <div className="quote-bar">
-                    <span className="quote-name">{quote.name}：</span>
-                    <span className="quote-text">{quote.text}</span>
-                    <button
-                      type="button"
-                      onClick={() => setQuote(null)}
-                      title={t('chat.composer.cancelQuote')}
-                      aria-label={t('chat.composer.cancelQuote')}
-                    >
-                      <Icon name="close" size="xs" />
-                    </button>
-                  </div>
-                )}
-                <div className="inputbox-main">
-                <textarea
-                  ref={inputRef}
-                  value={draft}
-                  onChange={onDraftChange}
-                  onKeyDown={onInputKeyDown}
-                  placeholder={
-                    wsStatus === 'open'
-                      ? pending.length > 0
-                        ? t('chat.composer.placeholderPending')
-                        : t('chat.composer.placeholder')
-                      : t('chat.composer.connecting')
-                  }
-                  disabled={wsStatus !== 'open'}
-                  maxLength={2000}
-                  rows={2}
-                />
-                <button
-                  type="submit"
-                  className="sendbtn"
-                  disabled={(!draft.trim() && pending.length === 0) || wsStatus !== 'open'}
-                >
-                  <Icon name="send" size="xs" />
-                  {t('chat.composer.send')}
-                </button>
+              {voiceRecording ? (
+                <div className="voice-recording">
+                  <span className="voice-rec-dot" aria-hidden="true" />
+                  <span className="voice-rec-title">{t('chat.composer.recording')}</span>
+                  <span className="voice-rec-time">{formatVoiceClock(voiceSeconds)}</span>
+                  <button
+                    type="button"
+                    className="voice-rec-btn"
+                    onClick={() => {
+                      cancelVoiceRec();
+                      voiceConvRef.current = null;
+                    }}
+                  >
+                    {t('chat.composer.voiceCancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="voice-rec-btn primary"
+                    onClick={() => void sendVoice()}
+                  >
+                    {t('chat.composer.voiceSend')}
+                  </button>
                 </div>
-              </div>
+              ) : (
+                <div className="inputbox">
+                  {/* 引用条：输入框顶部左侧，宽度随内容（微信式） */}
+                  {quote && (
+                    <div className="quote-bar">
+                      <span className="quote-name">{quote.name}：</span>
+                      <span className="quote-text">{quote.text}</span>
+                      <button
+                        type="button"
+                        onClick={() => setQuote(null)}
+                        title={t('chat.composer.cancelQuote')}
+                        aria-label={t('chat.composer.cancelQuote')}
+                      >
+                        <Icon name="close" size="xs" />
+                      </button>
+                    </div>
+                  )}
+                  <div className="inputbox-main">
+                  <textarea
+                    ref={inputRef}
+                    value={draft}
+                    onChange={onDraftChange}
+                    onKeyDown={onInputKeyDown}
+                    placeholder={
+                      wsStatus === 'open'
+                        ? pending.length > 0
+                          ? t('chat.composer.placeholderPending')
+                          : t('chat.composer.placeholder')
+                        : t('chat.composer.connecting')
+                    }
+                    disabled={wsStatus !== 'open'}
+                    maxLength={2000}
+                    rows={2}
+                  />
+                  <button
+                    type="submit"
+                    className="sendbtn"
+                    disabled={(!draft.trim() && pending.length === 0) || wsStatus !== 'open'}
+                  >
+                    <Icon name="send" size="xs" />
+                    {t('chat.composer.send')}
+                  </button>
+                  </div>
+                </div>
+              )}
             </form>
             </div>
           </>
@@ -3616,6 +3832,18 @@ export default function ChatPage() {
       {/* 个人资料卡：点击会话/消息/群成员头像打开（独立宿主，避免聊天列表重渲染） */}
       <ProfileCardHost onMessage={(u) => void startDm(u)} />
 
+      {videoRecording && (
+        <VideoRecorderDialog
+          stream={videoStream}
+          seconds={videoSeconds}
+          onCancel={() => {
+            cancelVideoRec();
+            videoConvRef.current = null;
+          }}
+          onStop={() => void sendVideo()}
+        />
+      )}
+
       {/* 截图区域选择 */}
       {/* 截图方式选择（桌面端，仿微信：可隐藏当前窗口） */}
       {shotMenu && (
@@ -3796,6 +4024,11 @@ export default function ChatPage() {
             }
           }
         } else {
+          items.push({
+            key: 'invite',
+            label: t('chat.menu.inviteMembers'),
+            onSelect: () => openInviteDialog(),
+          });
           if (canEditGroup) {
             items.push({
               key: 'title',
@@ -3814,11 +4047,6 @@ export default function ChatPage() {
                 setEditAnnouncementValue(activeConv.announcement ?? '');
                 setEditingAnnouncement(true);
               },
-            });
-            items.push({
-              key: 'invite',
-              label: t('chat.menu.inviteMembers'),
-              onSelect: () => openInviteDialog(),
             });
           }
           if (isOwner) {
@@ -3892,19 +4120,17 @@ export default function ChatPage() {
                 >
                   {t('chat.top.groupInfo')}
                 </button>
-                {canManage && (
-                  <button
-                    className="conv-menu-item"
-                    role="menuitem"
-                    onClick={() => {
-                      setConvMenu(null);
-                      setActiveId(c.id);
-                      openInviteDialog();
-                    }}
-                  >
-                    {t('chat.menu.inviteFriends')}
-                  </button>
-                )}
+                <button
+                  className="conv-menu-item"
+                  role="menuitem"
+                  onClick={() => {
+                    setConvMenu(null);
+                    setActiveId(c.id);
+                    openInviteDialog();
+                  }}
+                >
+                  {t('chat.menu.inviteFriends')}
+                </button>
                 {canManage && (
                   <>
                     <button

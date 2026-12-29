@@ -440,24 +440,27 @@ function ProfileTab() {
   const [pickerOpen, setPickerOpen] = useState(false);
   const loadOnce = useRef<string | null>(null);
 
-  // 加载资料：优先用 Shell 已缓存的（避免重复请求）；否则拉取
+  // 加载资料：先用 Shell 缓存避免空白，同时向服务端拉取最新资料（同步手机端修改）
   useEffect(() => {
     const uid = me?.user_id;
     if (!uid || loadOnce.current === uid) return;
     loadOnce.current = uid;
-    if (cached && cached.id === uid) {
+    const hasCache = !!(cached && cached.id === uid);
+    if (hasCache && cached) {
       setForm(cached);
       setLoaded(true);
-      return;
     }
     getProfile(uid)
       .then((p) => {
         setForm(p);
+        setMyProfile(p);
         setLoaded(true);
       })
       .catch(() => {
-        setMsg({ ok: false, text: t('settings.profile.loadFailed') });
-        setLoaded(true);
+        if (!hasCache) {
+          setMsg({ ok: false, text: t('settings.profile.loadFailed') });
+          setLoaded(true);
+        }
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [me?.user_id]);

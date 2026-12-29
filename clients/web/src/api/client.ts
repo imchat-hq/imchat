@@ -168,6 +168,45 @@ export async function api<T>(path: string, init?: RequestInit, retried = false):
   return result as T;
 }
 
+/** 带统一鉴权与 401 自动刷新重试的二进制请求（语音/文件流等） */
+export async function apiBlob(path: string, init?: RequestInit, retried = false): Promise<Blob> {
+  const epoch = sessionGeneration();
+  const current = () => {
+    if (sessionGeneration() !== epoch || init?.signal?.aborted) {
+      throw new DOMException(msg('contacts.api.sessionSwitched'), 'AbortError');
+    }
+  };
+  const token = getToken();
+  const headers = new Headers(init?.headers);
+  if (token) headers.set('authorization', `Bearer ${token}`);
+  let resp: Response;
+  try {
+    resp = await fetch(path, { ...init, headers });
+  } catch {
+    throw new ApiError(msg('contacts.api.networkUnavailable'), 0, 0);
+  }
+  current();
+  if (!resp.ok) {
+    if (resp.status === 401 && !retried) {
+      const shared = await waitForNewToken(token, 300);
+      current();
+      const next = shared ?? (await refreshAccessToken(token));
+      current();
+      if (next) return apiBlob(path, init, true);
+    }
+    if (resp.status === 401) {
+      clearToken();
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    }
+    throw new ApiError(
+      msg('files.downloadHttpFailed', { status: resp.status }),
+      resp.status,
+      resp.status,
+    );
+  }
+  return resp.blob();
+}
+
 /** WebSocket 地址：先用 Bearer 换 60s 一次性票据，避免 JWT 进入 URL/代理日志。
  *  同源 `/ws` 由网关代理到 im-service（多副本时网关按注册表选择上游）。
  *  开发模式可用 VITE_WS_URL 覆盖地址。 */

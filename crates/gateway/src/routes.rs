@@ -338,7 +338,7 @@ fn spa_csp_from(raw: &str, strict: bool) -> String {
     connect.extend(csp_connect_origins(raw, strict));
     format!(
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-img-src 'self' data: blob: https:; font-src 'self' data:; connect-src {}; \
+img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self' data:; connect-src {}; \
 object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
         connect.join(" ")
     )
@@ -480,6 +480,7 @@ mod csp_tests {
         let strict = spa_csp_from("", true);
         assert_eq!(connect_src(&strict), "'self'");
         assert!(!strict.contains("7880"));
+        assert!(strict.contains("media-src 'self' blob:"));
 
         // 开发空配置：默认仅本机 LiveKit
         let dev = spa_csp_from("", false);

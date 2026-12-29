@@ -214,6 +214,13 @@ pub fn mime_of(ext: &str) -> &'static str {
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "webm" => "audio/webm",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "flac" => "audio/flac",
+        "amr" => "audio/amr",
         "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         _ => "application/octet-stream",
@@ -241,6 +248,9 @@ mod tests {
         assert_eq!(extension_of("A.PNG"), "png");
         assert_eq!(extension_of("noext"), "");
         assert_eq!(mime_of("png"), "image/png");
+        assert_eq!(mime_of("m4a"), "audio/mp4");
+        assert_eq!(mime_of("webm"), "audio/webm");
+        assert_eq!(mime_of("ogg"), "audio/ogg");
         assert_eq!(mime_of("xyz"), "application/octet-stream");
         assert!(is_image("image/png"));
         assert!(!is_image("application/pdf"));
